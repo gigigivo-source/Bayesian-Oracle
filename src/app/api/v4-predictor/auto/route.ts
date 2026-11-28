@@ -26,6 +26,8 @@ import {
   formResolverFrom,
   type FormResolver,
 } from "@/lib/v4-predictor-server";
+import { buildSlatePrices } from "@/lib/market-odds";
+import { fetchLeagueRealOdds } from "@/lib/va/realOddsFetcher";
 import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
@@ -297,6 +299,67 @@ async function buildSlateContext(cutoffIso: string): Promise<SlateContext | null
   return { xg, form };
 }
 
+/**
+ * Resolve a market price for every fixture on the slate.
+ *
+ * Two sources, in order of quality:
+ *   1. The Odds API (`realOddsFetcher`) — real bookmaker moneylines from
+ *      Bet365/Pinnacle/etc, cached in `league_odds_cache`. This is the sharp
+ *      source, and the one the +780 backtest was measured against.
+ *   2. ESPN's scoreboard moneylines, when The Odds API returns nothing (no
+ *      key, quota exhausted, league not serviced).
+ *
+ * Both fail soft. A fixture that no source can price stays `null`, and
+ * `applyMarketBlend` leaves that fixture on the engine's own pick — the blend
+ * was designed for exactly that and does not fabricate a price.
+ */
+async function resolveSlateOdds(
+  fixtures: readonly espn.FixtureLite[],
+  names: readonly { home: string; away: string }[],
+): Promise<(MatchOdds | null)[]> {
+  if (fixtures.length === 0) return [];
+
+  const fromEspn: (MatchOdds | null)[] = fixtures.map((fx) => {
+    const home = americanToDecimal(fx.odds?.homeML);
+    const draw = americanToDecimal(fx.odds?.drawML);
+    const away = americanToDecimal(fx.odds?.awayML);
+    if (home === null || draw === null || away === null) return null;
+    return { home, draw, away };
+  });
+
+  const earliestKickoff = (() => {
+    let earliest: Date | null = null;
+    for (const fx of fixtures) {
+      const at = Date.parse(fx.date);
+      if (!Number.isFinite(at)) continue;
+      if (earliest === null || at < earliest.getTime()) earliest = new Date(at);
+    }
+    return earliest;
+  })();
+
+  let fromApi: (MatchOdds | null)[] = [];
+  try {
+    const rows = await fetchLeagueRealOdds("eng.1", earliestKickoff);
+    if (rows.length > 0) {
+      fromApi = buildSlatePrices(rows, names).map((price) =>
+        price === null ? null : { home: price.home, draw: price.draw, away: price.away },
+      );
+    }
+  } catch (error) {
+    console.log(`[v4-predictor] Odds API price lookup failed: ${String(error)}`);
+  }
+
+  // Prefer the bookmaker line; fall back to ESPN per fixture.
+  const resolved = names.map((_, i) => fromApi[i] ?? fromEspn[i]);
+  const priced = resolved.filter((price) => price !== null).length;
+  console.log(
+    `[v4-predictor] slate odds: ${priced}/${resolved.length} priced ` +
+      `(odds-api ${fromApi.filter((p) => p !== null).length}, ` +
+      `espn ${fromEspn.filter((p) => p !== null).length})`,
+  );
+  return resolved;
+}
+
 export async function GET(request: Request) {
   const rawWeek = new URL(request.url).searchParams.get("week");
   const requestedWeek = parseWeekParam(rawWeek);
@@ -347,13 +410,7 @@ export async function GET(request: Request) {
     // across four held-out seasons. Fixtures ESPN prices differently from what
     // the engine locked are taken from the market; the rest keep the engine's
     // own scoreline. A missing or malformed price leaves a fixture untouched.
-    const slateOdds: (MatchOdds | null)[] = sorted.map((fx) => {
-      const home = americanToDecimal(fx.odds?.homeML);
-      const draw = americanToDecimal(fx.odds?.drawML);
-      const away = americanToDecimal(fx.odds?.awayML);
-      if (home === null || draw === null || away === null) return null;
-      return { home, draw, away };
-    });
+    const slateOdds = await resolveSlateOdds(sorted, v2Fixtures);
     const v2Predictions = applyMarketBlend(enginePredictions, slateOdds, MARKET_BLEND_CONFIG);
 
     const result = sorted.map((fx, index) => {
