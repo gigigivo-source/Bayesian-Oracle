@@ -27,7 +27,8 @@ import {
   type FormResolver,
 } from "@/lib/v4-predictor-server";
 import { buildSlatePrices } from "@/lib/market-odds";
-import { fetchLeagueRealOdds } from "@/lib/va/realOddsFetcher";
+import { fetchLeagueRealOdds, type RealBookOdds } from "@/lib/va/realOddsFetcher";
+import { fetchUpcomingFixtureOdds } from "@/lib/football-data-fixtures";
 import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
@@ -300,18 +301,49 @@ async function buildSlateContext(cutoffIso: string): Promise<SlateContext | null
 }
 
 /**
+ * Expand football-data fixture rows into the flat bookmaker rows the shared
+ * odds bridge understands, so one matcher and one de-vig path serve every
+ * source. Each row already carries a complete three-way line, so the expansion
+ * is purely mechanical.
+ */
+function fixtureOddsToBookRows(
+  rows: readonly { homeTeam: string; awayTeam: string; home: number | null; draw: number | null; away: number | null; source: string }[],
+): RealBookOdds[] {
+  const out: RealBookOdds[] = [];
+  for (const row of rows) {
+    if (row.home === null || row.draw === null || row.away === null) continue;
+    const base = {
+      fixtureHome: row.homeTeam,
+      fixtureAway: row.awayTeam,
+      bookmaker: `football-data-${row.source}`,
+      marketLabel: "h2h" as const,
+      line: null,
+    };
+    out.push(
+      { ...base, selection: "Home", odds: row.home },
+      { ...base, selection: "Draw", odds: row.draw },
+      { ...base, selection: "Away", odds: row.away },
+    );
+  }
+  return out;
+}
+
+/**
  * Resolve a market price for every fixture on the slate.
  *
- * Two sources, in order of quality:
- *   1. The Odds API (`realOddsFetcher`) — real bookmaker moneylines from
- *      Bet365/Pinnacle/etc, cached in `league_odds_cache`. This is the sharp
- *      source, and the one the +780 backtest was measured against.
- *   2. ESPN's scoreboard moneylines, when The Odds API returns nothing (no
- *      key, quota exhausted, league not serviced).
+ * Three sources, in order of preference:
+ *   1. football-data.co.uk `fixtures.csv` — free, no key. Same publisher, same
+ *      `B365` book and same decimal odds as the season CSVs the +780 backtest
+ *      ran on, so live pricing matches the model it was tuned against. This is
+ *      the default source precisely because it needs no account.
+ *   2. The Odds API (`realOddsFetcher`) — sharper books, but needs a key; used
+ *      when one is configured and the free source could not price a fixture.
+ *   3. ESPN scoreboard moneylines — last resort, and only populated when ESPN
+ *      returns odds for the request.
  *
- * Both fail soft. A fixture that no source can price stays `null`, and
- * `applyMarketBlend` leaves that fixture on the engine's own pick — the blend
- * was designed for exactly that and does not fabricate a price.
+ * All three fail soft. A fixture that no source can price stays `null`, and
+ * `applyMarketBlend` leaves it on the engine's own pick — the blend was
+ * designed for exactly that and never fabricates a price.
  */
 async function resolveSlateOdds(
   fixtures: readonly espn.FixtureLite[],
@@ -337,25 +369,37 @@ async function resolveSlateOdds(
     return earliest;
   })();
 
-  let fromApi: (MatchOdds | null)[] = [];
+  const toMatchOdds = (prices: (MatchOdds | null)[]): (MatchOdds | null)[] =>
+    prices.map((price) => (price === null ? null : { home: price.home, draw: price.draw, away: price.away }));
+
+  // 1. football-data.co.uk — free, keyless, and the same book as the backtest.
+  let fromCsv: (MatchOdds | null)[] = [];
   try {
-    const rows = await fetchLeagueRealOdds("eng.1", earliestKickoff);
+    const rows = await fetchUpcomingFixtureOdds("eng.1");
     if (rows.length > 0) {
-      fromApi = buildSlatePrices(rows, names).map((price) =>
-        price === null ? null : { home: price.home, draw: price.draw, away: price.away },
-      );
+      fromCsv = toMatchOdds(buildSlatePrices(fixtureOddsToBookRows(rows), names));
     }
   } catch (error) {
-    console.log(`[v4-predictor] Odds API price lookup failed: ${String(error)}`);
+    console.log(`[v4-predictor] football-data fixtures lookup failed: ${String(error)}`);
   }
 
-  // Prefer the bookmaker line; fall back to ESPN per fixture.
-  const resolved = names.map((_, i) => fromApi[i] ?? fromEspn[i]);
-  const priced = resolved.filter((price) => price !== null).length;
+  // 2. The Odds API, for whatever the free source could not price.
+  let fromApi: (MatchOdds | null)[] = [];
+  if (fromCsv.some((price) => price === null)) {
+    try {
+      const rows = await fetchLeagueRealOdds("eng.1", earliestKickoff);
+      if (rows.length > 0) fromApi = toMatchOdds(buildSlatePrices(rows, names));
+    } catch (error) {
+      console.log(`[v4-predictor] Odds API price lookup failed: ${String(error)}`);
+    }
+  }
+
+  // Per fixture: free CSV first, then the sharp API, then ESPN.
+  const resolved = names.map((_, i) => fromCsv[i] ?? fromApi[i] ?? fromEspn[i]);
+  const count = (list: (MatchOdds | null)[]) => list.filter((p) => p !== null).length;
   console.log(
-    `[v4-predictor] slate odds: ${priced}/${resolved.length} priced ` +
-      `(odds-api ${fromApi.filter((p) => p !== null).length}, ` +
-      `espn ${fromEspn.filter((p) => p !== null).length})`,
+    `[v4-predictor] slate odds: ${count(resolved)}/${resolved.length} priced ` +
+      `(football-data ${count(fromCsv)}, odds-api ${count(fromApi)}, espn ${count(fromEspn)})`,
   );
   return resolved;
 }
