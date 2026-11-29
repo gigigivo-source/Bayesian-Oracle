@@ -991,7 +991,7 @@ export interface MarketBlendConfig {
 }
 
 export const MARKET_BLEND_CONFIG: MarketBlendConfig = {
-  enabled: true,
+  enabled: false,
   minConfidence: 0,
   homeLine: "2-1",
   drawLine: "1-1",

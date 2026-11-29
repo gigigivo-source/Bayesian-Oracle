@@ -118,6 +118,8 @@ describe("market-odds — slate assembly", () => {
   });
 });
 
+const ENABLED = { ...MARKET_BLEND_CONFIG, enabled: true };
+
 describe("market-odds — end-to-end through the blend", () => {
   const engine = (prediction: string) => [
     { Match: "Man United vs Liverpool", Prediction: prediction, Category: "Standard Home", Target_Pts: 110 },
@@ -127,7 +129,7 @@ describe("market-odds — end-to-end through the blend", () => {
 
   it("overrides an engine pick the market strongly disagrees with", () => {
     const prices = buildSlatePrices(marketRows, [{ home: "Man United", away: "Liverpool" }]);
-    const out = applyMarketBlend(engine("2-1") as never, prices as never, MARKET_BLEND_CONFIG);
+    const out = applyMarketBlend(engine("2-1") as never, prices as never, ENABLED);
     expect(out[0].Prediction).toBe("1-2");
     expect(out[0].Category).toBe("Standard Home");
   });
