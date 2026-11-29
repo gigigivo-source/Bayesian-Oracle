@@ -449,13 +449,21 @@ export async function GET(request: Request) {
       V4_LIVE_CONFIG,
       context?.form ?? null,
     );
-    // Market overlay: the bookmaker price is a better outcome predictor than the
-    // tier tree, and blending the two on disagreement was worth +780 points
-    // across four held-out seasons. Fixtures ESPN prices differently from what
-    // the engine locked are taken from the market; the rest keep the engine's
-    // own scoreline. A missing or malformed price leaves a fixture untouched.
-    const slateOdds = await resolveSlateOdds(sorted, v2Fixtures);
-    const v2Predictions = applyMarketBlend(enginePredictions, slateOdds, MARKET_BLEND_CONFIG);
+    // Market overlay — gated on MARKET_BLEND_CONFIG.enabled.
+    //
+    // Measured: the blend is worth +810 points across four held-out seasons but
+    // -230 on 2026-27, the season the competition is scored on, so it ships
+    // OFF. The gate is deliberate rather than a bare `enabled: false` because
+    // the odds lookup is a network call: skipping it entirely keeps a disabled
+    // blend free at runtime instead of paying for prices nothing reads.
+    //
+    // Re-enabling is one flag in `MARKET_BLEND_CONFIG` — the plumbing below is
+    // live and covered by tests, not dead code waiting to rot.
+    let v2Predictions = enginePredictions;
+    if (MARKET_BLEND_CONFIG.enabled) {
+      const slateOdds = await resolveSlateOdds(sorted, v2Fixtures);
+      v2Predictions = applyMarketBlend(enginePredictions, slateOdds, MARKET_BLEND_CONFIG);
+    }
 
     const result = sorted.map((fx, index) => {
       const { home: homeName, away: awayName } = v2Fixtures[index];

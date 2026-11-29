@@ -969,6 +969,8 @@ describe("buildFormTable — venue splits", () => {
 });
 
 
+const ENABLED = { ...MARKET_BLEND_CONFIG, enabled: true };
+
 describe("Market odds layer", () => {
   const odds = (home: number, draw: number, away: number) => ({ home, draw, away });
 
@@ -998,12 +1000,12 @@ describe("Market odds layer", () => {
   it("takes the market's side when it disagrees about the winner", () => {
     const preds = [{ Match: "A vs B", Category: "LOCK: Standard Home", Prediction: "1-0", Target_Pts: 10 }];
     // Away is the heavy favourite: the engine says home, the market says away.
-    expect(applyMarketBlend(preds, [odds(6, 4, 1.4)])[0].Prediction).toBe("1-2");
+    expect(applyMarketBlend(preds, [odds(6, 4, 1.4)], ENABLED)[0].Prediction).toBe("1-2");
   });
 
   it("keeps the engine's category so the pick's reasoning stays traceable", () => {
     const preds = [{ Match: "A vs B", Category: "LOCK: Chaos Rule", Prediction: "2-1", Target_Pts: 10 }];
-    expect(applyMarketBlend(preds, [odds(7, 4, 1.35)])[0].Category).toBe("LOCK: Chaos Rule");
+    expect(applyMarketBlend(preds, [odds(7, 4, 1.35)], ENABLED)[0].Category).toBe("LOCK: Chaos Rule");
   });
 
   it("is inert without a usable price", () => {
@@ -1016,8 +1018,8 @@ describe("Market odds layer", () => {
   it("respects minConfidence", () => {
     const preds = [{ Match: "A vs B", Category: "LOCK: Standard Home", Prediction: "1-0", Target_Pts: 10 }];
     const close = odds(3.2, 3.3, 2.2); // market only mildly favours away
-    expect(applyMarketBlend(preds, [close], { ...MARKET_BLEND_CONFIG, minConfidence: 0 })[0].Prediction).toBe("1-2");
-    expect(applyMarketBlend(preds, [close], { ...MARKET_BLEND_CONFIG, minConfidence: 0.6 })[0].Prediction).toBe("1-0");
+    expect(applyMarketBlend(preds, [close], { ...ENABLED, minConfidence: 0 })[0].Prediction).toBe("1-2");
+    expect(applyMarketBlend(preds, [close], { ...ENABLED, minConfidence: 0.6 })[0].Prediction).toBe("1-0");
   });
 
   it("is disabled wholesale when enabled is false", () => {
