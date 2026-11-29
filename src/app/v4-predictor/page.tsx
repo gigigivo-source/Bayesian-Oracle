@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { TeamBadge } from "@/app/_components/ui";
+import { CompetitionSlate, type SlateRow } from "./_components/CompetitionSlate";
 import {
   buildPredictions,
   calculateScore,
@@ -24,6 +25,23 @@ type AutoFixtureRow = {
 };
 
 const MATCHWEEKS = Array.from({ length: 38 }, (_, i) => i + 1);
+
+/**
+ * Manual-review flags, keyed `${home}|${away}` and scoped to a matchweek.
+ *
+ * These are NOT engine state. Each entry is a fact we verified against the live
+ * league table that the frozen tier lists cannot see. Keeping them as data
+ * means the engine stays bit-identical and a stale flag is deleted, not
+ * "fixed" in code.
+ */
+const REVIEW_FLAGS: Record<number, Record<string, string>> = {
+  13: {
+    "Chelsea|Crystal Palace":
+      "Palace are 20th (7 pts, LLLLL). Engine backs Chelsea — they are 11th and have lost 3 of 5.",
+    "Coventry|Ipswich":
+      "Both bottom-5 on 12 pts, yet the engine treats this as a standard home win.",
+  },
+};
 
 function normalizeTeam(
   value: unknown,
@@ -284,6 +302,34 @@ export default function V4PredictorPage() {
             backed by strict rule-based Locks (10 pts).
           </p>
         </header>
+
+        {fixtures.length > 0 && (
+          <div className="-mx-4">
+            <CompetitionSlate
+              week={selectedWeek}
+              deadline={null}
+              monthlyTotal={null}
+              monthWeeks={6}
+              rows={(() => {
+                const flags = REVIEW_FLAGS[selectedWeek] ?? {};
+                const out: SlateRow[] = [];
+                fixtures.forEach((row, i) => {
+                  const pred = predictions[i];
+                  if (!pred?.Prediction || !pred?.Category) return;
+                  const key = `${row.home.name}|${row.away.name}`;
+                  out.push({
+                    home: row.home.name,
+                    away: row.away.name,
+                    category: pred.Category,
+                    prediction: pred.Prediction,
+                    reviewReason: flags[key] ?? null,
+                  });
+                });
+                return out;
+              })()}
+            />
+          </div>
+        )}
 
         <section className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-4">
           <h2 className="text-lg font-semibold text-white">V4 Predictions</h2>
