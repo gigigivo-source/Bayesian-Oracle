@@ -12,45 +12,58 @@
  */
 
 import { useCallback, useMemo, useState } from "react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { CommanderCard } from "./CommanderCard";
 import { CommanderHeader } from "./CommanderHeader";
 import { OverrideSheet } from "./OverrideSheet";
+import { WeekNav } from "./WeekNav";
+import { useWeekNav } from "./useWeekNav";
 import { fixtureKey, useOverrides } from "./useOverrides";
 import { REVIEW_FLAGS } from "./reviewFlags";
 import { useSlate } from "./useSlate";
 import { tierFor } from "./tokens";
 
-const WEEK_PARAM = "week";
-
 export function CommanderView() {
-  const router = useRouter();
-  const pathname = usePathname();
-  const params = useSearchParams();
+  const { weekFromUrl, goToWeek } = useWeekNav();
 
-  const weekFromUrl = useMemo(() => {
-    const raw = params.get(WEEK_PARAM);
-    if (raw === null) return null;
-    const n = Number(raw);
-    return Number.isInteger(n) && n >= 1 && n <= 38 ? n : null;
-  }, [params]);
+  /** Anchor week for "jump back to now" — see `onResolvedWeek` below. */
+  const [currentWeek, setCurrentWeek] = useState<number | null>(null);
 
-  const [week, setWeek] = useState<number | null>(weekFromUrl);
+  /**
+   * The URL is the single source of truth for the requested week. Holding a
+   * copy in local state is what previously let the view and the address bar
+   * disagree after a manual selection.
+   */
+  const week = weekFromUrl;
 
-  // Keep a deep-linked week in sync when the user navigates back/forward.
+  /**
+   * When the server derives a week (no `?week=`), reflect it in the URL. This
+   * is what makes a refresh or a shared link land on the same slate.
+   */
   const onResolvedWeek = useCallback(
     (resolved: number) => {
+      // The first response to a request with no `?week=` IS the live week.
+      setCurrentWeek((prev) => (prev === null && weekFromUrl === null ? resolved : prev));
       if (weekFromUrl === resolved) return;
-      const next = new URLSearchParams(Array.from(params.entries()));
-      next.set(WEEK_PARAM, String(resolved));
-      router.replace(`${pathname}?${next.toString()}`, { scroll: false });
+      const search = new URLSearchParams();
+      search.set("week", String(resolved));
+      history.replaceState(null, "", `?${search.toString()}`);
     },
-    [params, pathname, router, weekFromUrl],
+    [weekFromUrl],
   );
 
   const { rows, resolvedWeek, loading, error, reload } = useSlate(week, onResolvedWeek);
   const activeWeek = resolvedWeek ?? week ?? 0;
   const { overrides, set, clear } = useOverrides(activeWeek);
+
+  /**
+   * Selecting the live week clears `?week=` instead of pinning it, so control
+   * returns to the server's derivation — otherwise the app would freeze on
+   * today's matchweek forever, which is the original bug in a new costume.
+   */
+  const selectWeek = useCallback(
+    (next: number) => goToWeek(next === currentWeek ? null : next),
+    [goToWeek, currentWeek],
+  );
   const [editing, setEditing] = useState<string | null>(null);
 
   const flagged = REVIEW_FLAGS[activeWeek] ?? {};
@@ -91,6 +104,13 @@ export function CommanderView() {
         week={resolvedWeek}
         reviewsOutstanding={stats.outstanding}
         total={stats.total}
+        nav={
+          <WeekNav
+            week={activeWeek || null}
+            currentWeek={currentWeek}
+            onSelect={selectWeek}
+          />
+        }
       />
 
       <main className="pwa-footer-space mx-auto max-w-md px-4 pb-32 pt-3">

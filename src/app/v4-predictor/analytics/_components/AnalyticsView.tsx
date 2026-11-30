@@ -13,7 +13,7 @@
  */
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { tierFor, TIER } from "../../_components/tokens";
 import { fixtureKey, useOverrides } from "../../_components/useOverrides";
 import { REVIEW_FLAGS } from "../../_components/reviewFlags";
@@ -22,6 +22,8 @@ import { useCountdown, formatRemaining } from "../../_components/useCountdown";
 import { COMPETITION_CONFIG, isSet } from "../../competition.config";
 import { OverrideSheet } from "../../_components/OverrideSheet";
 import { Sparkline } from "./Sparkline";
+import { WeekNav } from "../../_components/WeekNav";
+import { useWeekNav } from "../../_components/useWeekNav";
 
 const WEEKS = Array.from({ length: 38 }, (_, i) => i + 1);
 
@@ -38,8 +40,29 @@ function Kpi({ label, value, sub }: { label: string; value: string; sub?: string
 }
 
 export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
-  const [week, setWeek] = useState<number | null>(initialWeek);
-  const { rows, resolvedWeek, loading, error, reload } = useSlate(week);
+  /**
+   * Week lives in the URL, like the Commander view. Previously this was local
+   * state seeded from `searchParams` and never written back, so a selected week
+   * could not be refreshed, shared, or linked — and the two paradigms could
+   * disagree about which week was open.
+   */
+  const { weekFromUrl, goToWeek } = useWeekNav();
+  const week = weekFromUrl ?? initialWeek;
+  const [currentWeek, setCurrentWeek] = useState<number | null>(null);
+
+  const onResolvedWeek = useCallback(
+    (resolved: number) => {
+      setCurrentWeek((prev) => (prev === null && weekFromUrl === null ? resolved : prev));
+    },
+    [weekFromUrl],
+  );
+
+  const { rows, resolvedWeek, loading, error, reload } = useSlate(week, onResolvedWeek);
+
+  const selectWeek = useCallback(
+    (next: number) => goToWeek(next === currentWeek ? null : next),
+    [goToWeek, currentWeek],
+  );
   const activeWeek = resolvedWeek ?? week ?? 0;
   const { overrides, set, clear } = useOverrides(activeWeek);
   const [editing, setEditing] = useState<string | null>(null);
@@ -88,7 +111,7 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
               <button
                 key={w}
                 type="button"
-                onClick={() => setWeek(w)}
+                onClick={() => selectWeek(w)}
                 className={`mb-0.5 flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[12px] font-semibold tabular-nums transition-colors ${
                   active
                     ? "bg-amber-400/15 text-amber-300 ring-1 ring-inset ring-amber-400/30"
@@ -113,7 +136,17 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
                 Matchweek {resolvedWeek ?? "—"}
               </h1>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {/* The rail above is `hidden md:block`, so on a phone this is the
+                  only way to change week at all. */}
+              <div className="md:hidden">
+                <WeekNav
+                  week={activeWeek || null}
+                  currentWeek={currentWeek}
+                  onSelect={selectWeek}
+                  size="sm"
+                />
+              </div>
               {remaining && (
                 <span
                   role="timer"
