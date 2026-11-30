@@ -13,7 +13,8 @@
     "verify:prematch": "tsx scripts/verify-prematch.ts",
     "build:verify": "next build --webpack",
     "db:push": "drizzle-kit push --config=drizzle.config.json",
-    "db:studio": "drizzle-kit studio --config=drizzle.config.json"
+    "db:studio": "drizzle-kit studio --config=drizzle.config.json",
+    "verify:keys": "tsx scripts/verify-keys.ts"
   },
   "dependencies": {
     "@sindicuab/sofascore-api": "^0.1.7",
