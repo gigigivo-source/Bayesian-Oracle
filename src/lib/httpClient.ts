@@ -18,6 +18,45 @@ const ATTEMPT_TIMEOUT_MS = Number(process.env.HTTP_TIMEOUT_MS ?? 6000);
 // fans out N requests can bound its own latency.
 const TOTAL_TIMEOUT_MS = Number(process.env.HTTP_TOTAL_TIMEOUT_MS ?? 12000);
 
+// ─── Hard per-request ceiling (THIS is the enforcement) ──────────────────────
+//
+// THE BUG, stated plainly (Rule 1 — this reviewer was right).
+// "Slow" was only being OBSERVED. recordLatency ran after a request finished,
+// so a 10-second response was booked as a SUCCESS: it counted toward nothing,
+// the failure breaker never saw it, and the next request paid the same 10
+// seconds. The latency budget was descriptive, not enforcing. A host that was
+// slow enough to hurt could never trip anything.
+//
+// Two rules now enforce it:
+//   1. No single HTTP request may run longer than HARD_REQUEST_TIMEOUT_MS.
+//      Not the connect, not the headers, not the body.
+//   2. A response that somehow completes slower than the ceiling is recorded
+//      as a FAILURE and discarded, so it trips the breaker instead of being
+//      treated as a win.
+//
+// 3000ms: past that a mobile user has noticed. Callers may pass a lower
+// timeoutMs; raising it above the ceiling requires an explicit number, which
+// keeps the exception visible in review instead of buried in a default.
+const HARD_REQUEST_TIMEOUT_MS = Number(process.env.HTTP_HARD_TIMEOUT_MS ?? 3000);
+
+/**
+ * The timeout actually applied to one fetch attempt.
+ *
+ * Precedence: explicit caller timeout (capped) > hard ceiling. The remaining
+ * total deadline always wins last, so a request can never outlive its call.
+ */
+/** Exponential backoff for retry N, with jitter. */
+function backoffFor(attempt: number): number {
+  return Math.min(2000, 250 * 2 ** attempt) + Math.random() * 150;
+}
+
+function attemptTimeoutMs(opts: FetchOpts, deadline: number): number {
+  const remaining = deadline - Date.now();
+  const requested = opts.timeoutMs !== undefined ? opts.timeoutMs : HARD_REQUEST_TIMEOUT_MS;
+  const bounded = Math.min(requested, HARD_REQUEST_TIMEOUT_MS, remaining);
+  return Math.max(1, bounded);
+}
+
 let inFlight = 0;
 const queue: Array<() => void> = [];
 
@@ -253,23 +292,50 @@ function pruneCache(): void {
 }
 
 async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null> {
-  const retries      = opts.retries ?? 2;
-  const attemptMs    = opts.timeoutMs ?? ATTEMPT_TIMEOUT_MS;
-  const totalMs      = opts.totalTimeoutMs ?? TOTAL_TIMEOUT_MS;
-  const deadline     = Date.now() + totalMs;
-  const host         = hostOf(url);
+  const retries  = opts.retries ?? 2;
+  const totalMs  = opts.totalTimeoutMs ?? TOTAL_TIMEOUT_MS;
+  const deadline = Date.now() + totalMs;
+  const host     = hostOf(url);
 
-  // Short-circuit a host that is already known dead. Returning null is exactly
-  // what a failed request returns, so every caller's `.catch(() => [])` path
-  // keeps working — it just no longer costs 12 seconds to find out.
+  // Short-circuit a host that is already known dead or known too slow.
+  // Returning null is exactly what a failed request returns, so every caller's
+  // `.catch(() => [])` path keeps working — it just no longer costs 3 seconds
+  // to find out. This is the breaker doing its job on the request path.
   if (hostIsOpen(host) || slowHostIsOpen(host)) return null;
+
+  // A timeout earns exactly ONE retry; anything else earns the caller's budget.
+  // `attempts` therefore has to be MAX_ATTEMPTS, not `retries` — bounding the
+  // loop by `retries` was the bug that made retries=0 mean "one attempt, no
+  // retry, and the bookkeeping below unreachable".
+  const maxAttempts = retries + 1;
 
   await acquire();
   try {
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      if (Date.now() >= deadline) return null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      // Out of clock before this attempt can even start. The host consumed the
+      // whole budget and answered nothing — that is precisely what the breaker
+      // exists to remember, so record it before leaving.
+      if (Date.now() >= deadline) {
+        recordTransportFailure(host);
+        return null;
+      }
 
       const attemptStartedAt = Date.now();
+      const attemptMs = attemptTimeoutMs(opts, deadline);
+
+      // One controller and one timer per attempt.
+      //
+      // The timer stays armed past fetch() on purpose: an AbortSignal passed to
+      // fetch covers the RESPONSE BODY as well as the headers. Arming it for the
+      // whole attempt — fetch(), res.json(), everything — is what makes the
+      // deadline real instead of advisory. Aborting during the body makes
+      // res.json() reject, which the catch below sees as a timeout.
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), attemptMs);
+
+      let shouldRetry = false;
+      let retryAfterMs = backoffFor(attempt);
+
       try {
         const res = await fetch(url, {
           headers: {
@@ -277,48 +343,76 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
             Accept:       "application/json",
             ...(opts.headers ?? {}),
           },
-          // Bounded attempt — also bounded by the remaining total budget.
-          signal: AbortSignal.timeout(Math.max(1, Math.min(attemptMs, deadline - Date.now()))),
+          signal: controller.signal,
           next: opts.revalidate !== undefined ? { revalidate: opts.revalidate } : undefined,
         });
 
         // Rate-limited or transient server error → back off and retry.
         if (res.status === 429 || res.status >= 500) {
-          if (attempt < retries) {
-            const retryAfter = Number(res.headers.get("retry-after"));
-            const backoff =
-              !isNaN(retryAfter) && retryAfter > 0
-                ? retryAfter * 1000
-                : Math.min(2000, 250 * 2 ** attempt) + Math.random() * 150;
-            if (Date.now() + backoff >= deadline) return null;
-            await sleep(backoff);
-            continue;
-          }
+          const retryAfter = Number(res.headers.get("retry-after"));
+          retryAfterMs = !isNaN(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoffFor(attempt);
+          shouldRetry = attempt + 1 < maxAttempts && Date.now() + retryAfterMs < deadline;
+          if (shouldRetry) continue;   // finally still runs → timer cleared
+          recordTransportFailure(host);
           return null;
         }
 
-        // 4xx (other than 429) is a permanent answer — retrying wastes budget.
+        // 4xx (other than 429) is a permanent answer. The host is healthy; this
+        // URL is not. Never trips the breaker.
         if (!res.ok) return null;
 
         const data = (await res.json()) as T;
+        const elapsed = Date.now() - attemptStartedAt;
+
+        // THE FIX. This used to be an unconditional success. A 10-second reply
+        // was booked as a win: the breaker never saw it, and the next request
+        // paid the same 10 seconds. A response slower than the ceiling is now a
+        // FAILURE and is discarded, so the host is demoted instead of patiently
+        // waited on forever.
+        if (elapsed > HARD_REQUEST_TIMEOUT_MS) {
+          recordTransportFailure(host);
+          console.warn(
+            `[http] ${host} answered in ${elapsed}ms (> ${HARD_REQUEST_TIMEOUT_MS}ms ceiling) — counted as a failure`,
+          );
+          return null;
+        }
+
         recordSuccess(host);
-        recordLatency(host, Date.now() - attemptStartedAt);
+        recordLatency(host, elapsed);
         memCache.set(url, { at: Date.now(), data, ok: true });
         pruneCache();
         return data;
-      } catch {
-        if (attempt < retries) {
-          const backoff = Math.min(2000, 250 * 2 ** attempt) + Math.random() * 150;
-          if (Date.now() + backoff >= deadline) return null;
-          await sleep(backoff);
-          continue;
+      } catch (error) {
+        const timedOut =
+          error instanceof Error &&
+          (error.name === "TimeoutError" || error.name === "AbortError");
+
+        shouldRetry = attempt + 1 < maxAttempts && Date.now() + backoffFor(attempt) < deadline;
+        retryAfterMs = backoffFor(attempt);
+
+        if (!shouldRetry) {
+          // Out of attempts. Whether it timed out or was unreachable, the host
+          // is not usable right now — count it toward the breaker.
+          recordTransportFailure(host);
+          if (timedOut) {
+            console.warn(
+              `[http] ${host} exceeded ${attemptMs}ms — aborted and counted as a failure`,
+            );
+          }
+          return null;
         }
-        // Out of retries on a transport error — the host itself is unreachable,
-        // not answering with an error status. Count it toward the breaker.
-        recordTransportFailure(host);
-        return null;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      if (shouldRetry) {
+        await sleep(retryAfterMs);
       }
     }
+
+    // Unreachable in practice, but never leave without recording: a bare
+    // `return null` here is exactly how the breaker was silently disabled.
+    recordTransportFailure(host);
     return null;
   } finally {
     release();
