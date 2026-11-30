@@ -156,7 +156,9 @@ function assertCommonFields(container: HTMLElement, view: string) {
   // "FTLOCK" would defeat a word-boundary regex.
   const badges = [...container.querySelectorAll("span")].map((el) => (el.textContent ?? "").trim());
   expect(badges, `${view}: FT badge`).toContain("FT");
-  expect(badges, `${view}: PRE badge`).toContain("PRE");
+  // "UPCOMING" is the original page's own label; PR #238 had shortened it to
+  // "PRE", which is not a word the old dashboard ever used.
+  expect(badges, `${view}: UPCOMING badge`).toContain("UPCOMING");
 
   // The actual result, which only exists for the played fixture
   expect(body, `${view}: actual result`).toMatch(/1[–-]1/);
@@ -191,6 +193,19 @@ describe("Analytics view — dense, every inventoried field", () => {
     expect(body, "analytics: lock stake").toContain("10");
   });
 
+  it("restores the Scorecard panel and TOTAL SCORE banner", async () => {
+    // Dropped in the Commander rebuild and missed by #238's column audit: the
+    // original page's scorecard, its per-match miss reason, and its total.
+    const container = await renderView(
+      () => import("./analytics/_components/AnalyticsView"),
+      "AnalyticsView",
+    );
+    const body = text(container);
+    expect(container.querySelector('[data-testid="scorecard"]'), "analytics: scorecard").not.toBeNull();
+    expect(body, "analytics: total banner").toMatch(/TOTAL SCORE: \d+ \/ \d+/);
+    expect(body, "analytics: miss reason column").toContain("Miss Reason");
+  });
+
   it("keeps the MW1–MW38 dropdown", async () => {
     const container = await renderView(
       () => import("./analytics/_components/AnalyticsView"),
@@ -217,6 +232,16 @@ describe("Commander view — minimal, but nothing deleted", () => {
     // Fulham is a single word, so `TeamBadge` falls back to one initial.
     const initials = [...container.querySelectorAll("span")].map((el) => (el.textContent ?? "").trim());
     expect(initials, "commander: initials fallback").toContain("F");
+  });
+
+  it("restores the Scorecard under the cards", async () => {
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    const body = text(container);
+    expect(container.querySelector('[data-testid="scorecard"]'), "commander: scorecard").not.toBeNull();
+    expect(body, "commander: total banner").toMatch(/TOTAL SCORE: \d+ \/ \d+/);
   });
 
   it("keeps the MW1–MW38 dropdown", async () => {

@@ -18,10 +18,12 @@ import { tierFor, TIER } from "../../_components/tokens";
 import { fixtureKey, useOverrides } from "../../_components/useOverrides";
 import { REVIEW_FLAGS } from "../../_components/reviewFlags";
 import { useSlate, type SlateRow } from "../../_components/useSlate";
+import { calculateScore, type Actual, type Prediction } from "@/lib/v4-predictor";
 import { useCountdown, formatRemaining } from "../../_components/useCountdown";
 import { COMPETITION_CONFIG, isSet } from "../../competition.config";
 import { OverrideSheet } from "../../_components/OverrideSheet";
 import { Sparkline } from "./Sparkline";
+import { Scorecard } from "../../_components/Scorecard";
 import { WeekNav } from "../../_components/WeekNav";
 import { useWeekNav } from "../../_components/useWeekNav";
 
@@ -48,32 +50,63 @@ function StatusBadge({ state }: { state: "pre" | "in" | "post" }) {
   }
   return (
     <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-[0.08em] text-amber-400">
-      PRE
+      UPCOMING
     </span>
   );
 }
 
 /**
- * Points actually earned. Exact scoreline earns the full stake; a correct
- * outcome earns half; a miss earns nothing — the same split the engine's
- * `calculateScore` applies, reproduced here for display only (scoring logic is
- * not reimplemented for decisions anywhere in the UI).
+ * Points actually earned.
+ *
+ * Delegates to the engine's `calculateScore` — the same function the scorecard
+ * has always used — instead of reimplementing the rule here. An earlier version
+ * of this cell scaled points by the row's stake (full for exact, half for the
+ * right outcome), which is NOT how the competition scores: `calculateScore`
+ * pays a flat 20 for an exact scoreline, 10 for the correct outcome and 0 for a
+ * miss, whichever tier the pick came from. That bug is why this delegates.
+ *
+ * `total` is null when the fixture is unplayed, which is also why an em dash is
+ * shown rather than a zero: 0 means "missed", not "not yet known".
  */
-function EarnedCell({ row, changed, pts }: { row: SlateRow; changed: boolean; pts: number }) {
+function EarnedCell({ row }: { row: SlateRow }) {
   if (!row.actual || row.state !== "post") {
     return <span className="text-slate-600">—</span>;
   }
-  const line = changed ? undefined : row.prediction;
-  const [ph, pa] = (line ?? "").split("-").map(Number);
-  const [ah, aa] = row.actual;
-  if (!Number.isFinite(ph) || !Number.isFinite(pa)) {
-    return <span className="text-slate-600">—</span>;
-  }
-  const exact = ph === ah && pa === aa;
-  const outcome = Math.sign(ph - pa) === Math.sign(ah - aa);
-  const earned = exact ? pts : outcome ? Math.round(pts / 2) : 0;
-  const cls = exact ? "text-emerald-300" : outcome ? "text-amber-300" : "text-red-400";
-  return <span className={`font-bold ${cls}`}>{earned}</span>;
+  const prediction: Prediction = {
+    Match: `${row.home} vs ${row.away}`,
+    Category: row.category,
+    Prediction: row.prediction,
+    Target_Pts: row.targetPts,
+  };
+  const [scored] = calculateScore([prediction], [row.actual as Actual]);
+  const points = scored[0]?.Points ?? 0;
+  const cls = points === 20 ? "text-emerald-300" : points === 10 ? "text-amber-300" : "text-red-400";
+  return <span className={`font-bold ${cls}`}>{points}</span>;
+}
+
+
+/**
+ * The engine's own `MissReason`, for rows that scored below full marks.
+ * `calculateScore` distinguishes "wrong outcome" from "right outcome, wrong
+ * scoreline" — a distinction that tells the user whether the model misread the
+ * match or merely missed the exact line, so it is shown rather than collapsed.
+ */
+function MissReason({ row }: { row: SlateRow }) {
+  if (!row.actual || row.state !== "post") return null;
+  const prediction: Prediction = {
+    Match: `${row.home} vs ${row.away}`,
+    Category: row.category,
+    Prediction: row.prediction,
+    Target_Pts: row.targetPts,
+  };
+  const [scored] = calculateScore([prediction], [row.actual as Actual]);
+  const reason = scored[0]?.MissReason ?? "—";
+  if (reason === "—") return null;
+  return (
+    <span className="mt-0.5 block text-[9px] font-semibold uppercase tracking-[0.04em] text-red-400/80">
+      {reason.replace("❌ MISS: ", "")}
+    </span>
+  );
 }
 
 /** Points per game for both sides; `—` when neither has a sample. */
@@ -207,6 +240,14 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
         <main className="min-w-0 flex-1 px-4 py-5 sm:px-6">
           <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
             <div>
+              {/* The original page carried a "← Oracle" pill back to the app
+                  root; neither rebuilt view had one, so both were dead ends. */}
+              <Link
+                href="/"
+                className="mb-1.5 inline-flex items-center rounded-full border border-white/[0.10] bg-white/[0.04] px-2.5 py-1 text-[10px] font-bold text-slate-300 transition-colors hover:bg-white/[0.08] hover:text-white"
+              >
+                ← Oracle
+              </Link>
               <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">
                 V4 Predictor · Pro Analytics
               </p>
@@ -282,7 +323,15 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
             </div>
           )}
 
-          {!loading && !error && (
+          {/* The original page carried a way back to the app root. Restored:
+              neither rebuilt view had one, so both were dead ends. */}
+          {!loading && !error && slate.length === 0 && (
+            <p className="rounded-xl border border-white/[0.07] bg-white/[0.02] px-3 py-6 text-center text-[13px] text-slate-400">
+              No fixtures found for this matchweek.
+            </p>
+          )}
+
+          {!loading && !error && slate.length > 0 && (
             <div className="overflow-x-auto rounded-xl border border-white/[0.07]">
               <table className="w-full min-w-[720px] text-left text-[13px]">
                 <thead>
@@ -356,7 +405,8 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
                           {pts}
                         </td>
                         <td className="px-3 py-2 text-right tabular-nums">
-                          <EarnedCell row={row} changed={changed} pts={pts} />
+                          <EarnedCell row={row} />
+                          <MissReason row={row} />
                         </td>
                         <td className="px-3 py-2 text-center">
                           <div className="flex flex-col items-center gap-0.5">
@@ -403,6 +453,8 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
               </table>
             </div>
           )}
+
+          {!loading && !error && <Scorecard rows={slate} />}
         </main>
       </div>
 

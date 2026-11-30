@@ -20,6 +20,7 @@ import { useWeekNav } from "./useWeekNav";
 import { fixtureKey, useOverrides } from "./useOverrides";
 import { REVIEW_FLAGS } from "./reviewFlags";
 import { useSlate } from "./useSlate";
+import { Scorecard } from "./Scorecard";
 import { tierFor } from "./tokens";
 
 export function CommanderView() {
@@ -167,6 +168,10 @@ export function CommanderView() {
             ))}
           </ul>
         )}
+
+        {/* The weekly result. On a phone this is the answer to "how did last
+            week go", so it sits under the cards rather than behind a toggle. */}
+        {!loading && !error && <Scorecard rows={slate} />}
       </main>
 
       {slate.length > 0 && (

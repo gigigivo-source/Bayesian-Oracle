@@ -119,7 +119,7 @@ export function CommanderCard({
                     : "bg-amber-500/15 text-amber-300"
               }`}
             >
-              {state === "post" ? "FT" : state === "in" ? "LIVE" : "PRE"}
+              {state === "post" ? "FT" : state === "in" ? "LIVE" : "UPCOMING"}
             </span>
             {actual && (
               <span className="font-mono text-[11px] font-bold tabular-nums text-slate-300">
