@@ -14,6 +14,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { CommanderCard } from "./CommanderCard";
+import { InstallBanner } from "./InstallBanner";
 import { CommanderHeader } from "./CommanderHeader";
 import { OverrideSheet } from "./OverrideSheet";
 import { fixtureKey, useOverrides } from "./useOverrides";
@@ -93,7 +94,9 @@ export function CommanderView() {
         total={stats.total}
       />
 
-      <main className="mx-auto max-w-md px-4 pb-32 pt-3">
+      <main className="pwa-footer-space mx-auto max-w-md px-4 pb-32 pt-3">
+        <InstallBanner />
+
         {loading && (
           <div className="space-y-2" aria-busy="true" aria-label="Loading fixtures">
             {Array.from({ length: 6 }).map((_, i) => (
@@ -146,7 +149,7 @@ export function CommanderView() {
       </main>
 
       {slate.length > 0 && (
-        <div className="fixed inset-x-0 bottom-0 z-20 border-t border-white/[0.07] bg-[#0A0C10]/92 backdrop-blur-xl">
+        <div className="safe-bottom fixed inset-x-0 bottom-0 z-20 border-t border-white/[0.07] bg-[#0A0C10]/92 backdrop-blur-xl">
           <div className="mx-auto flex max-w-md items-center gap-3 px-4 py-3">
             <div className="min-w-0 flex-1">
               <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-slate-500">
