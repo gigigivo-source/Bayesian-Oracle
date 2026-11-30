@@ -50,3 +50,14 @@ main { transition: opacity 0.15s ease; }
     animation: none;
   }
 }
+
+/* Competition slate — cards fade up on mount, staggered by index.
+   Kept under 260ms and 8px so it reads as "settled", not "animated". */
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-tier] { animation: none !important; }
+}

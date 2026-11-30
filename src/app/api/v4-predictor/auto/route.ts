@@ -33,7 +33,15 @@ import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
 
-const DEFAULT_WEEK = 11;
+/**
+ * Last-resort week when every fixture source is unreachable.
+ *
+ * This is NOT the default the UI sees in normal operation — the route derives
+ * the live week from the openfootball season schedule (see `deriveWeek`). It
+ * only applies when the schedule cannot be read at all, in which case there is
+ * no good answer and a fixed week is as defensible as any.
+ */
+const FALLBACK_WEEK = 11;
 const RESULTS_CSV_SEASON = "2026-27";
 const RESULTS_CSV_API_URL =
   "https://api.github.com/repos/brysonhen/football_matchup_predictor/contents/data/raw/pl/E0_2627.csv";
@@ -404,6 +412,106 @@ async function resolveSlateOdds(
   return resolved;
 }
 
+/**
+ * The matchweek whose fixtures are "current": the earliest round that has not
+ * finished yet, else the last round of the season.
+ *
+ * Read from the openfootball season schedule rather than the results CSV: the
+ * CSV only contains played matches, so it lags by a matchweek and can never
+ * name an upcoming round.
+ *
+ * The current round is the earliest one whose last fixture has not yet passed,
+ * allowing `ROUND_GRACE_MS` after the final kickoff.
+ *
+ * The grace is 36 hours, and the number is set by a data limitation rather
+ * than by taste. A real matchweek is a *range* of dates — MW13 runs 1–3
+ * December — but the openfootball schedule this fallback reads collapses each
+ * round onto a single date (it lists all ten MW13 fixtures as 2026-12-02). With
+ * a short grace the app would abandon MW13 on 2 December while its final
+ * matches were still to come; with a 48h grace it would still be showing the
+ * finished MW12 on 30 November.
+ *
+ * 36h satisfies both, and it self-corrects: the forward-walk below advances
+ * whenever the chosen round actually has no fixtures. When ESPN is reachable
+ * it supplies per-match dates and this buffer stops mattering.
+ */
+const ROUND_GRACE_MS = 36 * 60 * 60 * 1000;
+
+export async function deriveWeek(now = new Date()): Promise<number> {
+  const schedule = await loadSeasonSchedule();
+  if (!schedule || schedule.length === 0) return FALLBACK_WEEK;
+
+  const byRound = new Map<number, { first: number; last: number }>();
+  for (const row of schedule) {
+    const round = parseScheduleRound(row.round);
+    const when = Date.parse(`${row.date?.trim()}T00:00:00Z`);
+    if (round === null || !Number.isFinite(when)) continue;
+    const cur = byRound.get(round);
+    if (!cur) byRound.set(round, { first: when, last: when });
+    else {
+      cur.first = Math.min(cur.first, when);
+      cur.last = Math.max(cur.last, when);
+    }
+  }
+  if (byRound.size === 0) return FALLBACK_WEEK;
+
+  const rounds = [...byRound.entries()].sort((a, b) => a[0] - b[0]);
+  for (const [round, span] of rounds) {
+    if (span.last + ROUND_GRACE_MS > now.getTime()) return round;
+  }
+  return rounds[rounds.length - 1][0];
+}
+
+interface ScheduleRow {
+  round?: string;
+  date?: string;
+  team1?: string;
+  team2?: string;
+}
+
+let cachedSchedule: { at: number; rows: ScheduleRow[] } | null = null;
+const SCHEDULE_TTL_MS = 30 * 60_000;
+
+/** The season's full fixture list (played and upcoming), or null when offline. */
+async function loadSeasonSchedule(): Promise<ScheduleRow[] | null> {
+  if (cachedSchedule && Date.now() - cachedSchedule.at < SCHEDULE_TTL_MS) {
+    return cachedSchedule.rows;
+  }
+  const season = seasonCodes(new Date(), 1)[0];
+  const repo = (process.env.HISTORICAL_OPENFOOTBALL_REPO ?? "openfootball/football.json")
+    .replace(/^\/+|\/+$/g, "");
+  try {
+    const response = await fetch(
+      `https://api.github.com/repos/${repo}/contents/${season}/en.1.json`,
+      {
+        headers: {
+          Accept: "application/vnd.github.raw+json",
+          "User-Agent": "Mozilla/5.0 (compatible; GigiGivo/1.0)",
+        },
+        signal: AbortSignal.timeout(12_000),
+      },
+    );
+    if (!response.ok) return null;
+    const data: unknown = await response.json();
+    const rows = Array.isArray(data)
+      ? (data as ScheduleRow[])
+      : ((data as { matches?: ScheduleRow[] }).matches ?? []);
+    if (rows.length === 0) return null;
+    cachedSchedule = { at: Date.now(), rows };
+    return rows;
+  } catch {
+    return null;
+  }
+}
+
+function parseScheduleRound(round: string | undefined): number | null {
+  if (!round) return null;
+  const match = /(\d+)/.exec(round);
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isInteger(n) && n > 0 && n <= 38 ? n : null;
+}
+
 export async function GET(request: Request) {
   const rawWeek = new URL(request.url).searchParams.get("week");
   const requestedWeek = parseWeekParam(rawWeek);
@@ -415,23 +523,34 @@ export async function GET(request: Request) {
   }
 
   try {
-    let week = requestedWeek;
-    if (week === null) {
-      try {
-        week =
-          typeof espn.getCurrentMatchweek === "function"
-            ? await espn.getCurrentMatchweek("eng.1")
-            : DEFAULT_WEEK;
-      } catch {
-        week = DEFAULT_WEEK;
-      }
-    }
-
-    const rawFixtures = await espn.fetchScoreboard("eng.1", undefined, week);
-    const hasMatchweeks = rawFixtures.some((f) => typeof f.matchweek === "number");
-    const forWeek = hasMatchweeks
+    // Resolve the week server-side so every client agrees on it. An explicit
+    // `?week=` always wins; otherwise walk forward from the live schedule.
+    let week = requestedWeek ?? (await deriveWeek(new Date()));
+    let rawFixtures = await espn.fetchScoreboard("eng.1", undefined, week);
+    let hasMatchweeks = rawFixtures.some((f) => typeof f.matchweek === "number");
+    let forWeek = hasMatchweeks
       ? rawFixtures.filter((f) => f.matchweek === week)
       : rawFixtures;
+
+    // Walk forward: a week can be resolved from the schedule yet still yield an
+    // empty slate (a postponed round, or a source that lags). Advance rather
+    // than showing the user a blank screen, stopping at the season boundary.
+    if (requestedWeek === null) {
+      let probe = week;
+      while (forWeek.length === 0 && probe < 38) {
+        probe += 1;
+        rawFixtures = await espn.fetchScoreboard("eng.1", undefined, probe);
+        hasMatchweeks = rawFixtures.some((f) => typeof f.matchweek === "number");
+        const candidate = hasMatchweeks
+          ? rawFixtures.filter((f) => f.matchweek === probe)
+          : rawFixtures;
+        if (candidate.length > 0) {
+          week = probe;
+          forWeek = candidate;
+          break;
+        }
+      }
+    }
 
     const enriched = await backfillOpenfootballResults(forWeek);
     const sorted = [...enriched].sort(
