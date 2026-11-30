@@ -51,9 +51,22 @@ const LOOKAHEAD_DAYS = 7;
 /** Results are cached for one hour (same TTL as Sure Bet Corners / First 5). */
 const CACHE_TTL_MS = 60 * 60 * 1000;
 /** The scan must complete within 30 seconds; beyond it we return a partial result. */
-const SCAN_TIMEOUT_MS = 30_000;
-/** Hard timeout for the fixture-feed fetch itself (inside the scan budget). */
-const FEED_FETCH_TIMEOUT_MS = 20_000;
+/**
+ * Total scan budget. Must be comfortably larger than FEED_FETCH_TIMEOUT_MS or
+ * the scan expires while still waiting for fixtures and returns nothing.
+ */
+const SCAN_TIMEOUT_MS = Number(process.env.ARBITRAGE_SCAN_TIMEOUT_MS ?? 120_000);
+/**
+ * Hard timeout for the fixture-feed fetch itself.
+ *
+ * This was 20s, which is shorter than the fixture sweep's own cold budget
+ * (FIXTURES_SWEEP_BUDGET_MS, 90s). On a cold process the sweep is still
+ * walking competitions when this fires, so the very first arbitrage call after
+ * a restart ALWAYS reported "the fixture feed did not answer in time" and
+ * cached that verdict for an hour. The feed is cached for an hour on its side,
+ * so it is only slow once — the timeout has to outlast that once.
+ */
+const FEED_FETCH_TIMEOUT_MS = Number(process.env.ARBITRAGE_FEED_TIMEOUT_MS ?? 90_000);
 /** Minimum guaranteed profit that qualifies an arbitrage (default 1%). */
 const DEFAULT_MIN_PROFIT = 0.01;
 /** Cap on match combinations evaluated (C(n,2) + C(n,3)) to bound compute. */
@@ -545,6 +558,9 @@ async function fetchUpcomingFixtures(reqUrl: string): Promise<FixtureLite[] | nu
   const url = `${origin}/api/fixtures?days=${LOOKAHEAD_DAYS}&stats=0`;
   const result = await withTimeout(
     (async () => {
+      // `no-store` on purpose: /api/fixtures keeps its own 1-hour in-process
+      // cache, so this is a cheap local call once the sweep has run. Forcing
+      // Next's fetch cache off stops a stale HTTP-layer copy outliving it.
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) throw new Error(`fixture feed HTTP ${res.status}`);
       const data = (await res.json()) as { upcoming?: FixtureLite[] };
@@ -636,7 +652,8 @@ export async function GET(req: Request): Promise<Response> {
       body.message =
         "The fixture feed did not answer in time, so no match could be priced. " +
         "This is a partial scan, not an empty board.";
-      cache.set(cacheKey, { data: body, timestamp: Date.now() });
+      // Deliberately NOT cached: caching a timeout is how a single cold start
+      // became an hour of "no arbitrage" for everybody. The next caller retries.
       return Response.json(body, {
         headers: { "Cache-Control": "no-store", "X-Cache": "MISS" },
       });
@@ -716,7 +733,11 @@ export async function GET(req: Request): Promise<Response> {
         `${arbs.length} same-match arbitrage(s) (minProfit ${(minProfit * 100).toFixed(1)}%${partial ? ", PARTIAL" : ""})`,
     );
 
-    cache.set(cacheKey, { data: body, timestamp: Date.now() });
+    // Only a complete scan is worth an hour of cache. A partial one records a
+    // transient upstream problem and would freeze it in place.
+    if (!partial) {
+      cache.set(cacheKey, { data: body, timestamp: Date.now() });
+    }
 
     return Response.json(body, {
       headers: { "Cache-Control": "no-store", "X-Cache": "MISS" },

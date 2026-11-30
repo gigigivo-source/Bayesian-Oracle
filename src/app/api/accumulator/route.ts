@@ -5,9 +5,25 @@ import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 import { db } from "@/db";
 import { savedSlips } from "@/db/schema";
 import { eq } from "drizzle-orm";
+import { cacheKeyFromUrl, createTtlCache } from "@/lib/ttlCache";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 120;
+
+/**
+ * Response cache — 15 minutes.
+ *
+ * This route had NO cache: every tab switch re-ran the engine across 15 league
+ * scoreboards plus up to 12 match summaries. That is the 86 seconds. An
+ * accumulator slate does not change inside a quarter of an hour, so recomputing
+ * it per page load bought nothing and cost a phone-user a minute and a half.
+ *
+ * A build that produced no picks is NOT cached — see the `cacheable` flag at the
+ * end. Caching an empty slate would pin a transient fixture-feed hiccup to the
+ * UI for 15 minutes.
+ */
+const ACCA_CACHE_TTL_MS = Number(process.env.ACCUMULATOR_CACHE_TTL_MS ?? 15 * 60_000);
+const accaCache = createTtlCache<Record<string, unknown>>({ ttlMs: ACCA_CACHE_TTL_MS });
 
 const ELITE_SLUGS = new Set([
   "eng.1", "esp.1", "ita.1", "fra.1", "ger.1",
@@ -53,9 +69,75 @@ interface Accumulator {
   type: "highhit" | "value";
 }
 
+/**
+ * Upcoming fixtures for the accumulator.
+ *
+ * Why this no longer calls fetchScoreboard itself.
+ * It used to fan out over ALL_SLUGS straight to ESPN. On any host where ESPN is
+ * blocked — which is exactly where this app has to work, see
+ * docs/NETWORK_ALLOWLIST.md — every league returned [], `upcoming.length` was 0,
+ * and the route answered "Not enough upcoming matches" while /api/fixtures
+ * simultaneously served 84 upcoming fixtures from openfootball. Two endpoints,
+ * two different answers, same question.
+ *
+ * /api/fixtures already implements the full fallback chain AND caches the
+ * result for an hour. Asking it is both cheaper and the only way the two
+ * screens can ever agree.
+ *
+ * Direct ESPN remains the fallback for the case where the feed itself fails,
+ * so a healthy-ESPN deployment behaves exactly as before.
+ */
+async function loadUpcomingFixtures(origin: string): Promise<FixtureLite[]> {
+  const fromFeed = await fetchOwnFixturesFeed(origin);
+  if (fromFeed.length >= 2) return fromFeed;
+
+  // Feed unavailable — fall back to the original per-league ESPN sweep.
+  const results = await Promise.all(
+    ALL_SLUGS.slice(0, 15).map((s) => fetchScoreboard(s).catch(() => [] as FixtureLite[])),
+  );
+  return results
+    .flat()
+    .filter((f) => f.state === "pre")
+    .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
+    .slice(0, 30);
+}
+
+async function fetchOwnFixturesFeed(origin: string): Promise<FixtureLite[]> {
+  try {
+    const base = process.env.ACCUMULATOR_FEED_BASE ?? origin;
+    const res = await fetch(`${base}/api/fixtures?days=14&stats=0`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { upcoming?: FixtureLite[] };
+    const upcoming = (data.upcoming ?? []).filter((f) => f.state === "pre");
+    return upcoming
+      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
+      .slice(0, 30);
+  } catch {
+    return [];
+  }
+}
+
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
   const save = searchParams.get("save") === "true";
+
+  const url = new URL(req.url);
+  const cacheKey = cacheKeyFromUrl(url);
+  const forceRefresh = url.searchParams.get("refresh") === "true";
+
+  if (!forceRefresh) {
+    const hit = accaCache.get(cacheKey);
+    if (hit) {
+      return Response.json(
+        { ...hit, cache: accaCache.info(cacheKey) },
+        { headers: { "X-Cache": "HIT", "Cache-Control": "no-store" } },
+      );
+    }
+  }
+
 
   // Ranking mode: ?ranking=A|B|C|D — the engine run AND the persisted slips
   // are stamped with this mode (defaults to B, the historical default).
@@ -64,15 +146,7 @@ export async function GET(req: Request) {
     ? (qMode as RankingMode)
     : "B";
 
-  // Fetch from leagues in parallel, cap at 15 for speed
-  const results = await Promise.all(
-    ALL_SLUGS.slice(0, 15).map((s) => fetchScoreboard(s).catch(() => [] as FixtureLite[]))
-  );
-  const upcoming = results
-    .flat()
-    .filter((f) => f.state === "pre")
-    .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
-    .slice(0, 30);
+  const upcoming = await loadUpcomingFixtures(new URL(req.url).origin);
 
   if (upcoming.length < 2) {
     return Response.json({ accumulators: [], message: "Not enough upcoming matches" });
@@ -210,12 +284,21 @@ export async function GET(req: Request) {
     }
   }
 
-  return Response.json({
+  const payload = {
     accumulators,
     totalMatchesAnalysed: matchPicks.length,
     highHitCount: accumulators.filter((a) => a.type === "highhit").length,
     valueCount: accumulators.filter((a) => a.type === "value").length,
-  });
+  };
+
+  // Only cache a slate that actually built something. An empty one usually
+  // means the fixture feed was thin this minute, not that the board is empty.
+  accaCache.setIf(cacheKey, payload, accumulators.length > 0);
+
+  return Response.json(
+    { ...payload, cache: accaCache.info(cacheKey) },
+    { headers: { "X-Cache": "MISS", "Cache-Control": "no-store" } },
+  );
 }
 
 // ─── Accumulator builders ─────────────────────────────────────────────────────

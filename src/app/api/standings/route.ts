@@ -1,4 +1,9 @@
 import { LEAGUE_MAP } from "@/lib/leagues";
+import {
+  getStandingsResult,
+  hasFootballDataCompetition,
+  type FdStandingRow,
+} from "@/lib/footballData";
 
 export const dynamic = "force-dynamic";
 
@@ -80,6 +85,28 @@ function parseEntries(groups: EspnGroup[]): StandingsEntry[] {
   return entries.sort((a, b) => a.rank - b.rank);
 }
 
+/**
+ * Map a football-data.org row onto the response shape the standings table
+ * already renders (rank/team/drawn/…). Keeping one shape means the UI needs no
+ * change and the ESPN fallback stays interchangeable with the primary source.
+ */
+function toStandingsEntry(row: FdStandingRow): StandingsEntry {
+  return {
+    rank:           row.position,
+    team:           row.team,
+    teamLogo:       row.teamLogo,
+    played:         row.played,
+    won:            row.won,
+    drawn:          row.draw,
+    lost:           row.lost,
+    goalsFor:       row.goalsFor,
+    goalsAgainst:   row.goalsAgainst,
+    goalDifference: row.goalDifference,
+    points:         row.points,
+    form:           row.form,
+  };
+}
+
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
   const league = searchParams.get("league");
@@ -89,6 +116,7 @@ export async function GET(req: Request) {
   }
 
   const leagueDef = LEAGUE_MAP[league];
+  let footballDataFailure: string | null = null;
 
   // Cups with knockout format — return helpful message, not an error
   if (KNOCKOUT_CUPS.has(league)) {
@@ -100,7 +128,41 @@ export async function GET(req: Request) {
     });
   }
 
-  // Try ESPN v2 first, fall back to v1
+  // ── Primary: football-data.org ────────────────────────────────────────────
+  // This is the source the key in .env.local actually pays for, and the only
+  // one of the two that is reachable when ESPN's host is blocked or down. It
+  // was configured but never called here — /api/standings was ESPN-only, which
+  // is why a working key still produced an empty table.
+  if (hasFootballDataCompetition(league)) {
+    const fd = await getStandingsResult(league);
+
+    if (fd.ok && fd.data.length > 0) {
+      return Response.json({
+        league: leagueDef,
+        entries: fd.data.map(toStandingsEntry),
+        knockoutFormat: false,
+        source: "football-data.org",
+      });
+    }
+
+    if (fd.ok) {
+      // Key works, upstream has an empty table. Say so, don't guess.
+      return Response.json({
+        league: leagueDef,
+        entries: [],
+        knockoutFormat: false,
+        source: "football-data.org",
+        message: `football-data.org returned an empty ${leagueDef.name} table.`,
+      });
+    }
+
+    // Key missing / rejected / rate-limited / unreachable. Remember the real
+    // reason so the fallback can report it instead of a generic shrug.
+    footballDataFailure = fd.reason;
+    console.warn(`[Standings] football-data.org unavailable: ${fd.reason}`);
+  }
+
+  // ── Fallback: ESPN v2, then v1 ────────────────────────────────────────────
   try {
     const res = await fetch(`${ESPN_V2}/${league}/standings`, {
       headers: { "User-Agent": "Mozilla/5.0 GigiGivo/2.0" },
@@ -133,11 +195,17 @@ export async function GET(req: Request) {
     }
   } catch { /* no standings available */ }
 
-  // No standings found — return graceful empty response
+  // Nothing from either source. The message must distinguish "no table yet"
+  // from "your key is dead", because those need completely different fixes.
+  const reason = footballDataFailure
+    ? ` ${footballDataFailure}`
+    : ` ${leagueDef.name} has no published table yet — the season may not have started.`;
+
   return Response.json({
     league: leagueDef,
     entries: [],
     knockoutFormat: false,
-    message: `No standings data available for ${leagueDef.name}. The season may not have started or standings are not published for this competition.`,
+    ...(footballDataFailure ? { error: "football_data_unavailable" } : {}),
+    message: `No standings data available.${reason}`,
   });
 }

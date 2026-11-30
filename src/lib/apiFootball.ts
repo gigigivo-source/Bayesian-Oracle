@@ -64,16 +64,40 @@ interface AfOddsResponse {
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
+/**
+ * Cache of one date's full fixture list.
+ *
+ * Why: `searchFixture` used to fetch `/fixtures?date=X` once PER MATCH. A scan
+ * over 40 matches on three kickoff dates therefore made 40 requests for the
+ * same three payloads — roughly 40 of API-Football's 100/requests-per-day
+ * quota, and 40 round-trips inside a 30-second scan budget. Fetching each date
+ * once and matching locally costs 3 requests instead.
+ *
+ * Keyed by date; a scan touches a handful of dates so the map stays small.
+ */
+const dateIndexCache = new Map<string, { at: number; fixtures: AfFixtureResponse["response"] }>();
+const DATE_INDEX_TTL_MS = 10 * 60_000;
+
+async function fixturesOnDate(date: string): Promise<AfFixtureResponse["response"]> {
+  const hit = dateIndexCache.get(date);
+  if (hit && Date.now() - hit.at < DATE_INDEX_TTL_MS) return hit.fixtures;
+
+  const data = await apiFetch<AfFixtureResponse>(`/fixtures?date=${date}`);
+  const fixtures = data?.response ?? [];
+  if (fixtures.length > 0) dateIndexCache.set(date, { at: Date.now(), fixtures });
+  return fixtures;
+}
+
 /** Search API-Football for a fixture by team names and date */
 export async function searchFixture(
   home: string,
   away: string,
   date: string,
 ): Promise<number | null> {
-  const data = await apiFetch<AfFixtureResponse>(`/fixtures?date=${date}`);
-  if (!data?.response) return null;
+  const fixtures = await fixturesOnDate(date);
+  if (fixtures.length === 0) return null;
 
-  const match = data.response.find((f) => {
+  const match = fixtures.find((f) => {
     const h = f.teams.home.name.toLowerCase();
     const a = f.teams.away.name.toLowerCase();
     return (

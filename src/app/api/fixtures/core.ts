@@ -966,6 +966,33 @@ function fixtureDedupeKey(f: FixtureLite): string {
     .join("|");
 }
 
+/**
+ * Phase timings for the fixture sweep, printed only when FIXTURES_TIMING=1.
+ *
+ * These are the numbers that located the 49s cold load that started this work:
+ *   catalogue 1.9s · discovery 8.3s · UEFA 29.6s · fallbacks 8.6s
+ * UEFA dominated because every request to a dead host ran the full 12s retry
+ * ladder. Keep the instrument available — a feed this large will regress the
+ * moment a new upstream is added.
+ */
+function feedTiming() {
+  const enabled = process.env.FIXTURES_TIMING === "1";
+  const t0 = Date.now();
+  const parts: string[] = [];
+  return {
+    mark(label: string, since: number, extra?: string) {
+      const ms = Date.now() - since;
+      parts.push(`${label} ${ms}ms${extra ? ` (${extra})` : ""}`);
+      if (enabled) console.log(`[fixtures:timer] ${label}: ${ms}ms${extra ? ` (${extra})` : ""}`);
+    },
+    total() {
+      if (enabled) {
+        console.log(`[fixtures:timer] TOTAL ${Date.now() - t0}ms — ${parts.join(" · ")}`);
+      }
+    },
+  };
+}
+
 async function collectAllCompetitionFixtures(opts?: {
   days?: number;
   now?: Date;
@@ -993,11 +1020,16 @@ async function collectAllCompetitionFixtures(opts?: {
   const isoDays = eachIsoDay(from, to);
   const deadline = Date.now() + SWEEP_BUDGET_MS;
 
+  const timing = feedTiming();
+  const t0 = Date.now();
   const catalogue = await fetchCompetitionCatalogue();
+  timing.mark("catalogue", t0, `${catalogue.length} competitions`);
+  const t1 = Date.now();
   const discovered = await discoverSlugsFromGlobalBoard(isoDays, catalogue).catch(
     () => [] as CatalogueCompetition[],
   );
 
+  timing.mark("discovery", t1);
   const catalogueBySlug = new Map<string, string>();
   for (const c of [...catalogue, ...discovered]) {
     const slug = canonicalLeagueSlug(c.slug);
@@ -1033,17 +1065,22 @@ async function collectAllCompetitionFixtures(opts?: {
     group.fixtures.push({ fixture: stamped, source });
   };
 
+  const t2 = Date.now();
   const espnUp = await espnReachable();
+  timing.mark("espnReachable", t2, espnUp ? "up" : "down");
 
   // Fetch required UEFA competition boards regardless of the generic ESPN
   // health probe. A temporary failure of that probe must not suppress the
   // dedicated qualifying-round fallback for Champions/Europa/Conference.
+  const t3 = Date.now();
   const uefaWindow = dateWindow(now, addDays(now, days));
   const uefaPages = await fetchRequiredUefaFixtures(targets, uefaWindow);
   for (const { competition, fixtures } of uefaPages) {
     for (const fixture of fixtures) add(fixture, "ESPN", competition.name);
   }
 
+  timing.mark("uefa", t3);
+  const t4 = Date.now();
   if (espnUp) {
     // Fast path: ESPN's global soccer board already lists every competition
     // it is covering on a given day. Remap the `all` slug onto the catalogue
@@ -1086,6 +1123,8 @@ async function collectAllCompetitionFixtures(opts?: {
     );
   }
 
+  timing.mark("espnSweep", t4);
+  const t5 = Date.now();
   // Fallbacks: SportScore → API-Football → TheSportsDB → OpenLigaDB.
   const [tsdb, oligadb, sportscore, apif] = await Promise.all([
     fetchTheSportsDbFixtures(isoDays, targets).catch(() => [] as SourcedFixture[]),
@@ -1098,6 +1137,8 @@ async function collectAllCompetitionFixtures(opts?: {
     add(fixture, source, fixture.leagueName);
   }
 
+  timing.mark("fallbacks", t5);
+  const t6 = Date.now();
   // → Openfootball (api.github.com): fills mapped leagues every source above
   // left without a single fixture — the only path that works when the egress
   // allowlist blocks ESPN/SportScore/TheSportsDB (docs/NETWORK_ALLOWLIST.md),
@@ -1157,8 +1198,12 @@ async function collectAllCompetitionFixtures(opts?: {
       return a.competitionName.localeCompare(b.competitionName);
     });
 
+  timing.mark("openfootball", t6);
   const flat = competitions.flatMap((c) => c.fixtures.map((x) => x.fixture));
+  const t7 = Date.now();
   const withStats = attach ? await attachStatsToFixtures(flat) : flat.map((fx) => ({ ...fx, stats: null }));
+  timing.mark("stats", t7, `attached=${attach}`);
+  timing.total();
 
   const feed: CollectedFeed = {
     fixtures: withStats,
