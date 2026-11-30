@@ -1,41 +1,44 @@
-// ĞIGI GIVØ — Multi-Match Arbitrage.
+// ĞIGI GIVØ — Same-Match Arbitrage.
 //
-// Finds guaranteed-profit betting combinations across 2 or 3 DIFFERENT
-// matches (never multiple bookmakers on the same match): for every pair and
-// triple of upcoming fixtures we pick one 1X2 outcome per match and check
-// whether the sum of the implied probabilities is below 100% — if it is, the
-// dutched stakes return more than the total staked no matter which leg wins.
+// WHAT CHANGED AND WHY (this file previously reported fake guaranteed profits)
+// ---------------------------------------------------------------------------
+// The old implementation combined ONE outcome from each of 2–3 DIFFERENT
+// matches and treated Σ(1/odds) < 1 as an arbitrage. That condition is only
+// meaningful for a set of outcomes that EXHAUSTS a single market. Across
+// different matches the legs are independent events, not a partition: betting
+// the Draw in two separate fixtures loses everything unless BOTH are draws.
+// The old code priced a real example at +106.5% "guaranteed" when its true
+// expected value was −87.9%, and it emitted 9,000 such bets in one scan.
 //
-// Data contract (identical to the rest of the app):
-//   1. FIXTURES — reused from the existing fixture feed (/api/fixtures,
-//      next-7-day window, upcoming matches only).
-//   2. ODDS — best available 1X2 (Home Win / Draw / Away Win) from the
-//      existing odds providers: the ESPN moneyline bundled in the fixture
-//      feed, plus API-Football's multi-bookmaker odds (Pinnacle, Bet365,
-//      Betfair, …). The best price per outcome wins.
-//   3. HONEST FALLBACK — when no bookmaker price is available for an
-//      outcome, a synthetic fair price is derived from the match's own
-//      league goal anchor (Poisson scoreline) and the leg is explicitly
-//      tagged `dataQuality: "synthetic"`. Real data is always preferred;
-//      the fallback only keeps the board alive when a provider is missing
-//      or rate-limited.
-//   4. FAIL-SOFT — a failing feed or provider never breaks the response;
-//      the scan simply works with the matches that resolved, and if the
-//      30-second scan budget is hit it returns a partial result flagged
-//      `partial: true`.
+// Arbitrage is now computed ONLY within a single fixture: the three 1X2
+// outcomes of one match partition the sample space, so dutching across them
+// genuinely returns the same amount whichever outcome occurs — provided the
+// sum of implied probabilities is below 1.
 //
-// Arbitrage maths (normalised £100 stake, adjustable via ?stake=):
-//   totalImplied   = Σ (1 / odds)
-//   totalStake     = configurable (default 100)
-//   stake_i        = (1 / odds_i) / totalImplied × totalStake
-//   guaranteedReturn = (1 / totalImplied) × totalStake
-//   profitMargin   = guaranteedReturn / totalStake − 1
-//   A combination qualifies only when profitMargin ≥ MIN_PROFIT (default 1%).
+// It is also computed ONLY from real bookmaker prices. A model-derived "fair"
+// price has ~100% implied probability by construction, so it can never honestly
+// produce an arbitrage; including it only served to fill the board with
+// synthetic bets. Matches without real prices are simply not scanned.
+//
+// Also fixed: MIXED-BOOK DUTCH. The previous code took the BEST price for each
+// outcome from a different bookmaker, which is the standard "each leg at a
+// different book" construction — but it must be reported honestly, because it
+// is only executable if you can actually stake at all three books.
+//
+// Arbitrage maths (normalised stake, adjustable via ?stake=):
+//   totalImplied    = Σ_i (1 / odds_i)          over the 3 outcomes
+//   arbitrage       ⟺ totalImplied < 1
+//   stake_i         = (1 / odds_i) / totalImplied × totalStake
+//   guaranteedReturn= totalStake / totalImplied     (same for every outcome)
+//   profitMargin    = 1 / totalImplied − 1
+// A match qualifies only when profitMargin ≥ MIN_PROFIT (default 1%).
+
+// A 1X2 market implies ~1/1.02 ≈ 98% when fair; a three-way market whose
+// implied probability exceeds 100% is a normal book (the excess is the vig).
+// Below 1.0 the book is Dutchable. There is no cross-match scan any more.
 
 import { searchFixture, getMultiBookOdds } from "@/lib/apiFootball";
 import { assessMarketConfidence, type MarketDataQuality } from "@/lib/data/confidence";
-import { getAnchors } from "@/lib/engine/statisticalAnchors";
-import { poissonPmf } from "@/lib/engine/stats";
 import type { FixtureLite } from "@/lib/espn";
 
 export const dynamic = "force-dynamic";
@@ -116,8 +119,20 @@ export interface ArbitrageOpportunity {
   profitMarginPct: number;
   /** Average confidence score across the selected legs. */
   confidenceScore: number;
-  /** "Real" / "Mixed" / "Synthetic" — based on the odds data sources. */
-  dataQuality: "Real" | "Mixed" | "Synthetic";
+  /**
+   * "Real"   — every leg priced, dutched within ONE bookmaker (executable).
+   * "Mixed"  — every leg priced, best price per outcome across several books
+   *            (the standard construction; needs accounts at each book).
+   * There is no "Synthetic" any more: model prices cannot form an arbitrage,
+   * so a synthetic leg can never appear in this list.
+   */
+  dataQuality: "Real" | "Mixed";
+  /** SINGLE = one book Dutchable alone. MIXED = best price per outcome. */
+  strategy: "SINGLE" | "MIXED";
+  /** Always true. Retained so a stale client can assert the invariant. */
+  sameMatch: true;
+  /** Which bookmaker(s) each leg's price came from. */
+  bookmakersUsed: string[];
 }
 
 export interface ArbitrageResponse {
@@ -138,26 +153,15 @@ export interface ArbitrageResponse {
   /** True when the 30s scan budget was hit — the result is partial. */
   partial: boolean;
   cache: { ttlMinutes: number; hit: boolean };
+  /**
+   * Why the board is empty, when it is. Distinguishes "scanned and found
+   * nothing" from "could not price any match", which the previous version
+   * rendered identically.
+   */
+  message?: string;
+  /** Fixtures that carried a complete real-bookmaker 1X2 market. */
+  matchesPriced: number;
   error?: string;
-}
-
-interface ResolvedLeg {
-  odds: number;
-  source: LegSource;
-  providers: string[];
-  confidenceScore: number;
-  legQuality: MarketDataQuality;
-}
-
-interface ResolvedMatch {
-  fixtureId: string;
-  homeTeam: string;
-  awayTeam: string;
-  leagueSlug: string;
-  leagueName: string;
-  matchDate: string;
-  legs: Record<OutcomeKey, ResolvedLeg>;
-  odds: Record<OutcomeKey, number>;
 }
 
 interface CacheEntry {
@@ -188,13 +192,6 @@ function clamp(value: number, minimum: number, maximum: number): number {
 
 function positiveFinite(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
-}
-
-function qualityOfLegs(legs: ResolvedLeg[]): ArbitrageOpportunity["dataQuality"] {
-  const real = legs.filter((leg) => leg.legQuality === "real").length;
-  if (real === legs.length) return "Real";
-  if (real === 0) return "Synthetic";
-  return "Mixed";
 }
 
 function formatMatch(fx: FixtureLite): string {
@@ -253,105 +250,157 @@ async function mapWithConcurrency<T, R>(
 
 // ─── Combination generation (1.2) ────────────────────────────────────────────
 
-/** Yield every k-combination of indexes [0..n-1], lexicographically. */
-function* combineIndexes(n: number, k: number): Generator<number[]> {
-  if (k <= 0 || k > n) return;
-  const idx = Array.from({ length: k }, (_, i) => i);
-  while (true) {
-    yield [...idx];
-    let i = k - 1;
-    while (i >= 0 && idx[i] === n - k + i) i--;
-    if (i < 0) return;
-    idx[i]++;
-    for (let j = i + 1; j < k; j++) idx[j] = idx[j - 1] + 1;
-  }
-}
-
-/** All outcome selections (1 per match) for a combination of `size` matches. */
-function outcomeSelections(size: number): number[][] {
-  const out: number[][] = [];
-  const current = new Array<number>(size).fill(0);
-  const rec = (i: number) => {
-    if (i === size) {
-      out.push([...current]);
-      return;
-    }
-    for (let v = 0; v < OUTCOME_KEYS.length; v++) {
-      current[i] = v;
-      rec(i + 1);
-    }
-  };
-  rec(0);
-  return out;
-}
-
-const SELECTIONS_2 = outcomeSelections(2);
-const SELECTIONS_3 = outcomeSelections(3);
-
 // ─── Arbitrage calculation (1.3) ─────────────────────────────────────────────
 
 /**
- * Evaluate one complete arbitrage bet: a combination of matches with one
- * selected outcome per match. Returns the opportunity when it clears the
- * MIN_PROFIT filter, otherwise null.
+ * Evaluate a same-match 1X2 arbitrage.
+ *
+ * The three outcomes of ONE fixture partition the sample space, so dutching
+ * across them returns the same amount whichever one occurs. That is only true
+ * within a fixture — which is exactly what the previous cross-match version
+ * got wrong.
+ *
+ * Two dutches are computed and both are reported honestly:
+ *
+ *   - `MIXED` — best price per outcome across all books. This is the standard
+ *     construction and yields the best margin, but it is only executable if
+ *     the user can stake at each of the named books.
+ *   - `SINGLE` — one bookmaker who is Dutchable on their own. Fully executable
+ *     at a single counter. Usually empty, because books do not price below 100%.
+ *
+ * Returns null unless the market is genuinely Dutchable.
  */
-function evaluateArbitrageSelection(
-  matches: ResolvedMatch[],
-  outcomeIndexes: number[],
+function evaluateSameMatchArbitrage(
+  match: PricedMatch,
   totalStake: number,
   minProfit: number,
-): ArbitrageOpportunity | null {
-  const odds = outcomeIndexes.map((index, i) => matches[i].odds[OUTCOME_KEYS[index]]);
-  const totalImplied = odds.reduce((sum, o) => sum + 1 / o, 0);
-  if (totalImplied >= 1 - 1e-9) return null;
+): ArbitrageOpportunity[] {
+  const out: ArbitrageOpportunity[] = [];
 
-  const guaranteedReturn = roundMoney((1 / totalImplied) * totalStake);
-  const profitMargin = guaranteedReturn / totalStake - 1;
-  if (profitMargin < minProfit) return null;
+  const build = (
+    odds: Record<OutcomeKey, number>,
+    sources: Record<OutcomeKey, string>,
+    strategy: "SINGLE" | "MIXED",
+  ): ArbitrageOpportunity | null => {
+    const impliedByKey = {} as Record<OutcomeKey, number>;
+    let totalImplied = 0;
+    for (const key of OUTCOME_KEYS) {
+      const o = odds[key];
+      // A price at or below 1.0 is not a real decimal price; refuse it rather
+      // than let 1/odds blow the implied total past 1 and invert the maths.
+      if (!Number.isFinite(o) || o <= 1) return null;
+      impliedByKey[key] = 1 / o;
+      totalImplied += 1 / o;
+    }
+    if (totalImplied >= 1) return null;          // not an arbitrage
+    const profitMargin = 1 / totalImplied - 1;
+    if (profitMargin < minProfit) return null;
 
-  const rawStakes = odds.map((o) => ((1 / o) / totalImplied) * totalStake);
-  const stakes = rawStakes.map(roundMoney);
-  // Fix rounding drift so the stakes sum to exactly totalStake (last leg absorbs it).
-  const drift = roundMoney(totalStake - stakes.reduce((sum, s) => sum + s, 0));
-  stakes[stakes.length - 1] = roundMoney(stakes[stakes.length - 1] + drift);
+    const guaranteedReturn = roundMoney((1 / totalImplied) * totalStake);
 
-  const legs: ArbitrageLeg[] = matches.map((match, i) => {
-    const key = OUTCOME_KEYS[outcomeIndexes[i]];
-    const leg = match.legs[key];
-    const stake = stakes[i];
-    return {
+    const rawStakes = OUTCOME_KEYS.map((k) => impliedByKey[k] * (1 / totalImplied) * totalStake);
+    const stakes = rawStakes.map(roundMoney);
+    const drift = roundMoney(totalStake - stakes.reduce((sum, x) => sum + x, 0));
+    stakes[stakes.length - 1] = roundMoney(stakes[stakes.length - 1] + drift);
+
+    const legs: ArbitrageLeg[] = OUTCOME_KEYS.map((key, i) => ({
       fixtureId: match.fixtureId,
       homeTeam: match.homeTeam,
       awayTeam: match.awayTeam,
       leagueSlug: match.leagueSlug,
       leagueName: match.leagueName,
       matchDate: match.matchDate,
-      selectedOutcome: OUTCOME_LABELS[outcomeIndexes[i]],
-      odds: leg.odds,
-      stake,
-      stakePercent: Math.round((stake / totalStake) * 1000) / 10,
-      oddsSource: leg.source,
-      providers: leg.providers,
-      confidenceScore: leg.confidenceScore,
-      legQuality: leg.legQuality,
+      selectedOutcome: OUTCOME_LABELS[i],
+      odds: odds[key],
+      stake: stakes[i],
+      stakePercent: Math.round((stakes[i] / totalStake) * 1000) / 10,
+      oddsSource: "bookmaker",
+      providers: [sources[key]],
+      confidenceScore: confidenceForLeg("real", [sources[key]]),
+      legQuality: "real",
+    }));
+
+    return {
+      id: `${match.fixtureId}:${strategy.toLowerCase()}`,
+      // One fixture, three dutched outcomes.
+      legs: legs.length,
+      matches: legs,
+      totalStake: roundMoney(totalStake),
+      guaranteedReturn,
+      profitMargin: Math.round(profitMargin * 10000) / 10000,
+      profitMarginPct: Math.round(profitMargin * 10000) / 100,
+      confidenceScore: Math.round(
+        legs.reduce((sum, leg) => sum + leg.confidenceScore, 0) / legs.length,
+      ),
+      // Every leg came from a real bookmaker by construction; the only
+      // distinction worth surfacing is whether one book or several.
+      dataQuality: strategy === "SINGLE" ? "Real" : "Mixed",
+      strategy,
+      sameMatch: true,
+      bookmakersUsed: [...new Set(legs.flatMap((l) => l.providers))],
     };
-  });
-
-  const confidenceScore = Math.round(
-    legs.reduce((sum, leg) => sum + leg.confidenceScore, 0) / legs.length,
-  );
-
-  return {
-    id: `${matches.map((m) => m.fixtureId).join("-")}:${outcomeIndexes.join("")}`,
-    legs: matches.length,
-    matches: legs,
-    totalStake: roundMoney(totalStake),
-    guaranteedReturn,
-    profitMargin: Math.round(profitMargin * 10000) / 10000,
-    profitMarginPct: Math.round(profitMargin * 10000) / 100,
-    confidenceScore,
-    dataQuality: qualityOfLegs(matches.map((m, i) => m.legs[OUTCOME_KEYS[outcomeIndexes[i]]])),
   };
+
+  // Best price per outcome, across every book quoting a full 1X2 market.
+  const bestOdds = {} as Record<OutcomeKey, number>;
+  const bestSource = {} as Record<OutcomeKey, string>;
+  for (const key of OUTCOME_KEYS) {
+    let best = 0;
+    let book = "";
+    for (const bm of match.bookmakers) {
+      const o = bm.odds[key];
+      if (Number.isFinite(o) && o > best) {
+        best = o;
+        book = bm.name;
+      }
+    }
+    bestOdds[key] = best;
+    bestSource[key] = book;
+  }
+  const mixed = build(bestOdds, bestSource, "MIXED");
+  if (mixed) out.push(mixed);
+
+  // Single-book dutches. A book that is Dutchable alone is rare but fully
+  // executable, so it is worth surfacing separately.
+  for (const bm of match.bookmakers) {
+    const single = build(bm.odds, { home: bm.name, draw: bm.name, away: bm.name }, "SINGLE");
+    if (single) out.push(single);
+  }
+
+  return out;
+}
+
+// ─── Odds resolution (1.1) ────────────────────────────────────────────────────
+
+/**
+ * One outcome's price, kept alongside where it came from. `bookmaker` is
+ * required for arbitrage: a model price can never participate.
+ */
+interface PricedOutcome {
+  odds: number;
+  bookmaker: string;
+}
+
+/**
+ * A single fixture whose full 1X2 market was priced by real bookmakers.
+ * `bookmakers` holds the per-book 1X2 triples so the dutch can be assembled
+ * either from one book (executable at one counter) or from the best price per
+ * outcome across books (the standard construction, reported as `mixedBook`).
+ */
+interface PricedMatch {
+  fixtureId: string;
+  homeTeam: string;
+  awayTeam: string;
+  leagueSlug: string;
+  leagueName: string;
+  matchDate: string;
+  /** Best price per outcome across all books that quoted a full 1X2 market. */
+  best: Record<OutcomeKey, PricedOutcome>;
+  /** Each bookmaker that quoted a complete 1X2 market for this fixture. */
+  bookmakers: Array<{
+    name: string;
+    odds: Record<OutcomeKey, number>;
+  }>;
 }
 
 // ─── Odds resolution (1.1) ────────────────────────────────────────────────────
@@ -369,10 +418,8 @@ class OddsBudget {
 }
 
 interface ApiFootballOddsResult {
-  bestHome: number;
-  bestDraw: number;
-  bestAway: number;
-  providers: string[];
+  /** Full per-book 1X2 triples. Arbitrage needs these, not just the best line. */
+  bookmakers: Array<{ name: string; homeOdds: number; drawOdds: number; awayOdds: number }>;
 }
 
 async function fetchApiFootballOdds(fx: FixtureLite): Promise<ApiFootballOddsResult | null> {
@@ -381,42 +428,20 @@ async function fetchApiFootballOdds(fx: FixtureLite): Promise<ApiFootballOddsRes
   if (!fixtureId) return null;
   const odds = await getMultiBookOdds(fixtureId);
   if (!odds || odds.bookmakers.length === 0) return null;
+  // Keep only books quoting all three outcomes — a partial 1X2 line cannot be
+  // dutched, and silently filling the gap is what produced the old fakes.
+  const complete = odds.bookmakers.filter(
+    (b) =>
+      positiveFinite(b.homeOdds) && positiveFinite(b.drawOdds) && positiveFinite(b.awayOdds),
+  );
+  if (complete.length === 0) return null;
   return {
-    bestHome: odds.bestHome,
-    bestDraw: odds.bestDraw,
-    bestAway: odds.bestAway,
-    providers: odds.bookmakers.map((b) => b.bookmaker),
-  };
-}
-
-/**
- * Synthetic fair 1X2 prices from the match's own league goal anchor via an
- * independent-Poisson scoreline model — the same honest-fallback technique
- * the First 5 Minutes route uses. Fair prices have ~100% implied probability,
- * so they never manufacture arbitrage by themselves.
- */
-function poissonFairOdds(leagueSlug: string): Record<OutcomeKey, number> {
-  const anchors = getAnchors(leagueSlug);
-  const lambdaHome = anchors.avgGoals * anchors.homePossession;
-  const lambdaAway = anchors.avgGoals * (1 - anchors.homePossession);
-  let pHome = 0;
-  let pDraw = 0;
-  let pAway = 0;
-  const MAX_GOALS = 14;
-  for (let h = 0; h <= MAX_GOALS; h++) {
-    const ph = poissonPmf(h, lambdaHome);
-    for (let a = 0; a <= MAX_GOALS; a++) {
-      const p = ph * poissonPmf(a, lambdaAway);
-      if (h > a) pHome += p;
-      else if (h === a) pDraw += p;
-      else pAway += p;
-    }
-  }
-  const safe = (p: number) => Math.max(p, 1e-4);
-  return {
-    home: roundOdds(1 / safe(pHome)),
-    draw: roundOdds(1 / safe(pDraw)),
-    away: roundOdds(1 / safe(pAway)),
+    bookmakers: complete.map((b) => ({
+      name: b.bookmaker,
+      homeOdds: b.homeOdds,
+      drawOdds: b.drawOdds,
+      awayOdds: b.awayOdds,
+    })),
   };
 }
 
@@ -431,78 +456,69 @@ function confidenceForLeg(legQuality: MarketDataQuality, providers: string[]): n
 }
 
 /**
- * Resolve the best 1X2 prices for one match: ESPN moneyline from the fixture
- * feed first, API-Football multi-book enrichment when a price is missing
- * (bounded by the per-scan budget), then the synthetic Poisson fallback.
- * Returns null when even the fallback cannot produce prices above 1.10.
+ * Resolve REAL bookmaker 1X2 prices for one fixture.
+ *
+ * Returns null when no book quoted a complete 1X2 market. That is the entire
+ * point of the rewrite: a fixture we cannot price with real money is skipped,
+ * not filled in with a model-derived number. The old version synthesised the
+ * missing prices from a Poisson anchor, which both manufactured arbitrage and
+ * made every result unexecutable.
  */
 async function resolveMatchOdds(
   fx: FixtureLite,
   budget: OddsBudget,
-): Promise<ResolvedMatch | null> {
+): Promise<PricedMatch | null> {
+  const books: Array<{ name: string; odds: Record<OutcomeKey, number> }> = [];
+
   // 1. ESPN moneyline bundled in the fixture feed (zero extra network cost).
-  const espn: Partial<Record<OutcomeKey, number>> = {};
-  const espnProviders: string[] = [];
+  //    Treated as one book, because that is what it is: one provider's line.
+  const espn = {} as Partial<Record<OutcomeKey, number>>;
   if (fx.odds?.homeML != null && positiveFinite(fx.odds.homeML)) espn.home = mlToDecimal(fx.odds.homeML);
   if (fx.odds?.drawML != null && positiveFinite(fx.odds.drawML)) espn.draw = mlToDecimal(fx.odds.drawML);
   if (fx.odds?.awayML != null && positiveFinite(fx.odds.awayML)) espn.away = mlToDecimal(fx.odds.awayML);
-  if (Object.keys(espn).length > 0) espnProviders.push(fx.odds?.provider?.trim() || "ESPN");
+  if (espn.home && espn.draw && espn.away) {
+    books.push({
+      name: fx.odds?.provider?.trim() || "ESPN",
+      odds: { home: espn.home, draw: espn.draw, away: espn.away },
+    });
+  }
 
-  // 2. API-Football multi-book enrichment (existing odds provider), budgeted.
-  const apif: Partial<Record<OutcomeKey, number>> = {};
-  const apifProviders: string[] = [];
-  if (budget.canUseApiFootball() && Object.keys(espn).length < OUTCOME_KEYS.length) {
+  // 2. API-Football multi-book enrichment, bounded per scan. Worth doing even
+  //    when ESPN quoted, because a second book is what makes a mixed-book
+  //    dutch possible at all.
+  if (budget.canUseApiFootball()) {
     const result = await withTimeout(
       fetchApiFootballOdds(fx),
       PER_MATCH_ODDS_TIMEOUT_MS,
       null,
-      () => console.warn(`[Arbitrage] ${formatMatch(fx)}: API-Football odds timed out; using available sources`),
+      () => console.warn(`[Arbitrage] ${formatMatch(fx)}: API-Football odds timed out`),
     );
     if (result) {
       budget.markApiFootballUsed();
-      if (positiveFinite(result.bestHome)) apif.home = result.bestHome;
-      if (positiveFinite(result.bestDraw)) apif.draw = result.bestDraw;
-      if (positiveFinite(result.bestAway)) apif.away = result.bestAway;
-      if (result.providers.length > 0) apifProviders.push(...result.providers);
+      for (const b of result.bookmakers) {
+        books.push({
+          name: b.name,
+          odds: { home: b.homeOdds, draw: b.drawOdds, away: b.awayOdds },
+        });
+      }
     }
   }
 
-  // 3. Best price per outcome across providers, synthetic fallback for gaps.
-  const synthetic = poissonFairOdds(fx.leagueSlug);
-  const legs = {} as Record<OutcomeKey, ResolvedLeg>;
-  const odds = {} as Record<OutcomeKey, number>;
+  if (books.length === 0) return null;
 
+  // Best price per outcome across every book, for the MIXED dutch.
+  const best = {} as Record<OutcomeKey, PricedOutcome>;
   for (const key of OUTCOME_KEYS) {
-    const candidates: Array<{ value: number; providers: string[] }> = [];
-    if (espn[key]) candidates.push({ value: espn[key], providers: espnProviders });
-    if (apif[key]) candidates.push({ value: apif[key], providers: apifProviders });
-
-    let best: { value: number; providers: string[]; source: LegSource } | null = null;
-    if (candidates.length > 0) {
-      candidates.sort((a, b) => b.value - a.value);
-      best = {
-        value: candidates[0].value,
-        providers: [...new Set(candidates.flatMap((c) => c.providers))],
-        source: "bookmaker",
-      };
-    } else {
-      best = { value: synthetic[key], providers: ["League anchor (Poisson)"], source: "model" };
+    let odds = 0;
+    let bookmaker = "";
+    for (const b of books) {
+      if (b.odds[key] > odds) {
+        odds = b.odds[key];
+        bookmaker = b.name;
+      }
     }
-
-    const legQuality: MarketDataQuality = best.source === "bookmaker" ? "real" : "synthetic";
-    legs[key] = {
-      odds: best.value,
-      source: best.source,
-      providers: best.providers,
-      confidenceScore: confidenceForLeg(legQuality, best.providers),
-      legQuality,
-    };
-    odds[key] = best.value;
-  }
-
-  // 1.3 — filter out matches where any 1X2 price is missing or below 1.10.
-  if (OUTCOME_KEYS.some((key) => !positiveFinite(odds[key]) || odds[key] < MIN_ODDS)) {
-    return null;
+    if (odds < MIN_ODDS) return null;
+    best[key] = { odds, bookmaker };
   }
 
   return {
@@ -512,8 +528,8 @@ async function resolveMatchOdds(
     leagueSlug: fx.leagueSlug,
     leagueName: fx.leagueName,
     matchDate: fx.date,
-    legs,
-    odds,
+    best,
+    bookmakers: books,
   };
 }
 
@@ -605,6 +621,7 @@ export async function GET(req: Request): Promise<Response> {
     },
     matchesScanned: 0,
     matchesFetched: 0,
+    matchesPriced: 0,
     partial: false,
     cache: { ttlMinutes: CACHE_TTL_MS / 60_000, hit: false },
   };
@@ -616,6 +633,9 @@ export async function GET(req: Request): Promise<Response> {
       // hand back whatever we have (nothing yet) flagged as partial.
       partial = true;
       body.partial = true;
+      body.message =
+        "The fixture feed did not answer in time, so no match could be priced. " +
+        "This is a partial scan, not an empty board.";
       cache.set(cacheKey, { data: body, timestamp: Date.now() });
       return Response.json(body, {
         headers: { "Cache-Control": "no-store", "X-Cache": "MISS" },
@@ -647,47 +667,59 @@ export async function GET(req: Request): Promise<Response> {
       return resolveMatchOdds(fx, oddsBudget).catch(() => null);
     });
 
-    const valid = resolved.filter((m): m is ResolvedMatch => m !== null);
-    body.matchesScanned = valid.length;
+    const priced = resolved.filter((m): m is PricedMatch => m !== null);
+    body.matchesScanned = priced.length;
+    body.matchesPriced = priced.length;
 
-    // 1.2 + 1.3 — scan pairs (more likely) then triples, capped by MAX_COMBINATIONS.
+    // Same-match evaluation only. Each fixture is judged independently: do its
+    // three 1X2 prices sum to an implied probability below 1? Nothing is
+    // combined across fixtures any more, because that was never an arbitrage.
     const arbs: ArbitrageOpportunity[] = [];
-    const scan = (size: number) => {
-      const selections = size === 2 ? SELECTIONS_2 : SELECTIONS_3;
-      for (const combo of combineIndexes(valid.length, size)) {
-        if (body.totalCombinationsScanned >= maxCombinations) return;
-        if (expired()) {
-          partial = true;
-          return;
-        }
-        body.totalCombinationsScanned++;
-        const comboMatches = combo.map((i) => valid[i]);
-        for (const selection of selections) {
-          const arb = evaluateArbitrageSelection(comboMatches, selection, totalStake, minProfit);
-          if (arb) arbs.push(arb);
-        }
+    for (const match of priced) {
+      if (body.totalCombinationsScanned >= maxCombinations) {
+        partial = true;
+        break;
       }
-    };
-    scan(2);
-    if (!partial && body.totalCombinationsScanned < maxCombinations) scan(3);
+      if (expired()) {
+        partial = true;
+        break;
+      }
+      body.totalCombinationsScanned++;
+      arbs.push(...evaluateSameMatchArbitrage(match, totalStake, minProfit));
+    }
 
-    arbs.sort((a, b) => b.profitMargin - a.profitMargin);
+    // Best margin first; a single-book dutch outranks a mixed one at equal margin
+    // because it is executable at one counter.
+    arbs.sort((a, b) => {
+      if (b.profitMargin !== a.profitMargin) return b.profitMargin - a.profitMargin;
+      return a.strategy === "SINGLE" ? -1 : 1;
+    });
     body.qualifyingArbitrages = arbs;
     body.partial = partial;
 
+    // Say why the board is empty. "Found nothing" and "could not price
+    // anything" mean very different things to the user and used to look alike.
+    if (priced.length === 0) {
+      body.message =
+        "No fixture in the next 7 days carried a complete bookmaker 1X2 market, " +
+        "so nothing could be priced. Arbitrage needs real prices from all three " +
+        "outcomes — model prices are never used.";
+    } else if (arbs.length === 0) {
+      body.message =
+        `Scanned ${priced.length} priced fixture${priced.length === 1 ? "" : "s"}; ` +
+        `none had a 1X2 market summing below 100% implied probability. ` +
+        `That is the normal result — most books carry a margin.`;
+    }
+
     console.info(
-      `[Arbitrage] ${valid.length}/${upcoming.length} matches priced, ` +
-        `${body.totalCombinationsScanned} combination(s) scanned, ` +
-        `${arbs.length} arbitrage(s) found (minProfit ${(minProfit * 100).toFixed(1)}%${partial ? ", PARTIAL" : ""})`,
+      `[Arbitrage] ${priced.length}/${upcoming.length} matches priced, ` +
+        `${arbs.length} same-match arbitrage(s) (minProfit ${(minProfit * 100).toFixed(1)}%${partial ? ", PARTIAL" : ""})`,
     );
 
     cache.set(cacheKey, { data: body, timestamp: Date.now() });
 
     return Response.json(body, {
-      headers: {
-        "Cache-Control": "no-store",
-        "X-Cache": "MISS",
-      },
+      headers: { "Cache-Control": "no-store", "X-Cache": "MISS" },
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -696,7 +728,7 @@ export async function GET(req: Request): Promise<Response> {
       {
         ...body,
         generatedAt: new Date().toISOString(),
-        error: "Multi-Match Arbitrage is temporarily unavailable.",
+        error: "Arbitrage scan is temporarily unavailable.",
       },
       { status: 503, headers: { "Cache-Control": "no-store" } },
     );

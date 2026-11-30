@@ -17,7 +17,7 @@ import { formatUtcDate, formatUtcTime } from "../_components/ui";
 
 // ─── Payload types (mirror src/app/api/arbitrage/route.ts) ───────────────────
 
-type DataQuality = "Real" | "Mixed" | "Synthetic";
+type DataQuality = "Real" | "Mixed";
 
 interface ArbitrageLeg {
   fixtureId: string;
@@ -46,6 +46,9 @@ interface ArbitrageOpportunity {
   profitMarginPct: number;
   confidenceScore: number;
   dataQuality: DataQuality;
+  strategy: "SINGLE" | "MIXED";
+  sameMatch: true;
+  bookmakersUsed: string[];
 }
 
 interface ArbitrageResponse {
@@ -62,6 +65,8 @@ interface ArbitrageResponse {
   matchesScanned: number;
   matchesFetched: number;
   partial: boolean;
+  matchesPriced?: number;
+  message?: string;
   cache: { ttlMinutes: number; hit: boolean };
   error?: string;
 }
@@ -301,17 +306,17 @@ export default function ArbitragePage() {
           <div>
             <div className="font-mono uppercase tracking-wider text-emerald-300">How it works</div>
             <p className="mt-1 text-slate-400">
-              One 1X2 selection per match across 2–3 <em>different</em> matches.
-              When the implied probabilities sum below 100%, dutching the stakes
-              locks in a return above the total stake.
+              All three 1X2 outcomes of <em>one</em> match. When their implied
+              probabilities sum below 100%, dutching the stakes returns the same
+              amount whichever outcome wins.
             </p>
           </div>
           <div>
             <div className="font-mono uppercase tracking-wider text-teal-300">Real odds first</div>
             <p className="mt-1 text-slate-400">
-              Best 1X2 prices from ESPN &amp; API-Football bookmakers. A missing
-              price falls back to a league-anchor Poisson fair price, labelled
-              Synthetic.
+              Real bookmaker prices only. A match without a complete 1X2 market
+              is skipped — model prices are never used, because an invented
+              price can never produce a real arbitrage.
             </p>
           </div>
           <div>
@@ -402,7 +407,12 @@ export default function ArbitragePage() {
                 ))}
               </div>
             ) : (
-              !error && <EmptyState combinationsScanned={data.totalCombinationsScanned} />
+              !error && (
+                <EmptyState
+                  combinationsScanned={data.totalCombinationsScanned}
+                  message={data.message}
+                />
+              )
             )}
           </>
         ) : null}
@@ -555,36 +565,34 @@ function QualityBadge({ quality }: { quality: DataQuality }) {
   if (quality === "Real") {
     return (
       <span
-        className="inline-flex items-center gap-1 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold text-emerald-200"
-        title="All legs priced from real bookmaker odds"
+        className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold text-emerald-300"
+        title="Every outcome priced and Dutchable at ONE bookmaker — executable as shown"
       >
-        🔵 Real
-      </span>
-    );
-  }
-  if (quality === "Mixed") {
-    return (
-      <span
-        className="inline-flex items-center gap-1 rounded-full border border-amber-400/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-200"
-        title="Some legs from real bookmaker odds, some from model fair prices"
-      >
-        🟠 Mixed
+        🟢 Real
       </span>
     );
   }
   return (
     <span
       className="inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-white/[0.05] px-2 py-0.5 text-[10px] font-bold text-slate-300"
-      title="All legs priced from model fair prices (league-anchor Poisson)"
+      title="Best price per outcome across several bookmakers — needs an account at each named book"
     >
-      ⚪ Synthetic
+      🟠 Mixed
     </span>
   );
 }
 
 // ─── Empty state ──────────────────────────────────────────────────────────────
 
-function EmptyState({ combinationsScanned }: { combinationsScanned: number }) {
+function EmptyState({
+  combinationsScanned,
+  message,
+}: {
+  combinationsScanned: number;
+  /** The server's own reason. Preferred over a generic sentence, because
+   *  "could not price anything" and "found nothing" are not the same thing. */
+  message?: string;
+}) {
   return (
     <div className="flex flex-col items-center rounded-2xl border border-white/[0.07] bg-white/[0.03] px-6 py-14 text-center backdrop-blur-xl">
       <svg
@@ -603,12 +611,11 @@ function EmptyState({ combinationsScanned }: { combinationsScanned: number }) {
         <path d="M11 8v6" className="stroke-emerald-500" />
       </svg>
       <div className="max-w-md text-sm font-semibold text-slate-200">
-        No arbitrage opportunities found with the current MIN PROFIT filter. Try
-        lowering the threshold or checking more matches.
+        {message ?? "No arbitrage opportunities found with the current MIN PROFIT filter."}
       </div>
       <p className="mt-3 font-mono text-[11px] text-slate-500">
-        {combinationsScanned.toLocaleString("en-GB")} match combination
-        {combinationsScanned === 1 ? "" : "s"} scanned · results cached for 1 hour
+        {combinationsScanned.toLocaleString("en-GB")} match
+        {combinationsScanned === 1 ? "" : "es"} priced · results cached for 1 hour
       </p>
     </div>
   );
