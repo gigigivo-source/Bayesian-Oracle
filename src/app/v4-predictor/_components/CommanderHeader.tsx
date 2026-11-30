@@ -1,0 +1,81 @@
+"use client";
+
+/**
+ * Paradigm B header — matchweek, countdown, month total, and a progress bar
+ * showing how much of the slate has been reviewed.
+ *
+ * Sticky, because the countdown is the only value that changes the user's
+ * behaviour while scrolling.
+ */
+
+import { COMPETITION_CONFIG, isSet } from "../competition.config";
+import { formatRemaining, useCountdown } from "./useCountdown";
+
+export function CommanderHeader({
+  week,
+  reviewsOutstanding,
+  total,
+}: {
+  week: number | null;
+  reviewsOutstanding: number;
+  total: number;
+}) {
+  const remaining = useCountdown(COMPETITION_CONFIG.deadlineIso);
+  const monthIndex = week === null ? null : week - COMPETITION_CONFIG.monthStartWeek + 1;
+  const urgent = remaining !== null && !remaining.passed && remaining.ms < 6 * 3600_000;
+
+  return (
+    <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0A0C10]/90 backdrop-blur-xl">
+      <div className="mx-auto flex max-w-md items-start justify-between gap-3 px-4 pb-2.5 pt-3">
+        <div className="min-w-0">
+          <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">
+            {monthIndex !== null && monthIndex >= 1 && monthIndex <= COMPETITION_CONFIG.monthWeeks
+              ? `December · week ${monthIndex} of ${COMPETITION_CONFIG.monthWeeks}`
+              : "Premier League"}
+          </p>
+          <h1 className="mt-0.5 text-[22px] font-black leading-none tracking-tight text-white">
+            {week === null ? "—" : `Matchweek ${week}`}
+          </h1>
+        </div>
+
+        <div className="shrink-0 text-right">
+          <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Month</p>
+          <p className="mt-0.5 font-mono text-[22px] font-black leading-none tabular-nums text-amber-300">
+            {isSet(COMPETITION_CONFIG.runningTotalPts) ? COMPETITION_CONFIG.runningTotalPts : "—"}
+            <span className="ml-0.5 text-[11px] font-bold text-slate-500">pts</span>
+          </p>
+        </div>
+      </div>
+
+      <div className="mx-auto flex max-w-md items-center gap-2 px-4 pb-2.5">
+        {remaining ? (
+          <span
+            role="timer"
+            className={`flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-bold tabular-nums ring-1 ring-inset ${
+              remaining.passed
+                ? "bg-red-500/10 text-red-300 ring-red-400/25"
+                : urgent
+                  ? "bg-orange-500/10 text-orange-300 ring-orange-400/25"
+                  : "bg-white/[0.04] text-slate-300 ring-white/[0.08]"
+            }`}
+          >
+            <span aria-hidden>{remaining.passed ? "⏱" : "⏳"}</span>
+            {remaining.passed ? "Deadline passed" : `Locks in ${formatRemaining(remaining)}`}
+          </span>
+        ) : (
+          <span className="rounded-lg bg-white/[0.04] px-2 py-1 text-[11px] font-semibold text-slate-500 ring-1 ring-inset ring-white/[0.08]">
+            Deadline not set
+          </span>
+        )}
+
+        <span className="ml-auto text-[11px] font-semibold tabular-nums text-slate-400">
+          {reviewsOutstanding > 0 ? (
+            <span className="text-orange-300">{reviewsOutstanding} to review</span>
+          ) : (
+            <span className="text-emerald-300">Ready · {total} pts</span>
+          )}
+        </span>
+      </div>
+    </header>
+  );
+}

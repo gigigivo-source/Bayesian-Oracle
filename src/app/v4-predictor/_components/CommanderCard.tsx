@@ -1,0 +1,136 @@
+"use client";
+
+/**
+ * Paradigm B card — one fixture, one thumb, no chrome.
+ *
+ * Reading order is engineered:
+ *   1. scoreline  (2xl/black) — the only thing actually submitted
+ *   2. badge      (SNIPE / LOCK / REVIEW + points at stake)
+ *   3. teams      (semibold, truncating)
+ *   4. category   (11px, muted)
+ *   5. review why (only on REVIEW cards)
+ *
+ * An overridden card keeps the engine line as a struck-through ghost above the
+ * new one, so the machine's answer never disappears.
+ */
+
+import { TIER, tierFor } from "./tokens";
+import { OUTCOME_LABEL, outcomeOf, type Override } from "./useOverrides";
+
+export function CommanderCard({
+  home,
+  away,
+  category,
+  engineLine,
+  reviewReason,
+  override,
+  onChange,
+  onRevert,
+  index,
+}: {
+  home: string;
+  away: string;
+  category: string;
+  engineLine: string;
+  reviewReason: string | null;
+  override: Override | null;
+  onChange: () => void;
+  onRevert: () => void;
+  index: number;
+}) {
+  const { tier, pts, label } = tierFor(category, reviewReason);
+  const style = TIER[tier];
+  const submitted = override?.scoreline ?? engineLine;
+  const changed = Boolean(override) && override!.scoreline !== engineLine;
+  const submittedOutcome = outcomeOf(submitted);
+
+  return (
+    <li
+      className={`relative overflow-hidden rounded-2xl border ${style.card} animate-[fadeUp_240ms_ease-out_backwards]`}
+      style={{ animationDelay: `${Math.min(index, 8) * 40}ms` }}
+      data-tier={tier}
+    >
+      <span aria-hidden className={`absolute inset-y-0 left-0 w-1 ${style.rail}`} />
+
+      <div className="flex items-center gap-3 py-3.5 pl-4 pr-3">
+        {/* 1 · scoreline */}
+        <div className="flex w-[4.5rem] shrink-0 flex-col items-center">
+          <span
+            className={`font-mono text-[26px] font-black leading-none tabular-nums tracking-tight ${
+              changed ? "text-white" : style.score
+            }`}
+          >
+            {submitted}
+          </span>
+          <span className="mt-1 text-[9px] font-bold uppercase tracking-[0.12em] text-slate-500">
+            {submittedOutcome ? OUTCOME_LABEL[submittedOutcome] : ""}
+          </span>
+        </div>
+
+        <span aria-hidden className="my-0.5 w-px self-stretch bg-white/[0.07]" />
+
+        {/* 2–5 */}
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className={`rounded px-1.5 py-0.5 text-[9px] font-black uppercase tracking-[0.10em] ${style.badge}`}>
+              {tier === "review" ? "REVIEW" : tier === "snipe" ? "SNIPE" : "LOCK"}
+            </span>
+            <span className={`text-[11px] font-bold tabular-nums ${style.score}`}>{pts} pts</span>
+            {changed && (
+              <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-[0.10em] text-orange-200 ring-1 ring-inset ring-orange-400/40">
+                Manual
+              </span>
+            )}
+          </div>
+
+          <p className="mt-1.5 truncate text-[15px] font-semibold leading-tight text-white">
+            {home}
+            <span className="mx-1 font-normal text-slate-500">v</span>
+            {away}
+          </p>
+
+          <p className={`mt-0.5 truncate text-[11px] leading-tight ${style.sub}`}>{label}</p>
+
+          {changed && (
+            <p className="mt-1 font-mono text-[10px] leading-none text-slate-500">
+              engine <span className="line-through">{engineLine}</span>
+            </p>
+          )}
+
+          {reviewReason && !changed && (
+            <p className="mt-2 flex items-start gap-1.5 rounded-md bg-orange-500/10 px-2 py-1.5 text-[11px] leading-snug text-orange-200 ring-1 ring-inset ring-orange-400/20">
+              <span aria-hidden className="mt-px shrink-0">⚠</span>
+              <span className="min-w-0">{reviewReason}</span>
+            </p>
+          )}
+        </div>
+
+        {/* action */}
+        <div className="shrink-0 self-center">
+          {changed ? (
+            <button
+              type="button"
+              onClick={onRevert}
+              className="rounded-lg px-2 py-2 text-[11px] font-semibold text-slate-400 underline decoration-slate-600 underline-offset-2"
+            >
+              Revert
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onChange}
+              aria-label={`Change prediction for ${home} versus ${away}`}
+              className={`rounded-lg px-2.5 py-2 text-[11px] font-bold ${
+                tier === "review"
+                  ? "bg-orange-500/20 text-orange-100 ring-1 ring-inset ring-orange-400/40"
+                  : "text-slate-500 ring-1 ring-inset ring-white/10"
+              }`}
+            >
+              Change
+            </button>
+          )}
+        </div>
+      </div>
+    </li>
+  );
+}
