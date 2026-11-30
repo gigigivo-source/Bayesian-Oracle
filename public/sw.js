@@ -1,10 +1,14 @@
 /*
  * Service worker — deliberately hand-written, deliberately small.
  *
+ * Scope: the whole platform, not one feature. The installed icon launches `/`,
+ * and every feature route is reached from there. Navigating the platform after install must feel like
+ * navigation, not like a cold load of a website.
+ *
  * Why not next-pwa / workbox: this project builds with Turbopack (the default
  * in Next 16), and every PWA plugin in that family is a webpack plugin. Adding
  * one would force `next build --webpack` forever, pinning the whole app to a
- * deprecated pipeline to gain a feature that needs ~90 lines.
+ * deprecated pipeline to gain a feature that needs ~140 lines.
  *
  * Why a fetch handler is not optional: Chrome only offers "Install app" to
  * pages whose service worker has one. A manifest without this file installs
@@ -13,31 +17,40 @@
  * Caching philosophy — this is a live prediction tool, so stale data is a bug,
  * not a feature:
  *
- *   · The API (`/api/**`) is NEVER cached. A cached slate would show last
- *     matchweek's fixtures to someone making a decision with money at stake.
- *     Offline, it fails outright — the UI already handles a fetch error, and
- *     a visible failure beats a confident wrong answer.
- *   · `/v4-predictor*` pages are network-first: fresh when online, last known
- *     copy when not.
+ *   · The API (`/api/**`) is NEVER cached. `/` alone calls `/api/top`,
+ *     `/api/live`, `/api/leagues`, `/api/fixtures`, `/api/standings`,
+ *     `/api/search`, `/api/verify`, `/api/value-bets` — 67 route handlers in
+ *     all. A cached slate would show last matchweek's fixtures to someone
+ *     making a decision with money at stake. Offline, those requests fail
+ *     outright and the UI's existing error states show. A visible failure
+ *     beats a confident wrong answer.
  *   · Only immutable build output (/_next/static/) is cache-first. Those URLs
  *     are content-hashed, so a hit can never be stale.
+ *   · Nothing is pre-cached at install. The platform has 18 routes and
+ *     ~9k lines behind them; pre-caching a shell would either be useless (the
+ *     hub's content is all API data) or enormous. Routes are cached on first
+ *     successful visit, then revalidated.
  *   · Navigations that miss the cache get an explicit offline response rather
  *     than the browser's dinosaur.
  *
  * Overrides live in localStorage and are untouched by any of this.
  */
 
-const VERSION = "v4-pwa-v1";
-const SHELL_CACHE = `${VERSION}-shell`;
+const VERSION = "oracle-pwa-v2";
 const STATIC_CACHE = `${VERSION}-static`;
+const PAGE_CACHE = `${VERSION}-pages`;
 
-/** Pre-cache the two entry points so a cold offline launch still works. */
-const PRECACHE = ["/v4-predictor", "/icons/icon-192.png", "/manifest.webmanifest"];
+/**
+ * Only genuinely static things are pre-cached at install. `/` is deliberately
+ * excluded: it is server-rendered as a client shell, and caching it before any
+ * successful render could strand a blank page. It is cached on first visit.
+ */
+const PRECACHE = ["/icons/icon-192.png", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
-      const cache = await caches.open(SHELL_CACHE);
+      const cache = await caches.open(STATIC_CACHE);
       // Individual failures must not abort the install: one flaky asset would
       // otherwise leave the app permanently un-installable.
       await Promise.allSettled(PRECACHE.map((url) => cache.add(url)));
@@ -50,10 +63,13 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
       // Drop caches from older versions so a deploy cannot serve a mix of two
-      // builds — the classic "half-updated Next.js app" white screen.
+      // builds — the classic "half-updated Next.js app" white screen. This also
+      // removes the v1 feature-scoped caches from the previous release.
       const keys = await caches.keys();
       await Promise.all(
-        keys.filter((k) => !k.startsWith(VERSION)).map((k) => caches.delete(k)),
+        keys
+          .filter((k) => k.startsWith("oracle-pwa-") && !k.startsWith(VERSION))
+          .map((k) => caches.delete(k)),
       );
       await self.clients.claim();
     })(),
@@ -67,14 +83,19 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(request.url);
 
-  // Only our own origin. Never intercept third-party requests.
+  // Only our own origin. Never intercept third-party requests — the hub pulls
+  // team crests from ESPN's CDN and ambient images from Pexels.
   if (url.origin !== self.location.origin) return;
 
-  // Live predictions are never cached. Fail loudly instead of lying quietly.
+  // Live predictions and fixtures are never cached. Fail loudly instead of
+  // lying quietly.
   if (url.pathname.startsWith("/api/")) return;
 
   // Immutable, content-hashed build output — safe to serve from cache forever.
-  if (url.pathname.startsWith("/_next/static/") || url.pathname.startsWith("/icons/")) {
+  if (
+    url.pathname.startsWith("/_next/static/") ||
+    url.pathname.startsWith("/icons/")
+  ) {
     event.respondWith(cacheFirst(request, STATIC_CACHE));
     return;
   }
@@ -103,14 +124,18 @@ async function cacheFirst(request, cacheName) {
 async function networkFirstNavigation(request) {
   try {
     const response = await fetch(request);
-    if (response.ok) {
-      const cache = await caches.open(SHELL_CACHE);
-      // Keyed by pathname, not the full URL: `?week=13` and `?week=14` are the
-      // same page shell, and the slate itself is fetched fresh by the client.
+    // Only cache a render that actually succeeded. Caching a 404 or a 500
+    // would pin the error until the next deploy.
+    if (response.ok && response.status === 200) {
+      const cache = await caches.open(PAGE_CACHE);
       cache.put(new Request(request.url), response.clone());
     }
     return response;
   } catch {
+    // `ignoreSearch` so `/?tab=value` still matches the cached `/`, and a
+    // deep-linked feature with a query string matches that feature's cached
+    // shell — the content itself is API-driven and is fetched fresh by the
+    // client.
     const cached = await caches.match(request, { ignoreSearch: true });
     if (cached) return cached;
     return new Response(OFFLINE_HTML, {
@@ -123,23 +148,30 @@ async function networkFirstNavigation(request) {
 const OFFLINE_HTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Offline — V4 Predictor</title>
+<meta name="theme-color" content="#05070d">
+<title>Offline — Bayesian Oracle</title>
 <style>
   :root{color-scheme:dark}
-  body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#0A0C10;
+  body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#05070d;
+       background-image:radial-gradient(circle at 50% 30%,rgba(245,158,11,0.13),transparent 62%);
        color:#e2e8f0;font:16px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;
        padding:24px;text-align:center;-webkit-font-smoothing:antialiased}
   .wrap{max-width:22rem}
-  h1{margin:0 0 8px;font-size:20px;font-weight:900;letter-spacing:-0.01em;color:#fff}
+  .mark{width:56px;height:56px;margin:0 auto 18px;border-radius:14px;
+        background:linear-gradient(135deg,#F59E0B,#FF8C00);display:grid;place-items:center;
+        box-shadow:0 8px 28px -8px rgba(245,158,11,.5)}
+  .mark span{display:block;width:26px;height:26px;background:#0a0c12;
+             transform:rotate(45deg);border-radius:4px;position:relative}
+  .mark span::after{content:"";position:absolute;inset:8px;border-radius:50%;background:#F59E0B}
+  h1{margin:0 0 8px;font-size:19px;font-weight:800;letter-spacing:-.01em;color:#fff}
   p{margin:0 0 20px;font-size:14px;color:#94a3b8}
   button{width:100%;padding:14px 20px;border:0;border-radius:14px;cursor:pointer;
-         background:linear-gradient(180deg,#fbbf24,#f59e0b);color:#0b1020;
+         background:linear-gradient(135deg,#F59E0B,#FF8C00);color:#0b1020;
          font-size:15px;font-weight:800;min-height:48px}
-  .dot{display:inline-block;width:8px;height:8px;border-radius:999px;
-       background:#f59e0b;margin-right:8px;vertical-align:middle}
 </style></head>
 <body><div class="wrap">
-  <h1><span class="dot"></span>No connection</h1>
-  <p>The slate is fetched live and is never cached — a stale prediction is worse than no prediction. Reconnect to load this matchweek.</p>
+  <div class="mark"><span></span></div>
+  <h1>No connection</h1>
+  <p>Fixtures and predictions are fetched live and are never cached — a stale number is worse than no number. Reconnect to load the platform.</p>
   <button onclick="location.reload()">Try again</button>
 </div></body></html>`;

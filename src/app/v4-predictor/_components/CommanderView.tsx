@@ -14,7 +14,6 @@
 import { useCallback, useMemo, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { CommanderCard } from "./CommanderCard";
-import { InstallBanner } from "./InstallBanner";
 import { CommanderHeader } from "./CommanderHeader";
 import { OverrideSheet } from "./OverrideSheet";
 import { fixtureKey, useOverrides } from "./useOverrides";
@@ -95,8 +94,6 @@ export function CommanderView() {
       />
 
       <main className="pwa-footer-space mx-auto max-w-md px-4 pb-32 pt-3">
-        <InstallBanner />
-
         {loading && (
           <div className="space-y-2" aria-busy="true" aria-label="Loading fixtures">
             {Array.from({ length: 6 }).map((_, i) => (

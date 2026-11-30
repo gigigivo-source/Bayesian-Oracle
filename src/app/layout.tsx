@@ -1,23 +1,23 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
-import { ServiceWorkerBridge } from "./v4-predictor/_components/ServiceWorkerBridge";
+import { PwaBridge } from "./_components/PwaBridge";
 import "./globals.css";
 
-const APP_NAME = "V4 Predictor";
+const APP_NAME = "Bayesian Oracle";
 const APP_DESCRIPTION =
   "Autonomous probabilistic dependency-graph engine. 18 families, 683 markets, Bayesian consensus, uncertainty quantification.";
 
 /**
- * Page background, duplicated from the design token in
- * `v4-predictor/_components/tokens.ts` because metadata is serialised at build
- * time by the module loader and cannot import a component module.
+ * The platform body background, matching `<body>` below. Not the predictor's
+ * page colour: the installed shell wraps the whole app, so the status bar must
+ * blend with the hub it launches into.
  */
-const PAGE_BG = "#0A0C10";
+const PAGE_BG = "#05070d";
 
 export const metadata: Metadata = {
   title: {
     default: "ĞIGI GIVØ — Probabilistic Match Engine",
-    template: "%s — V4 Predictor",
+    template: "%s — Bayesian Oracle",
   },
   description: APP_DESCRIPTION,
   applicationName: APP_NAME,
@@ -78,7 +78,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
       <body className="bg-[#05070d] text-slate-100 antialiased">
-        <ServiceWorkerBridge />
+        <PwaBridge />
         {children}
       </body>
     </html>

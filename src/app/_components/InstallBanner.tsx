@@ -24,8 +24,8 @@
  */
 
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { useServiceWorker } from "./useServiceWorker";
-import type { InstallPromptEvent } from "./useServiceWorker";
+import { useServiceWorker } from "@/app/v4-predictor/_components/useServiceWorker";
+import type { InstallPromptEvent } from "@/app/v4-predictor/_components/useServiceWorker";
 
 const DISMISS_KEY = "v4.pwa.installDismissed.v1";
 
@@ -145,7 +145,7 @@ export function InstallBanner() {
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
           <p className="text-[13px] font-bold leading-tight text-white">
-            Install V4 Predictor
+            Install Bayesian Oracle
           </p>
 
           {platform === "ios" ? (
@@ -155,11 +155,11 @@ export function InstallBanner() {
               <span className="font-semibold text-slate-200">
                 Add to Home Screen
               </span>{" "}
-              to open it full-screen, without the address bar.
+              to open the full platform, without the address bar.
             </p>
           ) : (
             <p className="mt-1 text-[12px] leading-snug text-slate-400">
-              Add it to your home screen — full-screen, no address bar.
+              Add the platform to your home screen — full-screen, no address bar.
             </p>
           )}
         </div>

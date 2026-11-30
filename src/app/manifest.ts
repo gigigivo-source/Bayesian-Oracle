@@ -1,12 +1,17 @@
 import type { MetadataRoute } from "next";
 
 /**
- * Web App Manifest — what makes this installable rather than just bookmarked.
+ * Web App Manifest — for the whole platform, not one route.
+ *
+ * `/` is the app hub: a header, the league chips, and the match grid. Every
+ * feature (`/v4-predictor`, `/arbitrage`, `/performance`, …) is reached from
+ * there, so the installed icon opens the platform, and the features are one tap
+ * deeper exactly as they are in the browser.
  *
  * Served by Next as `/manifest.webmanifest` with the correct
  * `application/manifest+json` content type. That content type is load-bearing:
- * a manifest served as `text/plain` is ignored by Chrome, and the install
- * prompt is suppressed with no visible error.
+ * a manifest served as `text/plain` is ignored by Chrome and the install prompt
+ * is suppressed with no visible error.
  *
  * Installability is a conjunction, not a checklist you can partially satisfy —
  * all of the following must hold or nothing happens:
@@ -24,29 +29,32 @@ import type { MetadataRoute } from "next";
  *                              failure and the reason a hand-rolled PWA so
  *                              often "doesn't work".
  *
- * `theme_color` is the app's actual page background (#0A0C10, from tokens.ts),
- * so the Android status bar blends into the header instead of banding against
- * it. `background_color` matches to avoid a white flash on cold launch.
+ * `theme_color` is the platform body background (#05070d, matching
+ * `layout.tsx`), not the predictor's page colour — the installed shell is the
+ * whole app and the status bar must blend with the hub it launches into.
  */
 export default function manifest(): MetadataRoute.Manifest {
   return {
     id: "/",
-    name: "V4 Predictor — Matchweek Commander",
-    short_name: "V4 Predictor",
+    name: "ĞIGI GIVØ — Bayesian Oracle",
+    // 12 chars exactly: the Android launcher truncates beyond that, and
+    // "Bayesian Oracle" (15) would render as "Bayesian Ora…". The full
+    // platform name stays in `name`, which is what install prompts display.
+    short_name: "Bayes Oracle",
     description:
-      "Premier League matchweek slate with V4 engine picks, tier badges, and per-fixture overrides.",
-    start_url: "/v4-predictor",
+      "Probabilistic dependency-graph engine for football markets. Value bets, correct scores, arbitrage, and matchweek predictions from real data — no simulation.",
+    start_url: "/",
     scope: "/",
     display: "standalone",
     display_override: ["standalone", "minimal-ui"],
-    // Not locked to portrait: the analytics view is table-first and would be
-    // crippled if rotation were forbidden.
+    // Not locked to portrait: the analytics and performance tables are
+    // table-first and would be crippled if rotation were forbidden.
     orientation: "any",
-    background_color: "#0A0C10",
-    theme_color: "#0A0C10",
+    background_color: "#05070d",
+    theme_color: "#05070d",
     lang: "en-GB",
     dir: "ltr",
-    categories: ["sports", "productivity"],
+    categories: ["sports", "productivity", "utilities"],
     icons: [
       {
         src: "/icons/icon-192.png",
@@ -61,26 +69,34 @@ export default function manifest(): MetadataRoute.Manifest {
         purpose: "any",
       },
       {
-        // Separate artwork, not the same file re-declared: scaled to 78% so it
-        // survives Android's circular/squircle crop without clipping the mark.
+        // The brand mark is a full-bleed amber field, so it is already
+        // mask-safe: the diamond sits inside Android's 40% radius circle with
+        // room to spare, which was verified by compositing the crop mask.
         src: "/icons/maskable-512.png",
         sizes: "512x512",
         type: "image/png",
         purpose: "maskable",
       },
     ],
+    // Long-press the home-screen icon to jump straight into a feature.
     shortcuts: [
       {
-        name: "Command Slate",
-        short_name: "Slate",
-        description: "The current matchweek, one card per fixture",
+        name: "Matchweek Commander",
+        short_name: "Predictor",
+        description: "V4 slate for the current matchweek",
         url: "/v4-predictor",
       },
       {
-        name: "Pro Analytics",
-        short_name: "Analytics",
-        description: "Full table with confidence and form",
-        url: "/v4-predictor/analytics",
+        name: "Value Accumulator",
+        short_name: "Value",
+        description: "Oracle edge over the bookmaker",
+        url: "/value-accumulator",
+      },
+      {
+        name: "Performance",
+        short_name: "Record",
+        description: "Verified prediction record",
+        url: "/performance",
       },
     ],
   };
