@@ -169,6 +169,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
         // Hull is a Standard side, so a Top 4 host takes the Lock, not the Snipe.
         category: "LOCK: Smart Top 4 Home",
         targetPts: 10,
+        form: { home: null, away: null },
+        market: null,
       },
       {
         home: { name: "Spurs", logo: "https://example.com/spurs.png" },
@@ -178,6 +180,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
         prediction: "1-2",
         category: "LOCK: Chaos Rule",
         targetPts: 10,
+        form: { home: null, away: null },
+        market: null,
       },
       {
         home: { name: "Bournemouth", logo: null },
@@ -187,6 +191,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
         prediction: "0-1",
         category: "LOCK: Standard Away",
         targetPts: 10,
+        form: { home: null, away: null },
+        market: null,
       },
     ]);
   });
@@ -223,6 +229,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
         category: "LOCK: Smart Top 4 Home",
         prediction: "2-0",
         targetPts: 10,
+        form: { home: null, away: null },
+        market: null,
       },
     ]);
   });

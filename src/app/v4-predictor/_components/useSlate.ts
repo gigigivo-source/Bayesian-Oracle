@@ -13,20 +13,52 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+/** One side's recent record, as the engine saw it when it made the pick. */
+export interface SideForm {
+  /** Results, most recent first: "W" | "D" | "L". */
+  recent: string[];
+  /** Points won in the window. */
+  points: number;
+  /** Points per game over the window. */
+  ppg: number;
+  /** Consecutive matches without a win. */
+  winless: number;
+  /** Mean real xG created — null when the window carried no xG. */
+  xgFor: number | null;
+  /** Mean real xG conceded — null when the window carried no xG. */
+  xgAgainst: number | null;
+}
+
 export interface SlateRow {
   home: string;
   away: string;
+  /** Crest URL, or null when the feed gave none (renders initials instead). */
+  homeLogo: string | null;
+  awayLogo: string | null;
   category: string;
   prediction: string;
   state: "pre" | "in" | "post";
+  /** Final score, only when the fixture is played. */
   actual: [number, number] | null;
+  /** Points at stake for this pick: 20 for a Snipe, 10 otherwise. */
+  targetPts: number;
   /** Non-null when the fixture is flagged for manual review. */
   reviewReason: string | null;
-  /** Last-5 results for the home side ("WWLDL") when the source supplies it. */
-  form?: string;
+  /** Per-side form. Null side = no sample; the UI shows `—` and says why. */
+  form: { home: SideForm | null; away: SideForm | null } | null;
+  /**
+   * Devigged market prices. Always null while `MARKET_BLEND_CONFIG.enabled`
+   * is false — the odds fetch is skipped, so this is genuinely absent rather
+   * than merely hidden.
+   */
+  market: { home: number; draw: number; away: number } | null;
 }
 
 interface RawTeam { name?: unknown; logo?: unknown }
+interface RawForm {
+  recent?: unknown; points?: unknown; ppg?: unknown;
+  winless?: unknown; xgFor?: unknown; xgAgainst?: unknown;
+}
 interface RawFixture {
   home?: RawTeam;
   away?: RawTeam;
@@ -34,6 +66,25 @@ interface RawFixture {
   actual?: unknown;
   prediction?: unknown;
   category?: unknown;
+  targetPts?: unknown;
+  form?: { home?: RawForm | null; away?: RawForm | null } | null;
+  market?: { home?: unknown; draw?: unknown; away?: unknown } | null;
+}
+
+function sideForm(raw: RawForm | null | undefined): SlateRow["form"] extends null ? never : SideForm | null {
+  if (!raw) return null;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const points = num(raw.points);
+  const ppg = num(raw.ppg);
+  if (points === null || ppg === null) return null;
+  return {
+    recent: Array.isArray(raw.recent) ? raw.recent.filter((r): r is string => typeof r === "string") : [],
+    points,
+    ppg,
+    winless: num(raw.winless) ?? 0,
+    xgFor: num(raw.xgFor),
+    xgAgainst: num(raw.xgAgainst),
+  };
 }
 
 function team(raw: RawTeam | undefined): string | null {
@@ -86,7 +137,33 @@ export function useSlate(week: number | null, onResolvedWeek?: (week: number) =>
           const actual = Array.isArray(fx.actual) && fx.actual.length === 2
             ? ([Number(fx.actual[0]), Number(fx.actual[1])] as [number, number])
             : null;
-          shaped.push({ home, away, category, prediction, state, actual, reviewReason: null });
+          shaped.push({
+            home,
+            away,
+            homeLogo: typeof fx.home?.logo === "string" ? fx.home.logo : null,
+            awayLogo: typeof fx.away?.logo === "string" ? fx.away.logo : null,
+            category,
+            prediction,
+            state,
+            actual,
+            targetPts:
+              typeof fx.targetPts === "number" && Number.isFinite(fx.targetPts)
+                ? fx.targetPts
+                : prediction.startsWith("SNIPE") || category.startsWith("SNIPE:")
+                  ? 20
+                  : 10,
+            reviewReason: null,
+            form: fx.form
+              ? { home: sideForm(fx.form.home), away: sideForm(fx.form.away) }
+              : null,
+            market:
+              fx.market &&
+              typeof fx.market.home === "number" &&
+              typeof fx.market.draw === "number" &&
+              typeof fx.market.away === "number"
+                ? { home: fx.market.home, draw: fx.market.draw, away: fx.market.away }
+                : null,
+          });
         }
         setRows(shaped);
       } catch (caught) {

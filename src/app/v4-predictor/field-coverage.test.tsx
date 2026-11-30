@@ -1,0 +1,256 @@
+// @vitest-environment happy-dom
+
+/**
+ * Field-coverage regression.
+ *
+ * The bug this file exists to prevent is not a crash — it is silent data loss.
+ * The Commander rewrite dropped status, crests, the actual result and the whole
+ * dense column set, and nothing failed, because a view that renders three of
+ * nine fields is perfectly valid TypeScript. Tests that assert "the page
+ * renders" passed throughout.
+ *
+ * So these assert specific values, one per inventoried field, in *both* views.
+ * If someone trims a column to make a card fit, this goes red.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+
+/** The shape the route returns, trimmed to one played and one upcoming game. */
+const SLATE = {
+  week: 11,
+  fixtures: [
+    {
+      home: { name: "Man City", logo: "https://example.com/mci.png" },
+      away: { name: "Fulham", logo: null },
+      state: "post",
+      actual: [1, 1],
+      prediction: "2-1",
+      category: "LOCK: Mid-Table Favourite",
+      targetPts: 10,
+      form: {
+        home: {
+          recent: ["W", "W", "D", "L", "W"],
+          points: 10,
+          ppg: 2,
+          winless: 0,
+          xgFor: 1.96,
+          xgAgainst: 1.05,
+        },
+        away: {
+          recent: ["L", "D", "L", "W", "L"],
+          points: 4,
+          ppg: 0.8,
+          winless: 1,
+          xgFor: 1.34,
+          xgAgainst: 0.96,
+        },
+      },
+      market: null,
+    },
+    {
+      home: { name: "Arsenal", logo: null },
+      away: { name: "Coventry", logo: null },
+      state: "pre",
+      actual: null,
+      prediction: "2-0",
+      category: "SNIPE: Home Fortress",
+      targetPts: 20,
+      form: {
+        home: {
+          recent: ["W", "W", "W", "W", "D"],
+          points: 13,
+          ppg: 2.6,
+          winless: 0,
+          xgFor: 2.4,
+          xgAgainst: 0.7,
+        },
+        away: null,
+      },
+      market: null,
+    },
+  ],
+};
+
+let root: Root | null = null;
+
+/**
+ * The views read the week from the URL, so they need `next/navigation`. The
+ * real hooks require a mounted app-router context, which a component test does
+ * not have; these stubs reproduce exactly the URL semantics the views rely on.
+ */
+let mockSearch = "?week=11";
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ replace: () => {}, push: () => {}, refresh: () => {} }),
+  usePathname: () => "/v4-predictor",
+  useSearchParams: () => new URLSearchParams(mockSearch),
+}));
+
+function stubFetch(payload: unknown = SLATE) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      // Only the bare endpoint derives a week; a `?week=` request wants the slate.
+      if (url.endsWith("/api/v4-predictor/auto")) {
+        return { ok: true, status: 200, json: async () => ({ week: 11 }) } as unknown as Response;
+      }
+      return { ok: true, status: 200, json: async () => payload } as unknown as Response;
+    }),
+  );
+}
+
+beforeEach(() => {
+  stubFetch();
+  mockSearch = "?week=11";
+});
+
+afterEach(async () => {
+  if (root) {
+    await act(async () => root!.unmount());
+    root = null;
+  }
+  document.body.innerHTML = "";
+  vi.unstubAllGlobals();
+});
+
+async function renderView(
+  load: () => Promise<{ default?: unknown } & Record<string, unknown>>,
+  exportName: string,
+): Promise<HTMLElement> {
+  const mod = await load();
+  const Component = mod[exportName] as () => React.JSX.Element;
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root!.render(<Component />);
+  });
+  // Let the slate fetch resolve and re-render.
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  return container;
+}
+
+const text = (el: HTMLElement) => el.textContent ?? "";
+
+/** Every assertion below names the field it protects. */
+function assertCommonFields(container: HTMLElement, view: string) {
+  const body = text(container);
+
+  // Fixture identity
+  expect(body, `${view}: home team`).toContain("Man City");
+  expect(body, `${view}: away team`).toContain("Fulham");
+
+  // Category / pick — the decision itself. Both views show the category with
+  // its LOCK:/SNIPE: prefix stripped (the tier badge already carries it).
+  expect(body, `${view}: category`).toContain("Mid-Table Favourite");
+  expect(body, `${view}: engine scoreline`).toContain("2-1");
+  expect(body, `${view}: snipe category`).toContain("Home Fortress");
+
+  // Status badges: one played, one upcoming. Queried as elements rather than
+  // matched in the body text, because adjacent text nodes concatenate and
+  // "FTLOCK" would defeat a word-boundary regex.
+  const badges = [...container.querySelectorAll("span")].map((el) => (el.textContent ?? "").trim());
+  expect(badges, `${view}: FT badge`).toContain("FT");
+  expect(badges, `${view}: PRE badge`).toContain("PRE");
+
+  // The actual result, which only exists for the played fixture
+  expect(body, `${view}: actual result`).toMatch(/1[–-]1/);
+}
+
+describe("Analytics view — dense, every inventoried field", () => {
+  it("renders status, actual result, points, form, PPG, xG and target points", async () => {
+    const container = await renderView(
+      () => import("./analytics/_components/AnalyticsView"),
+      "AnalyticsView",
+    );
+    assertCommonFields(container, "analytics");
+    const body = text(container);
+
+    // Column headers exist for the restored fields.
+    for (const header of ["Status", "Actual", "Form", "PPG", "xG", "Market"]) {
+      expect(body, `analytics: header ${header}`).toContain(header);
+    }
+
+    // PPG for both sides of the played fixture: 2.00 / 0.80.
+    expect(body, "analytics: home PPG").toContain("2.00");
+    expect(body, "analytics: away PPG").toContain("0.80");
+
+    // Real xG, formatted, not rounded away.
+    expect(body, "analytics: xG").toContain("1.96");
+
+    // Market is absent for a stated reason, not dropped silently.
+    expect(container.innerHTML, "analytics: market reason").toContain("Market overlay disabled");
+
+    // Points at stake per row: 20 for the Snipe, 10 for the Lock.
+    expect(body, "analytics: snipe stake").toContain("20");
+    expect(body, "analytics: lock stake").toContain("10");
+  });
+
+  it("keeps the MW1–MW38 dropdown", async () => {
+    const container = await renderView(
+      () => import("./analytics/_components/AnalyticsView"),
+      "AnalyticsView",
+    );
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Select matchweek"]');
+    expect(select, "analytics: dropdown present").not.toBeNull();
+    expect(select!.options.length, "analytics: 38 weeks").toBe(38);
+  });
+});
+
+describe("Commander view — minimal, but nothing deleted", () => {
+  it("renders status, actual result and crests on the card", async () => {
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    assertCommonFields(container, "commander");
+
+    // Crest for the side that has one; initials fallback for the side that does not.
+    const img = container.querySelector<HTMLImageElement>('img[alt*="Man City"]');
+    expect(img, "commander: crest img").not.toBeNull();
+    expect(img!.getAttribute("src"), "commander: crest src").toBe("https://example.com/mci.png");
+    // Fulham is a single word, so `TeamBadge` falls back to one initial.
+    const initials = [...container.querySelectorAll("span")].map((el) => (el.textContent ?? "").trim());
+    expect(initials, "commander: initials fallback").toContain("F");
+  });
+
+  it("keeps the MW1–MW38 dropdown", async () => {
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Select matchweek"]');
+    expect(select, "commander: dropdown present").not.toBeNull();
+    expect(select!.options.length, "commander: 38 weeks").toBe(38);
+  });
+
+  it("carries form and xG into the override sheet rather than dropping them", async () => {
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+
+    // Open the sheet on the first card — the gesture a user makes before
+    // overriding a pick.
+    const card = container.querySelector<HTMLElement>('[data-tier] button, [data-tier] [role="button"]')
+      ?? container.querySelector<HTMLElement>("li[data-tier] button");
+    expect(card, "commander: card control").not.toBeNull();
+    await act(async () => {
+      card!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const body = text(container);
+    expect(body, "sheet: evidence heading").toContain("Evidence");
+    expect(body, "sheet: pts at stake").toMatch(/pts at stake/);
+    // The form string and the xG pair are visible in the sheet.
+    expect(body, "sheet: form string").toContain("WWD");
+    expect(body, "sheet: xG").toContain("1.96");
+    // And the absence of market data is explained, not ignored.
+    expect(body, "sheet: market reason").toContain("Market odds are not shown");
+  });
+});

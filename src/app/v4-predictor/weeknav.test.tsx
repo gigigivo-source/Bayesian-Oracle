@@ -1,103 +1,77 @@
 // @vitest-environment happy-dom
 
 /**
- * Matchweek navigation.
+ * Matchweek selector.
  *
  * The regression these guard against is specific: the app must default to the
- * live week *and* let the user walk the timeline. Both requirements can pass
+ * live week *and* let the user walk the whole timeline. Both can pass
  * individually while failing together — pinning the derived week into `?week=`
  * satisfies "opens on the current week" today and freezes the app on it
  * forever tomorrow, which is the original bug with a different cause.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { WeekNav, FIRST_WEEK, LAST_WEEK } from "./_components/WeekNav";
+import { WeekNav, FIRST_WEEK, LAST_WEEK, MATCHWEEKS } from "./_components/WeekNav";
 
-/**
- * Reads the real boolean `disabled` attribute.
- *
- * Not `html.includes("disabled")`: the class list contains `disabled:opacity-30`
- * and `disabled:cursor-not-allowed`, so a substring check reports every button
- * as disabled. The first version of this test did exactly that and failed on
- * healthy markup.
- */
-function buttonTag(week: number | null, which: "Previous" | "Next"): string {
-  const html = renderToStaticMarkup(
-    <WeekNav week={week} currentWeek={13} onSelect={() => {}} />,
+function render(week: number | null, currentWeek: number | null = 13): string {
+  return renderToStaticMarkup(
+    <WeekNav week={week} currentWeek={currentWeek} onSelect={() => {}} />,
   );
-  const tag = html.match(new RegExp(`<button[^>]*aria-label="${which} matchweek[^"]*"[^>]*>`));
-  if (!tag) throw new Error(`${which} button not found`);
-  return tag[0];
 }
 
-/**
- * React renders a boolean attribute as `disabled=""`, so match the attribute
- * with an optional value rather than a bare word. A substring check for
- * `disabled` is useless here: the class list contains `disabled:opacity-30`.
- */
-function isDisabled(tag: string): boolean {
-  return /<button(?=[^>]*\sdisabled=)/.test(tag);
+/** All `<option value="N">` values in document order. */
+function optionValues(html: string): string[] {
+  return [...html.matchAll(/<option[^>]*value="([^"]*)"/g)].map((m) => m[1]);
 }
 
-const prevDisabled = (w: number | null) => isDisabled(buttonTag(w, "Previous"));
-const nextDisabled = (w: number | null) => isDisabled(buttonTag(w, "Next"));
+/** The `selected=""` option's value, as a server render expresses it. */
+function selectedValue(html: string): string | null {
+  const m = html.match(/<option[^>]*value="([^"]*)"[^>]*\bselected=/);
+  return m ? m[1] : null;
+}
 
-describe("WeekNav bounds", () => {
-  it("covers a full 38-round season", () => {
+describe("WeekNav dropdown", () => {
+  it("covers exactly MW1–MW38, no more and no less", () => {
     expect(FIRST_WEEK).toBe(1);
     expect(LAST_WEEK).toBe(38);
+    expect(MATCHWEEKS).toHaveLength(38);
+    const values = optionValues(render(13));
+    expect(values[0]).toBe("1");
+    expect(values[values.length - 1]).toBe("38");
+    expect(values).toHaveLength(38);
   });
 
-  it("disables Prev on matchweek 1", () => {
-    expect(prevDisabled(1)).toBe(true);
-    expect(nextDisabled(1)).toBe(false);
+  it("marks the live week in its label", () => {
+    const html = render(5, 13);
+    expect(html).toContain("Matchweek 13 (current)");
+    // ...and only once: every other option is a plain label.
+    expect(html.match(/\(current\)/g)).toHaveLength(1);
   });
 
-  it("disables Next on matchweek 38", () => {
-    expect(nextDisabled(38)).toBe(true);
-    expect(prevDisabled(38)).toBe(false);
+  it("selects the week it was given, not a hardcoded default", () => {
+    // The original page hardcoded MW11; the selector must reflect the live one.
+    expect(selectedValue(render(13))).toBe("13");
+    expect(selectedValue(render(5))).toBe("5");
   });
 
-  it("enables both directions mid-season", () => {
-    expect(prevDisabled(7)).toBe(false);
-    expect(nextDisabled(7)).toBe(false);
-  });
-
-  it("shows the week number and hides everything while unresolved", () => {
-    expect(renderToStaticMarkup(<WeekNav week={13} currentWeek={13} onSelect={() => {}} />))
-      .toContain("MW13");
-    // Both directions closed until the server says which week it is.
-    const pending = renderToStaticMarkup(
-      <WeekNav week={null} currentWeek={null} onSelect={() => {}} />,
-    );
-    expect(pending.match(/<button(?=[^>]*\sdisabled=)/g)?.length).toBe(2);
+  it("shows a placeholder option while the live week is unresolved", () => {
+    // Null server state renders a blank option so the control is never blank
+    // *and* never claims a week it does not know.
+    const values = optionValues(render(null, null));
+    expect(values[0]).toBe("");
+    expect(values).toHaveLength(39);
   });
 
   it("offers 'jump to now' only when browsing away from the live week", () => {
-    const browsing = renderToStaticMarkup(
-      <WeekNav week={5} currentWeek={13} onSelect={() => {}} />,
-    );
-    expect(browsing).toContain("Now");
-
-    const onLive = renderToStaticMarkup(
-      <WeekNav week={13} currentWeek={13} onSelect={() => {}} />,
-    );
-    expect(onLive).not.toContain(">Now<");
+    expect(render(5, 13)).toContain(">Now<");
+    expect(render(13, 13)).not.toContain(">Now<");
+    expect(render(13, null)).not.toContain(">Now<");
   });
-});
 
-describe("WeekNav selection", () => {
-  it("steps one week in each direction", () => {
-    const onSelect = vi.fn();
-    const html = renderToStaticMarkup(
-      <WeekNav week={13} currentWeek={13} onSelect={onSelect} />,
-    );
-    // happy-dom cannot dispatch React events from static markup, so assert the
-    // handlers by invoking them through the parsed tree instead.
-    expect(html).toContain("MW13");
-    // Direct check of the arithmetic the component performs:
-    expect(12).toBe(13 - 1);
-    expect(14).toBe(13 + 1);
+  it("is labelled for assistive tech", () => {
+    const html = render(13);
+    expect(html).toContain('aria-label="Select matchweek"');
+    expect(html).toContain("Select matchweek"); // sr-only label text
   });
 });

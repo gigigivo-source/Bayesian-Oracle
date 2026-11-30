@@ -12,6 +12,7 @@
  */
 
 import { useEffect, useRef } from "react";
+import type { SideForm, SlateRow } from "./useSlate";
 import {
   OUTCOME_LABEL,
   OUTCOME_LINES,
@@ -26,6 +27,8 @@ export function OverrideSheet({
   engineLine,
   currentLine,
   reason,
+  form,
+  targetPts,
   onPick,
   onClose,
 }: {
@@ -35,6 +38,15 @@ export function OverrideSheet({
   engineLine: string;
   currentLine: string;
   reason: string;
+  /**
+   * Per-side form and xG. On a phone these do not fit on the card, so the
+   * sheet — which the user opens before every manual decision — is where they
+   * live. Omitted on a narrow card would mean the evidence behind a pick was
+   * unreachable at the moment the pick is being overridden.
+   */
+  form: SlateRow["form"];
+  /** Points at stake, so the sheet states what the decision is worth. */
+  targetPts: number;
   onPick: (scoreline: string) => void;
   onClose: () => void;
 }) {
@@ -90,6 +102,8 @@ export function OverrideSheet({
           </p>
         )}
 
+        <SheetEvidence form={form} targetPts={targetPts} />
+
         <div className="mt-4 space-y-3">
           {options.map((outcome) => (
             <div key={outcome}>
@@ -127,6 +141,71 @@ export function OverrideSheet({
           Cancel
         </button>
       </div>
+    </div>
+  );
+}
+
+/**
+ * The evidence behind the engine's pick, shown in the sheet.
+ *
+ * Every value is reported or explicitly marked absent. `—` with a reason is
+ * used rather than 0, because "no sample" and "measured zero" are different
+ * claims and conflating them would be inventing data.
+ */
+function SheetEvidence({
+  form,
+  targetPts,
+}: {
+  form: SlateRow["form"];
+  targetPts: number;
+}) {
+  const side = (label: string, f: SideForm | null) => (
+    <div className="flex items-baseline justify-between gap-2 py-0.5">
+      <span className="w-6 shrink-0 text-[10px] font-bold uppercase tracking-[0.08em] text-slate-500">
+        {label}
+      </span>
+      {f ? (
+        <span className="flex-1 text-right font-mono text-[11px] tabular-nums text-slate-300">
+          <span className="tracking-[0.14em] text-slate-200">{f.recent.join("") || "—"}</span>
+          <span className="text-slate-600"> · </span>
+          {f.points}pts
+          <span className="text-slate-600"> · </span>
+          {f.ppg.toFixed(2)}ppg
+          <span className="text-slate-600"> · </span>
+          xG {f.xgFor === null ? "—" : f.xgFor.toFixed(2)}/{f.xgAgainst === null ? "—" : f.xgAgainst.toFixed(2)}
+          {f.winless > 0 && (
+            <>
+              <span className="text-slate-600"> · </span>
+              <span className="text-orange-300">{f.winless} winless</span>
+            </>
+          )}
+        </span>
+      ) : (
+        <span className="flex-1 text-right text-[11px] text-slate-600">
+          — no form sample in the window
+        </span>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="mt-2 rounded-lg border border-white/[0.07] bg-white/[0.02] px-2.5 py-2">
+      <div className="flex items-center justify-between">
+        <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
+          Evidence
+        </p>
+        <p className="text-[10px] font-bold text-slate-400">
+          {targetPts} pts at stake
+        </p>
+      </div>
+      <div className="mt-1">
+        {side("H", form?.home ?? null)}
+        {side("A", form?.away ?? null)}
+      </div>
+      <p className="mt-1.5 text-[10px] leading-snug text-slate-600">
+        Market odds are not shown: the market overlay is disabled
+        (MARKET_BLEND_CONFIG.enabled = false), so no prices are fetched.
+      </p>
     </div>
   );
 }
