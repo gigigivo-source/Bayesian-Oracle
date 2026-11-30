@@ -15,10 +15,13 @@ export function CommanderHeader({
   week,
   reviewsOutstanding,
   total,
+  nav,
 }: {
   week: number | null;
   reviewsOutstanding: number;
   total: number;
+  /** Matchweek timeline control, rendered under the title. */
+  nav?: React.ReactNode;
 }) {
   const remaining = useCountdown(COMPETITION_CONFIG.deadlineIso);
   const monthIndex = week === null ? null : week - COMPETITION_CONFIG.monthStartWeek + 1;
@@ -36,6 +39,7 @@ export function CommanderHeader({
           <h1 className="mt-0.5 text-[22px] font-black leading-none tracking-tight text-white">
             {week === null ? "—" : `Matchweek ${week}`}
           </h1>
+          {nav && <div className="mt-2">{nav}</div>}
         </div>
 
         <div className="shrink-0 text-right">
