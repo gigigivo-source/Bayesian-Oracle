@@ -1,20 +1,29 @@
 "use client";
 
 /**
- * Matchweek timeline control — ‹ Prev | MW13 | Next ›
+ * Matchweek selector — the direct MW1–MW38 dropdown.
  *
- * Why buttons rather than a dropdown: reviewers step through adjacent weeks far
- * more often than they jump, and a 38-item `<select>` on a phone is a modal
- * wheel that covers the slate. Prev/Next is one tap, thumb-sized, and its
- * bounds are visible without opening anything. Jumping many weeks is handled by
- * the Analytics rail (desktop) and the "jump to current" affordance here.
+ * A native `<select>` rather than a custom popup: on a phone it opens the OS
+ * wheel, which is thumb-sized, scrollable, accessible, and free. A custom list
+ * of 38 rows would have to reimplement all of that and would still be slower to
+ * operate one-handed.
  *
- * Kept deliberately dumb: it holds no state and does no navigation. The parent
- * owns the week and the URL, so Commander and Analytics cannot drift apart.
+ * Prev/Next was removed in favour of this. The two were doing the same job and
+ * the dropdown does it better: it jumps directly to any round, which is the
+ * actual task when reviewing history, and it shows where you are in the season
+ * without tapping anything.
+ *
+ * The control is presentational — the parent owns the week and the URL — so the
+ * Commander and Analytics views cannot drift apart.
  */
 
 export const FIRST_WEEK = 1;
 export const LAST_WEEK = 38;
+
+export const MATCHWEEKS = Array.from(
+  { length: LAST_WEEK - FIRST_WEEK + 1 },
+  (_, i) => FIRST_WEEK + i,
+);
 
 export function WeekNav({
   week,
@@ -24,62 +33,50 @@ export function WeekNav({
 }: {
   /** Week currently shown. Null while the auto-derive request is in flight. */
   week: number | null;
-  /** Live derived week, used to offer "jump back to now". */
+  /** Live derived week, used to label the current round and offer "jump to now". */
   currentWeek: number | null;
   onSelect: (week: number) => void;
   size?: "md" | "sm";
 }) {
-  const atStart = week !== null && week <= FIRST_WEEK;
-  const atEnd = week !== null && week >= LAST_WEEK;
   const isCurrent = week !== null && currentWeek !== null && week === currentWeek;
-
-  const step = size === "sm" ? "h-8 w-8 text-[14px]" : "h-10 w-10 text-[17px]";
-  const label = size === "sm" ? "text-[15px]" : "text-[19px]";
-
-  const btn =
-    "grid place-items-center rounded-lg border border-white/[0.09] bg-white/[0.04] " +
-    "font-bold text-slate-300 transition-colors active:bg-white/[0.10] " +
-    "disabled:cursor-not-allowed disabled:opacity-30 disabled:active:bg-white/[0.04]";
+  const padding = size === "sm" ? "px-2 py-1.5 text-[12px]" : "px-3 py-2 text-[14px]";
 
   return (
-    <div className="flex items-center gap-1.5">
-      <button
-        type="button"
-        aria-label={`Previous matchweek${week ? ` (Matchweek ${week - 1})` : ""}`}
-        disabled={week === null || atStart}
-        onClick={() => week !== null && onSelect(week - 1)}
-        className={`${btn} ${step}`}
-      >
-        ‹
-      </button>
-
-      <div className="min-w-[104px] text-center">
-        <p
-          className={`${label} font-black leading-none tabular-nums text-white`}
-          aria-live="polite"
+    <div className="flex items-center gap-2">
+      <label className="inline-flex items-center gap-1.5">
+        <span className="sr-only">Select matchweek</span>
+        <select
+          aria-label="Select matchweek"
+          value={week ?? ""}
+          onChange={(event) => {
+            const next = Number(event.target.value);
+            if (Number.isInteger(next) && next >= FIRST_WEEK && next <= LAST_WEEK) {
+              onSelect(next);
+            }
+          }}
+          className={`appearance-none rounded-lg border border-white/[0.14] bg-[#05070d] font-bold text-white outline-none transition-colors focus:border-amber-400/60 focus:ring-1 focus:ring-amber-400/40 ${padding}`}
         >
-          {week === null ? "—" : `MW${week}`}
-        </p>
-      </div>
+          {/* Placeholder while the server resolves the live week. */}
+          {week === null && <option value="">—</option>}
+          {MATCHWEEKS.map((w) => (
+            <option key={w} value={w}>
+              Matchweek {w}
+              {w === currentWeek ? " (current)" : ""}
+            </option>
+          ))}
+        </select>
+        <span aria-hidden className="pointer-events-none -ml-6 text-[10px] text-slate-400">
+          ▾
+        </span>
+      </label>
 
-      <button
-        type="button"
-        aria-label={`Next matchweek${week ? ` (Matchweek ${week + 1})` : ""}`}
-        disabled={week === null || atEnd}
-        onClick={() => week !== null && onSelect(week + 1)}
-        className={`${btn} ${step}`}
-      >
-        ›
-      </button>
-
-      {/* Only offered when the user has navigated away from the live week —
-          the whole point of the auto-derive default is that it needs no
-          prompting, so an always-visible "today" button would be noise. */}
+      {/* Only offered when the user has navigated away from the live week: on
+          the default view it would be a button that does nothing. */}
       {!isCurrent && currentWeek !== null && (
         <button
           type="button"
           onClick={() => onSelect(currentWeek)}
-          className="ml-1 rounded-lg border border-amber-400/30 bg-amber-400/10 px-2.5 py-1.5 text-[11px] font-bold text-amber-200 transition-colors active:bg-amber-400/20"
+          className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-2.5 py-1.5 text-[11px] font-bold text-amber-200 transition-colors active:bg-amber-400/20"
         >
           Now
         </button>

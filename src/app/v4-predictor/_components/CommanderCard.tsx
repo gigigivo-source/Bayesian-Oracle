@@ -14,12 +14,17 @@
  * new one, so the machine's answer never disappears.
  */
 
+import { TeamBadge } from "@/app/_components/ui";
 import { TIER, tierFor } from "./tokens";
 import { OUTCOME_LABEL, outcomeOf, type Override } from "./useOverrides";
 
 export function CommanderCard({
   home,
   away,
+  homeLogo,
+  awayLogo,
+  state,
+  actual,
   category,
   engineLine,
   reviewReason,
@@ -30,6 +35,13 @@ export function CommanderCard({
 }: {
   home: string;
   away: string;
+  /** Crest URL from the feed; null renders initials (see `TeamBadge`). */
+  homeLogo: string | null;
+  awayLogo: string | null;
+  state: "pre" | "in" | "post";
+  /** Final score when played. Shown alongside the pick so a result is never
+   *  presented without the prediction it is being judged against. */
+  actual: [number, number] | null;
   category: string;
   engineLine: string;
   reviewReason: string | null;
@@ -83,13 +95,38 @@ export function CommanderCard({
             )}
           </div>
 
-          <p className="mt-1.5 truncate text-[15px] font-semibold leading-tight text-white">
-            {home}
-            <span className="mx-1 font-normal text-slate-500">v</span>
-            {away}
-          </p>
+          <div className="mt-1.5 flex items-center gap-1.5">
+            <TeamBadge logo={homeLogo} name={home} size={16} />
+            <p className="min-w-0 truncate text-[15px] font-semibold leading-tight text-white">
+              {home}
+              <span className="mx-1 font-normal text-slate-500">v</span>
+              {away}
+            </p>
+            <TeamBadge logo={awayLogo} name={away} size={16} />
+          </div>
 
           <p className={`mt-0.5 truncate text-[11px] leading-tight ${style.sub}`}>{label}</p>
+
+          {/* Status and the real result. The original dashboard exposed both;
+              hiding them turned a reviewable pick into an unverifiable one. */}
+          <div className="mt-1 flex items-center gap-1.5">
+            <span
+              className={`rounded px-1 py-0.5 text-[9px] font-black uppercase tracking-[0.08em] ${
+                state === "post"
+                  ? "bg-slate-700/60 text-slate-300"
+                  : state === "in"
+                    ? "bg-red-500/20 text-red-300"
+                    : "bg-amber-500/15 text-amber-300"
+              }`}
+            >
+              {state === "post" ? "FT" : state === "in" ? "LIVE" : "PRE"}
+            </span>
+            {actual && (
+              <span className="font-mono text-[11px] font-bold tabular-nums text-slate-300">
+                {actual[0]}–{actual[1]}
+              </span>
+            )}
+          </div>
 
           {changed && (
             <p className="mt-1 font-mono text-[10px] leading-none text-slate-500">

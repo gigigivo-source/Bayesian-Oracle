@@ -496,6 +496,24 @@ export async function GET(request: Request) {
           ? [Number(homeScore), Number(awayScore)]
           : null;
 
+      // Per-side form. The resolvers are already built above for the engine, so
+      // exposing them costs nothing and lets the UI show the evidence behind a
+      // pick instead of only its conclusion. `null` means "no form sample",
+      // which is different from "no form field" — the UI renders `—` with a
+      // reason rather than hiding the column.
+      const formOf = (team: string) => {
+        const f = context?.form ? context.form(index, team) : null;
+        if (!f || f.n <= 0) return null;
+        return {
+          recent: f.recent.slice(0, 5),
+          points: f.points,
+          ppg: Number(f.ppg.toFixed(2)),
+          winless: f.winless,
+          xgFor: f.xgFor === null ? null : Number(f.xgFor.toFixed(2)),
+          xgAgainst: f.xgAgainst === null ? null : Number(f.xgAgainst.toFixed(2)),
+        };
+      };
+
       return {
         home: { name: homeName, logo: fx.home.logo ?? null },
         away: { name: awayName, logo: fx.away.logo ?? null },
@@ -504,6 +522,12 @@ export async function GET(request: Request) {
         prediction: pick.Prediction,
         category: pick.Category,
         targetPts: pick.Target_Pts,
+        form: { home: formOf(homeName), away: formOf(awayName) },
+        // The market overlay is gated off (`MARKET_BLEND_CONFIG.enabled`), so no
+        // prices are fetched and there is genuinely nothing to show. Reported
+        // explicitly as null-with-reason rather than omitted, so the UI can
+        // state why the column is empty instead of silently dropping it.
+        market: null,
       };
     });
 

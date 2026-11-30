@@ -506,6 +506,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
           prediction: "2-1",
           category: "LOCK: Chaos Rule",
           targetPts: 10,
+          form: { home: null, away: null },
+          market: null,
         },
         {
           home: { name: "Arsenal", logo: "https://example.com/ars.png" },
@@ -515,6 +517,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
           prediction: "2-0",
           category: "SNIPE: Home Fortress",
           targetPts: 20,
+          form: { home: null, away: null },
+          market: null,
         },
         {
           home: { name: "Everton", logo: null },
@@ -524,6 +528,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
           prediction: "1-1",
           category: "SNIPE: Mid-Table Deadlock",
           targetPts: 20,
+          form: { home: null, away: null },
+          market: null,
         },
       ]);
     } finally {

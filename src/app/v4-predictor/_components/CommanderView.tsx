@@ -153,6 +153,10 @@ export function CommanderView() {
                 index={i}
                 home={row.home}
                 away={row.away}
+                homeLogo={row.homeLogo}
+                awayLogo={row.awayLogo}
+                state={row.state}
+                actual={row.actual}
                 category={row.category}
                 engineLine={row.prediction}
                 reviewReason={row.reviewReason}
@@ -202,6 +206,8 @@ export function CommanderView() {
         engineLine={editingRow?.prediction ?? ""}
         currentLine={editingRow ? overrides[editingRow.key]?.scoreline ?? editingRow.prediction : ""}
         reason={editingRow?.reviewReason ?? ""}
+        form={editingRow?.form ?? null}
+        targetPts={editingRow?.targetPts ?? 10}
         onPick={(line) => {
           if (!editingRow) return;
           set(editingRow.key, line, editingRow.reviewReason ?? "");

@@ -17,7 +17,7 @@ import { useCallback, useMemo, useState } from "react";
 import { tierFor, TIER } from "../../_components/tokens";
 import { fixtureKey, useOverrides } from "../../_components/useOverrides";
 import { REVIEW_FLAGS } from "../../_components/reviewFlags";
-import { useSlate } from "../../_components/useSlate";
+import { useSlate, type SlateRow } from "../../_components/useSlate";
 import { useCountdown, formatRemaining } from "../../_components/useCountdown";
 import { COMPETITION_CONFIG, isSet } from "../../competition.config";
 import { OverrideSheet } from "../../_components/OverrideSheet";
@@ -26,6 +26,84 @@ import { WeekNav } from "../../_components/WeekNav";
 import { useWeekNav } from "../../_components/useWeekNav";
 
 const WEEKS = Array.from({ length: 38 }, (_, i) => i + 1);
+
+/**
+ * Match status. Same three states the original dashboard showed, so the reason a
+ * score is or is not present is always visible.
+ */
+function StatusBadge({ state }: { state: "pre" | "in" | "post" }) {
+  if (state === "post") {
+    return (
+      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-[0.08em] text-slate-300">
+        FT
+      </span>
+    );
+  }
+  if (state === "in") {
+    return (
+      <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-[0.08em] text-red-400">
+        LIVE
+      </span>
+    );
+  }
+  return (
+    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-[0.08em] text-amber-400">
+      PRE
+    </span>
+  );
+}
+
+/**
+ * Points actually earned. Exact scoreline earns the full stake; a correct
+ * outcome earns half; a miss earns nothing — the same split the engine's
+ * `calculateScore` applies, reproduced here for display only (scoring logic is
+ * not reimplemented for decisions anywhere in the UI).
+ */
+function EarnedCell({ row, changed, pts }: { row: SlateRow; changed: boolean; pts: number }) {
+  if (!row.actual || row.state !== "post") {
+    return <span className="text-slate-600">—</span>;
+  }
+  const line = changed ? undefined : row.prediction;
+  const [ph, pa] = (line ?? "").split("-").map(Number);
+  const [ah, aa] = row.actual;
+  if (!Number.isFinite(ph) || !Number.isFinite(pa)) {
+    return <span className="text-slate-600">—</span>;
+  }
+  const exact = ph === ah && pa === aa;
+  const outcome = Math.sign(ph - pa) === Math.sign(ah - aa);
+  const earned = exact ? pts : outcome ? Math.round(pts / 2) : 0;
+  const cls = exact ? "text-emerald-300" : outcome ? "text-amber-300" : "text-red-400";
+  return <span className={`font-bold ${cls}`}>{earned}</span>;
+}
+
+/** Points per game for both sides; `—` when neither has a sample. */
+function PpgCell({ form }: { form: SlateRow["form"] }) {
+  const h = form?.home?.ppg;
+  const a = form?.away?.ppg;
+  if (h === undefined && a === undefined) return <span className="text-slate-600">—</span>;
+  const show = (v: number | undefined) => (v === undefined ? "—" : v.toFixed(2));
+  return (
+    <span>
+      {show(h)} <span className="text-slate-600">/</span> {show(a)}
+    </span>
+  );
+}
+
+/**
+ * Real xG for and against. Missing xG is reported as `—` rather than as zero,
+ * because "no sample" and "expected zero goals" are different claims.
+ */
+function XgCell({ form }: { form: SlateRow["form"] }) {
+  if (!form) return <span className="text-slate-600">—</span>;
+  const fmt = (v: number | null | undefined) => (v === null || v === undefined ? "—" : v.toFixed(2));
+  return (
+    <span>
+      {fmt(form.home?.xgFor)}/{fmt(form.away?.xgFor)}
+    </span>
+  );
+}
+
+
 
 function Kpi({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
@@ -209,12 +287,18 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
               <table className="w-full min-w-[720px] text-left text-[13px]">
                 <thead>
                   <tr className="border-b border-white/[0.07] text-[10px] uppercase tracking-[0.10em] text-slate-500">
+                    <th className="px-3 py-2 font-bold">Status</th>
                     <th className="px-3 py-2 font-bold">Tier</th>
                     <th className="px-3 py-2 font-bold">Fixture</th>
                     <th className="px-3 py-2 font-bold">Category</th>
                     <th className="px-3 py-2 text-right font-bold">Pick</th>
+                    <th className="px-3 py-2 text-right font-bold">Actual</th>
                     <th className="px-3 py-2 text-right font-bold">Pts</th>
+                    <th className="px-3 py-2 text-right font-bold">Earned</th>
                     <th className="px-3 py-2 text-center font-bold">Form</th>
+                    <th className="px-3 py-2 text-right font-bold">PPG</th>
+                    <th className="px-3 py-2 text-right font-bold">xG</th>
+                    <th className="px-3 py-2 text-right font-bold">Market</th>
                     <th className="px-3 py-2 text-right font-bold"> </th>
                   </tr>
                 </thead>
@@ -230,6 +314,9 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
                         className="border-b border-white/[0.04] last:border-0 hover:bg-white/[0.02]"
                         data-tier={tier}
                       >
+                        <td className="px-3 py-2">
+                          <StatusBadge state={row.state} />
+                        </td>
                         <td className="px-3 py-2">
                           <span
                             className={`inline-block rounded px-1.5 py-0.5 text-[9px] font-black uppercase tracking-[0.10em] ${style.badge}`}
@@ -262,13 +349,33 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
                             </span>
                           )}
                         </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-300">
+                          {row.actual ? `${row.actual[0]}-${row.actual[1]}` : "—"}
+                        </td>
                         <td className={`px-3 py-2 text-right font-bold tabular-nums ${style.score}`}>
                           {pts}
                         </td>
+                        <td className="px-3 py-2 text-right tabular-nums">
+                          <EarnedCell row={row} changed={changed} pts={pts} />
+                        </td>
                         <td className="px-3 py-2 text-center">
-                          <div className="flex justify-center">
-                            <Sparkline form={row.form ?? ""} label={row.home} />
+                          <div className="flex flex-col items-center gap-0.5">
+                            <Sparkline form={row.form?.home?.recent.join("") ?? ""} label={row.home} />
+                            <Sparkline form={row.form?.away?.recent.join("") ?? ""} label={row.away} />
                           </div>
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums text-slate-300">
+                          <PpgCell form={row.form} />
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums text-slate-400">
+                          <XgCell form={row.form} />
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums text-slate-500">
+                          {/* Market is gated off, so this is a reason, not a dash
+                              with no explanation. */}
+                          <span title="Market overlay disabled (MARKET_BLEND_CONFIG.enabled = false); odds are not fetched.">
+                            —
+                          </span>
                         </td>
                         <td className="px-3 py-2 text-right">
                           {changed ? (
@@ -306,6 +413,8 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
         engineLine={editingRow?.prediction ?? ""}
         currentLine={editingRow ? overrides[editingRow.key]?.scoreline ?? editingRow.prediction : ""}
         reason={editingRow?.reviewReason ?? ""}
+        form={editingRow?.form ?? null}
+        targetPts={editingRow?.targetPts ?? 10}
         onPick={(line) => {
           if (!editingRow) return;
           set(editingRow.key, line, editingRow.reviewReason ?? "");
