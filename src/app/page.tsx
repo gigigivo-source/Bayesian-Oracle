@@ -422,16 +422,36 @@ function Header({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
           {/* Brand mark */}
           <a href="#" onClick={(e) => { e.preventDefault(); setTab("top"); }} className="flex items-center gap-3 group focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60 rounded-xl">
             <div className="relative h-[42px] w-[42px] shrink-0">
-              <svg width="42" height="42" viewBox="0 0 42 42" fill="none" aria-label="Bayesian Oracle logo" className="drop-shadow-[0_0_12px_rgba(245,158,11,0.35)] group-hover:drop-shadow-[0_0_18px_rgba(245,158,11,0.55)] transition-all duration-300">
+              {/* "The Precision Oracle" — interlocking GG inside a crosshair.
+                  Geometry is the same artwork as the PWA icons, re-proportioned
+                  to a 42px tile so the header mark and the installed icon are
+                  the same object. */}
+              <svg width="42" height="42" viewBox="0 0 512 512" fill="none" aria-label="Gigi Givo logo" className="rounded-[11px] drop-shadow-[0_0_12px_rgba(245,158,11,0.35)] group-hover:drop-shadow-[0_0_18px_rgba(245,158,11,0.55)] transition-all duration-300">
                 <defs>
-                  <linearGradient id="logoGrad" x1="0" y1="0" x2="42" y2="42">
-                    <stop stopColor="#F59E0B" />
+                  <linearGradient id="logoGrad" x1="0.1" y1="0" x2="0.9" y2="1">
+                    <stop stopColor="#FDE68A" />
+                    <stop offset="0.28" stopColor="#F59E0B" />
                     <stop offset="1" stopColor="#FF8C00" />
                   </linearGradient>
+                  <clipPath id="logoClip">
+                    <rect width="512" height="512" rx="132" />
+                  </clipPath>
                 </defs>
-                <rect width="42" height="42" rx="11" fill="url(#logoGrad)" />
-                <path d="M11 21 L21 9 L31 21 L21 33 Z" fill="#0a0c12" />
-                <circle cx="21" cy="21" r="3.5" fill="#F59E0B" />
+                <g clipPath="url(#logoClip)">
+                  <rect width="512" height="512" fill="#05070d" />
+                  <g stroke="#F59E0B" strokeLinecap="round">
+                    <line x1="256" y1="66" x2="256" y2="112" strokeWidth="12" opacity="0.55" />
+                    <line x1="256" y1="388" x2="256" y2="434" strokeWidth="12" opacity="0.55" />
+                    <line x1="60" y1="250" x2="106" y2="250" strokeWidth="12" opacity="0.55" />
+                    <line x1="406" y1="250" x2="452" y2="250" strokeWidth="12" opacity="0.55" />
+                  </g>
+                  <g fill="none" stroke="url(#logoGrad)" strokeWidth="42" strokeLinecap="round">
+                    <path d="M 292 250 A 104 104 0 1 1 261.5 176.5" />
+                    <line x1="292" y1="250" x2="221.3" y2="250" />
+                    <path d="M 428 250 A 104 104 0 1 1 397.5 176.5" />
+                    <line x1="428" y1="250" x2="357.3" y2="250" />
+                  </g>
+                </g>
               </svg>
               {/* Subtle ring */}
               <div className="absolute inset-0 rounded-[11px] ring-1 ring-inset ring-amber-300/20 group-hover:ring-amber-300/50 transition-all" />
@@ -445,7 +465,7 @@ function Header({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-60" />
                   <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-amber-400" />
                 </span>
-                <p className="text-[10px] text-slate-400 font-mono tracking-wide">Bayesian Oracle · Deep Statistical Engine</p>
+                <p className="text-[10px] text-slate-400 font-mono tracking-wide">Precision Sports Prediction Engine</p>
               </div>
             </div>
           </a>

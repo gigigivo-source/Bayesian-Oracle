@@ -18,14 +18,18 @@ const ROOT = process.cwd();
 const m = manifest();
 
 describe("manifest — platform identity", () => {
-  it("names the whole platform, not the predictor feature", () => {
-    // The user installs the platform; `/v4-predictor` is one feature inside it.
-    expect(m.name).toContain("Bayesian Oracle");
-    // short_name is a deliberate abbreviation: the launcher truncates past 12
-    // chars, so it identifies the platform without being the full name.
-    expect(m.short_name).toMatch(/Oracle/);
-    expect(m.name).not.toMatch(/^V4 Predictor/i);
-    expect(m.short_name).not.toMatch(/^V4 Predictor/i);
+  it("names the platform exactly 'Gigi Givo', in plain text", () => {
+    // Branding is specified verbatim: no diacritics, no subtitle, no
+    // "Bayesian Oracle" legacy naming.
+    expect(m.name).toBe("Gigi Givo");
+    expect(m.short_name).toBe("Gigi Givo");
+    expect(m.name).not.toMatch(/Bayesian|ĞIGI|Ø/);
+  });
+
+  it("keeps short_name inside the launcher truncation limit", () => {
+    // Android launchers ellipsise past 12 chars. "Gigi Givo" is 9, so the
+    // full brand fits without abbreviation.
+    expect(m.short_name!.length).toBeLessThanOrEqual(12);
   });
 
   it("launches the hub at /, not a feature route", () => {

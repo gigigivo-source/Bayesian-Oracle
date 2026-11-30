@@ -36,11 +36,11 @@ import type { MetadataRoute } from "next";
 export default function manifest(): MetadataRoute.Manifest {
   return {
     id: "/",
-    name: "ĞIGI GIVØ — Bayesian Oracle",
-    // 12 chars exactly: the Android launcher truncates beyond that, and
-    // "Bayesian Oracle" (15) would render as "Bayesian Ora…". The full
-    // platform name stays in `name`, which is what install prompts display.
-    short_name: "Bayes Oracle",
+    // Branding is plain text, exactly as specified: no diacritics, no subtitle.
+    // "Gigi Givo" is 9 chars, so it fits under a launcher icon without the
+    // truncation that forced an abbreviation in the previous naming.
+    name: "Gigi Givo",
+    short_name: "Gigi Givo",
     description:
       "Probabilistic dependency-graph engine for football markets. Value bets, correct scores, arbitrage, and matchweek predictions from real data — no simulation.",
     start_url: "/",

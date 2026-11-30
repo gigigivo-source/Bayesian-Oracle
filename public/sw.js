@@ -149,7 +149,7 @@ const OFFLINE_HTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#05070d">
-<title>Offline — Bayesian Oracle</title>
+<title>Offline — Gigi Givo</title>
 <style>
   :root{color-scheme:dark}
   body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#05070d;

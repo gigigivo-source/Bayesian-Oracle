@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { PwaBridge } from "./_components/PwaBridge";
 import "./globals.css";
 
-const APP_NAME = "Bayesian Oracle";
+const APP_NAME = "Gigi Givo";
 const APP_DESCRIPTION =
   "Autonomous probabilistic dependency-graph engine. 18 families, 683 markets, Bayesian consensus, uncertainty quantification.";
 
@@ -17,7 +17,7 @@ const PAGE_BG = "#05070d";
 export const metadata: Metadata = {
   title: {
     default: "ĞIGI GIVØ — Probabilistic Match Engine",
-    template: "%s — Bayesian Oracle",
+    template: "%s — Gigi Givo",
   },
   description: APP_DESCRIPTION,
   applicationName: APP_NAME,
