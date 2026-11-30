@@ -422,35 +422,26 @@ function Header({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
           {/* Brand mark */}
           <a href="#" onClick={(e) => { e.preventDefault(); setTab("top"); }} className="flex items-center gap-3 group focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60 rounded-xl">
             <div className="relative h-[42px] w-[42px] shrink-0">
-              {/* "The Precision Oracle" — interlocking GG inside a crosshair.
-                  Geometry is the same artwork as the PWA icons, re-proportioned
-                  to a 42px tile so the header mark and the installed icon are
-                  the same object. */}
+              {/* "The Sports GG" — the literal letters G and G, outlined from
+                  DejaVu Sans Bold so they are type, not hand-drawn arcs. Same
+                  artwork as the PWA icons, re-proportioned to a 42px tile. */}
               <svg width="42" height="42" viewBox="0 0 512 512" fill="none" aria-label="Gigi Givo logo" className="rounded-[11px] drop-shadow-[0_0_12px_rgba(245,158,11,0.35)] group-hover:drop-shadow-[0_0_18px_rgba(245,158,11,0.55)] transition-all duration-300">
                 <defs>
-                  <linearGradient id="logoGrad" x1="0.1" y1="0" x2="0.9" y2="1">
+                  <linearGradient id="logoGrad" x1="0" y1="0" x2="0.3" y2="1">
                     <stop stopColor="#FDE68A" />
-                    <stop offset="0.28" stopColor="#F59E0B" />
+                    <stop offset="0.32" stopColor="#F59E0B" />
                     <stop offset="1" stopColor="#FF8C00" />
                   </linearGradient>
                   <clipPath id="logoClip">
-                    <rect width="512" height="512" rx="132" />
+                    <rect width="512" height="512" rx="112" />
                   </clipPath>
                 </defs>
                 <g clipPath="url(#logoClip)">
                   <rect width="512" height="512" fill="#05070d" />
-                  <g stroke="#F59E0B" strokeLinecap="round">
-                    <line x1="256" y1="66" x2="256" y2="112" strokeWidth="12" opacity="0.55" />
-                    <line x1="256" y1="388" x2="256" y2="434" strokeWidth="12" opacity="0.55" />
-                    <line x1="60" y1="250" x2="106" y2="250" strokeWidth="12" opacity="0.55" />
-                    <line x1="406" y1="250" x2="452" y2="250" strokeWidth="12" opacity="0.55" />
-                  </g>
-                  <g fill="none" stroke="url(#logoGrad)" strokeWidth="42" strokeLinecap="round">
-                    <path d="M 292 250 A 104 104 0 1 1 261.5 176.5" />
-                    <line x1="292" y1="250" x2="221.3" y2="250" />
-                    <path d="M 428 250 A 104 104 0 1 1 397.5 176.5" />
-                    <line x1="428" y1="250" x2="357.3" y2="250" />
-                  </g>
+                  <circle cx="256" cy="256" r="214" fill="none" stroke="#F59E0B" strokeWidth="2.5" opacity="0.11" />
+                  <path d="M 42 256 A 214 214 0 0 1 470 256" fill="none" stroke="#F59E0B" strokeWidth="3" opacity="0.22" />
+                  <path transform="translate(56.00 373.91) scale(0.15223 -0.15223) translate(-102 29)" d="M1530 111Q1386 41 1231.0 6.0Q1076 -29 911 -29Q538 -29 320.0 179.5Q102 388 102 745Q102 1106 324.0 1313.0Q546 1520 932 1520Q1081 1520 1217.5 1492.0Q1354 1464 1475 1409V1100Q1350 1171 1226.5 1206.0Q1103 1241 979 1241Q749 1241 624.5 1112.5Q500 984 500 745Q500 508 620.0 379.0Q740 250 961 250Q1021 250 1072.5 257.5Q1124 265 1165 281V571H930V829H1530Z" fill="url(#logoGrad)" />
+                  <path transform="translate(238.61 373.91) scale(0.15223 -0.15223) translate(-102 29)" d="M1530 111Q1386 41 1231.0 6.0Q1076 -29 911 -29Q538 -29 320.0 179.5Q102 388 102 745Q102 1106 324.0 1313.0Q546 1520 932 1520Q1081 1520 1217.5 1492.0Q1354 1464 1475 1409V1100Q1350 1171 1226.5 1206.0Q1103 1241 979 1241Q749 1241 624.5 1112.5Q500 984 500 745Q500 508 620.0 379.0Q740 250 961 250Q1021 250 1072.5 257.5Q1124 265 1165 281V571H930V829H1530Z" fill="url(#logoGrad)" />
                 </g>
               </svg>
               {/* Subtle ring */}
