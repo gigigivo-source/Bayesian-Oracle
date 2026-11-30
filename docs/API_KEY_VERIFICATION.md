@@ -80,8 +80,31 @@ Also in the shared HTTP client:
 |---|---|---|
 | `HTTP_HOST_FAILURE_THRESHOLD` | `2` | Consecutive transport failures before a host is short-circuited. |
 | `HTTP_HOST_OPEN_MS` | `60000` | How long a short-circuited host stays skipped. |
+| `HTTP_HARD_TIMEOUT_MS` | `3000` | **Hard ceiling.** No single request may exceed this — headers OR body. Enforced, not advisory. |
 | `HTTP_LATENCY_BUDGET_MS` | `2500` | A host that CONSISTENTLY answers slower than this is skipped like a dead one. |
 | `HTTP_LATENCY_SAMPLES` | `3` | Consecutive successful-but-slow calls before a host is demoted. |
+
+### The hard ceiling (what actually enforces the timeout)
+
+`HTTP_HARD_TIMEOUT_MS` is a **flat, non-negotiable cap on one request**, applied
+to the socket and the response body together. A caller may pass a lower
+`timeoutMs`; nothing may raise it above the ceiling without naming the number
+explicitly, which keeps the exception visible in review.
+
+Prove it on your device with the harness (no keys needed):
+
+```bash
+npx tsx scripts/prove-timeout.ts
+```
+
+It starts a deliberately slow server and asserts real behaviour:
+
+```
+PASS  fast request succeeds  —  59ms
+PASS  slow headers aborted at ceiling  —  3004ms (ceiling 3000ms, server delays 5000ms)
+PASS  slow body aborted at ceiling  —  3001ms (headers instant, body drips for 5000ms)
+PASS  two timeouts trip the breaker and the third call is skipped  —  dials 3001ms + 3002ms, open=true, skipped call=0ms (no dial)
+```
 
 ### Slow is not the same as dead
 

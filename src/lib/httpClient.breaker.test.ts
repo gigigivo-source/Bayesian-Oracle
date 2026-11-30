@@ -18,6 +18,7 @@ const KEY_ENV = [
   "HTTP_TOTAL_TIMEOUT_MS",
   "HTTP_LATENCY_BUDGET_MS",
   "HTTP_LATENCY_SAMPLES",
+  "HTTP_HARD_TIMEOUT_MS",
 ] as const;
 const saved = new Map<string, string | undefined>();
 
@@ -215,6 +216,60 @@ describe("host circuit breaker", () => {
 
     expect(isHostSkippedForLatency("https://site.api.espn.com/apis/c")).toBe(true);
     expect(isHostSkippedForLatency("https://other.example/x")).toBe(false);
+  });
+
+  it("counts a TIMEOUT as a failure (it did not, and that disabled the breaker)", async () => {
+    // The bug: `return null` inside the try block bypassed the bookkeeping, so
+    // a host could time out forever without ever being counted. Every exit path
+    // must record.
+    process.env.HTTP_HARD_TIMEOUT_MS = "40";
+    process.env.HTTP_TIMEOUT_MS = "40";
+    process.env.HTTP_TOTAL_TIMEOUT_MS = "200";
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_input, init) =>
+        new Promise((_resolve, reject) => {
+          // Honour the abort signal so this behaves like a real slow upstream.
+          const signal = (init as RequestInit | undefined)?.signal;
+          signal?.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          );
+        }),
+    );
+
+    expect(await resilientJson("https://slow.example/a", { retries: 0 })).toBeNull();
+    // One call records one failure — not zero, which is what used to happen.
+    expect(hostBreakerSnapshot().length).toBe(0); // threshold is 2
+    expect(await resilientJson("https://slow.example/b", { retries: 0 })).toBeNull();
+
+    const open = hostBreakerSnapshot();
+    expect(open).toHaveLength(1);
+    expect(open[0].host).toBe("slow.example");
+    expect(open[0].reason).toBe("unreachable");
+  });
+
+  it("never leaves a failure unrecorded when the clock runs out mid-call", async () => {
+    // Every exit path must record. This covers the path where the total budget
+    // is exhausted: the request used its whole allowance and returned nothing,
+    // which is exactly what the breaker should remember.
+    process.env.HTTP_TOTAL_TIMEOUT_MS = "1";
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_input, init) =>
+        new Promise((_resolve, reject) => {
+          const signal = (init as RequestInit | undefined)?.signal;
+          signal?.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          );
+        }),
+    );
+
+    await resilientJson("https://expired.example/a", { retries: 0, totalTimeoutMs: 1 });
+    await resilientJson("https://expired.example/b", { retries: 0, totalTimeoutMs: 1 });
+
+    expect(hostBreakerSnapshot().length).toBeGreaterThan(0);
   });
 
   it("resetHostBreakers clears state for tests and diagnostics", async () => {

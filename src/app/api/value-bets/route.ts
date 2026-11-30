@@ -62,8 +62,18 @@ function classifyDbFailure(err: unknown): { kind: DbFailureKind; message: string
 function serverError(label: string, err: unknown): Response {
   console.error(label, err);
   const { kind, message } = classifyDbFailure(err);
+  // `error` carries the machine-readable code so a client can branch on it
+  // without parsing prose; `message` stays human-readable. Both are present
+  // because the previous bare `{"error":"Failed"}` could not be diagnosed at
+  // all — a missing DATABASE_URL, an unreachable host and a missing table all
+  // looked identical.
   return Response.json(
-    { error: message, code: kind, ...(kind === "internal" ? { detail: err instanceof Error ? err.message : String(err) } : {}) },
+    {
+      error: kind,
+      code: kind,
+      message,
+      ...(kind === "internal" ? { detail: err instanceof Error ? err.message : String(err) } : {}),
+    },
     { status: 503, headers: { "Cache-Control": "no-store" } },
   );
 }
