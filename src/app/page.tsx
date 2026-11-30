@@ -15,6 +15,7 @@ import {
 import { FixtureCard, formatUtcDate, useUtcClock, utcDateKey } from "./_components/ui";
 import { BackgroundSlideshow } from "./_components/BackgroundSlideshow";
 import { ErrorBoundary } from "./_components/ErrorBoundary";
+import { InstallBanner } from "./_components/InstallBanner";
 
 // The match modal is ~1,300 lines of markup + the whole engine type surface and
 // is only ever rendered after the user taps a fixture. Loading it lazily keeps
@@ -227,6 +228,10 @@ export default function Home() {
         )}
 
         <main className="mx-auto max-w-7xl px-4 py-8">
+          {/* Install affordance lives on the hub, not in a feature: this is the
+              page the installed icon launches into. It renders nothing once
+              installed or dismissed. */}
+          <InstallBanner />
           <ErrorBoundary key={tab}>
             {tab === "top" && (
               <TopFeed

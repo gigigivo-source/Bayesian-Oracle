@@ -25,7 +25,7 @@ export function CommanderHeader({
   const urgent = remaining !== null && !remaining.passed && remaining.ms < 6 * 3600_000;
 
   return (
-    <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0A0C10]/90 backdrop-blur-xl">
+    <header className="safe-top sticky top-0 z-30 border-b border-white/[0.07] bg-[#0A0C10]/90 backdrop-blur-xl">
       <div className="mx-auto flex max-w-md items-start justify-between gap-3 px-4 pb-2.5 pt-3">
         <div className="min-w-0">
           <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">

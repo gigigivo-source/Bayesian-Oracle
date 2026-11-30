@@ -61,3 +61,42 @@ main { transition: opacity 0.15s ease; }
 @media (prefers-reduced-motion: reduce) {
   [data-tier] { animation: none !important; }
 }
+
+/* ── Installed-app (PWA) safe areas ──────────────────────────────────────────
+   When launched from the home screen with `viewportFit: "cover"`, the layout
+   extends under the notch and the home indicator. Content that reaches into
+   that region is either hidden behind hardware or overlapped by the gesture
+   bar — and the Commander view's bottom action bar is the one element the user
+   physically cannot work around.
+
+   Applied via utility classes rather than globally so that browser-tab
+   rendering (where the insets are all 0) is byte-identical to before.
+
+   `env()` is unsupported in old browsers, so each use carries a literal
+   fallback: an unknown function invalidates the whole declaration, which would
+   silently drop the padding. */
+
+@supports (padding: env(safe-area-inset-bottom)) {
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .safe-bottom-pad {
+    /* Clear the action bar plus whatever the hardware adds. */
+    padding-bottom: calc(env(safe-area-inset-bottom) + 0.5rem);
+  }
+
+  .safe-top {
+    padding-top: env(safe-area-inset-top);
+  }
+}
+
+/* Standalone (installed) is the only mode where the extra chrome matters:
+   in a browser tab the address bar already occupies that space. */
+@media (display-mode: standalone) {
+  .pwa-footer-space {
+    /* The fixed action bar floats over the last card. Reserve its height so the
+       final fixture and its override control stay reachable. */
+    padding-bottom: 5.5rem;
+  }
+}
