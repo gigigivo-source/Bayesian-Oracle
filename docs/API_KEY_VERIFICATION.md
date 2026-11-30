@@ -80,6 +80,38 @@ Also in the shared HTTP client:
 |---|---|---|
 | `HTTP_HOST_FAILURE_THRESHOLD` | `2` | Consecutive transport failures before a host is short-circuited. |
 | `HTTP_HOST_OPEN_MS` | `60000` | How long a short-circuited host stays skipped. |
+| `HTTP_LATENCY_BUDGET_MS` | `2500` | A host that CONSISTENTLY answers slower than this is skipped like a dead one. |
+| `HTTP_LATENCY_SAMPLES` | `3` | Consecutive successful-but-slow calls before a host is demoted. |
+
+### Slow is not the same as dead
+
+The failure breaker only fires on requests that **fail**. On a network where
+ESPN is alive but slow, nothing ever fails — so nothing tripped, and a sweep
+that fans out over 200 competitions inherited that latency 200 times. That is
+the difference between a developer machine (host blocked → skipped in 2 calls)
+and a phone on a congested link (host alive at 4s/call → never skipped).
+
+Two changes fix that:
+
+1. **Latency budget.** A host whose median response exceeds
+   `HTTP_LATENCY_BUDGET_MS` for `HTTP_LATENCY_SAMPLES` calls in a row is skipped
+   for `HTTP_HOST_OPEN_MS`, exactly like a dead one. It re-probes afterwards.
+2. **Provider scoring** (`src/lib/providerScore.ts`). Sources are ranked by what
+   this process has actually measured, so the ordering adapts to the device
+   instead of to the author's laptop.
+
+And the fixture sweep gives ESPN its own sub-budget, so a slow ESPN can no
+longer consume the entire sweep and starve the fallbacks:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `FIXTURES_ESPN_BUDGET_FAST_MS` | `45000` | ESPN's slice of the sweep when it probes fast. |
+| `FIXTURES_ESPN_BUDGET_SLOW_MS` | `8000` | ESPN's slice when it probes slow. The fallbacks get the rest. |
+| `ESPN_PROBE_BUDGET_MS` | `3000` | How long the probe waits before calling ESPN unusable. |
+| `ACCUMULATOR_FEED_TIMEOUT_MS` | `45000` | How long the accumulator waits for the fixture feed. Was 120s. |
+| `ACCUMULATOR_ANALYSE_BUDGET_MS` | `30000` | Past this, the engine runs without per-match summaries. |
+| `FIXTURES_CREST_BUDGET_MS` | `4000` | Wall-clock ceiling on crest resolution per request. |
+| `FIXTURES_CREST_MAX_LOOKUPS` | `6` | TheSportsDB lookups allowed per request. |
 
 **Measured effect** (cold process, this environment, ESPN/TheSportsDB/OpenLigaDB all unreachable):
 
@@ -88,9 +120,28 @@ Also in the shared HTTP client:
 | `/api/fixtures?days=7&stats=0` | 48.4s | **4.4s** |
 | `/api/fixtures?days=7` (crests) | 48.8s | **0.28s** warm |
 | `/api/arbitrage` | 20s timeout, cached the failure 1h | **0.04s**, complete scan |
-| `/api/accumulator` | "Not enough upcoming matches" | **✅ 7 slips**, cached 15 min |
+| `/api/accumulator` | "Not enough upcoming matches" | **✅ 7 slips**, 0.28s |
+| Team crests | 0 of 168, 101s on device | **168 of 168**, +0ms |
+| `/api/value-bets` | `500 {"error":"Failed"}` | **503** naming the cause |
 
 The 48.4s was almost entirely waiting on hosts that never answered: UEFA sweep 29.6s, discovery 8.3s, fallbacks 8.6s. Each dead host was retried 3× × 6s, up to 12s per call, and nothing remembered it was dead. The host breaker fixes that once for every endpoint.
+
+### Crests: why 778 requests is now zero
+
+Crests were never fetched. `openfootball` — the source that serves the feed when
+ESPN is blocked or slow — carries no imagery at all, and its rows hardcoded
+`logo: null`. Adding "look up every team in TheSportsDB" would have produced 778
+requests against a 30/minute free tier: 26 minutes of throttling.
+
+Resolution is now cheapest-source-first:
+
+1. **Identity map** — 210 known clubs mapped to their CDN crest URL. Zero
+   requests. A 7-day window resolved **96/96 teams in 2ms**.
+2. **API-Football** — one request per *league* (its `/teams?league=` response
+   carries `team.logo`), not per team. Only used when the key is set.
+3. **TheSportsDB** — last resort, hard-limited to 20 requests/minute and 6 per
+   page request, so it can degrade to "some crests missing" but never to a
+   stalled page.
 
 ## 5. Known false alarms
 

@@ -11,7 +11,14 @@ import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
  * that answers with an HTTP error.
  */
 
-const KEY_ENV = ["HTTP_HOST_FAILURE_THRESHOLD", "HTTP_HOST_OPEN_MS", "HTTP_TIMEOUT_MS", "HTTP_TOTAL_TIMEOUT_MS"] as const;
+const KEY_ENV = [
+  "HTTP_HOST_FAILURE_THRESHOLD",
+  "HTTP_HOST_OPEN_MS",
+  "HTTP_TIMEOUT_MS",
+  "HTTP_TOTAL_TIMEOUT_MS",
+  "HTTP_LATENCY_BUDGET_MS",
+  "HTTP_LATENCY_SAMPLES",
+] as const;
 const saved = new Map<string, string | undefined>();
 
 async function loadClient() {
@@ -27,6 +34,7 @@ describe("host circuit breaker", () => {
       delete process.env[k];
     }
     process.env.HTTP_HOST_FAILURE_THRESHOLD = "2";
+    process.env.HTTP_LATENCY_BUDGET_MS = "5000";
     process.env.HTTP_HOST_OPEN_MS = "60000";
     // Keep the retry ladder short in tests.
     process.env.HTTP_TIMEOUT_MS = "50";
@@ -133,6 +141,80 @@ describe("host circuit breaker", () => {
     const alive = await fresh.resilientJson<{ ok: boolean }>("https://flaky.example/c", { retries: 0 });
     expect(alive).toEqual({ ok: true });
     expect(spy).toHaveBeenCalled();
+  });
+
+  it("demotes a host that is alive but over the latency budget", async () => {
+    // This is the phone-vs-sandbox difference. On a blocked network the host
+    // FAILS and the failure breaker catches it. On a slow network it SUCCEEDS,
+    // every time, just slowly — and without this the feed inherits that latency
+    // once per request until the page times out.
+    process.env.HTTP_LATENCY_BUDGET_MS = "50";
+    process.env.HTTP_LATENCY_SAMPLES = "2";
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+
+    let dials = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      dials++;
+      await new Promise((r) => setTimeout(r, 80)); // slower than the budget
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    // Two slow-but-successful calls is enough to demote the host.
+    await resilientJson("https://slow.example/a", { retries: 0 });
+    await resilientJson("https://slow.example/b", { retries: 0 });
+
+    const snapshot = hostBreakerSnapshot();
+    expect(snapshot).toHaveLength(1);
+    expect(snapshot[0].host).toBe("slow.example");
+    expect(snapshot[0].reason).toBe("too-slow");
+
+    // Third call is skipped outright — no dial, immediate null.
+    const before = dials;
+    expect(await resilientJson("https://slow.example/c", { retries: 0 })).toBeNull();
+    expect(dials).toBe(before);
+  });
+
+  it("does not demote a host that answers within budget", async () => {
+    // Constants are captured at module load, so env must be set first.
+    process.env.HTTP_LATENCY_BUDGET_MS = "5000";
+    process.env.HTTP_LATENCY_SAMPLES = "2";
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+
+    // A Response body can only be read once — hand out a fresh one per call.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    for (const p of ["a", "b", "c", "d"]) {
+      await resilientJson(`https://fast.example/${p}`, { retries: 0 });
+    }
+    expect(hostBreakerSnapshot()).toHaveLength(0);
+  });
+
+  it("sorts a provider read from the same host", async () => {
+    process.env.HTTP_LATENCY_BUDGET_MS = "50";
+    process.env.HTTP_LATENCY_SAMPLES = "2";
+    const { resilientJson, isHostSkippedForLatency } = await loadClient();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    await resilientJson("https://site.api.espn.com/apis/a", { retries: 0 });
+    await resilientJson("https://site.api.espn.com/apis/b", { retries: 0 });
+
+    expect(isHostSkippedForLatency("https://site.api.espn.com/apis/c")).toBe(true);
+    expect(isHostSkippedForLatency("https://other.example/x")).toBe(false);
   });
 
   it("resetHostBreakers clears state for tests and diagnostics", async () => {

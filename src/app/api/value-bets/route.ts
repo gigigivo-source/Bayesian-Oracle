@@ -12,9 +12,60 @@ function badRequest(error: string): Response {
   return Response.json({ error }, { status: 400 });
 }
 
-function serverError(label: string, err: unknown, message: string): Response {
+/**
+ * A 500 used to return the literal string "Failed" and nothing else.
+ *
+ * Diagnosis was impossible from the client: a missing DATABASE_URL, an
+ * unreachable Neon host, a missing table after `db:push`, and a genuine bug all
+ * produced the same {"error":"Failed"}. Classify the cause instead, and return a
+ * code the UI can branch on.
+ */
+type DbFailureKind = "db_not_configured" | "db_unreachable" | "db_schema" | "db_timeout" | "internal";
+
+function classifyDbFailure(err: unknown): { kind: DbFailureKind; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const text = raw.toLowerCase();
+
+  if (text.includes("database_url is required")) {
+    return {
+      kind: "db_not_configured",
+      message: "No DATABASE_URL is set. Value-bet tracking needs Postgres — see docs/DATABASE_SETUP_TERMUX.md.",
+    };
+  }
+  if (text.includes("relation") && text.includes("does not exist")) {
+    return {
+      kind: "db_schema",
+      message: "The value_bet_log table does not exist yet. Run `npm run db:push`.",
+    };
+  }
+  if (text.includes("timeout") || text.includes("timed out") || text.includes("etimedout")) {
+    return {
+      kind: "db_timeout",
+      message: "The database did not answer in time. Check that Postgres/Neon is reachable from this device.",
+    };
+  }
+  if (
+    text.includes("econnrefused") ||
+    text.includes("enotfound") ||
+    text.includes("getaddrinfo") ||
+    text.includes("connection terminated") ||
+    text.includes("connect")
+  ) {
+    return {
+      kind: "db_unreachable",
+      message: "Could not reach the database. Verify DATABASE_URL and that Postgres is running.",
+    };
+  }
+  return { kind: "internal", message: `Value-bet request failed: ${raw.slice(0, 200)}` };
+}
+
+function serverError(label: string, err: unknown): Response {
   console.error(label, err);
-  return Response.json({ error: message }, { status: 500 });
+  const { kind, message } = classifyDbFailure(err);
+  return Response.json(
+    { error: message, code: kind, ...(kind === "internal" ? { detail: err instanceof Error ? err.message : String(err) } : {}) },
+    { status: 503, headers: { "Cache-Control": "no-store" } },
+  );
 }
 
 function requiredString(value: unknown): string | null {
@@ -83,7 +134,7 @@ export async function GET() {
       },
     });
   } catch (err) {
-    return serverError("Value bet GET error:", err, "Failed");
+    return serverError("Value bet GET error:", err);
   }
 }
 
@@ -156,6 +207,6 @@ export async function POST(req: Request) {
     });
     return Response.json({ ok: true });
   } catch (err) {
-    return serverError("Value bet POST error:", err, "Failed to log bet");
+    return serverError("Value bet POST error:", err);
   }
 }

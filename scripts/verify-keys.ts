@@ -145,7 +145,14 @@ function looksLikeTeam(v: unknown): boolean {
 }
 
 function looksLikeUrl(v: unknown): boolean {
-  return typeof v === "string" && /^https?:\/\/\S+\.(png|svg|jpg|jpeg|webp)(\?\S*)?$/i.test(v);
+  if (typeof v !== "string") return false;
+  // Extension form: https://…/crest.png, …/logo.svg?x=1
+  if (/^https?:\/\/\S+\.(png|svg|jpg|jpeg|webp|gif)(\?\S*)?$/i.test(v)) return true;
+  // Path form: TheSportsDB serves crests at
+  //   https://r2.thesportsdb.com/images/media/team/crest/arsenal/W/football/
+  // which has no filename at all. Rejecting that form made this check report
+  // "0 of 168" on a feed where every single crest was present.
+  return /^https?:\/\/[^\s]+\/(crest|badge|logo|team|images?)\//i.test(v);
 }
 
 function looksLikeOdds(v: unknown): boolean {
@@ -506,19 +513,24 @@ async function checkLogos() {
 
   if (withLogo > 0) {
     record({
-      name: "Team crests (TheSportsDB)",
+      name: "Team crests",
       url: `${BASE}/api/fixtures?days=7`,
-      keys: ["THESPORTSDB_KEY"],
+      keys: ["THESPORTSDB_KEY / API_FOOTBALL_KEY"],
       grade: "✅",
       verdict: `Real crest URLs — ${withLogo} of ${upcoming.length * 2} team slots`,
-      evidence: [`HTTP 200 in ${r.ms}ms`, `sample: ${sample}`],
+      evidence: [
+        `HTTP 200 in ${r.ms}ms`,
+        `sample: ${sample}`,
+        // Crests no longer cost a request per team; flag if that regresses.
+        `${Math.round((withLogo / (upcoming.length * 2)) * 100)}% coverage`,
+      ],
     });
     return;
   }
   record({
-    name: "Team crests (TheSportsDB)",
+    name: "Team crests",
     url: `${BASE}/api/fixtures?days=7`,
-    keys: ["THESPORTSDB_KEY"],
+    keys: ["THESPORTSDB_KEY / API_FOOTBALL_KEY"],
     grade: "⚠️",
     verdict:
       upcoming.length === 0
@@ -526,7 +538,7 @@ async function checkLogos() {
         : `Fixtures returned but 0 of ${upcoming.length * 2} team slots had a crest URL`,
     evidence: [`HTTP ${r.status} in ${r.ms}ms`, `upcoming: ${upcoming.length}`],
     hint:
-      "TheSportsDB falls back to the free public key '3' when THESPORTSDB_KEY is unset, but that key is rate-limited to ~30 req/min.",
+      "Crests resolve from an identity map first (no requests), then API-Football per league, then TheSportsDB. Zero crests means the resolver itself is failing, not a rate limit.",
   });
 }
 
