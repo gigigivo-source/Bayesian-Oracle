@@ -21,6 +21,96 @@ const TOTAL_TIMEOUT_MS = Number(process.env.HTTP_TOTAL_TIMEOUT_MS ?? 12000);
 let inFlight = 0;
 const queue: Array<() => void> = [];
 
+// ─── Host circuit breaker ────────────────────────────────────────────────────
+//
+// Why this exists.
+// A blocked or dead host (site.api.espn.com from a restricted network) makes
+// every request to it run the full retry ladder: 3 attempts x 6s + backoff,
+// capped at TOTAL_TIMEOUT_MS = 12s. Nothing remembered that the host was dead,
+// so a feed that fans out over a catalogue paid that 12s over and over.
+// Measured cold on the fixture sweep: UEFA block 29.6s, discovery 8.3s,
+// fallbacks 8.6s — ~47s, almost all of it waiting on a host that never answered.
+//
+// After FAILURE_THRESHOLD consecutive transport failures a host is short-
+// circuited for OPEN_MS: calls return null immediately instead of dialling.
+// One success closes it again. This is a *transport* breaker only — an HTTP
+// 404/500 is a live host answering and never trips it, so a genuinely empty
+// competition is still fetched properly.
+const HOST_FAILURE_THRESHOLD = Number(process.env.HTTP_HOST_FAILURE_THRESHOLD ?? 2);
+const HOST_OPEN_MS = Number(process.env.HTTP_HOST_OPEN_MS ?? 60_000);
+
+interface HostState {
+  failures: number;
+  openUntil: number;
+  /** For observability — surfaced in diagnostics. */
+  openedAt: number | null;
+}
+
+const hostStates = new Map<string, HostState>();
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "invalid";
+  }
+}
+
+function hostIsOpen(host: string): boolean {
+  const state = hostStates.get(host);
+  if (!state) return false;
+  if (state.openUntil === 0) return false;
+  if (Date.now() >= state.openUntil) {
+    // Cool-down elapsed — allow one probe through (half-open).
+    state.openUntil = 0;
+    state.failures = 0;
+    return false;
+  }
+  return true;
+}
+
+function recordTransportFailure(host: string): void {
+  const state = hostStates.get(host) ?? { failures: 0, openUntil: 0, openedAt: null };
+  state.failures++;
+  if (state.failures >= HOST_FAILURE_THRESHOLD) {
+    state.openUntil = Date.now() + HOST_OPEN_MS;
+    state.openedAt = Date.now();
+    console.warn(
+      `[http] ${host} failed ${state.failures}x in a row — short-circuiting it for ${Math.round(HOST_OPEN_MS / 1000)}s`,
+    );
+  }
+  hostStates.set(host, state);
+}
+
+function recordSuccess(host: string): void {
+  const state = hostStates.get(host);
+  if (!state) return;
+  if (state.failures > 0 || state.openUntil > 0) {
+    console.info(`[http] ${host} answered again — circuit closed`);
+  }
+  hostStates.delete(host);
+}
+
+/** Current breaker state, for /api/diagnostics and tests. */
+export function hostBreakerSnapshot(): Array<{
+  host: string;
+  failures: number;
+  openForSeconds: number;
+}> {
+  return [...hostStates.entries()]
+    .filter(([, s]) => s.openUntil > Date.now())
+    .map(([host, s]) => ({
+      host,
+      failures: s.failures,
+      openForSeconds: Math.max(0, Math.round((s.openUntil - Date.now()) / 1000)),
+    }));
+}
+
+/** Test seam: clear breaker state between cases. */
+export function resetHostBreakers(): void {
+  hostStates.clear();
+}
+
 function acquire(): Promise<void> {
   if (inFlight < MAX_CONCURRENT) {
     inFlight++;
@@ -91,6 +181,12 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
   const attemptMs    = opts.timeoutMs ?? ATTEMPT_TIMEOUT_MS;
   const totalMs      = opts.totalTimeoutMs ?? TOTAL_TIMEOUT_MS;
   const deadline     = Date.now() + totalMs;
+  const host         = hostOf(url);
+
+  // Short-circuit a host that is already known dead. Returning null is exactly
+  // what a failed request returns, so every caller's `.catch(() => [])` path
+  // keeps working — it just no longer costs 12 seconds to find out.
+  if (hostIsOpen(host)) return null;
 
   await acquire();
   try {
@@ -128,6 +224,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
         if (!res.ok) return null;
 
         const data = (await res.json()) as T;
+        recordSuccess(host);
         memCache.set(url, { at: Date.now(), data, ok: true });
         pruneCache();
         return data;
@@ -138,6 +235,9 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
           await sleep(backoff);
           continue;
         }
+        // Out of retries on a transport error — the host itself is unreachable,
+        // not answering with an error status. Count it toward the breaker.
+        recordTransportFailure(host);
         return null;
       }
     }

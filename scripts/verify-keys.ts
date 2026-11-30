@@ -259,8 +259,15 @@ async function checkStandings() {
   const league = "eng.1";
   const r = await get(`/api/standings?league=${league}`);
   const entries = asArray(at(r.body, "entries"));
-  const valid = entries.filter((e) => looksLikeTeam(at(e, "team.name")));
+  const source = at(r.body, "source");
   const message = at(r.body, "message");
+
+  // The route serves one shape (rank/team/points) whatever the source. A table
+  // that arrives in the football-data.org native shape (team.name/position)
+  // means the adapter was bypassed and the UI would render blank rows — that is
+  // exactly the "20 entries, empty table" symptom this check exists to catch.
+  const badShape = entries.filter((e) => at(e, "team") !== undefined && typeof at(e, "team") !== "string");
+  const valid = entries.filter((e) => typeof at(e, "team") === "string" && looksLikeTeam(at(e, "team")));
 
   if (valid.length > 0) {
     const first = asRecord(valid[0]);
@@ -269,10 +276,11 @@ async function checkStandings() {
       url: `${BASE}/api/standings?league=${league}`,
       keys: ["FOOTBALL_DATA_KEY"],
       grade: "✅",
-      verdict: `Real table — ${valid.length} teams`,
+      verdict: `Real table — ${valid.length} teams${typeof source === "string" ? ` (${source})` : ""}`,
       evidence: [
         `HTTP 200 in ${r.ms}ms`,
-        `#1 ${String(at(first, "position"))}: ${String(at(first, "team.name"))} — ${String(at(first, "points"))} pts`,
+        `#1 ${String(at(first, "rank"))}. ${String(at(first, "team"))} — ${String(at(first, "points"))} pts, ${String(at(first, "played"))} played`,
+        at(first, "teamLogo") ? "crest: present" : "crest: missing",
       ],
     });
     return;
@@ -282,7 +290,10 @@ async function checkStandings() {
     url: `${BASE}/api/standings?league=${league}`,
     keys: ["FOOTBALL_DATA_KEY"],
     grade: "❌",
-    verdict: `Empty table — ${emptyReason(r, ["FOOTBALL_DATA_KEY"])}`,
+    verdict:
+      badShape.length > 0
+        ? `SHAPE BUG — ${badShape.length} rows arrived but the UI cannot render them (team is an object, not a name)`
+        : `Empty table — ${emptyReason(r, ["FOOTBALL_DATA_KEY"])}`,
     evidence: [
       `HTTP ${r.status} in ${r.ms}ms`,
       `entries: ${entries.length}`,
@@ -360,6 +371,28 @@ async function checkArbitrage() {
     return new Set(ids).size === 1;
   });
 
+  // A partial scan is NOT "no arbitrage" — it means the fixture feed did not
+  // answer. Conflating the two is what made a 20s cold cache look like a
+  // healthy empty board. Report it as a hard failure with the timing.
+  if (at(r.body, "partial") === true) {
+    record({
+      name: "/api/arbitrage",
+      url: `${BASE}/api/arbitrage`,
+      keys: ["ARBITRAGE_FEED_TIMEOUT_MS / fixture feed"],
+      grade: "❌",
+      verdict: `PARTIAL scan — the fixture feed did not answer (${r.ms}ms)`,
+      evidence: [
+        `HTTP ${r.status} in ${r.ms}ms`,
+        `matchesFetched: ${String(fetched)} · matchesPriced: ${String(priced)}`,
+        typeof message === "string" ? `API says: "${message}"` : "",
+        "The timeout is 90s (ARBITRAGE_FEED_TIMEOUT_MS). Reaching it means the fixture feed itself is stuck.",
+      ].filter(Boolean),
+      hint:
+        "Warm /api/fixtures?days=7&stats=0 first. If that is also slow, the bottleneck is the feed, not arbitrage.",
+    });
+    return;
+  }
+
   if (priced === 0) {
     record({
       name: "/api/arbitrage",
@@ -368,7 +401,7 @@ async function checkArbitrage() {
       grade: "⚠️",
       verdict: "No fixture carried a complete real bookmaker 1X2 market",
       evidence: [
-        `HTTP ${r.status} in ${r.ms}ms`,
+        `HTTP ${r.status} in ${r.ms}ms (${at(r.body, "partial") === true ? "PARTIAL" : "complete scan"})`,
         `matchesFetched: ${String(fetched)} · matchesPriced: 0`,
         typeof message === "string" ? `API says: "${message}"` : "",
       ].filter(Boolean),

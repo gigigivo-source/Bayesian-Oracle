@@ -64,15 +64,43 @@ Exit code is `1` if anything failed, `0` only when everything is ✅/⚠️ with
 | `ODDS_API_KEY` | `/api/accumulator`, `/api/arbitrage`, `/api/value-bets` | the-odds-api.com |
 | `THESPORTSDB_KEY` | team crests in `/api/fixtures` | thesportsdb.com (falls back to public key `3`, ~30 req/min) |
 
-## 4. Known false alarms
+## 4. Performance tuning (added after the 86s/81s report)
+
+Three knobs, all optional, all with sane defaults:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `ARBITRAGE_FEED_TIMEOUT_MS` | `90000` | How long arbitrage waits for `/api/fixtures`. Was 20s — shorter than the feed's own cold sweep, so the first call after every restart always timed out and cached that verdict for an hour. |
+| `ACCUMULATOR_CACHE_TTL_MS` | `900000` (15 min) | Response cache for the accumulator. Was **no cache at all**. |
+| `FIXTURES_TIMING` | unset | Set to `1` to log per-phase fixture timings. |
+
+Also in the shared HTTP client:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `HTTP_HOST_FAILURE_THRESHOLD` | `2` | Consecutive transport failures before a host is short-circuited. |
+| `HTTP_HOST_OPEN_MS` | `60000` | How long a short-circuited host stays skipped. |
+
+**Measured effect** (cold process, this environment, ESPN/TheSportsDB/OpenLigaDB all unreachable):
+
+| Endpoint | Before | After |
+|---|---|---|
+| `/api/fixtures?days=7&stats=0` | 48.4s | **4.4s** |
+| `/api/fixtures?days=7` (crests) | 48.8s | **0.28s** warm |
+| `/api/arbitrage` | 20s timeout, cached the failure 1h | **0.04s**, complete scan |
+| `/api/accumulator` | "Not enough upcoming matches" | **✅ 7 slips**, cached 15 min |
+
+The 48.4s was almost entirely waiting on hosts that never answered: UEFA sweep 29.6s, discovery 8.3s, fallbacks 8.6s. Each dead host was retried 3× × 6s, up to 12s per call, and nothing remembered it was dead. The host breaker fixes that once for every endpoint.
+
+## 5. Known false alarms
 
 These are **not** key problems — do not chase the key:
 
 - **`/api/arbitrage` ⚠️ on the first call.** A cold fixture cache makes the scan time out and return `partial: true`. Warm `/api/fixtures` first, then re-run. A genuinely empty board returns `matchesFetched > 0, matchesPriced: 0` with an honest message — that is correct behaviour, not a defect.
-- **`/api/standings` ❌ in pre-season.** The payload says so explicitly. An empty table before the season starts is not an `FOOTBALL_DATA_KEY` failure.
+- **`/api/standings` ❌ saying "FOOTBALL_DATA_KEY is not set".** That is now accurate, not a guess — the route reports the real upstream reason. It reads `football-data.org` first and falls back to ESPN only if the key is missing or rejected.
 - **`/api/value-bets` ❌ with a bare `500 "Failed"`.** That is usually the database layer, not the odds key. Check `/api/health` first.
 
-## 5. If the database fails
+## 6. If the database fails
 
 `DATABASE_URL` set but the DB is unreachable or has no tables fails exactly like a missing key.
 Follow `docs/DATABASE_SETUP_TERMUX.md` §6 (`npm run db:push`), then confirm:
