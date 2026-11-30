@@ -34,7 +34,9 @@ import {
   seasonCodes,
 } from "@/lib/data/historical";
 import type { CanonicalMatchStats, TeamStats } from "@/lib/data/types";
-import { resilientJson } from "@/lib/httpClient";
+import { resilientJson, isHostSkippedForLatency } from "@/lib/httpClient";
+import { rankProviders, recordProviderFailure, recordProviderSuccess } from "@/lib/providerScore";
+import { resolveCrests } from "@/lib/crests";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -120,6 +122,22 @@ const COMP_CACHE_TTL_MS = 60 * 60_000; // 1 hour per competition
 const CATALOGUE_TTL_MS = 6 * 60 * 60_000;
 const FEED_TTL_MS = 60 * 60_000;
 const SWEEP_BUDGET_MS = Number(process.env.FIXTURES_SWEEP_BUDGET_MS ?? 90_000);
+
+/**
+ * How much of the sweep ESPN is allowed to consume, by verdict.
+ *
+ * This is the whole fix for "ESPN is alive but slow".
+ *   fast     — give it the room to do the full sweep (it is the richest source)
+ *   slow     — a small slice: try the global board, then stop and let the
+ *              fallbacks fill in. 200 calls at 4s each never happens.
+ *   unusable — zero; skipped entirely.
+ *
+ * Before this, a slow ESPN consumed the entire 90s budget and the fallbacks —
+ * the sources that actually work on that network — ran afterwards with nothing
+ * left, so the feed returned whatever ESPN had managed and looked "empty".
+ */
+const ESPN_BUDGET_FAST_MS = Number(process.env.FIXTURES_ESPN_BUDGET_FAST_MS ?? 45_000);
+const ESPN_BUDGET_SLOW_MS = Number(process.env.FIXTURES_ESPN_BUDGET_SLOW_MS ?? 8_000);
 const STATS_BUDGET_MS = Number(process.env.FIXTURES_STATS_BUDGET_MS ?? 12_000);
 const STATS_MAX_FETCHES = Number(process.env.FIXTURES_STATS_MAX_FETCHES ?? 24);
 
@@ -391,14 +409,54 @@ async function fetchOpenLigaDbCatalogue(): Promise<CatalogueCompetition[]> {
   return out;
 }
 
-async function espnReachable(): Promise<boolean> {
+/**
+ * Is ESPN worth waiting for on THIS network?
+ *
+ * Used to be `data !== null` — a boolean for "did it answer". That is the wrong
+ * question. On a phone ESPN answers, in 4 seconds, and the sweep then makes 200
+ * more calls at 4s each. Answering is not the same as being usable.
+ *
+ * Now it measures the probe and reports a verdict:
+ *   "fast"    — answered inside the budget; use it normally
+ *   "slow"    — answered but over budget; use it only as a last resort
+ *   "unusable"— blocked, timed out, or already skipped for latency; don't use it
+ */
+type EspnVerdict = "fast" | "slow" | "unusable";
+
+const ESPN_PROBE_BUDGET_MS = Number(process.env.ESPN_PROBE_BUDGET_MS ?? 3_000);
+
+function hostForProvider(provider: string): string {
+  switch (provider) {
+    case "TheSportsDB": return TSDB_BASE();
+    case "OpenLigaDB":  return OPENLIGADB_BASE();
+    case "SportScore":  return SPORTSCORE_BASE();
+    case "ApiFootball": return APIF_BASE();
+    case "Openfootball": return "raw.githubusercontent.com";
+    default: return provider;
+  }
+}
+
+async function probeEspn(): Promise<{ verdict: EspnVerdict; ms: number | null }> {
+  if (isHostSkippedForLatency(ESPN_SITE)) {
+    return { verdict: "unusable", ms: null };
+  }
+
+  const startedAt = Date.now();
   const data = await resilientJson<unknown>(`${ESPN_SITE}/eng.1/scoreboard?limit=1`, {
     retries: 0,
-    timeoutMs: 4000,
-    totalTimeoutMs: 5000,
+    timeoutMs: ESPN_PROBE_BUDGET_MS,
+    totalTimeoutMs: ESPN_PROBE_BUDGET_MS,
     cacheTtlMs: 60_000,
   });
-  return data !== null;
+  const ms = Date.now() - startedAt;
+
+  if (data === null) {
+    recordProviderFailure("ESPN");
+    return { verdict: "unusable", ms };
+  }
+
+  recordProviderSuccess("ESPN", ms);
+  return { verdict: ms <= ESPN_PROBE_BUDGET_MS * 0.8 ? "fast" : "slow", ms };
 }
 
 /** Add required UEFA competitions without replacing names supplied by ESPN. */
@@ -438,7 +496,9 @@ async function fetchCompetitionCatalogue(): Promise<CatalogueCompetition[]> {
     }
   };
 
-  if (await espnReachable()) {
+  // Only walk ESPN's catalogue when it is actually usable here. A "slow"
+  // verdict still allows it — the catalogue is one call, not 200.
+  if ((await probeEspn()).verdict !== "unusable") {
     add(await fetchEspnCoreCatalogue());
     if (merged.size === 0) add(await fetchEspnSiteCatalogue());
   }
@@ -1066,8 +1126,10 @@ async function collectAllCompetitionFixtures(opts?: {
   };
 
   const t2 = Date.now();
-  const espnUp = await espnReachable();
-  timing.mark("espnReachable", t2, espnUp ? "up" : "down");
+  const espn = await probeEspn();
+  // "slow" gets a reduced budget below rather than being trusted like "fast".
+  const espnUp = espn.verdict !== "unusable";
+  timing.mark("espnProbe", t2, `${espn.verdict}${espn.ms !== null ? ` ${espn.ms}ms` : ""}`);
 
   // Fetch required UEFA competition boards regardless of the generic ESPN
   // health probe. A temporary failure of that probe must not suppress the
@@ -1081,12 +1143,20 @@ async function collectAllCompetitionFixtures(opts?: {
 
   timing.mark("uefa", t3);
   const t4 = Date.now();
+  // ESPN gets its own sub-budget inside the overall sweep. On a slow link it is
+  // capped hard, so the fallbacks below (openfootball / SportScore / API-Football
+  // / TheSportsDB) still have time to run. Those are the sources that work when
+  // ESPN is slow, and previously they always ran last, with no budget left.
+  const espnSliceMs = espn.verdict === "fast" ? ESPN_BUDGET_FAST_MS : ESPN_BUDGET_SLOW_MS;
+  const espnDeadline = Date.now() + espnSliceMs;
+  const espnExpired = () => Date.now() >= espnDeadline;
+
   if (espnUp) {
     // Fast path: ESPN's global soccer board already lists every competition
     // it is covering on a given day. Remap the `all` slug onto the catalogue
     // so Conference / cups / Libertadores land on their real identities.
     for (const day of isoDays) {
-      if (Date.now() >= deadline) break;
+      if (Date.now() >= deadline || espnExpired()) break;
       const board = await fetchAllScoreboard(day.replace(/-/g, "")).catch(() => null);
       for (const fx of board ?? []) {
         const slug = resolveSlugFromName(fx.leagueName, targets);
@@ -1097,7 +1167,7 @@ async function collectAllCompetitionFixtures(opts?: {
     // Fill catalogue competitions the global board missed (1h cache).
     const missing = targets.filter((c) => !groups.has(c.slug));
     const wave = 16;
-    for (let i = 0; i < missing.length && Date.now() < deadline; i += wave) {
+    for (let i = 0; i < missing.length && Date.now() < deadline && !espnExpired(); i += wave) {
       const slice = missing.slice(i, i + wave);
       const pages = await Promise.all(
         slice.map(async (c) => {
@@ -1112,7 +1182,12 @@ async function collectAllCompetitionFixtures(opts?: {
         for (const fx of fixtures) add(fx, "ESPN", name);
       }
     }
-    if (Date.now() >= deadline) {
+    if (espnExpired() && Date.now() < deadline) {
+      console.log(
+        `[Fixtures] ESPN slice (${espnSliceMs}ms, verdict "${espn.verdict}") exhausted — ` +
+          `handing the remaining budget to the fallback sources`,
+      );
+    } else if (Date.now() >= deadline) {
       console.log(
         `[Fixtures] Sweep budget reached after ESPN catalogue walk — continuing with fallback sources`,
       );
@@ -1125,13 +1200,46 @@ async function collectAllCompetitionFixtures(opts?: {
 
   timing.mark("espnSweep", t4);
   const t5 = Date.now();
-  // Fallbacks: SportScore → API-Football → TheSportsDB → OpenLigaDB.
+  // Fallbacks run CONCURRENTLY, not as a chain.
+  //
+  // They were already in one Promise.all, but each provider internally loops
+  // over its own date list serially — so a slow provider delayed the others
+  // only through the shared concurrency limiter, and the whole group was still
+  // bounded by the slowest one. Measuring them lets the next sweep know which
+  // ones are worth waiting for on this device.
+  //
+  // Ordering here is not "preference", it is measurement: rankProviders returns
+  // the fastest sources first based on what this process has actually observed.
+  const providerPlan = rankProviders(["Openfootball", "SportScore", "ApiFootball", "TheSportsDB", "OpenLigaDB"]);
+
+  const measure = async <T>(
+    provider: string,
+    run: () => Promise<T[]>,
+  ): Promise<T[]> => {
+    if (isHostSkippedForLatency(hostForProvider(provider))) return [];
+    const startedAt = Date.now();
+    try {
+      const out = await run();
+      const ms = Date.now() - startedAt;
+      if (out.length > 0) recordProviderSuccess(provider, ms);
+      else recordProviderFailure(provider);
+      return out;
+    } catch {
+      recordProviderFailure(provider);
+      return [];
+    }
+  };
+
   const [tsdb, oligadb, sportscore, apif] = await Promise.all([
-    fetchTheSportsDbFixtures(isoDays, targets).catch(() => [] as SourcedFixture[]),
-    fetchOpenLigaDbFixtures(from, to).catch(() => [] as SourcedFixture[]),
-    fetchSportScoreFixtures(targets).catch(() => [] as SourcedFixture[]),
-    fetchApiFootballFixtures(isoDays, targets).catch(() => [] as SourcedFixture[]),
+    measure("TheSportsDB", () => fetchTheSportsDbFixtures(isoDays, targets)),
+    measure("OpenLigaDB", () => fetchOpenLigaDbFixtures(from, to)),
+    measure("SportScore", () => fetchSportScoreFixtures(targets)),
+    measure("ApiFootball", () => fetchApiFootballFixtures(isoDays, targets)),
   ]);
+
+  if (providerPlan[0] !== "Openfootball") {
+    console.log(`[Fixtures] Provider order for this device: ${providerPlan.join(" → ")}`);
+  }
 
   for (const { fixture, source } of [...sportscore, ...apif, ...tsdb, ...oligadb]) {
     add(fixture, source, fixture.leagueName);
@@ -1381,6 +1489,67 @@ async function attachStatsToFixtures(
   });
 }
 
+/**
+ * Fill in `home.logo` / `away.logo` for fixtures whose source supplied none.
+ *
+ * openfootball — the source that keeps this feed alive when ESPN is blocked or
+ * slow — carries no imagery at all, so every one of its fixtures rendered with
+ * a null crest. This resolves them through src/lib/crests.ts, which prefers
+ * sources that cost nothing per team.
+ *
+ * Bounded twice on purpose: a wall-clock ceiling and a cap on TheSportsDB
+ * lookups. A slow crest lookup must degrade to "some crests missing", never to
+ * "the fixtures page took 101 seconds". The caches make each later request more
+ * complete without ever making one request slower.
+ */
+const CREST_BUDGET_MS = Number(process.env.FIXTURES_CREST_BUDGET_MS ?? 4_000);
+const CREST_MAX_LOOKUPS = Number(process.env.FIXTURES_CREST_MAX_LOOKUPS ?? 6);
+
+async function attachCrests(fixtures: FixtureLite[]): Promise<FixtureLite[]> {
+  const missing = fixtures.filter((fx) => !fx.home.logo || !fx.away.logo);
+  if (missing.length === 0) return fixtures;
+
+  const teams: Array<{ name: string; leagueSlug: string | null }> = [];
+  for (const fx of missing) {
+    if (!fx.home.logo) teams.push({ name: fx.home.name, leagueSlug: fx.leagueSlug });
+    if (!fx.away.logo) teams.push({ name: fx.away.name, leagueSlug: fx.leagueSlug });
+  }
+
+  const startedAt = Date.now();
+  let crests: Map<string, { url: string | null; source: string }>;
+  try {
+    crests = await Promise.race([
+      resolveCrests(teams, { maxLookups: CREST_MAX_LOOKUPS }),
+      new Promise<Map<string, { url: string | null; source: string }>>((resolve) =>
+        setTimeout(() => resolve(new Map()), CREST_BUDGET_MS),
+      ),
+    ]);
+  } catch {
+    return fixtures;
+  }
+
+  if (crests.size === 0) return fixtures;
+
+  let filled = 0;
+  const out = fixtures.map((fx) => {
+    const homeUrl = fx.home.logo ?? crests.get(fx.home.name)?.url ?? null;
+    const awayUrl = fx.away.logo ?? crests.get(fx.away.name)?.url ?? null;
+    if ((!fx.home.logo && homeUrl) || (!fx.away.logo && awayUrl)) filled++;
+    if (homeUrl === fx.home.logo && awayUrl === fx.away.logo) return fx;
+    return {
+      ...fx,
+      home: { ...fx.home, logo: homeUrl },
+      away: { ...fx.away, logo: awayUrl },
+    };
+  });
+
+  console.log(
+    `[Fixtures] Crests: filled ${filled}/${missing.length} fixture(s) in ${Date.now() - startedAt}ms ` +
+      `(${teams.length} team slot(s), ${crests.size} resolved)`,
+  );
+  return out;
+}
+
 // ─── Stats diagnostics ───────────────────────────────────────────────────────
 
 /**
@@ -1511,6 +1680,13 @@ export async function GET(req: Request) {
   if (!leagueParam || leagueParam === "all") {
     const feed = await collectAllCompetitionFixtures({ days, attachStats });
     const split = partitionAndSort(feed.fixtures);
+    // Crests are filled after partitioning so only fixtures we actually return
+    // are looked up — not the whole history window.
+    const [upcoming, results, fixtures] = await Promise.all([
+      attachCrests(split.upcoming),
+      attachCrests(split.results),
+      attachCrests(split.fixtures),
+    ]);
     return jsonResponse(
       {
         league: { slug: "all", name: "All Competitions", region: "Worldwide", tier: 1 },
@@ -1518,6 +1694,9 @@ export async function GET(req: Request) {
         catalogueCount: feed.catalogue.length,
         competitionCount: feed.competitions.length,
         ...split,
+        upcoming,
+        results,
+        fixtures,
         statsDiagnostics: buildStatsDiagnostics(split.fixtures, { attached: attachStats }),
       },
       300,

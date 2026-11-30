@@ -39,6 +39,70 @@ const queue: Array<() => void> = [];
 const HOST_FAILURE_THRESHOLD = Number(process.env.HTTP_HOST_FAILURE_THRESHOLD ?? 2);
 const HOST_OPEN_MS = Number(process.env.HTTP_HOST_OPEN_MS ?? 60_000);
 
+// ─── Latency budget (slow != dead) ───────────────────────────────────────────
+//
+// The breaker above only fires on FAILED requests. On a network where the host
+// answers — just slowly — nothing ever trips, and a feed that fans out over 200
+// competitions inherits that latency 200 times. That is the difference between
+// the developer machine (host blocked -> trips in 2 calls) and a phone on a
+// congested link (host alive at 4s/call -> never trips, everything times out).
+//
+// So we also record how long a host actually took. Once it is consistently over
+// LATENCY_BUDGET_MS it is treated exactly like a dead host: skipped for
+// HOST_OPEN_MS. It is a budget, not a ban — it re-probes and recovers.
+const LATENCY_BUDGET_MS = Number(process.env.HTTP_LATENCY_BUDGET_MS ?? 2_500);
+const LATENCY_SAMPLES = Number(process.env.HTTP_LATENCY_SAMPLES ?? 3);
+
+interface HostLatency {
+  /** Recent successful call durations (ms), newest last. */
+  samples: number[];
+  /** Set when the host was demoted for being slow rather than dead. */
+  slowUntil: number;
+}
+
+const hostLatency = new Map<string, HostLatency>();
+
+/** Record a successful call's duration and demote the host if it is too slow. */
+function recordLatency(host: string, ms: number): void {
+  const entry = hostLatency.get(host) ?? { samples: [], slowUntil: 0 };
+  entry.samples.push(ms);
+  if (entry.samples.length > LATENCY_SAMPLES) entry.samples.shift();
+
+  if (entry.samples.length >= LATENCY_SAMPLES) {
+    const median = [...entry.samples].sort((a, b) => a - b)[Math.floor(entry.samples.length / 2)];
+    if (median > LATENCY_BUDGET_MS) {
+      entry.slowUntil = Date.now() + HOST_OPEN_MS;
+      entry.samples = [];
+      console.warn(
+        `[http] ${host} is alive but slow (median ${Math.round(median)}ms > ${LATENCY_BUDGET_MS}ms budget) — skipping it for ${Math.round(HOST_OPEN_MS / 1000)}s`,
+      );
+    }
+  }
+  hostLatency.set(host, entry);
+}
+
+function slowHostIsOpen(host: string): boolean {
+  const entry = hostLatency.get(host);
+  if (!entry) return false;
+  if (entry.slowUntil === 0) return false;
+  if (Date.now() >= entry.slowUntil) {
+    entry.slowUntil = 0; // cool-down elapsed — allow a re-probe
+    entry.samples = [];
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Is this host currently being skipped because it is too slow?
+ * Exported so routes can report *why* a source contributed nothing, instead of
+ * silently returning fewer fixtures.
+ */
+export function isHostSkippedForLatency(hostOrUrl: string): boolean {
+  const host = hostOrUrl.includes("://") ? hostOf(hostOrUrl) : hostOrUrl;
+  return slowHostIsOpen(host);
+}
+
 interface HostState {
   failures: number;
   openUntil: number;
@@ -94,21 +158,33 @@ function recordSuccess(host: string): void {
 /** Current breaker state, for /api/diagnostics and tests. */
 export function hostBreakerSnapshot(): Array<{
   host: string;
+  reason: "unreachable" | "too-slow";
   failures: number;
   openForSeconds: number;
 }> {
-  return [...hostStates.entries()]
+  const dead = [...hostStates.entries()]
     .filter(([, s]) => s.openUntil > Date.now())
     .map(([host, s]) => ({
       host,
+      reason: "unreachable" as const,
       failures: s.failures,
       openForSeconds: Math.max(0, Math.round((s.openUntil - Date.now()) / 1000)),
     }));
+  const slow = [...hostLatency.entries()]
+    .filter(([, s]) => s.slowUntil > Date.now())
+    .map(([host, s]) => ({
+      host,
+      reason: "too-slow" as const,
+      failures: 0,
+      openForSeconds: Math.max(0, Math.round((s.slowUntil - Date.now()) / 1000)),
+    }));
+  return [...dead, ...slow];
 }
 
 /** Test seam: clear breaker state between cases. */
 export function resetHostBreakers(): void {
   hostStates.clear();
+  hostLatency.clear();
 }
 
 function acquire(): Promise<void> {
@@ -186,13 +262,14 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
   // Short-circuit a host that is already known dead. Returning null is exactly
   // what a failed request returns, so every caller's `.catch(() => [])` path
   // keeps working — it just no longer costs 12 seconds to find out.
-  if (hostIsOpen(host)) return null;
+  if (hostIsOpen(host) || slowHostIsOpen(host)) return null;
 
   await acquire();
   try {
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (Date.now() >= deadline) return null;
 
+      const attemptStartedAt = Date.now();
       try {
         const res = await fetch(url, {
           headers: {
@@ -225,6 +302,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
 
         const data = (await res.json()) as T;
         recordSuccess(host);
+        recordLatency(host, Date.now() - attemptStartedAt);
         memCache.set(url, { at: Date.now(), data, ok: true });
         pruneCache();
         return data;

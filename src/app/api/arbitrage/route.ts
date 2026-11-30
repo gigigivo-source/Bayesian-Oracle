@@ -54,8 +54,12 @@ const CACHE_TTL_MS = 60 * 60 * 1000;
 /**
  * Total scan budget. Must be comfortably larger than FEED_FETCH_TIMEOUT_MS or
  * the scan expires while still waiting for fixtures and returns nothing.
+ *
+ * Raised from 30s to 120s when the feed timeout was still 90s; now that the
+ * feed timeout is 45s the scan ceiling is 75s — long enough to finish pricing
+ * after a cold feed, short enough to fail before the phone gives up.
  */
-const SCAN_TIMEOUT_MS = Number(process.env.ARBITRAGE_SCAN_TIMEOUT_MS ?? 120_000);
+const SCAN_TIMEOUT_MS = Number(process.env.ARBITRAGE_SCAN_TIMEOUT_MS ?? 75_000);
 /**
  * Hard timeout for the fixture-feed fetch itself.
  *
@@ -66,7 +70,7 @@ const SCAN_TIMEOUT_MS = Number(process.env.ARBITRAGE_SCAN_TIMEOUT_MS ?? 120_000)
  * cached that verdict for an hour. The feed is cached for an hour on its side,
  * so it is only slow once — the timeout has to outlast that once.
  */
-const FEED_FETCH_TIMEOUT_MS = Number(process.env.ARBITRAGE_FEED_TIMEOUT_MS ?? 90_000);
+const FEED_FETCH_TIMEOUT_MS = Number(process.env.ARBITRAGE_FEED_TIMEOUT_MS ?? 45_000);
 /** Minimum guaranteed profit that qualifies an arbitrage (default 1%). */
 const DEFAULT_MIN_PROFIT = 0.01;
 /** Cap on match combinations evaluated (C(n,2) + C(n,3)) to bound compute. */
@@ -552,6 +556,10 @@ async function resolveMatchOdds(
  * Pull the next-7-day upcoming fixtures from the existing fixture feed.
  * Returns null when the feed does not answer within the scan budget — the
  * caller then returns a partial result instead of erroring (1.7).
+ *
+ * The feed caches its own result for an hour, so after the first call this is a
+ * local lookup (~10ms). The timeout only matters on a cold process, and it is
+ * sized to give up before the phone does rather than to be maximally patient.
  */
 async function fetchUpcomingFixtures(reqUrl: string): Promise<FixtureLite[] | null> {
   const origin = new URL(reqUrl).origin;

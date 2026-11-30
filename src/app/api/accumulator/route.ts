@@ -6,6 +6,7 @@ import { db } from "@/db";
 import { savedSlips } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { cacheKeyFromUrl, createTtlCache } from "@/lib/ttlCache";
+import { recordProviderFailure, recordProviderSuccess } from "@/lib/providerScore";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -23,6 +24,9 @@ export const maxDuration = 120;
  * UI for 15 minutes.
  */
 const ACCA_CACHE_TTL_MS = Number(process.env.ACCUMULATOR_CACHE_TTL_MS ?? 15 * 60_000);
+
+/** Budget for the per-match summary phase. Past this, the engine runs without. */
+const ANALYSE_BUDGET_MS = Number(process.env.ACCUMULATOR_ANALYSE_BUDGET_MS ?? 30_000);
 const accaCache = createTtlCache<Record<string, unknown>>({ ttlMs: ACCA_CACHE_TTL_MS });
 
 const ELITE_SLUGS = new Set([
@@ -102,20 +106,36 @@ async function loadUpcomingFixtures(origin: string): Promise<FixtureLite[]> {
     .slice(0, 30);
 }
 
+/**
+ * How long the accumulator will wait for the fixture feed.
+ *
+ * Was 120s — longer than the browser's own patience, which is why the screen
+ * aborted at 90s instead of showing anything. The feed caches for an hour, so a
+ * warm call is ~10ms; anything approaching this ceiling means the feed is cold
+ * and slow. Waiting is pointless: the per-match summary lookups still have to
+ * run afterwards, so a slow feed guarantees a timeout further down.
+ */
+const ACCA_FEED_TIMEOUT_MS = Number(process.env.ACCUMULATOR_FEED_TIMEOUT_MS ?? 45_000);
+
 async function fetchOwnFixturesFeed(origin: string): Promise<FixtureLite[]> {
+  const startedAt = Date.now();
   try {
     const base = process.env.ACCUMULATOR_FEED_BASE ?? origin;
     const res = await fetch(`${base}/api/fixtures?days=14&stats=0`, {
       cache: "no-store",
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(ACCA_FEED_TIMEOUT_MS),
     });
     if (!res.ok) return [];
     const data = (await res.json()) as { upcoming?: FixtureLite[] };
     const upcoming = (data.upcoming ?? []).filter((f) => f.state === "pre");
+    if (upcoming.length > 0) {
+      recordProviderSuccess("FixtureFeed", Date.now() - startedAt);
+    }
     return upcoming
       .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
       .slice(0, 30);
   } catch {
+    recordProviderFailure("FixtureFeed");
     return [];
   }
 }
@@ -154,9 +174,19 @@ export async function GET(req: Request) {
 
   const matchPicks: Array<{ fixture: FixtureLite; picks: AccaPick[] }> = [];
 
+  // Hard ceiling on the analysis phase. The engine can run on null summaries
+  // (that is the fail-soft path), so spending 90s fetching summaries that will
+  // not arrive is strictly worse than analysing every fixture immediately
+  // without them. Once the deadline passes we stop asking for summaries and
+  // run the engine straight away.
+  const analyseDeadline = Date.now() + ANALYSE_BUDGET_MS;
+
   for (const fx of upcoming.slice(0, 12)) {
     try {
-      const summary = await fetchSummary(fx.leagueSlug, fx.id);
+      const summary =
+        Date.now() < analyseDeadline
+          ? await fetchSummary(fx.leagueSlug, fx.id)
+          : null;
       const prediction = await runEngineFromRealWithProfiles(fx, summary, null, rankingMode);
       const isElite = ELITE_SLUGS.has(fx.leagueSlug);
 
