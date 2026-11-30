@@ -195,7 +195,7 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
     // The route no longer asks ESPN for the week — it reads the season schedule
     // and takes the earliest round whose last fixture is still ahead. Pin `now`
     // so the answer is deterministic, then assert the derivation directly.
-    const { deriveWeek } = await import("@/app/api/v4-predictor/auto/route");
+    const { deriveWeek } = await import("@/lib/matchweek");
     const derived = await deriveWeek(new Date(DATE_STUB));
     expect(Number.isInteger(derived)).toBe(true);
     expect(derived).toBeGreaterThanOrEqual(1);
