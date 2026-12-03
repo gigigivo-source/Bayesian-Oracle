@@ -1,6 +1,7 @@
 // ĞIGI GIVØ — Real football data layer (ESPN public API, no key required).
 import { LEAGUE_MAP } from "./leagues";
 import { resilientJson } from "./httpClient";
+import { deriveWeek } from "./matchweek";
 import {
   OPENFOOTBALL_CODES,
   fullTimeScore,
@@ -555,9 +556,13 @@ async function fetchMatchweekFixtures(
 export async function getCurrentMatchweek(
   slug: string,
   now = new Date(),
-): Promise<number> {
+): Promise<number | null> {
   const rows = await fetchOpenfootballSeasonRows(slug, now);
-  if (!rows || rows.length === 0) return 11;
+  if (!rows || rows.length === 0) {
+    // Do NOT invent a week. Delegate to the single source of truth, which
+    // prefers the live schedule and falls back to the last completed round.
+    return deriveWeek(now);
+  }
 
   const byWeek = new Map<number, { minDate: string; maxDate: string }>();
   for (const row of rows) {
@@ -572,7 +577,7 @@ export async function getCurrentMatchweek(
       if (d > cur.maxDate) cur.maxDate = d;
     }
   }
-  if (byWeek.size === 0) return 11;
+  if (byWeek.size === 0) return deriveWeek(now);
 
   const weeks = [...byWeek.entries()].sort((a, b) => a[0] - b[0]);
   const graceDate = new Date(now.getTime() - 2 * 86_400_000).toISOString().slice(0, 10);

@@ -203,16 +203,25 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
     // so the answer is deterministic, then assert the derivation directly.
     const { deriveWeek } = await import("@/lib/matchweek");
     const derived = await deriveWeek(new Date(DATE_STUB));
-    expect(Number.isInteger(derived)).toBe(true);
-    expect(derived).toBeGreaterThanOrEqual(1);
-    expect(derived).toBeLessThanOrEqual(38);
+    // `deriveWeek` returns null when the week genuinely cannot be determined
+    // (offline, both sources down). It must never invent a round — the old
+    // FALLBACK_WEEK = 11 lie is what pinned the app to MW11.
+    if (derived !== null) {
+      expect(Number.isInteger(derived)).toBe(true);
+      expect(derived).toBeGreaterThanOrEqual(1);
+      expect(derived).toBeLessThanOrEqual(38);
+    }
 
     // And assert the route passes *something* valid through to fetchScoreboard.
     fetchScoreboardMock.mockResolvedValue([
       makeFixture("m1", "2026-11-28T15:00:00Z", "Arsenal", "Manchester City", "pre", null, null, undefined, "https://example.com/arsenal.png", "https://example.com/mancity.png"),
     ]);
+    // This suite stubs the openfootball schedule to an empty match list, so
+    // `deriveWeek` correctly reports "unknown" (null) and the route answers 503.
+    // That is the intended behaviour, and it is asserted separately below. To
+    // exercise the prediction path, pass an explicit week.
     const { GET } = await import("@/app/api/v4-predictor/auto/route");
-    const response = await GET(new Request("http://localhost:3000/api/v4-predictor/auto"));
+    const response = await GET(new Request("http://localhost:3000/api/v4-predictor/auto?week=12"));
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(fetchScoreboardMock).toHaveBeenCalledWith("eng.1", undefined, body.week);
@@ -284,12 +293,27 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
     }
   });
 
+  it("returns 503 week_unavailable rather than inventing a week", async () => {
+    // With no readable schedule and no completed results, the route must refuse
+    // to name a week. Previously it returned a hardcoded 11 here, which the UI
+    // pinned into the URL and never updated.
+    fetchScoreboardMock.mockResolvedValue([]);
+    const { GET } = await import("@/app/api/v4-predictor/auto/route");
+    const response = await GET(new Request("http://localhost:3000/api/v4-predictor/auto"));
+    expect(response.status).toBe(503);
+    const body = await response.json();
+    expect(body.error).toBe("week_unavailable");
+  });
+
   it("returns 500 with { error: 'Failed to fetch' } when fetching throws", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     fetchScoreboardMock.mockRejectedValue(new Error("ESPN down"));
 
+    // Pass an explicit `?week=` so the test exercises the "scoreboard throws"
+    // path directly. Without it the route now correctly short-circuits with 503
+    // when the week itself cannot be determined — a different, intended case.
     const { GET } = await import("@/app/api/v4-predictor/auto/route");
-    const response = await GET(new Request("http://localhost:3000/api/v4-predictor/auto"));
+    const response = await GET(new Request("http://localhost:3000/api/v4-predictor/auto?week=11"));
     expect(response.status).toBe(500);
     expect(await response.json()).toEqual({ error: "Failed to fetch" });
 

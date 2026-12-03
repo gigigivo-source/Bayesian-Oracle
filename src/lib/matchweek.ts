@@ -35,14 +35,54 @@
 import { seasonCodes } from "@/lib/data/historical";
 
 /**
- * Last-resort week when every fixture source is unreachable.
+ * Last-resort week when every fixture source is unreachable AND the results
+ * CSV cannot be read either.
  *
- * This is NOT the default the UI sees in normal operation — the route derives
- * the live week from the schedule. It only applies when the schedule cannot be
- * read at all, in which case there is no good answer and a fixed week is as
- * defensible as any.
+ * This used to be `11`, which silently lied: when the schedule fetch failed for
+ * any reason (timeout, 403, DNS) the app announced "Matchweek 11" as if it were
+ * fact, and the UI pinned that value into the URL, making the lie permanent.
+ *
+ * It is now `null`: "unknown". Callers must handle the absence of a week rather
+ * than render a confident wrong one. `deriveWeek` prefers the live schedule and
+ * falls back to the last round with a recorded result before giving up.
  */
-export const FALLBACK_WEEK = 11;
+export const FALLBACK_WEEK = null;
+
+/** The last season round that has at least one recorded result, or null. */
+export async function lastCompletedRound(now = new Date()): Promise<number | null> {
+  const season = seasonCodes(now, 1)[0];
+  const repo = (process.env.HISTORICAL_OPENFOOTBALL_REPO ?? "openfootball/football.json")
+    .replace(/^\/+|\/+$/g, "");
+  try {
+    const response = await fetch(
+      `https://api.github.com/repos/${repo}/contents/${season}/en.1.json`,
+      {
+        headers: {
+          Accept: "application/vnd.github.raw+json",
+          "User-Agent": "Mozilla/5.0 (compatible; GigiGivo/1.0)",
+        },
+        signal: AbortSignal.timeout(12_000),
+      },
+    );
+    if (!response.ok) return null;
+    const data: unknown = await response.json();
+    const rows = Array.isArray(data)
+      ? (data as (ScheduleRow & { score?: { ft?: [number, number] } })[])
+      : ((data as { matches?: (ScheduleRow & { score?: { ft?: [number, number] } })[] })
+          .matches ?? []);
+    let best: number | null = null;
+    for (const row of rows) {
+      const scored = Array.isArray(row.score?.ft) && row.score!.ft!.length >= 2;
+      if (!scored) continue;
+      const round = parseScheduleRound(row.round);
+      if (round === null) continue;
+      if (best === null || round > best) best = round;
+    }
+    return best;
+  } catch {
+    return null;
+  }
+}
 
 export interface ScheduleRow {
   round?: string;
@@ -103,10 +143,15 @@ export function parseScheduleRound(round: string | undefined): number | null {
  * Collapses the schedule into one [first, last] span per round and returns the
  * earliest round whose last fixture has not yet passed plus the grace window.
  * Past the final round, returns the last round of the season.
+ *
+ * Returns `null` when the week genuinely cannot be determined: the live
+ * schedule is unreadable AND no completed results exist to anchor on. It never
+ * invents a week — announcing a confident wrong round is worse than admitting
+ * the week is unknown, because the UI then pins the wrong value.
  */
-export async function deriveWeek(now = new Date()): Promise<number> {
+export async function deriveWeek(now = new Date()): Promise<number | null> {
   const schedule = await loadSeasonSchedule();
-  if (!schedule || schedule.length === 0) return FALLBACK_WEEK;
+  if (!schedule || schedule.length === 0) return lastCompletedRound(now);
 
   const byRound = new Map<number, { first: number; last: number }>();
   for (const row of schedule) {
@@ -120,7 +165,7 @@ export async function deriveWeek(now = new Date()): Promise<number> {
       cur.last = Math.max(cur.last, when);
     }
   }
-  if (byRound.size === 0) return FALLBACK_WEEK;
+  if (byRound.size === 0) return lastCompletedRound(now);
 
   const rounds = [...byRound.entries()].sort((a, b) => a[0] - b[0]);
   for (const [round, span] of rounds) {

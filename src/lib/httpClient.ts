@@ -258,7 +258,12 @@ const MEM_TTL_MS = 60 * 1000; // 60 s for successful responses
 // Negative cache: a provider that just failed 4 times will almost certainly
 // fail again a second later. Remembering that for a short while turns a
 // 40-second retry storm into an instant `null`.
-const NEG_TTL_MS = Number(process.env.HTTP_NEGATIVE_TTL_MS ?? 20_000);
+//
+// It is deliberately much shorter than the success TTL: a cached failure is a
+// guess about the future, not data. Long-lived failures here were how a
+// transient outage became a stale matchweek — the caller kept receiving `null`
+// and degrading to a fixed fallback instead of retrying.
+const NEG_TTL_MS = Number(process.env.HTTP_NEGATIVE_TTL_MS ?? 5_000);
 
 // Single-flight: identical concurrent GETs share one network round trip.
 const inFlightByUrl = new Map<string, Promise<unknown>>();
@@ -434,8 +439,13 @@ export async function resilientJson<T>(
   if (cached) {
     const age = Date.now() - cached.at;
     if (cached.ok && age < ttl) return cached.data as T;
-    // Negative cache hit — the upstream just failed; don't re-run the storm.
-    if (!cached.ok && age < NEG_TTL_MS) return null;
+    // Negative cache: suppress the retry storm, but only for a moment. Once it
+    // expires the entry is dropped entirely so the next caller genuinely
+    // retries instead of being served a stale failure as if it were a result.
+    if (!cached.ok) {
+      if (age < NEG_TTL_MS) return null;
+      memCache.delete(url);
+    }
   }
 
   // Single-flight: if the same URL is already being fetched, await that one.
