@@ -159,7 +159,7 @@ describe("fetchSettlementResults — ESPN summary first", () => {
     expect(result?.kickoffAt).toBe("2026-09-09T19:00:00Z");
     // The summary result is indexable by label too (both team orders).
     expect(provider.find(null, "Bodo/Glimt vs Bayern Munich")?.homeScore).toBe(1);
-    expect(provider.sourceCounts()).toEqual({ espnSummary: 1, scoreboard: 0, footballData: 0 });
+    expect(provider.sourceCounts()).toEqual({ espnSummary: 1, scoreboard: 0, footballData: 0, footballDataOrg: 0 });
 
     // The exact diagnostic lines requested for the settlement logs.
     expect(logs).toContain(
@@ -206,7 +206,7 @@ describe("fetchSettlementResults — ESPN summary first", () => {
     const provider = await fetchSettlementResults(queues({ dailyPicks: [dailyPickRow()] }));
 
     expect(provider.find(EVENT_ID)?.homeScore).toBe(3);
-    expect(provider.sourceCounts()).toEqual({ espnSummary: 1, scoreboard: 0, footballData: 0 });
+    expect(provider.sourceCounts()).toEqual({ espnSummary: 1, scoreboard: 0, footballData: 0, footballDataOrg: 0 });
   });
 
   it("falls back to the scoreboard feed when the summary is empty, and says so", async () => {
@@ -216,7 +216,7 @@ describe("fetchSettlementResults — ESPN summary first", () => {
     const provider = await fetchSettlementResults(queues({ dailyPicks: [dailyPickRow()] }));
 
     expect(provider.find(EVENT_ID)?.homeScore).toBe(3);
-    expect(provider.sourceCounts()).toEqual({ espnSummary: 0, scoreboard: 1, footballData: 0 });
+    expect(provider.sourceCounts()).toEqual({ espnSummary: 0, scoreboard: 1, footballData: 0, footballDataOrg: 0 });
     expect(logs).toContain(`[Settle] ESPN summary empty for event ${EVENT_ID} — trying next source`);
   });
 

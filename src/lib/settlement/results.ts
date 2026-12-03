@@ -42,6 +42,7 @@
 import type { PendingAccumulator, PendingDailyPick, PendingValueBet } from "@/db/queries/settlement";
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
 import { statsAggregator } from "@/lib/data/aggregator";
+import { getFinishedMatches } from "@/lib/footballData";
 import { LEAGUES } from "@/lib/leagues";
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
 import {
@@ -173,12 +174,13 @@ export function collectResultProbes(queues: SettlementQueues): ResultProbe[] {
 }
 
 /** Which source answered for a match — reported in the settlement log lines. */
-export type ResultSource = "espn-summary" | "scoreboard" | "football-data";
+export type ResultSource = "espn-summary" | "scoreboard" | "football-data" | "football-data-org";
 
 export interface ResultSourceCounts {
   espnSummary: number;
   scoreboard: number;
   footballData: number;
+  footballDataOrg: number;
 }
 
 export class ResultsProvider {
@@ -262,12 +264,14 @@ export class ResultsProvider {
     let espnSummary = 0;
     let scoreboard = 0;
     let footballData = 0;
+    let footballDataOrg = 0;
     for (const source of this.resultSources.values()) {
       if (source === "espn-summary") espnSummary++;
       else if (source === "football-data") footballData++;
+      else if (source === "football-data-org") footballDataOrg++;
       else scoreboard++;
     }
-    return { espnSummary, scoreboard, footballData };
+    return { espnSummary, scoreboard, footballData, footballDataOrg };
   }
 
   get size(): number { return this.byKey.size; }
@@ -1080,6 +1084,47 @@ async function addFootballDataFallback(provider: ResultsProvider): Promise<void>
   }
 }
 
+/**
+ * football-data.org as a fourth result source.
+ *
+ * This is a *different* provider from the Football-Data CSV above: it is live,
+ * keyed (`FOOTBALL_DATA_KEY`) and returns finished matches for the current
+ * competition directly, so it stays correct in windows where the season CSV has
+ * not yet been regenerated. It is skipped entirely when no key is set, matching
+ * the app-wide rule that a missing key is a skip, never a failure.
+ *
+ * Entries already resolved by ESPN or the CSV are never overwritten.
+ */
+async function addFootballDataOrgFallback(provider: ResultsProvider): Promise<void> {
+  if ((process.env.FOOTBALL_DATA_KEY ?? "").trim().length === 0) return;
+  let matches: Awaited<ReturnType<typeof getFinishedMatches>>;
+  try {
+    matches = await getFinishedMatches("eng.1", 40);
+  } catch {
+    return; // fail-soft: a broken key/plan never blocks a settlement run
+  }
+  for (const match of matches) {
+    if (match.homeScore === null || match.awayScore === null) continue;
+    if (!match.date) continue;
+    const label = `${match.homeTeam} vs ${match.awayTeam}`;
+    if (provider.find(null, label)) continue;
+    provider.addResult(
+      {
+        eventId: `football-data-org:${match.date}:${match.homeTeam}:${match.awayTeam}`,
+        leagueSlug: "eng.1",
+        date: match.date,
+        kickoffAt: `${match.date}T15:00:00Z`,
+        homeName: match.homeTeam,
+        awayName: match.awayTeam,
+        homeScore: match.homeScore,
+        awayScore: match.awayScore,
+      },
+      "football-data-org",
+      [label],
+    );
+  }
+}
+
 export async function fetchSettlementResults(queues: SettlementQueues): Promise<ResultsProvider> {
   const provider = new ResultsProvider();
 
@@ -1097,12 +1142,13 @@ export async function fetchSettlementResults(queues: SettlementQueues): Promise<
   // fewer fixtures than exist — top up from the Football-Data CSV that the
   // predictor already reads. ESPN entries always win.
   await addFootballDataFallback(provider);
+  await addFootballDataOrgFallback(provider);
 
-  const { espnSummary, scoreboard, footballData } = provider.sourceCounts();
+  const { espnSummary, scoreboard, footballData, footballDataOrg } = provider.sourceCounts();
   console.log(
     `[Settle] Results indexed: ${provider.all().length} finished match(es) — ` +
     `${espnSummary} from the ESPN summary endpoint, ${scoreboard} from the scoreboard feed, ` +
-    `${footballData} from the Football-Data CSV`,
+    `${footballData} from the Football-Data CSV, ${footballDataOrg} from football-data.org`,
   );
   return provider;
 }
