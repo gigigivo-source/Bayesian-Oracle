@@ -6,9 +6,15 @@
  * One column, one scroll, one floating action. No sidebar, no detail page, no
  * navigation: the whole job is "scan ten cards, fix the flagged one, submit".
  *
- * Week resolution: reads `?week=` if present, otherwise lets the route decide
- * and mirrors the answer back into the URL so the page is shareable and a
- * refresh lands on the same slate.
+ * Week resolution: reads `?week=` if present, otherwise lets the route decide.
+ *
+ * The auto-resolved week is deliberately NOT written back into the URL. Doing
+ * that latched the app onto whatever week the server first returned: a single
+ * transient failure made `deriveWeek` fall back, the fallback was mirrored into
+ * `?week=N`, and from then on `?week=N` was authoritative forever — so the app
+ * stayed 2–3 weeks stale even after the underlying fetch recovered. The live
+ * week is tracked in local state only; the URL carries a week only when the
+ * user explicitly picks one.
  */
 
 import { useCallback, useMemo, useState } from "react";
@@ -37,20 +43,13 @@ export function CommanderView() {
   const week = weekFromUrl;
 
   /**
-   * When the server derives a week (no `?week=`), reflect it in the URL. This
-   * is what makes a refresh or a shared link land on the same slate.
+   * Track the server-derived week so "jump to now" works, but never pin it into
+   * the URL. Pinning froze the app on a stale week permanently; local state
+   * re-derives on every load instead.
    */
-  const onResolvedWeek = useCallback(
-    (resolved: number) => {
-      // The first response to a request with no `?week=` IS the live week.
-      setCurrentWeek((prev) => (prev === null && weekFromUrl === null ? resolved : prev));
-      if (weekFromUrl === resolved) return;
-      const search = new URLSearchParams();
-      search.set("week", String(resolved));
-      history.replaceState(null, "", `?${search.toString()}`);
-    },
-    [weekFromUrl],
-  );
+  const onResolvedWeek = useCallback((resolved: number) => {
+    setCurrentWeek((prev) => (prev === null ? resolved : prev));
+  }, []);
 
   const { rows, resolvedWeek, loading, error, reload } = useSlate(week, onResolvedWeek);
   const activeWeek = resolvedWeek ?? week ?? 0;

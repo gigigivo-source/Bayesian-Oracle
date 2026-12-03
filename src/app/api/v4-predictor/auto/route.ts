@@ -418,7 +418,17 @@ export async function GET(request: Request) {
   try {
     // Resolve the week server-side so every client agrees on it. An explicit
     // `?week=` always wins; otherwise walk forward from the live schedule.
-    let week = requestedWeek ?? (await deriveWeek(new Date()));
+    const derived = requestedWeek === null ? await deriveWeek(new Date()) : requestedWeek;
+    if (derived === null) {
+      // The week is genuinely unknown (schedule and results both unreadable).
+      // Say so rather than inventing a round — a confident wrong week is what
+      // pinned the app to MW11 for three weeks.
+      return NextResponse.json(
+        { error: "week_unavailable", message: "Could not determine the current matchweek." },
+        { status: 503 },
+      );
+    }
+    let week = derived;
     let rawFixtures = await espn.fetchScoreboard("eng.1", undefined, week);
     let hasMatchweeks = rawFixtures.some((f) => typeof f.matchweek === "number");
     let forWeek = hasMatchweeks

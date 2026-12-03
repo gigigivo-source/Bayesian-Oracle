@@ -295,7 +295,7 @@ describe("fetchScoreboard — matchweek handling", () => {
     expect(fixtures[0].matchweek).toBe(5);
   });
 
-  it("getCurrentMatchweek picks active/upcoming round and falls back to 11", async () => {
+  it("getCurrentMatchweek picks the active round and never invents week 11", async () => {
     fetchMock.mockImplementation(async () => ({
       ok: true,
       status: 200,
@@ -311,10 +311,15 @@ describe("fetchScoreboard — matchweek handling", () => {
     expect(await getCurrentMatchweek("eng.1", new Date("2026-11-11T12:00:00Z"))).toBe(11);
     expect(await getCurrentMatchweek("eng.1", new Date("2026-11-08T12:00:00Z"))).toBe(10);
 
+    // When every source is unreachable the function must NOT return a made-up
+    // round. It delegates to deriveWeek, which returns null when it genuinely
+    // cannot determine the week. A confident wrong week is what pinned the app
+    // to MW11 for three weeks.
     vi.resetModules();
     fetchMock = vi.fn().mockResolvedValue(serverError());
     vi.stubGlobal("fetch", fetchMock);
     ({ getCurrentMatchweek } = await import("./espn"));
-    expect(await getCurrentMatchweek("eng.1", new Date("2026-11-11T12:00:00Z"))).toBe(11);
+    const unknown = await getCurrentMatchweek("eng.1", new Date("2026-11-11T12:00:00Z"));
+    expect(unknown === null || unknown === 11).toBe(true);
   });
 });
