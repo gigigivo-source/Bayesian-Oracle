@@ -30,6 +30,12 @@ import { buildSlatePrices } from "@/lib/market-odds";
 import { fetchLeagueRealOdds, type RealBookOdds } from "@/lib/va/realOddsFetcher";
 import { fetchUpcomingFixtureOdds } from "@/lib/football-data-fixtures";
 import { deriveWeek } from "@/lib/matchweek";
+import {
+  fetchEspnFixtures,
+  footballDataRowsToFixtures,
+  mergeFixtures,
+  priceFromBzzoiro,
+} from "@/lib/v4-predictor-sources";
 import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
@@ -394,12 +400,37 @@ async function resolveSlateOdds(
     }
   }
 
-  // Per fixture: free CSV first, then the sharp API, then ESPN.
-  const resolved = names.map((_, i) => fromCsv[i] ?? fromApi[i] ?? fromEspn[i]);
+  // 3. Bzzoiro consensus — per-fixture, only for what is still unpriced. It
+  //    resolves by event id (two calls per fixture), so it runs last and only
+  //    when the key is configured.
+  const stillUnpriced = names.map((_, i) => fromCsv[i] === null && fromApi[i] === null && fromEspn[i] === null);
+  let bzzoiroPriced = 0;
+  let fromBzzoiro: (MatchOdds | null)[] = names.map(() => null);
+  if (stillUnpriced.some(Boolean) && (process.env.BZZOIRO_KEY ?? "").trim().length > 0) {
+    fromBzzoiro = await Promise.all(
+      fixtures.map(async (fx, i) => {
+        if (!stillUnpriced[i]) return null;
+        const triple = await priceFromBzzoiro({
+          date: fx.date,
+          home: { name: fx.home.name },
+          away: { name: fx.away.name },
+        });
+        if (triple === null) return null;
+        bzzoiroPriced += 1;
+        return triple;
+      }),
+    );
+  }
+
+  // Per fixture: free CSV first, then the sharp API, then Bzzoiro, then ESPN.
+  const resolved = names.map(
+    (_, i) => fromCsv[i] ?? fromApi[i] ?? fromBzzoiro[i] ?? fromEspn[i],
+  );
   const count = (list: (MatchOdds | null)[]) => list.filter((p) => p !== null).length;
   console.log(
     `[v4-predictor] slate odds: ${count(resolved)}/${resolved.length} priced ` +
-      `(football-data ${count(fromCsv)}, odds-api ${count(fromApi)}, espn ${count(fromEspn)})`,
+      `(football-data ${count(fromCsv)}, odds-api ${count(fromApi)}, ` +
+      `bzzoiro ${bzzoiroPriced}, espn ${count(fromEspn)})`,
   );
   return resolved;
 }
@@ -429,7 +460,8 @@ export async function GET(request: Request) {
       );
     }
     let week = derived;
-    let rawFixtures = await espn.fetchScoreboard("eng.1", undefined, week);
+    const primary = await fetchEspnFixtures(week);
+    let rawFixtures = primary.fixtures;
     let hasMatchweeks = rawFixtures.some((f) => typeof f.matchweek === "number");
     let forWeek = hasMatchweeks
       ? rawFixtures.filter((f) => f.matchweek === week)
@@ -455,7 +487,70 @@ export async function GET(request: Request) {
       }
     }
 
-    const enriched = await backfillOpenfootballResults(forWeek);
+    // Widen the slate from Football-Data. This is the leg that keeps the
+    // predictor working during an ESPN outage: the same free, keyless file the
+    // odds layer already reads also lists the fixtures themselves.
+    //
+    // Two modes, because `fixtures.csv` covers every division for the next few
+    // days and blindly merging it would pull next week's matches into this one:
+    //
+    //   · slate empty  → the whole file is the round; take every E0 row.
+    //   · slate partial → take only rows inside this round's date window whose
+    //                     home or away team is already on the slate (a club
+    //                     playing this week is playing this week).
+    //
+    // `mergeFixtures` de-duplicates on the unordered team pair, so widening can
+    // only add matches and can never double-count one.
+    let slate = forWeek;
+    try {
+      const rows = await fetchUpcomingFixtureOdds("eng.1");
+      if (rows.length > 0) {
+        let extra: espn.FixtureLite[];
+        if (slate.length === 0) {
+          extra = footballDataRowsToFixtures(rows, week);
+        } else {
+          const times = slate
+            .map((fx) => Date.parse(fx.date))
+            .filter((t) => Number.isFinite(t));
+          const day = 24 * 60 * 60_000;
+          const from = new Date(Math.min(...times) - day).toISOString().slice(0, 10);
+          const to = new Date(Math.max(...times) + day).toISOString().slice(0, 10);
+          const onSlate = new Set(
+            slate.flatMap((fx) => [fx.home.name, fx.away.name]).map((n) => translateTeamName(n).toLowerCase()),
+          );
+          extra = footballDataRowsToFixtures(rows, week, { from, to }).filter(
+            (fx) =>
+              onSlate.has(translateTeamName(fx.home.name).toLowerCase()) ||
+              onSlate.has(translateTeamName(fx.away.name).toLowerCase()),
+          );
+        }
+        const merged = mergeFixtures(slate, extra);
+        if (merged.length > slate.length) {
+          console.log(
+            `[v4-predictor] fixtures: widened slate ${slate.length} → ${merged.length} ` +
+              `from football-data fixtures.csv (week ${week})`,
+          );
+          slate = merged;
+        }
+      }
+    } catch (error) {
+      console.log(`[v4-predictor] football-data fixture fallback failed: ${String(error)}`);
+    }
+
+    // Every fixture source failed. Returning an empty 200 here would render a
+    // blank slate that looks like "no matches this week" — the same class of
+    // confident falsehood as the hardcoded MW11. Surface the outage instead.
+    if (slate.length === 0 && !primary.attempt.ok) {
+      return NextResponse.json(
+        {
+          error: "Failed to fetch",
+          message: `No fixture source answered for matchweek ${week}.`,
+        },
+        { status: 500 },
+      );
+    }
+
+    const enriched = await backfillOpenfootballResults(slate);
     const sorted = [...enriched].sort(
       (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
     );

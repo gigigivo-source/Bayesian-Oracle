@@ -14,11 +14,11 @@
 import type { SourceHandler } from "./context";
 import type { StatField, StatSourceName } from "../types";
 
-// import { apiFootballSource } from "./apiFootball";
-// import { datafcSource } from "./datafc";
+import { apiFootballSource } from "./apiFootball";
+import { datafcSource } from "./datafc";
 // import { fbrefSource } from "./fbref";
 // import { githubDatasetsSource } from "./githubDatasets";
-// import { highlightlySource } from "./highlightly";
+import { highlightlySource } from "./highlightly";
 // import { openligadbSource } from "./openligadb";
 // import { statsbombSource } from "./statsbomb";
 // import { understatSource } from "./understat";
@@ -34,20 +34,30 @@ import { thesportsdbSource } from "./thesportsdb";
  */
 export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   "SportScore": sportscoreSource,
-  // DISABLED 2026-09-17 — user's free tier is exhausted (no current-season team stats available)
-  // "API-Football": apiFootballSource,
+  // ENABLED (keyed, opt-in). The 2026-09-17 note recorded an exhausted free
+  // tier, not a broken integration. `available()` is false without
+  // API_FOOTBALL_KEY/FOOTBALL_API_KEY, so registering costs nothing until a key
+  // is present — and once it is, this is the richest source in the app (28 stat
+  // fields, including xg and xgPerShot). Leaving it unregistered made setting
+  // the key a no-op, which is the definition of disconnected wiring.
+  "API-Football": apiFootballSource,
   // DISABLED 2026-09-17 — open data is historical only; no 2026 fixtures
   // "StatsBomb": statsbombSource,
-  // DISABLED 2026-09-17 — requires a self-hosted sidecar endpoint not running
-  // "datafc": datafcSource,
+  // ENABLED (keyed, opt-in). Gated on DATAFCC_ENDPOINT, so it is inert unless
+  // the operator actually runs the sidecar. Previously a self-hosted endpoint
+  // that was switched on could never be reached because the handler was never
+  // registered.
+  "datafc": datafcSource,
   // DISABLED 2026-09-17 — 403 from Cloudflare WAF on the user's network
   // "FBref": fbrefSource,
   // DISABLED 2026-09-17 — 2026 pages do not exist yet (404)
   // "Understat": understatSource,
   // DISABLED 2026-09-17 — German leagues only
   // "OpenLigaDB": openligadbSource,
-  // DISABLED 2026-09-17 — host api.highlightly.com unreachable from user's network (curl returns 000)
-  // "Highlightly": highlightlySource,
+  // ENABLED (keyed, opt-in). Gated on HIGHLIGHTLY_KEY and fail-soft, so a
+  // blocked host costs one timed-out probe per scan, not a failed run.
+  // Registering it means setting the key is sufficient to activate it.
+  "Highlightly": highlightlySource,
   // DISABLED 2026-09-17 — World Cup 2026 only
   // "worldcup2026": worldcup2026Source,
   "TheSportsDB": thesportsdbSource,

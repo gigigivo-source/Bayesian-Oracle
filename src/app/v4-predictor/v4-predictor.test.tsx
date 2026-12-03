@@ -315,7 +315,11 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
     const { GET } = await import("@/app/api/v4-predictor/auto/route");
     const response = await GET(new Request("http://localhost:3000/api/v4-predictor/auto?week=11"));
     expect(response.status).toBe(500);
-    expect(await response.json()).toEqual({ error: "Failed to fetch" });
+    const body = await response.json();
+    // The `error` code is the contract clients switch on; `message` explains
+    // which layer failed so a blank slate is never mistaken for "no matches".
+    expect(body.error).toBe("Failed to fetch");
+    expect(typeof body.message).toBe("string");
 
     errSpy.mockRestore();
   });
