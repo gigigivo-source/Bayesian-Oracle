@@ -58,6 +58,7 @@ import {
   type SettlementQueues,
 } from "@/lib/settlement/results";
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
+import { captureError } from "@/lib/monitoring";
 import { evaluateFinishedMatch } from "@/lib/engine";
 import { runOracleWithStandings } from "@/lib/engine/oracle";
 import type { RankingMode } from "@/lib/engine/selector";
@@ -74,6 +75,13 @@ const SWEEP_LIMIT = (force = false) => {
   const raw = Number(env("CRON_SETTLE_SWEEP_LIMIT"));
   return Number.isFinite(raw) && raw > 0 ? raw : 100_000;
 };
+
+/**
+ * Max number of individual per-row failures captured to error_log in a single
+ * backfill pass. Past this, failures are still counted but not persisted —
+ * a broken database must not be amplified into thousands of write attempts.
+ */
+const CAPTURE_LIMIT = 5;
 
 // ─── Fixture reconstruction for performance_log refresh ─────────────────────
 
@@ -187,8 +195,8 @@ function performanceRowOutcome(
  */
 export async function backfillStalePerformanceOutcomes(
   force = false,
-): Promise<{ stamped: number; win: number; loss: number; push: number }> {
-  const tallies = { stamped: 0, win: 0, loss: 0, push: 0 };
+): Promise<{ stamped: number; win: number; loss: number; push: number; failed: number }> {
+  const tallies = { stamped: 0, win: 0, loss: 0, push: 0, failed: 0 };
   const stale = await db
     .select()
     .from(performanceLog)
@@ -209,14 +217,37 @@ export async function backfillStalePerformanceOutcomes(
         .where(and(eq(performanceLog.id, row.id), eq(performanceLog.outcome, "pending")));
       tallies.stamped++;
       tallies[outcome]++;
-    } catch {
-      // best-effort per row
+    } catch (err) {
+      // This used to be a silent catch. The consequence was silent data
+      // corruption, not a lost log line: the row's outcome column never moved
+      // off 'pending', and every UI reads `outcome`, so a finished match kept
+      // displaying as PENDING forever with no trace of why the stamp failed.
+      // The failure is counted and reported in the run summary below.
+      //
+      // The capture is CAPPED deliberately. The sweep limit defaults to 100,000
+      // rows, so a persistent failure (dead connection, revoked grant) would
+      // otherwise attempt 100,000 more writes into error_log — each of which
+      // would also fail — and turn a partial failure into a maxDuration timeout.
+      // The first few are recorded; the rest are counted and reported.
+      tallies.failed++;
+      if (tallies.failed <= CAPTURE_LIMIT) {
+        await captureError("cron/settle:backfillStaleOutcomes", err, {
+          context: { performanceLogId: row.id, eventId: row.eventId, outcome },
+        });
+      }
     }
   }
   console.log(
     `[Settle][backfill] Stamped ${tallies.stamped} stale outcome rows ` +
-      `(${tallies.win} win, ${tallies.loss} loss, ${tallies.push} push).`,
+      `(${tallies.win} win, ${tallies.loss} loss, ${tallies.push} push, ${tallies.failed} FAILED).`,
   );
+  if (tallies.failed > 0) {
+    console.error(
+      `[Settle][backfill] ${tallies.failed} row(s) could NOT be stamped and are still ` +
+        `showing as PENDING. ${Math.min(tallies.failed, CAPTURE_LIMIT)} recorded in error_log` +
+        `${tallies.failed > CAPTURE_LIMIT ? `, ${tallies.failed - CAPTURE_LIMIT} suppressed to avoid a write storm` : ""}.`,
+    );
+  }
   return tallies;
 }
 
@@ -914,6 +945,8 @@ async function fetchEspnEventTimeline(
 interface FeatureSettlePass {
   /** Legacy rankingMode='S' rows tagged feature='corners' by the backfill. */
   backfilledCorners: number;
+  /** True when the corners backfill UPDATE threw — see the catch in settleFeaturePicks. */
+  cornersBackfillFailed: boolean;
   /** Corner picks settled this run. */
   corners: number;
   /** First 5 Minutes picks settled this run. */
@@ -936,7 +969,8 @@ function detailOutcomeForUpdate(outcome: string): string {
 
 export async function settleFeaturePicks(force = false): Promise<FeatureSettlePass> {
   const pass: FeatureSettlePass = {
-    backfilledCorners: 0, corners: 0, first5: 0, won: 0, lost: 0, push: 0,
+    backfilledCorners: 0, cornersBackfillFailed: false, corners: 0, first5: 0,
+    won: 0, lost: 0, push: 0,
     voided: 0, stillPending: 0, failed: 0, matches: 0, resolvedByLeague: {},
   };
 
@@ -952,8 +986,13 @@ export async function settleFeaturePicks(force = false): Promise<FeatureSettlePa
         isNotNull(performanceLog.market),
       ));
     pass.backfilledCorners = backfill.rowCount ?? 0;
-  } catch {
-    // best-effort — retried on the next sweep
+  } catch (err) {
+    // Previously silent. A failure here leaves legacy sure-corner rows with
+    // feature = NULL, so the feature pass below never selects them: those picks
+    // are excluded from /performance/corners and stay stuck at 'pending'
+    // indefinitely. The next sweep retries, but nothing said so.
+    pass.cornersBackfillFailed = true;
+    await captureError("cron/settle:cornersFeatureBackfill", err);
   }
 
   const pending = await db
@@ -1271,7 +1310,8 @@ async function runAllLeagueSettlement(force = false): Promise<SettleSweepSummary
   // 3) Dedicated feature picks — Sure Bet Corners (feature = 'corners') and
   //    First 5 Minutes (feature = 'first5').
   let featurePicks: FeatureSettlePass = {
-    backfilledCorners: 0, corners: 0, first5: 0, won: 0, lost: 0, push: 0, voided: 0,
+    backfilledCorners: 0, cornersBackfillFailed: false, corners: 0, first5: 0,
+    won: 0, lost: 0, push: 0, voided: 0,
     stillPending: 0, failed: 0, matches: 0, resolvedByLeague: {},
   };
   try {
