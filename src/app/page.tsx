@@ -266,7 +266,7 @@ export default function Home() {
         ) : null}
 
         <footer className="bg-slate-900 py-4 text-center text-xs text-slate-300 font-mono">
-          ĞIGI GIVØ Proprietary Sportsbook Engine · Real Data Mesh · Zero Simulation
+          ĞIGI GIVØ Proprietary Sportsbook Engine · Real Data Mesh · Simulated Engines Clearly Labelled
         </footer>
       </div>
     </div>
@@ -784,40 +784,52 @@ function TopFeed({
   // UTC day is computed in useUtcClock() after mount and refreshed every minute.
   const todayStr = todayUtc ?? "";
 
-  // Filter fixtures to today only, using the same UTC calendar day everywhere.
-  const filterToday = (fx: FixtureLite) => utcDateKey(fx.date) === todayStr;
-
-  // Sort league blocks by importance tier (biggest competitions first).
-  // Sorting is applied AFTER date / league-chip filtering so it never changes
-  // which fixtures are shown, only their order.
-  const filterBlocks = (blocks: FeaturedBlock[]) =>
-    blocks
-      .map((b) => ({
-        ...b,
-        upcoming: (b.upcoming ?? []).filter(showTodayOnly ? (f) => filterToday(f) : () => true),
-        results:  (b.results  ?? []).filter(showTodayOnly ? (f) => filterToday(f) : () => true),
-      }))
-      .filter((b) => b.upcoming.length > 0 || b.results.length > 0)
-      .sort(compareLeagueBlockPriority);
-
   // Today must be one globally sorted list. Rendering `extra` before
   // `featured` meant a T4/T5 league could appear above Champions League even
   // though each array was individually sorted. Combine first, filter second,
   // then run the shared T1 → T6 comparator once across the whole tab.
-  const filteredBlocks = filterBlocks(
-    showTodayOnly
+  //
+  // MEMOISED because this spreads every block and allocates two filtered arrays
+  // per block. It used to run on every render, and this component re-renders on
+  // the 60 s UTC clock tick (`useUtcClock`) and the 15 s live poll — up to five
+  // times a minute for data that only changes when `data`, `showTodayOnly`,
+  // `filterSlug` or the calendar day change.
+  //
+  // `todayStr` IS a dependency even though it is derived, and omitting it would
+  // be a real bug: `filterToday` compares against it, and it flips at UTC
+  // midnight while every other input stays identical. Without it the "Today"
+  // tab would keep showing yesterday's fixtures until the user toggled a filter.
+  // It changes only when the day rolls over, so the memo still holds across
+  // the poll ticks that motivated this change.
+  const filteredBlocks = useMemo(() => {
+    const filterToday = (fx: FixtureLite) => utcDateKey(fx.date) === todayStr;
+    const keep = showTodayOnly ? filterToday : () => true;
+    const source: FeaturedBlock[] = showTodayOnly
       ? [...data.featured, ...data.extra]
       : filterSlug
         ? data.featured.filter((b) => b.slug === filterSlug)
-        : data.featured,
-  );
+        : data.featured;
 
-  const todayMatchCount = showTodayOnly
-    ? filteredBlocks.reduce(
-        (count, block) => count + block.upcoming.length + block.results.length,
-        0,
-      )
-    : 0;
+    return source
+      .map((b) => ({
+        ...b,
+        upcoming: (b.upcoming ?? []).filter(keep),
+        results:  (b.results  ?? []).filter(keep),
+      }))
+      .filter((b) => b.upcoming.length > 0 || b.results.length > 0)
+      .sort(compareLeagueBlockPriority);
+  }, [data, showTodayOnly, filterSlug, todayStr]);
+
+  const todayMatchCount = useMemo(
+    () =>
+      showTodayOnly
+        ? filteredBlocks.reduce(
+            (count, block) => count + block.upcoming.length + block.results.length,
+            0,
+          )
+        : 0,
+    [filteredBlocks, showTodayOnly],
+  );
 
   return (
     <div className="space-y-10">
