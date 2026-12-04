@@ -211,7 +211,9 @@ export async function getCachedMeshProfile(
   // Current cache entries are not point-in-time snapshots. Never read or
   // overwrite them for a cutoff request.
   if (beforeDate !== undefined) return buildMeshProfile(teamName, leagueSlug, beforeDate);
-  const key = `${leagueSlug}|${teamName}`.toLowerCase().trim();
+  // Old profiles could contain missing boxscore statistics recorded as zero.
+  // Use a new cache namespace rather than treating those rows as observations.
+  const key = `observed-v2|${leagueSlug}|${teamName}`.toLowerCase().trim();
 
   // 1. Try cache.
   try {

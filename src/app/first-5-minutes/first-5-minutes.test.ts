@@ -296,6 +296,12 @@ it("renders Premier League, La Liga, then UEFA Champions League with kickoff-sor
 
 // ─── Recent Results section ───────────────────────────────────────────────────
 
+it("shows an explicit warning for incomplete or cached fallback results", async () => {
+  const payload = { ...first5Payload([]), warning: "Scan was incomplete; please retry." };
+  const container = await renderBoard(pageFetchMock(payload, { ok: true, matches: [] }));
+  expect(container.querySelector('[role="status"]')?.textContent).toContain("Scan was incomplete");
+});
+
 describe("Recent Results section", () => {
   it("summarises the settled markets and shows the 10 newest before the Show all toggle", async () => {
     const dates = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];

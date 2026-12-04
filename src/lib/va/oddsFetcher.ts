@@ -20,8 +20,10 @@
 //   A free key is served the consensus aggregate only: bookmaker_slug ===
 //   "consensus", bookmaker_name === "Consensus", one row per selection.
 //
-// Hard rules implemented here: 8s timeout per request, fail soft ([] / null on
+// Hard rules implemented here: 3s timeout per request, fail soft ([] / null on
 // any error), event-id resolution cached in memory, no price ever fabricated.
+
+import { resilientJson } from "@/lib/httpClient";
 
 export interface VaBookmakerOdds {
   bookmaker: string;
@@ -101,7 +103,6 @@ const BZOOIRO_BASE = (() => {
   const raw = (process.env.BZOOIRO_BASE ?? "https://sports.bzzoiro.com/api/v2").trim();
   return raw.replace(/\/+$/, "");
 })();
-const TIMEOUT_MS = 8000;
 const PAGE_LIMIT = 200; // API max
 const CACHE_TTL_MS = 30 * 60 * 1000; // event/fixture lists are safe to reuse within a scan window
 /** First attempt: kickoff date ±2 days. */
@@ -116,7 +117,7 @@ function getApiKey(): string {
   return (process.env.BZOOIRO_KEY ?? "").trim();
 }
 
-/** Shared GET with 8s timeout. Returns parsed JSON or null on any failure (fail soft). */
+/** Shared GET with a 3s ceiling and the host circuit breaker. Returns parsed JSON or null on any failure (fail soft). */
 async function bzGet<T>(path: string): Promise<T | null> {
   const key = getApiKey();
   if (!key) {
@@ -126,25 +127,13 @@ async function bzGet<T>(path: string): Promise<T | null> {
     }
     return null;
   }
-  const url = `${BZOOIRO_BASE}${path}`;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      headers: { Authorization: `Token ${key}` },
-      signal: controller.signal,
-      cache: "no-store",
-    });
-    if (!res.ok) {
-      console.log(`[VA][Bzzoiro] GET ${path} → HTTP ${res.status}`);
-      return null;
-    }
-    return (await res.json()) as T;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
+  return resilientJson<T>(`${BZOOIRO_BASE}${path}`, {
+    headers: { Authorization: `Token ${key}` },
+    timeoutMs: 3000,
+    totalTimeoutMs: 3000,
+    retries: 0,
+    cacheTtlMs: 0,
+  });
 }
 
 function pageRows<T>(data: BzPage<T> | T[] | null): T[] {
