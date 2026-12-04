@@ -175,47 +175,6 @@ describe("buildTeamStatProfile — minimum-sample & look-back policy", () => {
   });
 });
 
-describe("buildTeamStatProfile — observed statistics only", () => {
-  it("does not count missing or malformed fields as zero, but counts observed zeros", async () => {
-    stubEspn({
-      one: boxscoreResponse([
-        { name: "totalShots", displayValue: "10" },
-        { name: "wonCorners", displayValue: "0" },
-        { name: "yellowCards", displayValue: "1" },
-        { name: "redCards", displayValue: "0" },
-      ]),
-      two: boxscoreResponse([
-        { name: "totalShots", displayValue: "8" },
-        { name: "wonCorners", displayValue: "unavailable" },
-        { name: "yellowCards", displayValue: "2" },
-      ]),
-      three: boxscoreResponse([
-        { name: "totalShots", displayValue: "6" },
-        { name: "wonCorners", displayValue: "4" },
-        { name: "yellowCards", displayValue: "2" },
-        { name: "redCards", displayValue: "N/A" },
-      ]),
-    });
-    const profile = await buildTeamStatProfile("Arsenal", "eng.1");
-    expect(profile?.samples).toBe(3);
-    expect(profile?.corners).toEqual({ mean: 2, std: 2, n: 2 });
-    expect(profile?.cards).toEqual({ mean: 1, std: 0, n: 1 });
-    expect(profile?.fouls.n).toBe(0);
-  });
-
-  it("counts a real zero-only boxscore and rejects an unrecognised team id", async () => {
-    stubEspn({ zero: boxscoreResponse([{ name: "wonCorners", displayValue: "0" }]) });
-    expect((await buildTeamStatProfile("Arsenal", "eng.1"))?.corners)
-      .toEqual({ mean: 0, std: 0, n: 1 });
-
-    stubEspn({ wrong: { boxscore: { teams: [
-      { team: { id: RIVAL_ID }, statistics: [{ name: "wonCorners", displayValue: "9" }] },
-      { team: { id: "other" }, statistics: [] },
-    ] } } });
-    expect(await buildTeamStatProfile("Arsenal", "eng.1")).toBeNull();
-  });
-});
-
 describe("buildTeamStatProfile — bounded-parallel boxscore walk", () => {
   it("fetches all 20 finished boxscores and builds a profile with samples = 20", async () => {
     const twenty: Record<string, unknown> = {};

@@ -89,5 +89,4 @@ export interface First5MinutesData {
   cache: { ttlMinutes: number; hit: boolean };
   matches: First5Match[];
   error?: string;
-  warning?: string;
 }

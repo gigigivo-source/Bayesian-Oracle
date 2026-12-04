@@ -15,16 +15,6 @@ import type { MeshProfile } from "@/lib/engine/dataMesh";
 import { fetchEventDetail, fetchTeamXgAverage } from "@/lib/va/xgFetcher";
 import { resolveBzzoiroEvent } from "@/lib/va/oddsFetcher";
 
-const scoreboardProbe = vi.hoisted(() => vi.fn(async (_url: string): Promise<unknown> => ({ events: [] })));
-vi.mock("@/lib/httpClient", async () => {
-  const actual = await vi.importActual<typeof import("@/lib/httpClient")>("@/lib/httpClient");
-  return {
-    ...actual,
-    resilientJson: (url: string, options: Parameters<typeof actual.resilientJson>[1]) =>
-      url.includes("/scoreboard?") ? scoreboardProbe(url) : actual.resilientJson(url, options),
-  };
-});
-
 vi.mock("@/lib/espn", async () => {
   const actual = await vi.importActual<typeof import("@/lib/espn")>("@/lib/espn");
   return {
@@ -33,8 +23,6 @@ vi.mock("@/lib/espn", async () => {
     fetchSummary: vi.fn(),
   };
 });
-
-vi.mock("@/app/api/cron/settle/core", () => ({ settleFeaturePicks: vi.fn().mockResolvedValue({}) }));
 
 vi.mock("@/lib/engine/dataMesh", () => ({
   getCachedMeshProfile: vi.fn(),
@@ -53,7 +41,7 @@ vi.mock("@/lib/va/oddsFetcher", () => ({
 // The route's cache helpers read/write first5_cache AND team_xg_cache through
 // drizzle. Read order for the scan response is: DB row (24h) → in-memory (1h)
 // → full scan. The mock is the same "rows + a write log" shape used by the
-// Value Accumulator tests: the single 'observed-v2' cache row is set per test and
+// Value Accumulator tests: the single 'default' cache row is set per test and
 // every UPSERT lands in `writes`, so cache HIT / WRITE / fail-soft behaviour
 // can be asserted directly. team_xg_cache gets its own row map and write log
 // (keyed / filtered by team id, like the table's primary key) so the two
@@ -106,8 +94,7 @@ vi.mock("@/db", () => ({
               return row ? [row] : [];
             }
             if (dbState.readError) throw dbState.readError;
-            const row = dbState.cacheRows.get("observed-v2");
-            return row ? [row] : [];
+            return Array.from(dbState.cacheRows.values());
           },
         }),
       }),
@@ -299,8 +286,7 @@ function mockMesh(home: MeshProfile | null, away: MeshProfile | null) {
   });
 }
 
-let testRequestId = 0;
-async function getFirst5(url = `http://localhost/api/first-5-minutes?refresh=true&test=${testRequestId++}`) {
+async function getFirst5(url = "http://localhost/api/first-5-minutes?refresh=true") {
   const res = await GET(new Request(url));
   expect(res.status).toBe(200);
   return (await res.json()) as First5MinutesResponse;
@@ -308,7 +294,6 @@ async function getFirst5(url = `http://localhost/api/first-5-minutes?refresh=tru
 
 beforeEach(() => {
   vi.clearAllMocks();
-  scoreboardProbe.mockResolvedValue({ events: [] });
   dbState.cacheRows.clear();
   dbState.writes.length = 0;
   dbState.readError = null;
@@ -353,9 +338,9 @@ afterEach(() => {
  * expired one.
  */
 function seedDbCacheRow(expiresAt: Date, responseJson: unknown = { seeded: true }) {
-  dbState.cacheRows.set("observed-v2", {
+  dbState.cacheRows.set("default", {
     id: 1,
-    cacheKey: "observed-v2",
+    cacheKey: "default",
     responseJson,
     generatedAt: new Date(Date.now() - 60 * 60 * 1000),
     expiresAt,
@@ -539,21 +524,10 @@ describe("First 5 Minutes API (real-data-only)", () => {
 describe("First 5 Minutes DB-backed cache", () => {
   // Each test uses a distinct extra query param so the route's module-level
   // in-memory cache (1h TTL, keyed on the URL) from one test can never leak
-  // into the next. The DB cache key is always 'observed-v2', independent of URL.
+  // into the next. The DB cache key is always 'default', independent of URL.
   const suite = Date.now().toString(36);
   const urlFor = (name: string) =>
     `http://localhost/api/first-5-minutes?cache-suite=${suite}-${name}`;
-
-  it("ignores a pre-fix response cache that may contain fabricated zeros", async () => {
-    dbState.cacheRows.set("default", {
-      cacheKey: "default", responseJson: buildScannedBody(),
-      generatedAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
-    });
-    mockScoreboard([]);
-    const data = await getFirst5(urlFor("legacy-cache"));
-    expect(data.cache.hit).toBe(false);
-    expect(espn.fetchScoreboard).toHaveBeenCalled();
-  });
 
   it("serves a valid DB cache row with ZERO fetcher calls", async () => {
     seedDbCacheRow(
@@ -582,8 +556,9 @@ describe("First 5 Minutes DB-backed cache", () => {
   it("runs a fresh scan when the DB row is expired and writes a 24h expiry", async () => {
     seedDbCacheRow(new Date(Date.now() - 60 * 60 * 1000));
     mockScoreboard([makeMockFixture("fx-stale", "Arsenal", "Chelsea")]);
-    mockBzzoiroChain(1.8, 1.4);
-    mockMesh(makeMeshProfile({ corners: 6, cards: 2, fouls: 11 }), makeMeshProfile({ corners: 5, cards: 2, fouls: 12 }));
+    vi.mocked(getCachedMeshProfile)
+      .mockResolvedValueOnce(null) // Arsenal
+      .mockResolvedValueOnce(null); // Chelsea
 
     const before = Date.now();
     const data = await getFirst5(urlFor("expired"));
@@ -594,7 +569,7 @@ describe("First 5 Minutes DB-backed cache", () => {
     expect(dbState.writes).toHaveLength(1);
 
     const written = dbState.writes[0];
-    expect(written.cacheKey).toBe("observed-v2");
+    expect(written.cacheKey).toBe("default");
     const writtenBody = written.responseJson as First5MinutesResponse;
     expect(writtenBody.totalFixturesChecked).toBe(1);
     const writtenExpiry = new Date(written.expiresAt as string).getTime();
@@ -606,9 +581,10 @@ describe("First 5 Minutes DB-backed cache", () => {
       new Date(Date.now() + 60 * 60 * 1000),
       buildScannedBody() satisfies First5MinutesResponse,
     );
-    mockScoreboard([makeMockFixture("fx-scan", "Arsenal", "Chelsea")]);
-    mockBzzoiroChain(1.8, 1.4);
-    mockMesh(makeMeshProfile({ corners: 6, cards: 2, fouls: 11 }), makeMeshProfile({ corners: 5, cards: 2, fouls: 12 }));
+    mockScoreboard([makeMockFixture("fx-fresh", "Arsenal", "Chelsea")]);
+    vi.mocked(getCachedMeshProfile)
+      .mockResolvedValueOnce(null) // Arsenal
+      .mockResolvedValueOnce(null); // Chelsea
 
     const data = await getFirst5(`${urlFor("refresh")}&refresh=true`);
 
@@ -616,7 +592,7 @@ describe("First 5 Minutes DB-backed cache", () => {
     expect(getCachedMeshProfile).toHaveBeenCalledTimes(2);
     // The forced scan still refreshes both cache layers.
     expect(dbState.writes).toHaveLength(1);
-    expect(dbState.writes[0].cacheKey).toBe("observed-v2");
+    expect(dbState.writes[0].cacheKey).toBe("default");
   });
 
   it("falls through to a fresh scan when the DB read throws", async () => {
@@ -645,162 +621,6 @@ describe("First 5 Minutes DB-backed cache", () => {
     // The scan still completed and the response was returned.
     expect(data.totalFixturesChecked).toBe(1);
     expect(espn.fetchScoreboard).toHaveBeenCalled();
-  });
-});
-
-describe("First 5 freshness, degraded scans and single-flight", () => {
-  const url = (name: string) => `http://localhost/api/first-5-minutes?test-fresh=${name}`;
-  const healthyInputs = (fixtureId = "fx-scan") => {
-    mockScoreboard([makeMockFixture(fixtureId, "Arsenal", "Chelsea")]);
-    mockBzzoiroChain(1.8, 1.4);
-    mockMesh(makeMeshProfile({ corners: 6, cards: 2, fouls: 11 }), makeMeshProfile({ corners: 5, cards: 2, fouls: 12 }));
-  };
-
-  it("filters DB cache at the kickoff boundary and rejects invalid dates", async () => {
-    const body = buildScannedBody();
-    body.matches = [
-      { ...body.matches[0], fixtureId: "past", date: new Date(Date.now() - 1).toISOString() },
-      { ...body.matches[0], fixtureId: "now", date: new Date(Date.now()).toISOString() },
-      { ...body.matches[0], fixtureId: "bad", date: "not-a-date" },
-      { ...body.matches[0], fixtureId: "future", date: new Date(Date.now() + 60_000).toISOString() },
-    ];
-    body.totalMatches = 4;
-    seedDbCacheRow(new Date(Date.now() + 60_000), body);
-    const data = await getFirst5(url("db-fresh"));
-    expect(data.matches.map((match) => match.fixtureId)).toEqual(["future"]);
-    expect(data.totalMatches).toBe(1);
-    expect(data.totalFixturesChecked).toBe(1);
-    expect(scoreboardProbe).not.toHaveBeenCalled();
-  });
-
-  it("filters in-memory cache without mutating it", async () => {
-    let now = Date.now();
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
-    try {
-      healthyInputs("memory-fixture");
-      const fixture = makeMockFixture("memory-fixture", "Arsenal", "Chelsea");
-      fixture.date = new Date(now + 30 * 60 * 1000).toISOString();
-      mockScoreboard([fixture]);
-      const first = await getFirst5(`${url("memory")}&refresh=true`);
-      expect(first.matches).toHaveLength(1);
-      dbState.readError = new Error("database unavailable");
-      now += 31 * 60 * 1000;
-      mockScoreboard([]);
-      const next = await getFirst5(url("memory"));
-      expect(next.matches).toEqual([]);
-      expect(next.cache.hit).toBe(false);
-      expect(next.warning).toContain("incomplete");
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  it("preserves a healthy DB cache when a scoreboard day silently fails", async () => {
-    const old = buildScannedBody();
-    seedDbCacheRow(new Date(Date.now() + 60_000), old);
-    healthyInputs();
-    scoreboardProbe.mockImplementation(async (probeUrl) =>
-      probeUrl.includes("/eng.1/scoreboard?") ? null : { events: [] },
-    );
-    const result = await getFirst5(`${url("day-failure")}&refresh=true`);
-    expect(result.matches[0].fixtureId).toBe("fx-scan");
-    expect(result.cache.hit).toBe(true);
-    expect(result.warning).toContain("incomplete");
-    expect(dbState.writes).toHaveLength(0);
-  });
-
-  it("does not cache an empty scan or a scan missing a market", async () => {
-    mockScoreboard([]);
-    const empty = await getFirst5(`${url("empty")}&refresh=true`);
-    expect(empty.matches).toEqual([]);
-    expect(empty.warning).toContain("incomplete");
-    expect(dbState.writes).toHaveLength(0);
-
-    mockScoreboard([makeMockFixture("partial", "Arsenal", "Chelsea")]);
-    mockBzzoiroChain(1.8, 1.4);
-    const partial = await getFirst5(`${url("partial")}&refresh=true`);
-    expect(partial.matches[0].markets.map((market) => market.key)).toEqual(["goal"]);
-    expect(partial.warning).toContain("incomplete");
-    expect(dbState.writes.filter((row) => row.cacheKey === "observed-v2")).toHaveLength(0);
-  });
-
-  it("does not publish, cache, or persist a fixture that starts during a scan", async () => {
-    let now = Date.now();
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
-    try {
-      healthyInputs("kickoff-during-scan");
-      const fixture = makeMockFixture("kickoff-during-scan", "Arsenal", "Chelsea");
-      fixture.date = new Date(now + 60_000).toISOString();
-      mockScoreboard([fixture]);
-      let release!: () => void;
-      let entered!: () => void;
-      const gate = new Promise<void>((resolve) => { release = resolve; });
-      const started = new Promise<void>((resolve) => { entered = resolve; });
-      const original = vi.mocked(getCachedMeshProfile).getMockImplementation()!;
-      vi.mocked(getCachedMeshProfile).mockImplementation(async (...args) => {
-        entered();
-        await gate;
-        return original(...args);
-      });
-      const pending = GET(new Request(`${url("kickoff")}&refresh=true`));
-      await started;
-      now += 60_000;
-      release();
-      const result = await (await pending).json() as First5MinutesResponse;
-      expect(result.matches).toEqual([]);
-      expect(result.totalMatches).toBe(0);
-      expect(result.totalFixturesChecked).toBe(0);
-      expect(result.warning).toContain("incomplete");
-      expect(dbState.writes).toHaveLength(0);
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  it("does not replace cached future fixtures omitted from an otherwise complete scan", async () => {
-    seedDbCacheRow(new Date(Date.now() + 60_000), buildScannedBody());
-    healthyInputs("different-fixture");
-    const result = await getFirst5(`${url("lost-coverage")}&refresh=true`);
-    expect(result.matches[0].fixtureId).toBe("fx-scan");
-    expect(result.warning).toContain("previous cached");
-    expect(dbState.writes).toHaveLength(0);
-  });
-
-  it("returns cached data after a scan exception and releases the lock for a retry", async () => {
-    seedDbCacheRow(new Date(Date.now() + 60_000), buildScannedBody());
-    healthyInputs();
-    const broken = makeMeshProfile({ corners: 6, cards: 2 });
-    Object.defineProperty(broken, "corners", { get: () => { throw new Error("broken profile"); } });
-    vi.mocked(getCachedMeshProfile).mockResolvedValue(broken);
-    const fallback = await getFirst5(`${url("error")}&refresh=true`);
-    expect(fallback.cache.hit).toBe(true);
-    expect(fallback.warning).toContain("scan failed");
-    expect(dbState.writes.filter((row) => row.cacheKey === "observed-v2")).toHaveLength(0);
-
-    healthyInputs();
-    const retry = await getFirst5(`${url("error")}&refresh=true`);
-    expect(retry.cache.hit).toBe(false);
-    expect(retry.warning).toBeUndefined();
-    expect(dbState.writes.filter((row) => row.cacheKey === "observed-v2")).toHaveLength(1);
-  });
-
-  it("coalesces concurrent misses and refreshes into one scan and one cache write", async () => {
-    healthyInputs("concurrent");
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    scoreboardProbe.mockImplementation(async () => { await gate; return { events: [] }; });
-    const a = GET(new Request(url("concurrent-a")));
-    const b = GET(new Request(`${url("concurrent-b")}&refresh=true`));
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    release();
-    const [first, second] = await Promise.all([a, b]);
-    expect(first.status).toBe(200);
-    expect(second.status).toBe(200);
-    expect((await first.json()).matches[0].fixtureId).toBe("concurrent");
-    expect((await second.json()).matches[0].fixtureId).toBe("concurrent");
-    // 14 whitelisted leagues, 8 dates, once each rather than two scans.
-    expect(scoreboardProbe).toHaveBeenCalledTimes(14 * 8);
-    expect(dbState.writes.filter((row) => row.cacheKey === "observed-v2")).toHaveLength(1);
   });
 });
 

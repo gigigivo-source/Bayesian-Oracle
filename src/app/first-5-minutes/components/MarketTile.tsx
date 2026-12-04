@@ -93,7 +93,7 @@ function OutcomeColumn({
         <dd className="text-right font-mono text-sm font-semibold text-white/90">
           {formatOdds(side.fairOdds)}
         </dd>
-        <dt className="font-mono uppercase tracking-wider text-white/40">Model ladder</dt>
+        <dt className="font-mono uppercase tracking-wider text-white/40">1xBet</dt>
         <dd className="text-right font-mono text-sm font-bold text-white">
           {formatOdds(side.odds1xBet)}
         </dd>

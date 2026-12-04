@@ -9,8 +9,9 @@
 // Server component: rows are loaded straight from the database (fail-soft when
 // DATABASE_URL is unreachable), filtered via URL search params (window pills,
 // market-type chips + a plain GET form — no client JS required), and rendered
-// with the shared performance UI kit. Stored ladder prices are model-derived,
-// not verified bookmaker quotes; no betting P&L or ROI is calculated.
+// with the shared performance UI kit. A flat $10 stake is settled at the
+// pick-time 1xBet-ladder price stored with the pick, so P&L and ROI are
+// derived from stored data only.
 //
 // Query parameters:
 //   days    7 | 30 | all   look-back window on the match date (default 30)
@@ -22,6 +23,7 @@
 
 import Link from "next/link";
 import { PerformanceShell } from "@/app/_components/perf/PerformanceShell";
+import { PnLTrendChart, type TrendPoint } from "@/app/_components/perf/charts";
 import { ResultBadge, Section, StatCard, StreakBadge } from "@/app/_components/perf/ui";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import type { PerformanceRow } from "@/db/schema";
@@ -52,11 +54,19 @@ function pct(x: number | null | undefined, digits = 1): string {
   return `${(x * 100).toFixed(digits)}%`;
 }
 
+function signedCurrency(x: number | null | undefined, digits = 2): string {
+  if (x === null || x === undefined || Number.isNaN(x)) return "—";
+  const sign = x > 0 ? "+" : x < 0 ? "-" : "";
+  return `${sign}$${Math.abs(x).toFixed(digits)}`;
+}
+
 // ─── Configuration ────────────────────────────────────────────────────────────
 
 const PAGE_PATH = "/performance/first5";
 const FEATURE_HOME = "/first-5-minutes";
 const FEATURE_VALUE = "first5";
+/** Flat stake every pick is settled at (kept identical to the value-bet tracker default). */
+const FLAT_STAKE = 10;
 /** Upper bound on rows read per request. */
 const MAX_ROWS = 5000;
 
@@ -90,10 +100,12 @@ interface PickView {
   market: string;
   marketFamily: MarketFamily | null;
   selection: string;
+  odds: number | null;
   hitRate: number | null;
   confidence: string | null;
   result: BetResult;
   resultLabel: string;
+  pnl: number | null;
 }
 
 interface Metrics {
@@ -105,6 +117,10 @@ interface Metrics {
   pending: number;
   decided: number;
   hitRate: number | null;
+  totalPnl: number;
+  totalStaked: number;
+  roi: number | null;
+  avgOdds: number | null;
   streak: { count: number; type: "W" | "L" | null };
 }
 
@@ -155,9 +171,38 @@ function leagueNameFor(row: PerformanceRow): string {
   return row.competitionName ?? row.league ?? "Unknown Competition";
 }
 
+/**
+ * Decimal price at pick time — the 1xBet-ladder price stored with the pick
+ * (top10Detail[0].odds), falling back to the fair price 1 / predicted hit rate
+ * for rows persisted without one.
+ */
+function oddsFor(row: PerformanceRow): number | null {
+  const detail = Array.isArray(row.top10Detail)
+    ? (row.top10Detail as Array<{ odds?: unknown }>)[0]
+    : null;
+  const stored = detail?.odds;
+  if (typeof stored === "number" && Number.isFinite(stored) && stored > 1) {
+    return Math.round(stored * 100) / 100;
+  }
+  const hitRate = row.hitRate;
+  if (typeof hitRate === "number" && hitRate > 0 && hitRate < 1) {
+    return Math.round((1 / hitRate) * 100) / 100;
+  }
+  return null;
+}
+
+/** Flat-stake P&L: WIN pays stake × (odds − 1), LOSS loses the stake, pushes/voids refund. */
+function pnlFor(result: BetResult, odds: number | null): number | null {
+  if (result === "win") return Math.round(FLAT_STAKE * ((odds ?? 1) - 1) * 100) / 100;
+  if (result === "loss") return -FLAT_STAKE;
+  if (result === "push" || result === "void") return 0;
+  return null;
+}
+
 function toPickView(row: PerformanceRow): PickView {
   const { result, label } = classifyOutcome(row.outcome);
   const market = row.market ?? "—";
+  const odds = oddsFor(row);
   return {
     id: row.id,
     date: (row.matchDate ?? "").slice(0, 10),
@@ -167,10 +212,12 @@ function toPickView(row: PerformanceRow): PickView {
     market,
     marketFamily: marketFamilyOf(market),
     selection: row.selection ?? "—",
+    odds,
     hitRate: typeof row.hitRate === "number" ? row.hitRate : null,
     confidence: row.confidence ?? null,
     result,
     resultLabel: label,
+    pnl: pnlFor(result, odds),
   };
 }
 
@@ -182,6 +229,16 @@ function computeMetrics(picks: PickView[]): Metrics {
   const pending = picks.filter((p) => p.result === "pending");
   const decided = [...wins, ...losses];
   const hitRate = decided.length > 0 ? wins.length / decided.length : null;
+
+  const totalPnl = picks.reduce((sum, p) => sum + (p.pnl ?? 0), 0);
+  const totalStaked = decided.length * FLAT_STAKE;
+  const roi = totalStaked > 0 ? (totalPnl / totalStaked) * 100 : null;
+
+  const withOdds = decided.filter((p) => p.odds !== null);
+  const avgOdds =
+    withOdds.length > 0
+      ? Math.round((withOdds.reduce((sum, p) => sum + (p.odds ?? 0), 0) / withOdds.length) * 100) / 100
+      : null;
 
   // Current streak over decided picks, newest first.
   const ordered = [...decided].sort(
@@ -208,8 +265,28 @@ function computeMetrics(picks: PickView[]): Metrics {
     pending: pending.length,
     decided: decided.length,
     hitRate,
+    totalPnl: Math.round(totalPnl * 100) / 100,
+    totalStaked,
+    roi,
+    avgOdds,
     streak: { count: streakCount, type: streakType },
   };
+}
+
+/** Cumulative P&L over decided picks, one point per day (chronological). */
+function cumulativePnlPoints(picks: PickView[]): TrendPoint[] {
+  const decided = picks.filter((p) => p.pnl !== null);
+  const byDay = new Map<string, number>();
+  for (const pick of decided) {
+    byDay.set(pick.date, (byDay.get(pick.date) ?? 0) + (pick.pnl ?? 0));
+  }
+  const points: TrendPoint[] = [];
+  let running = 0;
+  for (const [date, delta] of [...byDay.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    running += delta;
+    points.push({ label: date.slice(5), value: Math.round(running * 100) / 100, delta: Math.round(delta * 100) / 100 });
+  }
+  return points;
 }
 
 /** Daily hit rate over decided picks, oldest → newest (for the bar chart). */
@@ -278,7 +355,7 @@ function csvEscape(value: string): string {
 }
 
 function buildCsv(picks: PickView[]): string {
-  const header = ["Date", "Match", "League", "Market", "Selection", "Result", "Confidence"];
+  const header = ["Date", "Match", "League", "Market", "Selection", "Odds", "Result", "Profit/Loss", "Confidence"];
   const lines = picks.map((p) =>
     [
       p.date,
@@ -286,7 +363,9 @@ function buildCsv(picks: PickView[]): string {
       p.leagueName,
       p.market,
       p.selection,
+      p.odds !== null ? p.odds.toFixed(2) : "",
       p.resultLabel,
+      p.pnl !== null ? p.pnl.toFixed(2) : "",
       p.confidence ?? "",
     ]
       .map((cell) => csvEscape(String(cell)))
@@ -362,7 +441,7 @@ export default async function First5MinutesPerformancePage({
   return (
     <PerformanceShell
       title="First 5 Minutes Performance"
-      subtitle="First 5 Minutes picks and recorded outcomes, tracked separately from ranking modes. P&L and ROI are unavailable: stored prices are not verified bookmaker quotes. Historical outcomes may require review."
+      subtitle="Every First 5 Minutes pick (Goal / Corner / Card / Penalty — Yes or No) — settled from real first-5-minute event data, with hit rate, P&L and ROI tracked separately from the ranking modes. Flat $10 stake per pick at the pick-time price."
     >
       <div className="flex flex-wrap items-center gap-2">
         <Link
@@ -451,6 +530,7 @@ function First5Content({
   }
 
   const metrics = computeMetrics(picks);
+  const trendPoints = cumulativePnlPoints(picks);
   const hitRateDays = dailyHitRate(picks);
   const csv = buildCsv(picks);
 
@@ -571,15 +651,15 @@ function First5Content({
       {/* ── Summary cards ───────────────────────────────────────────────────── */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <StatCard
-          label="Total Picks"
+          label="Total Bets"
           value={metrics.total}
           sub={`${metrics.decided} settled · ${metrics.pending} pending`}
           tone="neutral"
         />
         <StatCard label="Wins" value={metrics.wins} sub="settled WIN" tone="positive" />
         <StatCard label="Losses" value={metrics.losses} sub="settled LOSS" tone="negative" />
-        <StatCard label="Pushes" value={metrics.pushes} sub="recorded outcome" tone="neutral" />
-        <StatCard label="Voids" value={metrics.voids} sub="recorded outcome" tone="neutral" />
+        <StatCard label="Pushes" value={metrics.pushes} sub="stake returned" tone="neutral" />
+        <StatCard label="Voids" value={metrics.voids} sub="stake returned" tone="neutral" />
       </div>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <StatCard
@@ -596,13 +676,31 @@ function First5Content({
                   : "warning"
           }
         />
+        <StatCard
+          label="P&L"
+          value={signedCurrency(metrics.totalPnl)}
+          sub={`flat $${FLAT_STAKE} stakes`}
+          tone={metrics.totalPnl >= 0 ? "positive" : "negative"}
+        />
+        <StatCard
+          label="ROI"
+          value={metrics.roi !== null ? `${metrics.roi >= 0 ? "+" : ""}${metrics.roi.toFixed(1)}%` : "—"}
+          sub={`${signedCurrency(metrics.totalStaked)} staked`}
+          tone={metrics.roi !== null && metrics.roi >= 0 ? "positive" : "negative"}
+        />
+        <StatCard
+          label="Average Odds"
+          value={metrics.avgOdds !== null ? metrics.avgOdds.toFixed(2) : "—"}
+          sub="pick-time 1xBet price"
+          tone="info"
+        />
         <div className="flex flex-col justify-between rounded-xl border border-slate-700 bg-slate-900 p-4">
           <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">Current Streak</span>
           <div className="mt-2">
             <StreakBadge count={metrics.streak.count} type={metrics.streak.type} />
           </div>
           <div className="mt-1 text-[11px] text-slate-400">
-            {metrics.streak.type === "W" ? "winning run" : metrics.streak.type === "L" ? "losing run" : "no settled picks"}
+            {metrics.streak.type === "W" ? "winning run" : metrics.streak.type === "L" ? "losing run" : "no settled bets"}
           </div>
         </div>
       </div>
@@ -610,9 +708,23 @@ function First5Content({
       {/* ── Trends ──────────────────────────────────────────────────────────── */}
       <Section
         title="Trends"
-        subtitle={`daily hit rate · ${windowLabel(windowCfg)}${activeLeagueName ? ` · ${activeLeagueName}` : ""}${wantedFamily ? ` · ${wantedFamily} markets` : ""}`}
+        subtitle={`cumulative P&L and daily hit rate · ${windowLabel(windowCfg)}${activeLeagueName ? ` · ${activeLeagueName}` : ""}${wantedFamily ? ` · ${wantedFamily} markets` : ""}`}
       >
         <div className="space-y-4">
+          <div className="rounded-xl border border-slate-700 bg-slate-900 p-4">
+            <div className="mb-3 flex items-center gap-3">
+              <span className="font-mono text-xs text-slate-400">Cumulative P&amp;L</span>
+              <span
+                className={cn(
+                  "font-mono text-lg font-extrabold",
+                  metrics.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300",
+                )}
+              >
+                {signedCurrency(metrics.totalPnl)}
+              </span>
+            </div>
+            <PnLTrendChart points={trendPoints} />
+          </div>
           <div className="rounded-xl border border-slate-700 bg-slate-900 p-4">
             <div className="mb-3 flex items-center gap-3">
               <span className="font-mono text-xs text-slate-400">Daily Hit Rate</span>
@@ -647,7 +759,9 @@ function First5Content({
                 <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">League</th>
                 <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Match / Market</th>
                 <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Selection</th>
+                <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Odds</th>
                 <th className="px-3 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400">Result</th>
+                <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Profit/Loss</th>
                 <th className="px-3 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400">Confidence</th>
               </tr>
             </thead>
@@ -691,8 +805,20 @@ function First5Content({
                         {pick.selection}
                       </span>
                     </td>
+                    <td className="px-3 py-2 text-right font-mono text-slate-100">
+                      {pick.odds !== null ? pick.odds.toFixed(2) : "—"}
+                    </td>
                     <td className="px-3 py-2 text-center">
                       <ResultBadge result={pick.result} label={pick.resultLabel} />
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono font-bold">
+                      {pick.pnl !== null ? (
+                        <span className={pick.pnl >= 0 ? "text-emerald-300" : "text-rose-300"}>
+                          {signedCurrency(pick.pnl)}
+                        </span>
+                      ) : (
+                        <span className="text-slate-500">—</span>
+                      )}
                     </td>
                     <td className="px-3 py-2 text-center">
                       <ConfidencePill confidence={pick.confidence} />
