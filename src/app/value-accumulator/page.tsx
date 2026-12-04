@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { ErrorBoundary } from "@/app/_components/ErrorBoundary";
 import { runLiveScan, runTicketBacktest as runTicketBacktestAction } from "./actions";
 import { formatUtcDate, formatUtcDateTimeShort } from "../_components/ui";
 
@@ -225,7 +226,7 @@ const spinnerStyle = {
  * the browser. Scans also still run on the Vercel cron schedule or via an
  * authenticated curl call from a trusted machine.
  */
-export default function ValueAccumulatorPage() {
+function ValueAccumulatorPageContent() {
   const [tickets, setTickets] = useState<VaTicketRow[]>([]);
   const [scanId, setScanId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -1735,5 +1736,14 @@ export default function ValueAccumulatorPage() {
         </div>
       )}
     </div>
+  );
+}
+
+/** Route-level boundary — see the note in /tennis. */
+export default function ValueAccumulatorPage() {
+  return (
+    <ErrorBoundary>
+      <ValueAccumulatorPageContent />
+    </ErrorBoundary>
   );
 }

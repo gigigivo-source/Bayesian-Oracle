@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 import { CommanderView } from "./_components/CommanderView";
+import { ErrorBoundary } from "@/app/_components/ErrorBoundary";
 
 export const metadata = {
   title: "V4 Predictor — Matchweek Commander",
@@ -28,7 +29,9 @@ export default function V4PredictorPage() {
         </div>
       }
     >
-      <CommanderView />
+      <ErrorBoundary>
+        <CommanderView />
+      </ErrorBoundary>
     </Suspense>
   );
 }

@@ -9,6 +9,7 @@
 // exact set-score distribution, and Poisson serve-stat markets.
 
 import Link from "next/link";
+import { ErrorBoundary } from "@/app/_components/ErrorBoundary";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   TennisBestValueMarket,
@@ -805,7 +806,7 @@ const SURFACE_FILTERS: Array<{ id: "" | Surface; label: string }> = [
   { id: "grass", label: "Grass" },
 ];
 
-export default function TennisPage() {
+function TennisPageContent() {
   const [tour, setTour] = useState<"both" | Tour>("both");
   const [surface, setSurface] = useState<"" | Surface>("");
   const [locksOnly, setLocksOnly] = useState(false);
@@ -1404,5 +1405,19 @@ export default function TennisPage() {
         </footer>
       </div>
     </main>
+  );
+}
+
+/**
+ * Route-level boundary. Without it a throw anywhere in this 1,400-line view
+ * replaced the entire page with a blank screen — there is no `error.tsx` in
+ * this segment and the root boundary did not exist. A widget failure now costs
+ * this page only, and the operator keeps the nav chrome from the root layout.
+ */
+export default function TennisPage() {
+  return (
+    <ErrorBoundary>
+      <TennisPageContent />
+    </ErrorBoundary>
   );
 }
