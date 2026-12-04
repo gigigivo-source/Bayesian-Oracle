@@ -215,6 +215,8 @@ export interface First5MinutesResponse {
   cache: { ttlMinutes: number; hit: boolean };
   matches: First5Match[];
   error?: string;
+  /** A scan failed or was incomplete; results must not be mistaken for a complete feed. */
+  warning?: string;
 }
 
 // ─── Cache ────────────────────────────────────────────────────────────────────
@@ -225,6 +227,23 @@ interface CacheEntry {
 }
 
 const cache = new Map<string, CacheEntry>();
+// A scan is shared across query strings and refreshes in this process. This is
+// not a distributed lock; separate server processes can still scan concurrently.
+let scanInFlight: Promise<{ body: First5MinutesResponse; cacheable: boolean }> | null = null;
+let dbReadInFlight: Promise<First5MinutesResponse | null> | null = null;
+
+function upcomingOnly(body: First5MinutesResponse): First5MinutesResponse {
+  const now = Date.now();
+  const matches = body.matches.filter((match) => {
+    const kickoff = Date.parse(match.date);
+    return Number.isFinite(kickoff) && kickoff > now;
+  });
+  // Unpublished checked fixtures have no kickoff in legacy cache rows, so only
+  // subtract removed published fixtures; the original skipped count is retained.
+  const removed = body.matches.length - matches.length;
+  return { ...body, matches, totalMatches: matches.length,
+    totalFixturesChecked: Math.max(matches.length, body.totalFixturesChecked - removed) };
+}
 
 function getCacheKey(url: URL): string {
   const params = new URLSearchParams(url.searchParams);
@@ -285,7 +304,9 @@ async function readDbCache(): Promise<First5MinutesResponse | null> {
     if (!Number.isFinite(expiresAt) || Date.now() >= expiresAt) return null;
 
     const parsed = row.responseJson as First5MinutesResponse;
-    if (parsed == null || typeof parsed !== "object") return null;
+    if (parsed == null || typeof parsed !== "object" || !Array.isArray(parsed.matches) ||
+        !parsed.matches.every((match) => match && typeof match.date === "string" && Array.isArray(match.markets)) ||
+        !parsed.cache || typeof parsed.cache !== "object") return null;
 
     console.info(`[First5] DB cache HIT (age: ${formatAge(Date.now() - toTimestamp(row.generatedAt))})`);
     return parsed;
@@ -1212,45 +1233,61 @@ async function mapWithConcurrency<T, R>(
   return output as R[];
 }
 
-/** Fetch every upcoming fixture in the next 7 days from the dynamic feed. */
-async function fetchUpcomingFixtures(): Promise<FixtureLite[]> {
-  console.info(
-    "[First5] scanning leagues: eng.1, esp.1, ita.1, ger.1, fra.1, " +
-    "uefa.champions, uefa.europa, uefa.europa.conf (+ 6 cups)",
-  );
-  const range = dateRange(LOOKAHEAD_DAYS);
-  const boards = await Promise.all(
-    Array.from(ALLOWED_LEAGUES, async (slug) => {
+/** Fetch and validate each daily scoreboard before normalising its fixtures. */
+async function fetchUpcomingFixtures(): Promise<{ fixtures: FixtureLite[]; failed: boolean }> {
+  console.info("[First5] scanning whitelisted leagues");
+  const [from, to] = dateRange(LOOKAHEAD_DAYS).split("-");
+  const first = Date.parse(`${from.slice(0, 4)}-${from.slice(4, 6)}-${from.slice(6, 8)}T00:00:00Z`);
+  const last = Date.parse(`${to.slice(0, 4)}-${to.slice(4, 6)}-${to.slice(6, 8)}T00:00:00Z`);
+  const days: string[] = [];
+  for (let time = first; time <= last; time += 24 * 60 * 60 * 1000) {
+    days.push(new Date(time).toISOString().slice(0, 10).replace(/-/g, ""));
+  }
+  const boards = await Promise.all(Array.from(ALLOWED_LEAGUES, async (slug) => {
+    const fixtures: FixtureLite[] = [];
+    let failed = false;
+    for (const day of days) {
       try {
-        return await fetchScoreboard(slug, range);
+        // fetchScoreboard collapses provider failures to []; inspect the same
+        // cached payload first so a failed day cannot masquerade as empty.
+        const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/${slug}/scoreboard?dates=${day}&limit=50`;
+        const data = await resilientJson<{ events?: unknown }>(url, {
+          revalidate: 60, cacheTtlMs: 60_000, timeoutMs: 3000, totalTimeoutMs: 3000, retries: 0,
+        });
+        if (!data || !Array.isArray(data.events)) {
+          failed = true;
+          continue;
+        }
+        const dayFixtures = await fetchScoreboard(slug, day);
+        if (!Array.isArray(dayFixtures) || dayFixtures.length < data.events.length) {
+          failed = true;
+          continue;
+        }
+        fixtures.push(...dayFixtures);
       } catch (error) {
-        console.warn(
-          `[First5] Fixture feed failed for ${slug}: ` +
-          `${error instanceof Error ? error.message : String(error)}`,
-        );
-        return [] as FixtureLite[];
+        failed = true;
+        console.warn(`[First5] Fixture feed failed for ${slug} ${day}: ${error instanceof Error ? error.message : String(error)}`);
       }
-    }),
-  );
+    }
+    return { fixtures, failed };
+  }));
 
   const now = Date.now();
   const horizon = now + LOOKAHEAD_DAYS * 24 * 60 * 60 * 1000;
   const seen = new Set<string>();
-
-  return boards
-    .flat()
+  const fixtures = boards.flatMap((board) => board.fixtures)
     .filter((fx) => {
       if (fx.state !== "pre" || seen.has(fx.id)) return false;
       const kickoff = new Date(fx.date).getTime();
-      if (!Number.isFinite(kickoff) || kickoff < now || kickoff > horizon) return false;
+      if (!Number.isFinite(kickoff) || kickoff <= now || kickoff > horizon) return false;
       seen.add(fx.id);
       return true;
     })
     .sort((left, right) => {
       const byDate = new Date(left.date).getTime() - new Date(right.date).getTime();
-      if (byDate !== 0) return byDate;
-      return leagueTier(left) - leagueTier(right);
+      return byDate !== 0 ? byDate : leagueTier(left) - leagueTier(right);
     });
+  return { fixtures, failed: boards.some((board) => board.failed) };
 }
 
 function buildMatch(fx: FixtureLite, markets: First5Market[]): First5Match {
@@ -1334,6 +1371,7 @@ async function persistFirst5Picks(matches: First5Match[]): Promise<void> {
     let saved = 0;
     for (const match of matches) {
       for (const market of match.markets) {
+        if (!Number.isFinite(Date.parse(match.date)) || Date.parse(match.date) <= Date.now()) break;
         // The pick is the market's selected side: "Yes" or "No".
         const selection = market.outcome;
         const existing = await db
@@ -1347,6 +1385,7 @@ async function persistFirst5Picks(matches: First5Match[]): Promise<void> {
           ))
           .limit(1);
         if (existing[0]) continue;
+        if (Date.parse(match.date) <= Date.now()) break;
 
         await db.insert(performanceLog).values({
           eventId: match.fixtureId,
@@ -1430,116 +1469,118 @@ function triggerFeatureSettlePass(): void {
 
 // ─── Route ────────────────────────────────────────────────────────────────────
 
+/** Compare against still-upcoming cached fixtures so a partial scan cannot replace them. */
+function lostCachedCoverage(current: First5MinutesResponse, previous: First5MinutesResponse | null): boolean {
+  if (!previous) return false;
+  const byId = new Map(current.matches.map((match) => [match.fixtureId, match]));
+  return upcomingOnly(previous).matches.some((old) => {
+    const replacement = byId.get(old.fixtureId);
+    return !replacement || old.markets.some((market) => !replacement.markets.some((m) => m.key === market.key));
+  });
+}
+
+async function performScan(previous: First5MinutesResponse | null): Promise<{ body: First5MinutesResponse; cacheable: boolean }> {
+  const feed = await fetchUpcomingFixtures();
+  const fixtures = feed.fixtures.slice(0, MAX_FIXTURES);
+  await clearInvalidTeamXgCache();
+  resetXgCacheScan();
+  const rows = await mapWithConcurrency(fixtures, CONCURRENCY, async (fx) =>
+    withTimeout(fetchRealFixtureData(fx, fixtures), REALDATA_TIMEOUT_MS, () =>
+      console.warn(`[First5] ${formatMatch(fx)}: real-data fetch timed out after ${REALDATA_TIMEOUT_MS}ms`),
+    ),
+  );
+  logXgCacheScan();
+  const usable = rows.filter((row): row is RealFixtureData => row !== null);
+  const scan = computeScanAverages(usable);
+  const matches: First5Match[] = [];
+  for (const row of usable) {
+    const markets = buildMarkets(row, scan);
+    if (markets) matches.push(buildMatch(row.fx, markets));
+  }
+
+  const activeFixtures = fixtures.filter((fx) => Date.parse(fx.date) > Date.now());
+  const activeMatches = matches.filter((match) => Date.parse(match.date) > Date.now());
+  const body = emptyResponse({
+    totalFixturesChecked: activeFixtures.length,
+    totalMatches: activeMatches.length,
+    matches: activeMatches,
+  });
+  const incomplete = feed.failed || feed.fixtures.length > MAX_FIXTURES || body.matches.length === 0 ||
+    body.matches.length !== activeFixtures.length ||
+    body.matches.some((match) => match.markets.length !== MARKET_ORDER.length) ||
+    lostCachedCoverage(body, previous);
+  if (incomplete) {
+    console.warn("[First5] Scan empty or incomplete; preserving the previous cache and retrying on the next request.");
+    const cached = previous ? upcomingOnly(previous) : null;
+    if (cached && cached.matches.length > 0) {
+      return {
+        body: { ...cached, cache: { ...cached.cache, hit: true }, warning: "Latest scan was incomplete; showing the previous cached results." },
+        cacheable: false,
+      };
+    }
+    await persistFirst5Picks(body.matches);
+    return { body: { ...body, warning: "Scan was empty or incomplete; results may be missing. Please retry." }, cacheable: false };
+  }
+
+  await persistFirst5Picks(body.matches);
+  const current = upcomingOnly(body);
+  if (current.matches.length === 0) {
+    return { body: { ...current, warning: "Fixtures started during the scan; please retry." }, cacheable: false };
+  }
+  await writeDbCache(current);
+  return { body: current, cacheable: true };
+}
+
 export async function GET(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const isRefresh = url.searchParams.get("refresh") === "true";
   const cacheKey = getCacheKey(url);
+  const ongoingScan = scanInFlight;
+  if (!dbReadInFlight) {
+    dbReadInFlight = readDbCache().finally(() => { dbReadInFlight = null; });
+  }
+  const dbCached = await dbReadInFlight;
+  const cached = cache.get(cacheKey);
+  const memoryCached = cached && Date.now() - cached.timestamp < CACHE_TTL_MS ? cached.data : null;
+  const previous = dbCached ?? memoryCached;
 
-  if (isRefresh) {
-    // Forced refresh bypasses both caches; the in-memory entry is dropped.
-    cache.delete(cacheKey);
-  } else {
-    // Read order: DB row (24h, survives restarts) → in-memory (1h, process
-    // lifetime) → full scan. Each layer falls through to the next.
-    const dbCached = await readDbCache();
-    if (dbCached) {
-      // A cached response is still a page load — settle in the background.
+  if (!isRefresh && previous) {
+    const current = upcomingOnly(previous);
+    if (current.matches.length > 0) {
       triggerFeatureSettlePass();
       return Response.json(
-        { ...dbCached, cache: { ...dbCached.cache, hit: true } },
+        { ...current, cache: { ...current.cache, hit: true } },
         { headers: { "Cache-Control": "no-store", "X-Cache": "HIT" } },
       );
     }
-
-    const cached = cache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-      // Same here: the 1h in-memory hit must settle too.
-      triggerFeatureSettlePass();
-      return Response.json(
-        { ...cached.data, cache: { ...cached.data.cache, hit: true } },
-        { headers: { "Cache-Control": "no-store", "X-Cache": "HIT" } },
-      );
-    }
-    if (cached) cache.delete(cacheKey);
   }
 
   try {
-    const fixtures = (await fetchUpcomingFixtures()).slice(0, MAX_FIXTURES);
-
-    await clearInvalidTeamXgCache();
-
-    // Pass 1: real per-team data for every fixture (mesh + Bzzoiro + ESPN).
-    // Team xG comes from the persistent cache whenever it is still valid;
-    // the single aggregate hit/miss line is emitted once the pass is done.
-    resetXgCacheScan();
-    const rows = await mapWithConcurrency(fixtures, CONCURRENCY, async (fx) =>
-      withTimeout(fetchRealFixtureData(fx, fixtures), REALDATA_TIMEOUT_MS, () =>
-        console.warn(
-          `[First5] ${formatMatch(fx)}: real-data fetch timed out after ` +
-          `${REALDATA_TIMEOUT_MS}ms; fixture skipped (no markets published)`,
-        ),
-      ),
-    );
-    logXgCacheScan();
-    const usable = rows.filter((row): row is RealFixtureData => row !== null);
-
-    // Pass 2: scan averages from the fetched real data (tempo normalisation).
-    const scan = computeScanAverages(usable);
-
-    // Pass 3: publishable markets only — fixtures with no real baseline for
-    // any market are skipped entirely (never padded with fallbacks).
-    const matches: First5Match[] = [];
-    for (const row of usable) {
-      const markets = buildMarkets(row, scan);
-      if (!markets) {
-        console.info(
-          `[First5] ${formatMatch(row.fx)}: fixture skipped (no real baseline for any market)`,
-        );
-        continue;
-      }
-      matches.push(buildMatch(row.fx, markets));
+    let scan = ongoingScan ?? scanInFlight;
+    if (!scan) {
+      scan = performScan(previous).finally(() => { scanInFlight = null; });
+      scanInFlight = scan;
     }
-
-    const marketCount = matches.reduce((sum, m) => sum + m.markets.length, 0);
-    console.info(
-      `[First5] ${matches.length}/${fixtures.length} fixture(s) published with real per-team data ` +
-      `(${marketCount} markets, ${fixtures.length - matches.length} skipped for lack of data).`,
-    );
-
-    // Record every generated pick so the settlement cron's feature pass
-    // (/api/cron/settle) can resolve it from real first-5-minute event data
-    // once the match finishes, and /performance/first5 can report the
-    // feature's dedicated track record.
-    await persistFirst5Picks(matches);
-
-    const body = emptyResponse({
-      totalFixturesChecked: fixtures.length,
-      totalMatches: matches.length,
-      matches,
-    });
-
-    // Write order: in-memory first (existing behaviour), then the DB-backed
-    // 24h row so later requests — even after a restart — skip the scan.
-    cache.set(cacheKey, { data: body, timestamp: Date.now() });
-    await writeDbCache(body);
-
-    // Fire and forget — do not await. Same pattern as /api/match's
-    // post-response settle for its own features: the settle pass runs after
-    // the response body is ready, so a slow sweep can never delay the feed.
+    const result = await scan;
+    if (result.cacheable) cache.set(cacheKey, { data: result.body, timestamp: Date.now() });
     triggerFeatureSettlePass();
-
-    return Response.json(body, {
+    return Response.json(upcomingOnly(result.body), {
       headers: {
         "Cache-Control": "no-store",
-        "X-Cache": isRefresh ? "REFRESH" : "MISS",
+        "X-Cache": result.body.cache.hit ? "HIT" : isRefresh ? "REFRESH" : "MISS",
       },
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`[First5] Route failed: ${message}`);
-    // Even a failed scan is a page load: pending picks are already in
-    // performance_log and must not wait for the next cron tick to settle.
     triggerFeatureSettlePass();
+    const fallback = previous ? upcomingOnly(previous) : null;
+    if (fallback && fallback.matches.length > 0) {
+      return Response.json(
+        { ...fallback, cache: { ...fallback.cache, hit: true }, warning: "Latest scan failed; showing the previous cached results." },
+        { headers: { "Cache-Control": "no-store", "X-Cache": "HIT" } },
+      );
+    }
     return Response.json(
       emptyResponse({ error: "First 5 Minutes Markets are temporarily unavailable." }),
       { status: 503, headers: { "Cache-Control": "no-store" } },
