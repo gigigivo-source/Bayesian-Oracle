@@ -7,6 +7,7 @@ import { savedSlips } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { cacheKeyFromUrl, createTtlCache } from "@/lib/ttlCache";
 import { recordProviderFailure, recordProviderSuccess } from "@/lib/providerScore";
+import { captureError } from "@/lib/monitoring";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -288,6 +289,8 @@ export async function GET(req: Request) {
   // Idempotent — slip name is stamped with today's date; skipped if already exists.
   const today = new Date().toISOString().slice(0, 10);
   const alwaysSave = save || true; // always track now (was opt-in via ?save=true)
+  // Names of accumulators that are returned to the caller but failed to persist.
+  const untrackedAccumulators: string[] = [];
   if (alwaysSave) {
     for (const a of accumulators) {
       try {
@@ -308,8 +311,17 @@ export async function GET(req: Request) {
           status: "pending",
           rankingMode,
         });
-      } catch {
-        /* skip DB write on error */
+      } catch (err) {
+        // This catch used to discard the failure entirely, which created a
+        // divergence that is invisible from the API response: the slip was
+        // already in the `accumulators` array returned to the caller (and
+        // counted in highHitCount / valueCount / totalMatchesAnalysed), but it
+        // was never persisted — so it never appears in /api/performance or in
+        // the settlement queues. The response now reports how many were lost.
+        untrackedAccumulators.push(a.name);
+        await captureError("accumulator:autoTrack", err, {
+          context: { accumulator: a.name, slipName: `${a.name} · ${today}`, today },
+        });
       }
     }
   }
@@ -319,7 +331,17 @@ export async function GET(req: Request) {
     totalMatchesAnalysed: matchPicks.length,
     highHitCount: accumulators.filter((a) => a.type === "highhit").length,
     valueCount: accumulators.filter((a) => a.type === "value").length,
+    // Non-empty means these slips were shown but not saved for tracking.
+    // Previously this divergence was completely silent.
+    untrackedAccumulators,
   };
+
+  if (untrackedAccumulators.length > 0) {
+    console.error(
+      `[Accumulator] ${untrackedAccumulators.length} slip(s) returned but NOT saved for ` +
+        `tracking: ${untrackedAccumulators.join(", ")}. See error_log for the cause.`,
+    );
+  }
 
   // Only cache a slate that actually built something. An empty one usually
   // means the fixture feed was thin this minute, not that the board is empty.

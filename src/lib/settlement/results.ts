@@ -52,6 +52,7 @@ import {
 import { resilientJson } from "@/lib/httpClient";
 import { footballDataSeasonCode, seasonCodes } from "@/lib/data/historical";
 import type { MatchResult } from "./evaluate";
+import { captureError } from "@/lib/monitoring";
 
 interface ResultRequest { leagueSlug: string; date: string }
 interface AccumulatorLeg {
@@ -830,8 +831,21 @@ async function fetchBoxscore(result: MatchResult, key: string): Promise<Boxscore
       stats = merged.merged;
       espnFilled = merged.filled;
     }
-  } catch {
-    // fail-soft — the ESPN boxscore is a supplement, never a hard dependency
+  } catch (err) {
+    // Still fail-soft — the ESPN boxscore is a supplement, never a hard
+    // dependency — but it is no longer invisible. A silent failure here meant
+    // stats markets (corners, cards, shots) stayed PENDING with no diagnostic
+    // trail, and the only symptom was a settlement that quietly did less work
+    // than it should have.
+    await captureError("settlement/results:espnBoxscore", err, {
+      context: {
+        eventId: result.eventId,
+        leagueSlug: result.leagueSlug,
+        home: result.homeName,
+        away: result.awayName,
+        date: result.date,
+      },
+    });
   }
 
   const primarySource = stats?.metadata?.source ?? null;
