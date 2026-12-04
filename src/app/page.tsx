@@ -3311,7 +3311,18 @@ function BankrollTracker() {
     if (!amount || !desc) return;
     const num = parseFloat(amount);
     if (isNaN(num)) return;
-    const finalAmount = type === "bet" ? -Math.abs(num) : Math.abs(num);
+    // Sign convention for the ledger. Only "deposit" and "win" increase the
+    // balance; "withdraw" and "bet" reduce it. The previous version tested
+    // only for "bet", so a withdrawal was sent to the API as a POSITIVE
+    // amount and the balance went UP by the withdrawal — twice the error of
+    // simply ignoring it.
+    const SIGN: Record<string, 1 | -1> = {
+      deposit: +1,
+      win: +1,
+      withdraw: -1,
+      bet: -1,
+    };
+    const finalAmount = Math.abs(num) * (SIGN[type] ?? 1);
     try {
       await fetch("/api/bankroll", {
         method: "POST",
