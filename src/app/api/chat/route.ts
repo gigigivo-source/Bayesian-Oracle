@@ -1,4 +1,6 @@
+import { requireAppAuth } from "@/lib/apiAuth";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 interface Source {
   title: string;
@@ -27,6 +29,8 @@ interface WikiSearchResponse {
 }
 
 export async function POST(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   const body = await req.json() as { message?: string };
   const message = body.message?.trim();
   if (!message) return Response.json({ error: "Empty message" }, { status: 400 });

@@ -1,6 +1,7 @@
 import { db } from "@/db";
 import { performanceLog } from "@/db/schema";
 import { eq } from "drizzle-orm";
+import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -12,6 +13,8 @@ interface ResolveBody {
 
 /** User manually resolves a PENDING market as HIT or MISS */
 export async function POST(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   let body: ResolveBody;
   try {
     body = await req.json() as ResolveBody;
@@ -22,8 +25,9 @@ export async function POST(req: Request) {
   const { performanceId, pickIndex, outcome } = body;
 
   if (
-    !performanceId ||
-    pickIndex === undefined ||
+    !Number.isInteger(performanceId) ||
+    performanceId <= 0 ||
+    !Number.isInteger(pickIndex) ||
     (outcome !== "HIT" && outcome !== "MISS")
   ) {
     return Response.json(

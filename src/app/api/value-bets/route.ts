@@ -5,8 +5,10 @@ import { db } from "@/db";
 import { valueBetLog } from "@/db/schema";
 import { desc } from "drizzle-orm";
 import { asNumber, asRecord, roundTo } from "@/lib/data/sources/shared";
+import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 function badRequest(error: string): Response {
   return Response.json({ error }, { status: 400 });
@@ -150,6 +152,8 @@ export async function GET() {
 
 // ─── POST: log a new value bet ────────────────────────────────────────────────
 export async function POST(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   let body: unknown;
   try {
     body = await req.json();

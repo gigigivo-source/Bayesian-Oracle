@@ -1,5 +1,6 @@
 import { runEngine } from "@/lib/engine";
 import type { PredictInput } from "@/lib/engine/types";
+import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -90,6 +91,8 @@ function validate(body: Partial<PredictInput>): string | null {
 }
 
 export async function POST(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   const retryAfter = rateLimited(clientKey(req), Date.now());
   if (retryAfter !== null) {
     return Response.json(

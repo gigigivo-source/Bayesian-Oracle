@@ -1,6 +1,7 @@
 import { db } from "@/db";
 import { bankroll } from "@/db/schema";
 import { desc } from "drizzle-orm";
+import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -74,6 +75,8 @@ const LEDGER_SIGN: Record<string, 1 | -1> = {
 const ALLOWED_TYPES = Object.keys(LEDGER_SIGN);
 
 export async function POST(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   try {
     const body = await req.json() as { type?: string; amount?: number | string; description?: string };
     const { type, amount, description } = body;

@@ -15,11 +15,13 @@
 // A cache hit is returned instantly (fromCache: true). A cache miss without
 // home/away/date returns the capability matrix + a hint (no network).
 
+import { requireAppAuth } from "@/lib/apiAuth";
 import { statsAggregator } from "@/lib/data/aggregator";
 import { REGISTERED_SOURCES, SOURCE_CAPABILITIES, STAT_SOURCES } from "@/lib/data/aggregator";
 import type { CanonicalMatchStats } from "@/lib/data/types";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 interface StatsRouteParams {
   slug: string[];
@@ -72,6 +74,17 @@ async function handle(params: StatsRouteParams, req: Request): Promise<Response>
       cooldowns: statsAggregator.cooldownSnapshot(),
     });
   }
+
+  // The path below reaches the network: `fetchWithTrace` walks every
+  // registered upstream (6 sources today), and `force: refresh` ignores both
+  // the cache and the TTL. That is the DoS surface — one unauthenticated GET
+  // is up to 6 provider calls, and the cooldown only arms on an explicit
+  // `rate-limited` status, so 4xx/5xx/timeout replies never throttle it.
+  //
+  // Cache hits above stay public: they are memory reads, they cost nothing,
+  // and the refresh path can be driven by the operator with APP_SECRET.
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
 
   const priority = source
     ? [source, ...REGISTERED_SOURCES.filter((s) => s !== source)]
