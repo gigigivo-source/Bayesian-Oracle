@@ -48,12 +48,56 @@ export async function GET() {
   }
 }
 
+/**
+ * Which ledger types move the balance up and which move it down.
+ *
+ * The client is NOT trusted to send a signed amount. The route derives the
+ * sign from the entry type and applies it to the magnitude, so a malformed,
+ * hand-crafted, or stale client can never record a withdrawal as a deposit.
+ * (The browser previously sent `withdraw` as a POSITIVE amount, which credited
+ * the account instead of debiting it — the balance was off by twice the
+ * withdrawal. Fixing only the client would leave the API exploitable by
+ * anything that posts to it directly.)
+ *
+ * There is deliberately no "void" type yet: that is a separate change. A void
+ * is recorded as a "win" of the returned stake, which is why the ledger has no
+ * neutral-but-counted state — see the audit for the win-rate consequence.
+ */
+const LEDGER_SIGN: Record<string, 1 | -1> = {
+  deposit:  +1,
+  win:      +1,
+  withdraw: -1,
+  bet:      -1,
+};
+
+/** Types a client may write. Anything else is rejected rather than coerced. */
+const ALLOWED_TYPES = Object.keys(LEDGER_SIGN);
+
 export async function POST(req: Request) {
   try {
     const body = await req.json() as { type?: string; amount?: number | string; description?: string };
     const { type, amount, description } = body;
-    const amt = Number(amount);
-    if (isNaN(amt)) return Response.json({ error: "invalid amount" }, { status: 400 });
+
+    // Reject an unknown type instead of silently coercing it. The old code did
+    // `String(type ?? "deposit")`, so a typo or a missing field quietly became
+    // a deposit and CREDITED the account.
+    if (typeof type !== "string" || !ALLOWED_TYPES.includes(type)) {
+      return Response.json(
+        { error: `invalid type; expected one of: ${ALLOWED_TYPES.join(", ")}` },
+        { status: 400 },
+      );
+    }
+
+    const num = Number(amount);
+    // `isNaN` alone lets Infinity through: Number("Infinity") is not NaN, and
+    // an infinite amount would make every later balance infinite.
+    if (!Number.isFinite(num)) {
+      return Response.json({ error: "invalid amount" }, { status: 400 });
+    }
+
+    // The sign comes from the TYPE, never from the client's sign.
+    const magnitude = Math.abs(num);
+    const amt = magnitude * LEDGER_SIGN[type];
 
     const rows = await db
       .select()
@@ -65,7 +109,7 @@ export async function POST(req: Request) {
     const newBalance  = prevBalance + amt;
 
     await db.insert(bankroll).values({
-      type:        String(type ?? "deposit"),
+      type,
       amount:      amt,
       balance:     newBalance,
       description: String(description ?? ""),
