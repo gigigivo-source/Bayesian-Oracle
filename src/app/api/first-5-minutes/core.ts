@@ -51,6 +51,7 @@ import {
   type MarketConfidenceBreakdown,
   type MarketDataQuality,
 } from "@/lib/data/confidence";
+import { resilientJson } from "@/lib/httpClient";
 import type { MeshProfile } from "@/lib/engine/dataMesh";
 import { getCachedMeshProfile } from "@/lib/engine/dataMesh";
 import { fetchScoreboard, fetchSummary, type FixtureLite, type TeamLite } from "@/lib/espn";
@@ -67,8 +68,9 @@ export const maxDuration = 300;
 const LOOKAHEAD_DAYS = 7;
 /** In-process results are cached for one hour. */
 const CACHE_TTL_MS = 60 * 60 * 1000;
-/** DB-backed cache row key — one 'default' response per scan window. */
-const FIRST5_CACHE_KEY = "default";
+/** DB-backed cache row key — versioned to exclude pre-fix profiles. */
+// Avoid serving responses built from profiles that may contain fabricated zeros.
+const FIRST5_CACHE_KEY = "observed-v2";
 /** DB-backed cache TTL: the persisted scan response is valid for 24 hours. */
 const FIRST5_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 /** The prediction window, in minutes. */
@@ -260,7 +262,7 @@ function toTimestamp(value: unknown): number {
 }
 
 /**
- * Read the persisted scan response (cache_key = 'default'). Returns the body
+ * Read the persisted scan response (cache_key = 'observed-v2'). Returns the body
  * when the row exists and is still inside its 24h TTL; null on a miss, an
  * expired or unparseable row, or a database error (logged once, then the
  * caller falls through to the in-memory cache / a fresh scan).
@@ -294,7 +296,7 @@ async function readDbCache(): Promise<First5MinutesResponse | null> {
 }
 
 /**
- * UPSERT the scan response under cache_key = 'default' with a fresh 24h
+ * UPSERT the scan response under cache_key = 'observed-v2' with a fresh 24h
  * expiry. Called only after a successful scan. Fail-soft: a write failure is
  * logged and swallowed — the caller still returns the fresh response.
  */
@@ -349,8 +351,6 @@ const BZOOIRO_BASE = (() => {
   const raw = (process.env.BZOOIRO_BASE ?? "https://sports.bzzoiro.com/api/v2").trim();
   return raw.replace(/\/+$/, "");
 })();
-/** Same 8s ceiling the VA fetchers put on every Bzzoiro request. */
-const BZOOIRO_TIMEOUT_MS = 8_000;
 
 /** The subset of a Bzzoiro event row this cache needs. */
 interface BzTeamEventRow {
@@ -370,7 +370,7 @@ function getBzzoiroKey(): string {
 
 /**
  * Bzzoiro GET, mirroring xgFetcher's private bzGet exactly: same base URL,
- * same `Authorization: Token ${key}` header, same 8s abort timeout, same
+ * same `Authorization: Token ${key}` header, same 3s ceiling, same
  * fail-soft `null` on a missing key or any failure. It is duplicated here
  * (rather than imported) because the fetcher's helper is module-private.
  */
@@ -383,24 +383,13 @@ async function bzGet<T>(path: string): Promise<T | null> {
     }
     return null;
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), BZOOIRO_TIMEOUT_MS);
-  try {
-    const res = await fetch(`${BZOOIRO_BASE}${path}`, {
-      headers: { Authorization: `Token ${key}` },
-      signal: controller.signal,
-      cache: "no-store",
-    });
-    if (!res.ok) {
-      console.warn(`[First5][Bzzoiro] GET ${path} → HTTP ${res.status}`);
-      return null;
-    }
-    return (await res.json()) as T;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  return resilientJson<T>(`${BZOOIRO_BASE}${path}`, {
+    headers: { Authorization: `Token ${key}` },
+    timeoutMs: 3000,
+    totalTimeoutMs: 3000,
+    retries: 0,
+    cacheTtlMs: 0,
+  });
 }
 
 /** Page rows from either a `{results}` envelope or a bare array. */
@@ -1321,7 +1310,7 @@ function emptyResponse(overrides: Partial<First5MinutesResponse> = {}): First5Mi
  *
  * The saved pick is the market's selected side — the more likely of Yes / No —
  * with its predicted hit rate, confidence tier and the 1xBet-ladder price at
- * pick time (stored inside top10Detail so P&L settles at the quoted price).
+ * pick time (stored inside top10Detail as an illustrative model price).
  * Idempotent: one row per (eventId, market label, selection).
  *
  * rankingMode is stamped with the 'F' feature sentinel — never one of the
@@ -1383,7 +1372,7 @@ async function persistFirst5Picks(matches: First5Match[]): Promise<void> {
             hitRate: market.hitRate,
             outcome: "PENDING",
             family: market.shortLabel,   // Goal | Corner | Card
-            odds: market.odds.selected,  // 1xBet-ladder price at pick time
+            odds: market.odds.selected,  // model-derived ladder price, not a bookmaker quote
           }],
           lowConfidence: false,
           rankingMode: "F",

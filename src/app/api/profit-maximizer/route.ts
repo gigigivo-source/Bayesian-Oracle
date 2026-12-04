@@ -137,7 +137,7 @@ export interface ProfitMaximizerMarket {
   bookmakerOdds: number | null;
   /** "bookmaker" = priced by a real quote · "fair" = 1 / hitRate fallback (zero EV). */
   oddsSource: OddsSourceKind;
-  /** Who supplied the price (ESPN pickcenter book, 1xBet ladder, "Fair Odds"). */
+  /** Who supplied the price (ESPN pickcenter book or "Fair Odds"). */
   oddsProvider: string | null;
   /** 1 / hitRate. */
   fairOdds: number;
@@ -334,7 +334,7 @@ function evaluateMarket(candidate: CandidateMarket): ProfitMaximizerMarket | nul
   if (odds === null) return null; // neither a bookmaker price nor fair odds → skip
   const oddsSource: OddsSourceKind = hasBookmakerPrice ? "bookmaker" : "fair";
 
-  const ev = round(expectedValue(hitRate, odds));
+  const ev = hasBookmakerPrice ? round(expectedValue(hitRate, odds)) : 0;
   const kellyStake = round(kellyFraction(ev, odds));
 
   return {
@@ -661,10 +661,7 @@ function first5Candidates(matches: First5MinutesResponse["matches"]): CandidateM
   const out: CandidateMarket[] = [];
   for (const match of matches) {
     for (const market of match.markets ?? []) {
-      // The selected side is the pick, and `odds.selected` is the real 1xBet
-      // ladder price stored on the market for exactly that side.
-      const selected = market.outcome === "No" ? market.no : market.yes;
-      const quoted = market.odds?.selected ?? selected?.odds1xBet ?? null;
+      // First5 ladder prices are model-derived, not bookmaker quotes.
       out.push({
         eventId: match.fixtureId,
         leagueSlug: match.leagueSlug,
@@ -677,8 +674,8 @@ function first5Candidates(matches: First5MinutesResponse["matches"]): CandidateM
         selection: market.outcome,
         family: market.shortLabel,
         hitRate: market.hitRate,
-        bookmakerOdds: quoted,
-        oddsProvider: quoted != null ? "1xBet" : null,
+        bookmakerOdds: null,
+        oddsProvider: null,
         confidenceScore: market.confidenceScore,
         dataQuality: market.dataQuality,
         dataSourceDetail: market.dataSourceDetail ?? "",
@@ -830,8 +827,8 @@ interface CacheEntry {
  * switching 5% → 10% → 15% never re-runs the engine walk.
  */
 const globalForProfit = globalThis as typeof globalThis & {
-  __gigiProfitMaximizerScan?: CacheEntry | null;
-  __gigiProfitMaximizerInFlight?: Promise<ProfitMaximizerScan> | null;
+  __gigiProfitMaximizerScanV2?: CacheEntry | null;
+  __gigiProfitMaximizerInFlightV2?: Promise<ProfitMaximizerScan> | null;
 };
 
 async function buildScanPayload(forceRefresh: boolean): Promise<ProfitMaximizerScan> {
@@ -928,20 +925,20 @@ async function buildScanPayload(forceRefresh: boolean): Promise<ProfitMaximizerS
 }
 
 function getScan(forceRefresh: boolean): Promise<ProfitMaximizerScan> {
-  const cached = globalForProfit.__gigiProfitMaximizerScan ?? null;
+  const cached = globalForProfit.__gigiProfitMaximizerScanV2 ?? null;
   const age = cached ? Date.now() - cached.timestamp : Infinity;
   const fresh = cached !== null && age < CACHE_TTL_MS;
 
-  if (forceRefresh) globalForProfit.__gigiProfitMaximizerScan = null;
+  if (forceRefresh) globalForProfit.__gigiProfitMaximizerScanV2 = null;
   else if (fresh && cached) return Promise.resolve(cached.scan);
 
   // Single-flight: concurrent requests share one rebuild, and a failed rebuild
   // falls back to the last good scan (stale-while-revalidate semantics).
-  if (!globalForProfit.__gigiProfitMaximizerInFlight) {
+  if (!globalForProfit.__gigiProfitMaximizerInFlightV2) {
     const previous = cached?.scan ?? null;
-    globalForProfit.__gigiProfitMaximizerInFlight = buildScanPayload(forceRefresh)
+    globalForProfit.__gigiProfitMaximizerInFlightV2 = buildScanPayload(forceRefresh)
       .then((scan) => {
-        globalForProfit.__gigiProfitMaximizerScan = { scan, timestamp: Date.now() };
+        globalForProfit.__gigiProfitMaximizerScanV2 = { scan, timestamp: Date.now() };
         return scan;
       })
       .catch((error) => {
@@ -955,11 +952,11 @@ function getScan(forceRefresh: boolean): Promise<ProfitMaximizerScan> {
         throw error;
       })
       .finally(() => {
-        globalForProfit.__gigiProfitMaximizerInFlight = null;
+        globalForProfit.__gigiProfitMaximizerInFlightV2 = null;
       });
   }
 
-  return globalForProfit.__gigiProfitMaximizerInFlight;
+  return globalForProfit.__gigiProfitMaximizerInFlightV2;
 }
 
 // ─── Response assembly ────────────────────────────────────────────────────────
@@ -984,8 +981,8 @@ function buildResponse(
   meta: { hit: boolean; forcedRefresh: boolean },
 ): ProfitMaximizerResponse {
   // Spec: only positive EV qualifies, and only above the MIN_EV floor.
-  const qualifying = scan.markets.filter((market) => market.ev > 0 && market.ev > minEv);
-  const positiveEv = scan.markets.filter((market) => market.ev > 0);
+  const qualifying = scan.markets.filter((market) => market.oddsSource === "bookmaker" && market.ev > 0 && market.ev > minEv);
+  const positiveEv = scan.markets.filter((market) => market.oddsSource === "bookmaker" && market.ev > 0);
   const withOdds = scan.markets.filter((market) => market.oddsSource === "bookmaker");
   const qualifyingEv = qualifying.length
     ? round((qualifying.reduce((sum, market) => sum + market.ev, 0) / qualifying.length) * 100, 2)
@@ -1034,14 +1031,14 @@ function buildResponse(
       kellyFormula: "stake fraction = EV / (bookmakerOdds − 1), clamped to [0, 1]",
       fairOddsFormula: "fairOdds = 1 / hitRate",
       oddsPriority: [
-        "1. Real bookmaker odds stored on the market (1xBet ladder price, or the fixture's odds feed matched through the value engine)",
+        "1. Real bookmaker odds stored on the market or fixture, matched through the value engine",
         "2. Missing price → fairOdds = 1 / hitRate, tagged oddsSource: \"fair\" (zero EV by construction, so it never qualifies)",
         "3. Neither available → market skipped",
       ],
       notes: [
         "A market qualifies only when a REAL bookmaker price exists and the model edge over that price clears the MIN EV floor — the floor exists to overcome the book's margin.",
         "Sure Bet Corners publishes no bookmaker line, so its markets ride fair odds (zero EV) and are skipped until a book quotes them.",
-        "First 5 Minutes prices come from the 1xBet decimal ladder stored on each market; ranking-mode prices come from the fixture's bookmaker feed matched by the value engine.",
+        "First 5 Minutes ladder prices are model-derived and are not bookmaker quotes; its markets use fair odds here.",
         "Stakes are FULL Kelly clamped to [0, 1] as specified. Real bettors scale that down (half or quarter Kelly) — full Kelly is the growth-optimal, not the risk-minimal, sizing.",
         `Markets below a ${round(MIN_HIT_RATE * 100, 0)}% hit rate are skipped outright: a longshot price would demand a nonsensical all-in Kelly stake.`,
       ],
@@ -1059,7 +1056,7 @@ export async function GET(req: Request): Promise<Response> {
   const forceRefresh = url.searchParams.get("refresh") === "true";
   const minEv = parseMinEv(url.searchParams.get("minEv"));
 
-  const cachedScan = globalForProfit.__gigiProfitMaximizerScan;
+  const cachedScan = globalForProfit.__gigiProfitMaximizerScanV2;
   const servesCache =
     !forceRefresh && !!cachedScan && Date.now() - cachedScan.timestamp < CACHE_TTL_MS;
 

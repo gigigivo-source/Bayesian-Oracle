@@ -1001,7 +1001,7 @@ function first5AuthoritativeTotal(
  * against real match data. Returns WIN | LOSS, or null while the outcome
  * cannot be determined honestly yet (the next cron run retries).
  *
- *   1. Minute-stamped timeline — an event of the family inside the window
+ *   1. With a known full-match total, a minute-stamped event inside the window
  *      proves "Yes"; a timeline that is complete for the family (it saw at
  *      least as many family events as the aggregate total) proves "No".
  *   2. Aggregate totals — a zero full-match total proves the event never
@@ -1022,6 +1022,8 @@ export function resolveFirst5Outcome(
   const wantsYes = sel === "yes";
 
   const total = first5AuthoritativeTotal(family, result, stats);
+  // The full-match total is required to establish sufficient evidence.
+  if (total === null) return null;
 
   // 1) Minute-stamped event timeline — direct first-5 evidence.
   if (timeline && timeline.length > 0) {
@@ -1037,7 +1039,12 @@ export function resolveFirst5Outcome(
     const timelineTotal = timeline.filter((event) =>
       eventMatchesFamily(event.type?.text ?? "", family),
     ).length;
-    if (total === null || timelineTotal >= total) return wantsYes ? "LOSS" : "WIN";
+    const hasUntimedFamilyEvent = timeline.some((event) =>
+      eventMatchesFamily(event.type?.text ?? "", family) && eventMinute(event.clock) === null,
+    );
+    if (total !== null && timelineTotal >= total && !hasUntimedFamilyEvent) {
+      return wantsYes ? "LOSS" : "WIN";
+    }
   }
 
   // 2) Aggregate totals — only ever prove the negative side.
