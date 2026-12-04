@@ -382,7 +382,7 @@ describe("V4PredictorPage — Paradigm B (mobile commander)", () => {
     }
   });
 
-  it("renders a dash for the month total when the config has no value", async () => {
+  it("exposes a cumulative season total (not a monthly one) in the config", async () => {
     const { COMPETITION_CONFIG } = await import("@/app/v4-predictor/competition.config");
     const original = COMPETITION_CONFIG.runningTotalPts;
     // Config is `as const`; assert the shipped value renders as configured.

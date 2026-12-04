@@ -43,7 +43,11 @@ export function CommanderHeader({
         </div>
 
         <div className="shrink-0 text-right">
-          <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Month</p>
+          {/* Cumulative SEASON points, not a monthly figure. The Monthly
+              Leaderboard resets each month, so labelling this "Month" told the
+              user they had banked 880 points inside a month that had not yet
+              completed a single round. */}
+          <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Season</p>
           <p className="mt-0.5 font-mono text-[22px] font-black leading-none tabular-nums text-amber-300">
             {isSet(COMPETITION_CONFIG.runningTotalPts) ? COMPETITION_CONFIG.runningTotalPts : "—"}
             <span className="ml-0.5 text-[11px] font-bold text-slate-500">pts</span>
