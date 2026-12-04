@@ -207,14 +207,14 @@ describe("resolveFirst5Outcome", () => {
   it("settles a scored penalty as both a goal and a penalty", () => {
     const timeline = [event("Penalty - Scored", "3'")];
     const result = makeResult({ homeScore: 1 });
-    expect(resolveFirst5Outcome(PENALTY_MARKET, "Yes", result, null, timeline)).toBe("WIN");
+    expect(resolveFirst5Outcome(PENALTY_MARKET, "Yes", result, makeStats({ penalties: 1 }, { penalties: 0 }), timeline)).toBe("WIN");
     expect(resolveFirst5Outcome(GOAL_MARKET, "Yes", result, null, timeline)).toBe("WIN");
   });
 
   it("treats a saved penalty as a penalty but not a goal", () => {
     const timeline = [event("Penalty - Saved", "3'"), event("Goal", "40'")];
     const stats = makeStats({ goals: 1 }, { goals: 0 });
-    expect(resolveFirst5Outcome(PENALTY_MARKET, "Yes", makeResult({ homeScore: 1 }), stats, timeline)).toBe("WIN");
+    expect(resolveFirst5Outcome(PENALTY_MARKET, "Yes", makeResult({ homeScore: 1 }), makeStats({ penalties: 1 }, { penalties: 0 }), timeline)).toBe("WIN");
     expect(resolveFirst5Outcome(GOAL_MARKET, "Yes", makeResult({ homeScore: 1 }), stats, timeline)).toBe("LOSS");
   });
 
@@ -251,6 +251,22 @@ describe("resolveFirst5Outcome", () => {
 
   it("keeps a pick pending when the needed stats are missing", () => {
     expect(resolveFirst5Outcome(CORNER_MARKET, "No", makeResult(), makeStats({}, {}), null)).toBeNull();
+  });
+
+  it("keeps both selections pending when the family total is unknown, even with a timeline", () => {
+    const unrelated = [event("Goal", "40'")];
+    const early = [event("Corner Kick", "3'")];
+    for (const timeline of [unrelated, early]) {
+      expect(resolveFirst5Outcome(CORNER_MARKET, "Yes", makeResult(), null, timeline)).toBeNull();
+      expect(resolveFirst5Outcome(CORNER_MARKET, "No", makeResult(), null, timeline)).toBeNull();
+    }
+  });
+
+  it("does not use an untimed family event to prove a negative", () => {
+    const timeline = [{ type: { text: "Corner Kick" }, clock: null }];
+    const stats = makeStats({ corners: 1 }, { corners: 0 });
+    expect(resolveFirst5Outcome(CORNER_MARKET, "Yes", makeResult(), stats, timeline)).toBeNull();
+    expect(resolveFirst5Outcome(CORNER_MARKET, "No", makeResult(), stats, timeline)).toBeNull();
   });
 
   it("rejects unknown markets and non Yes/No selections", () => {

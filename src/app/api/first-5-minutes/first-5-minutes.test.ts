@@ -41,7 +41,7 @@ vi.mock("@/lib/va/oddsFetcher", () => ({
 // The route's cache helpers read/write first5_cache AND team_xg_cache through
 // drizzle. Read order for the scan response is: DB row (24h) → in-memory (1h)
 // → full scan. The mock is the same "rows + a write log" shape used by the
-// Value Accumulator tests: the single 'default' cache row is set per test and
+// Value Accumulator tests: the single 'observed-v2' cache row is set per test and
 // every UPSERT lands in `writes`, so cache HIT / WRITE / fail-soft behaviour
 // can be asserted directly. team_xg_cache gets its own row map and write log
 // (keyed / filtered by team id, like the table's primary key) so the two
@@ -94,7 +94,8 @@ vi.mock("@/db", () => ({
               return row ? [row] : [];
             }
             if (dbState.readError) throw dbState.readError;
-            return Array.from(dbState.cacheRows.values());
+            const row = dbState.cacheRows.get("observed-v2");
+            return row ? [row] : [];
           },
         }),
       }),
@@ -338,9 +339,9 @@ afterEach(() => {
  * expired one.
  */
 function seedDbCacheRow(expiresAt: Date, responseJson: unknown = { seeded: true }) {
-  dbState.cacheRows.set("default", {
+  dbState.cacheRows.set("observed-v2", {
     id: 1,
-    cacheKey: "default",
+    cacheKey: "observed-v2",
     responseJson,
     generatedAt: new Date(Date.now() - 60 * 60 * 1000),
     expiresAt,
@@ -524,10 +525,21 @@ describe("First 5 Minutes API (real-data-only)", () => {
 describe("First 5 Minutes DB-backed cache", () => {
   // Each test uses a distinct extra query param so the route's module-level
   // in-memory cache (1h TTL, keyed on the URL) from one test can never leak
-  // into the next. The DB cache key is always 'default', independent of URL.
+  // into the next. The DB cache key is always 'observed-v2', independent of URL.
   const suite = Date.now().toString(36);
   const urlFor = (name: string) =>
     `http://localhost/api/first-5-minutes?cache-suite=${suite}-${name}`;
+
+  it("ignores a pre-fix response cache that may contain fabricated zeros", async () => {
+    dbState.cacheRows.set("default", {
+      cacheKey: "default", responseJson: buildScannedBody(),
+      generatedAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
+    });
+    mockScoreboard([]);
+    const data = await getFirst5(urlFor("legacy-cache"));
+    expect(data.cache.hit).toBe(false);
+    expect(espn.fetchScoreboard).toHaveBeenCalled();
+  });
 
   it("serves a valid DB cache row with ZERO fetcher calls", async () => {
     seedDbCacheRow(
@@ -569,7 +581,7 @@ describe("First 5 Minutes DB-backed cache", () => {
     expect(dbState.writes).toHaveLength(1);
 
     const written = dbState.writes[0];
-    expect(written.cacheKey).toBe("default");
+    expect(written.cacheKey).toBe("observed-v2");
     const writtenBody = written.responseJson as First5MinutesResponse;
     expect(writtenBody.totalFixturesChecked).toBe(1);
     const writtenExpiry = new Date(written.expiresAt as string).getTime();
@@ -592,7 +604,7 @@ describe("First 5 Minutes DB-backed cache", () => {
     expect(getCachedMeshProfile).toHaveBeenCalledTimes(2);
     // The forced scan still refreshes both cache layers.
     expect(dbState.writes).toHaveLength(1);
-    expect(dbState.writes[0].cacheKey).toBe("default");
+    expect(dbState.writes[0].cacheKey).toBe("observed-v2");
   });
 
   it("falls through to a fresh scan when the DB read throws", async () => {
