@@ -45,7 +45,20 @@ export interface BookmakerOdds {
 export interface ValueBet {
   market:                 Market;
   oracleProbability:      number;  // our calibrated probability
-  bookImpliedProbability: number;  // bookmaker's implied prob (after devig)
+  bookImpliedProbability: number;  // 1/decimal — the breakeven the bet must clear
+  /**
+   * Vig-free (de-vigged) probability for the same selection, when a
+   * complement exists in the feed (Over/Under or full 1X2). This is the
+   * bookmaker's true opinion of the outcome, with its margin removed.
+   *
+   * It is NOT the value gate. +EV requires `p_model > 1/decimal`, because
+   * expected profit on a unit stake is `p*(decimal-1) - (1-p)` = `p*decimal - 1`,
+   * which is positive only when `p > 1/decimal`. Gating on the de-vigged
+   * probability instead would surface bets that lose money — see the worked
+   * table in this function's body. Reported alongside so the UI can show how
+   * much of the "edge" is margin alone.
+   */
+  bookFairProbability?: number;
   valueEdge:              number;  // oracle − book (positive = value)
   bookDecimalOdds:        number;  // what the bookmaker pays
   kellyStake:             number;  // optimal stake as fraction of bankroll
@@ -73,6 +86,9 @@ export function findValueBets(
     let bookOddsML:  number | null = null;
     let bookImplied  = 0;
     let clv: ValueBet["clvDirection"] = null;
+    /** De-vigged complement pair for this market, when the feed carries one. */
+    let fairPair: [number, number] | null = null;
+    let fairMine: 0 | 1 = 0;
 
     // ── Match market to bookmaker odds line ─────────────────────────────────
 
@@ -85,6 +101,11 @@ export function findValueBets(
     ) {
       const line = parseFloat(m.name.split("O/U ")[1]);
       if (Math.abs(line - (odds.overUnder ?? 0)) < 0.01) {
+        // A two-way total has an exact complement, so the margin is removable.
+        const pOver  = mlToImpliedProb(odds.overOdds);
+        const pUnder = mlToImpliedProb(odds.underOdds);
+        fairPair = devig(pOver, pUnder);
+        fairMine = m.selection.startsWith("Over") ? 0 : 1;
         if (m.selection.startsWith("Over")) {
           bookOddsML = odds.overOdds;
           if (odds.openOverOdds) {
@@ -115,6 +136,26 @@ export function findValueBets(
         bookOddsML = odds.awayML;
         if (odds.openAwayML)
           clv = mlToDecimal(odds.awayML) < mlToDecimal(odds.openAwayML) ? "STEAM" : "DRIFT";
+      }
+
+      // De-vig the 1X2 triple once, for both single-market display and DC.
+      if (odds.homeML && odds.drawML && odds.awayML) {
+        const pH = mlToImpliedProb(odds.homeML);
+        const pD = mlToImpliedProb(odds.drawML);
+        const pA = mlToImpliedProb(odds.awayML);
+        const tot = pH + pD + pA;
+        const fairH = pH / tot, fairD = pD / tot, fairA = pA / tot;
+        // Only the three mutually exclusive outcomes can be de-vigged together.
+        if (m.selection === "Draw" || m.selection.includes("Draw")) {
+          fairPair = [fairD, fairD];
+          fairMine = 0;
+        } else if (m.selection.includes(homeName) || m.selection.includes("Home")) {
+          fairPair = [fairH, fairH];
+          fairMine = 0;
+        } else if (m.selection.includes(awayName) || m.selection.includes("Away")) {
+          fairPair = [fairA, fairA];
+          fairMine = 0;
+        }
       }
 
       // Double Chance: derive implied prob from de-vigged 1X2 components
@@ -167,6 +208,34 @@ export function findValueBets(
     const bookDecimal: number = mlToDecimal(bookOddsML);
     bookImplied = 1 / bookDecimal; // raw implied (includes vig)
 
+    /**
+     * WHY THE GATE IS THE RAW IMPLIED PROBABILITY, NOT THE DE-VIGGED ONE
+     *
+     * Expected profit on a unit stake is
+     *     EV = p*(decimal-1) - (1-p) = p*decimal - 1
+     * so EV > 0  <=>  p > 1/decimal — the raw, vig-inclusive implied
+     * probability. That is arithmetic, not a modelling choice.
+     *
+     * De-vigging answers a different question ("what does the book think the
+     * true probability is?"). Gating on it would admit bets that lose money.
+     * Worked example, Home -150 / Away +130:
+     *
+     *     decimal     = 1.666667
+     *     raw implied = 0.600000   <- breakeven
+     *     de-vigged   = 0.579832   <- book's true opinion
+     *
+     *     p_model   EV        raw gate   devig gate
+     *     0.585     -0.0250   reject     PASS   <- -EV bet surfaced
+     *     0.590     -0.0167   reject     PASS   <- -EV bet surfaced
+     *     0.595     -0.0083   reject     PASS   <- -EV bet surfaced
+     *     0.600     -0.0000   reject     PASS   <- -EV bet surfaced
+     *     0.605     +0.0083   PASS       PASS
+     *
+     * Every row that de-vigging would add loses money. The gate stays on
+     * `bookImplied`; the de-vigged figure is carried separately as
+     * `bookFairProbability` so the UI can show how much of the apparent edge
+     * is just the bookmaker's margin.
+     */
     const oracleProb = m.hitRate;
     const edge       = oracleProb - bookImplied;
     if (edge <= 0) continue;
@@ -183,6 +252,7 @@ export function findValueBets(
       oracleProbability:      oracleProb,
       bookImpliedProbability: bookImplied,
       valueEdge:              edge,
+      ...(fairPair ? { bookFairProbability: fairPair[fairMine] } : {}),
       bookDecimalOdds:        bookDecimal,
       kellyStake:             kelly,
       expectedROI:            expROI,
