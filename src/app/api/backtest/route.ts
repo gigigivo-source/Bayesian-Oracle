@@ -10,6 +10,7 @@
 // model actually emits on that path.
 import { fetchScoreboard, type FixtureLite, type TeamLite } from "@/lib/espn";
 import { runEngineFromReal } from "@/lib/engine";
+import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -61,6 +62,8 @@ function toBlindFixture(fx: FixtureLite): FixtureLite {
 }
 
 export async function POST(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   const started = Date.now();
   const { searchParams } = new URL(req.url);
   const daysRaw = parseInt(searchParams.get("days") ?? "21", 10);

@@ -3,11 +3,14 @@ import { savedSlips } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
+import { requireSchedulerAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 
 /** Auto-verify pending accumulator slips by checking if all legs have finished */
-export async function POST() {
+export async function POST(request: Request) {
+  const denied = requireSchedulerAuth(request);
+  if (denied) return denied;
   try {
     const pending = await db
       .select()

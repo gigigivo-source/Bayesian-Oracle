@@ -2,6 +2,7 @@ import { db } from "@/db";
 import { savedSlips } from "@/db/schema";
 import { desc, eq } from "drizzle-orm";
 import { asNumber, asRecord } from "@/lib/data/sources/shared";
+import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -31,6 +32,8 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   let body: unknown;
   try {
     body = await req.json();
@@ -130,6 +133,8 @@ export async function POST(req: Request) {
 }
 
 export async function PUT(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   let body: unknown;
   try {
     body = await req.json();

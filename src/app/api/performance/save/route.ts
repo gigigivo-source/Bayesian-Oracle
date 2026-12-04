@@ -3,6 +3,7 @@ import { performanceLog } from "@/db/schema";
 import { and, eq, isNull } from "drizzle-orm";
 import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 import { asNumber, asRecord, roundTo } from "@/lib/data/sources/shared";
+import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -158,6 +159,8 @@ function parsePayload(body: unknown): ParseResult {
 }
 
 export async function POST(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   let body: unknown;
   try {
     body = await req.json();

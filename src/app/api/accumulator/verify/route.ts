@@ -8,6 +8,7 @@ import { eq } from "drizzle-orm";
 import { fetchScoreboard } from "@/lib/espn";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
 import type { FixtureLite } from "@/lib/espn";
+import { requireSchedulerAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -102,7 +103,9 @@ function evaluatePick(
   return "PENDING";
 }
 
-export async function POST() {
+export async function POST(request: Request) {
+  const denied = requireSchedulerAuth(request);
+  if (denied) return denied;
   try {
     const pending = await db.select().from(savedSlips).where(eq(savedSlips.status, "pending")).limit(50);
     if (pending.length === 0) return Response.json({ message: "No pending slips", verified: 0, settled: 0 });
@@ -164,4 +167,4 @@ export async function POST() {
   }
 }
 
-export async function GET() { return POST(); }
+export async function GET(request: Request) { return POST(request); }

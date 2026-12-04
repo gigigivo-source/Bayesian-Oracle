@@ -1,5 +1,6 @@
 import { desc } from "drizzle-orm";
 import { v4Predictions } from "@/db/schema";
+import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -14,6 +15,8 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  const denied = requireAppAuth(request);
+  if (denied) return denied;
   try {
     const data = await request.json();
     if (!data || typeof data.matchweek !== "string" || !data.matchweek.trim() || data.matchweek.length > 200 ||
