@@ -28,7 +28,7 @@
 
 import { db } from "@/db";
 import { dailyPicks, performanceLog, savedSlips, valueBetLog, vaTickets } from "@/db/schema";
-import { and, count, eq, isNull, isNotNull, gt } from "drizzle-orm";
+import { and, count, eq, isNull, isNotNull, gt, lte } from "drizzle-orm";
 import { requireCronAuth } from "@/lib/apiAuth";
 import { settleVaTickets } from "@/lib/va/settlement";
 import { runSettlementEngine, settlementStatusLabel } from "@/lib/settlement/engine";
@@ -39,7 +39,7 @@ import {
   settleValueBet,
 } from "@/db/queries/settlement";
 import {
-  evaluateLegDetailed, statsGraceElapsed, STATS_SETTLEMENT_GRACE_HOURS, type MatchResult,
+  evaluateLegDetailed, statsGraceElapsed, matchFinishedAtMs, STATS_SETTLEMENT_GRACE_HOURS, type MatchResult,
 } from "@/lib/settlement/evaluate";
 import { resolveSureCornerOutcome } from "@/lib/settlement/sureCornerOutcomes";
 import type { CanonicalMatchStats } from "@/lib/data/types";
@@ -182,6 +182,146 @@ function performanceRowOutcome(
   if (hits > misses) return "win";
   if (misses > hits) return "loss";
   return hits > 0 ? "push" : null;
+}
+
+/**
+ * How long a late-but-plausible feed still gets before the watchdog gives up.
+ * Distinct from STATS_SETTLEMENT_GRACE_HOURS (24h from the final whistle): that
+ * one measures "how long after the match may stats still arrive", this one
+ * measures "how long after the match may the row still be repaired", i.e. the
+ * grace window plus one full day of repair attempts.
+ */
+const STUCK_PENDING_MAX_AGE_HOURS = STATS_SETTLEMENT_GRACE_HOURS + 24;
+
+/**
+ * Repair pass for rows that have been stuck at outcome='pending' long after the
+ * match finished.
+ *
+ * WHY THIS EXISTS
+ * `backfillStalePerformanceOutcomes` handles rows the engine already evaluated
+ * (pending = 0, hits/misses populated) but never stamped. It does NOT cover the
+ * other two ways a row can strand:
+ *
+ *   · the stamp itself keeps failing (dead connection, transient DB error) —
+ *     the row is re-selected every sweep and never moves;
+ *   · the engine never evaluated the row at all — hits = misses = 0 and
+ *     `pending` still counts unsettled markets, so the backfill's
+ *     `pending = 0` predicate skips it and the refresh pass cannot resolve the
+ *     markets either.
+ *
+ * Neither state blocks the sweep: both selects are LIMITed with no ORDER BY, so
+ * a stuck row cannot occupy a fixed slot and starve fresh rows. What it does do
+ * is accumulate: it inflates `totalPending`, it is re-walked (and re-logged)
+ * every two hours forever, and on the dashboards it renders as a permanent
+ * pending pick.
+ *
+ * WHY 'VOID' AND NOT A NEW 'failed_settlement' STATE
+ * 'failed_settlement' was the obvious candidate and is the wrong tool. A new
+ * outcome string is invisible to every consumer rather than honest:
+ *   · SETTLED_OUTCOMES = ["WIN","LOSS","PUSH","VOID"] — analytics would drop
+ *     the row entirely instead of counting it;
+ *   · ~84 call sites compare outcome against those exact strings, and the
+ *     TypeScript widening trick in OutcomeBadge makes 'failed_settlement'
+ *     render the RED "MISS" badge (a data failure would be scored as a lost
+ *     bet);
+ *   · it needs a migration, and the value means something different from every
+ *     existing one.
+ * 'VOID' already exists, is already in every settled set, already renders as a
+ * neutral badge, and already means "cannot be decided — stake returned", which
+ * is exactly the truth here. It keeps the row counted rather than silently
+ * dropped, and it preserves the full original state in `top10Detail` plus the
+ * per-row error_log entry written by the catch that failed.
+ *
+ * Idempotent: only rows still 'pending' are touched, and the update is guarded
+ * on the id AND the 'pending' predicate, so concurrent runs cannot double-void.
+ */
+export async function voidAbandonedPendingRows(
+  nowMs: number = Date.now(),
+): Promise<{ voided: number; failed: number }> {
+  const tallies = { voided: 0, failed: 0 };
+  // Coarse pre-filter in SQL, exact age check in JS. `match_date` is TEXT
+  // ('YYYY-MM-DD'), so the comparison is a string range — only rows from this
+  // day or earlier can possibly be old enough.
+  const cutoffDay = new Date(nowMs - STUCK_PENDING_MAX_AGE_HOURS * 3_600_000)
+    .toISOString()
+    .slice(0, 10);
+
+  let abandoned: Array<typeof performanceLog.$inferSelect>;
+  try {
+    abandoned = await db
+      .select()
+      .from(performanceLog)
+      .where(
+        and(
+          eq(performanceLog.outcome, "pending"),
+          isNotNull(performanceLog.feature),
+          lte(performanceLog.matchDate, cutoffDay),
+        ),
+      )
+      .limit(SWEEP_LIMIT(true));
+  } catch (err) {
+    await captureError("cron/settle:voidAbandonedPendingRows:select", err, {
+      context: { cutoffDay },
+    });
+    return tallies;
+  }
+
+  for (const row of abandoned) {
+    // Exact check: a TEXT match_date can be malformed, and the SQL pre-filter
+    // is deliberately coarse. statsGraceElapsed returns false for an
+    // unparseable date, so a garbage date never voids a row by accident.
+    if (!statsGraceElapsed({ date: row.matchDate }, nowMs)) continue;
+    const ageHours = Math.round(
+      (nowMs - (matchFinishedAtMs({ date: row.matchDate }) ?? nowMs)) / 3_600_000,
+    );
+    const detail = Array.isArray(row.top10Detail) ? (row.top10Detail as unknown[]) : [];
+    try {
+      await db
+        .update(performanceLog)
+        .set({
+          outcome: "VOID",
+          settledAt: new Date(nowMs),
+          // Keep the original state auditable — the row is no longer 'pending'
+          // but nothing about what it held is destroyed.
+          top10Detail: [
+            ...detail,
+            {
+              settlementAbandoned: true,
+              abandonedAfterHours: ageHours,
+              previousOutcome: "pending",
+              previousPendingMarkets: row.pending,
+              reason:
+                "Row remained outcome='pending' past the settlement watchdog window; " +
+                "no source could resolve it. Voided so it stops being re-swept.",
+            },
+          ],
+        })
+        .where(
+          and(eq(performanceLog.id, row.id), eq(performanceLog.outcome, "pending")),
+        );
+      tallies.voided++;
+      console.warn(
+        `[Settle][watchdog] VOIDED ${row.matchLabel} — ${row.market ?? "unknown market"} ` +
+          `(feature=${row.feature}, pending ${ageHours}h after the match). ` +
+          `No source resolved it within ${STUCK_PENDING_MAX_AGE_HOURS}h.`,
+      );
+    } catch (err) {
+      tallies.failed++;
+      if (tallies.failed <= CAPTURE_LIMIT) {
+        await captureError("cron/settle:voidAbandonedPendingRows:update", err, {
+          context: { performanceLogId: row.id, eventId: row.eventId, ageHours },
+        });
+      }
+    }
+  }
+
+  if (tallies.voided > 0 || tallies.failed > 0) {
+    console.warn(
+      `[Settle][watchdog] ${tallies.voided} abandoned row(s) VOIDED, ` +
+        `${tallies.failed} could not be voided.`,
+    );
+  }
+  return tallies;
 }
 
 /**
@@ -1247,6 +1387,12 @@ export interface SettleSweepSummary {
   matches: number;
   /** Pending markets past the 24h grace — the escalation keeps this at 0. */
   stuckPending: number;
+  /**
+   * Rows voided by the abandonment watchdog because they stayed 'pending' far
+   * past the grace window. Anything above 0 means settlement could not resolve
+   * a finished match and gave the stake back rather than leaving it pending.
+   */
+  abandonedVoided: number;
   legacyBackfill: { performanceRows: number; valueBetRows: number; slipRows: number };
   failures: string[];
   totalPending: number;
@@ -1339,7 +1485,7 @@ async function runAllLeagueSettlement(force = false): Promise<SettleSweepSummary
     failures.push(`stale outcome backfill: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 5) Legacy league field backfill.
+  // 6) Legacy league field backfill.
   let legacyBackfill = { performanceRows: 0, valueBetRows: 0, slipRows: 0 };
   try {
     legacyBackfill = await backfillLegacyLeagueFields();
@@ -1347,7 +1493,7 @@ async function runAllLeagueSettlement(force = false): Promise<SettleSweepSummary
     failures.push(`legacy backfill: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 6) Value Accumulator tickets settlement (independent pass)
+  // 7) Value Accumulator tickets settlement (independent pass)
   let vaTicketsResult = { settled: 0, win: 0, loss: 0, partial: 0 };
   try {
     vaTicketsResult = await settleVaTickets();
@@ -1385,6 +1531,19 @@ async function runAllLeagueSettlement(force = false): Promise<SettleSweepSummary
       (engine?.markets.void ?? 0) + multiSource.markets.void + featurePicks.voided + performanceRefresh.voided,
     pending: (engine?.markets.pending ?? 0) + multiSource.markets.pending + featurePicks.stillPending,
   };
+  // 5) Abandonment watchdog — rows still 'pending' long after their match
+  //    finished are voided so they stop being re-swept every two hours and stop
+  //    rendering as a live pick on the dashboards. Deliberately LAST: every
+  //    resolve pass above (multi-source, feature, late-boxscore refresh, VA)
+  //    must have had its chance before a row is declared unresolvable.
+  let abandonedVoided = 0;
+  try {
+    const watchdog = await voidAbandonedPendingRows();
+    abandonedVoided = watchdog.voided;
+  } catch (err) {
+    failures.push(`abandoned-pending watchdog: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
   const matches =
     (engine?.matches ?? 0) + multiSource.matches + featurePicks.matches + performanceRefresh.matches;
   // Stuck = still pending on a match already past the grace window. The
@@ -1393,12 +1552,13 @@ async function runAllLeagueSettlement(force = false): Promise<SettleSweepSummary
   console.log(
     `[Settle] Run complete: ${matches} matches, ${markets.resolved} markets resolved ` +
     `(WIN ${markets.win}, LOSS ${markets.loss}, PUSH ${markets.push}, VOID ${markets.void}), ` +
-    `${stuckPending} stuck pending`,
+    `${stuckPending} stuck pending` +
+    (abandonedVoided > 0 ? `, ${abandonedVoided} abandoned row(s) voided by the watchdog` : ""),
   );
 
   return {
     ok: failures.length === 0, engine, multiSource, featurePicks, refreshedPerformanceRows,
-    performanceRefresh, vaTickets: vaTicketsResult, markets, matches, stuckPending,
+    performanceRefresh, vaTickets: vaTicketsResult, markets, matches, stuckPending, abandonedVoided,
     legacyBackfill, failures, totalPending, resolved,
     failed: multiSource.failed + featurePicks.failed + failures.length,
     ranAt: new Date().toISOString(),
