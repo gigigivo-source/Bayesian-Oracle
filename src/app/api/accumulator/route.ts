@@ -65,6 +65,13 @@ interface AccaPick {
   marketName: string; selection: string; hitRate: number; fairOdds: number;
   reason: string; family: string; fixtureId: string; isElite: boolean;
   valueEdge: number; bookOdds: number;
+  /**
+   * Where `bookOdds` came from.
+   *   "book"          — a real bookmaker price; valueEdge is a true market edge.
+   *   "model_derived" — 1/ciLower, the app's OWN confidence bound. Not a market
+   *                     price; valueEdge is a property of the model, not an edge.
+   */
+  oddsSource: "book" | "model_derived";
   rankingMode: RankingMode;
 }
 
@@ -227,8 +234,14 @@ export async function GET(req: Request) {
             family: m.family,
             fixtureId: fx.id,
             isElite,
+            // C4: never present the model's own price as a book price. When no
+            // real bookmaker odds exist for this fixture, the fallback is
+            // 1/ciLower — the app's confidence bound, not a market. It is
+            // labelled as such, and its valueEdge is 0 because a model cannot
+            // have an edge against itself.
             valueEdge: val?.valueEdge ?? 0,
             bookOdds: val?.bookDecimalOdds ?? m.fairOddsWorst,
+            oddsSource: val ? "book" : "model_derived",
             rankingMode,
           } satisfies AccaPick;
         });
@@ -260,8 +273,15 @@ export async function GET(req: Request) {
   }
 
   // ── VALUE accumulators — only picks with positive edge ────────────────────
+  // C4: a "value" accumulator is only meaningful when the edge is measured
+  // against a real market. Legs priced off the model's own confidence bound
+  // (oddsSource "model_derived") are excluded here — including them is what
+  // manufactured the +20% circular "value" in the audit.
   const valuePicks = matchPicks
-    .map((mp) => ({ ...mp, picks: mp.picks.filter((p) => p.valueEdge > 0) }))
+    .map((mp) => ({
+      ...mp,
+      picks: mp.picks.filter((p) => p.oddsSource === "book" && p.valueEdge > 0),
+    }))
     .filter((mp) => mp.picks.length > 0);
 
   if (valuePicks.length >= 2) {
