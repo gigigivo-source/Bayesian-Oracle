@@ -395,6 +395,12 @@ export default function First5MinutesPage() {
           </div>
         )}
 
+        {data?.warning && (
+          <div role="status" className="rounded-2xl border border-amber-400/30 bg-amber-400/10 p-4 text-sm text-amber-200">
+            {data.warning}
+          </div>
+        )}
+
         {loading && !data ? (
           <LoadingSkeleton />
         ) : data && data.matches.length > 0 ? (

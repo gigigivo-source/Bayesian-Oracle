@@ -15,6 +15,16 @@ import type { MeshProfile } from "@/lib/engine/dataMesh";
 import { fetchEventDetail, fetchTeamXgAverage } from "@/lib/va/xgFetcher";
 import { resolveBzzoiroEvent } from "@/lib/va/oddsFetcher";
 
+const scoreboardProbe = vi.hoisted(() => vi.fn(async (_url: string): Promise<unknown> => ({ events: [] })));
+vi.mock("@/lib/httpClient", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/httpClient")>("@/lib/httpClient");
+  return {
+    ...actual,
+    resilientJson: (url: string, options: Parameters<typeof actual.resilientJson>[1]) =>
+      url.includes("/scoreboard?") ? scoreboardProbe(url) : actual.resilientJson(url, options),
+  };
+});
+
 vi.mock("@/lib/espn", async () => {
   const actual = await vi.importActual<typeof import("@/lib/espn")>("@/lib/espn");
   return {
@@ -23,6 +33,8 @@ vi.mock("@/lib/espn", async () => {
     fetchSummary: vi.fn(),
   };
 });
+
+vi.mock("@/app/api/cron/settle/core", () => ({ settleFeaturePicks: vi.fn().mockResolvedValue({}) }));
 
 vi.mock("@/lib/engine/dataMesh", () => ({
   getCachedMeshProfile: vi.fn(),
@@ -287,7 +299,8 @@ function mockMesh(home: MeshProfile | null, away: MeshProfile | null) {
   });
 }
 
-async function getFirst5(url = "http://localhost/api/first-5-minutes?refresh=true") {
+let testRequestId = 0;
+async function getFirst5(url = `http://localhost/api/first-5-minutes?refresh=true&test=${testRequestId++}`) {
   const res = await GET(new Request(url));
   expect(res.status).toBe(200);
   return (await res.json()) as First5MinutesResponse;
@@ -295,6 +308,7 @@ async function getFirst5(url = "http://localhost/api/first-5-minutes?refresh=tru
 
 beforeEach(() => {
   vi.clearAllMocks();
+  scoreboardProbe.mockResolvedValue({ events: [] });
   dbState.cacheRows.clear();
   dbState.writes.length = 0;
   dbState.readError = null;
@@ -568,9 +582,8 @@ describe("First 5 Minutes DB-backed cache", () => {
   it("runs a fresh scan when the DB row is expired and writes a 24h expiry", async () => {
     seedDbCacheRow(new Date(Date.now() - 60 * 60 * 1000));
     mockScoreboard([makeMockFixture("fx-stale", "Arsenal", "Chelsea")]);
-    vi.mocked(getCachedMeshProfile)
-      .mockResolvedValueOnce(null) // Arsenal
-      .mockResolvedValueOnce(null); // Chelsea
+    mockBzzoiroChain(1.8, 1.4);
+    mockMesh(makeMeshProfile({ corners: 6, cards: 2, fouls: 11 }), makeMeshProfile({ corners: 5, cards: 2, fouls: 12 }));
 
     const before = Date.now();
     const data = await getFirst5(urlFor("expired"));
@@ -593,10 +606,9 @@ describe("First 5 Minutes DB-backed cache", () => {
       new Date(Date.now() + 60 * 60 * 1000),
       buildScannedBody() satisfies First5MinutesResponse,
     );
-    mockScoreboard([makeMockFixture("fx-fresh", "Arsenal", "Chelsea")]);
-    vi.mocked(getCachedMeshProfile)
-      .mockResolvedValueOnce(null) // Arsenal
-      .mockResolvedValueOnce(null); // Chelsea
+    mockScoreboard([makeMockFixture("fx-scan", "Arsenal", "Chelsea")]);
+    mockBzzoiroChain(1.8, 1.4);
+    mockMesh(makeMeshProfile({ corners: 6, cards: 2, fouls: 11 }), makeMeshProfile({ corners: 5, cards: 2, fouls: 12 }));
 
     const data = await getFirst5(`${urlFor("refresh")}&refresh=true`);
 
@@ -633,6 +645,162 @@ describe("First 5 Minutes DB-backed cache", () => {
     // The scan still completed and the response was returned.
     expect(data.totalFixturesChecked).toBe(1);
     expect(espn.fetchScoreboard).toHaveBeenCalled();
+  });
+});
+
+describe("First 5 freshness, degraded scans and single-flight", () => {
+  const url = (name: string) => `http://localhost/api/first-5-minutes?test-fresh=${name}`;
+  const healthyInputs = (fixtureId = "fx-scan") => {
+    mockScoreboard([makeMockFixture(fixtureId, "Arsenal", "Chelsea")]);
+    mockBzzoiroChain(1.8, 1.4);
+    mockMesh(makeMeshProfile({ corners: 6, cards: 2, fouls: 11 }), makeMeshProfile({ corners: 5, cards: 2, fouls: 12 }));
+  };
+
+  it("filters DB cache at the kickoff boundary and rejects invalid dates", async () => {
+    const body = buildScannedBody();
+    body.matches = [
+      { ...body.matches[0], fixtureId: "past", date: new Date(Date.now() - 1).toISOString() },
+      { ...body.matches[0], fixtureId: "now", date: new Date(Date.now()).toISOString() },
+      { ...body.matches[0], fixtureId: "bad", date: "not-a-date" },
+      { ...body.matches[0], fixtureId: "future", date: new Date(Date.now() + 60_000).toISOString() },
+    ];
+    body.totalMatches = 4;
+    seedDbCacheRow(new Date(Date.now() + 60_000), body);
+    const data = await getFirst5(url("db-fresh"));
+    expect(data.matches.map((match) => match.fixtureId)).toEqual(["future"]);
+    expect(data.totalMatches).toBe(1);
+    expect(data.totalFixturesChecked).toBe(1);
+    expect(scoreboardProbe).not.toHaveBeenCalled();
+  });
+
+  it("filters in-memory cache without mutating it", async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      healthyInputs("memory-fixture");
+      const fixture = makeMockFixture("memory-fixture", "Arsenal", "Chelsea");
+      fixture.date = new Date(now + 30 * 60 * 1000).toISOString();
+      mockScoreboard([fixture]);
+      const first = await getFirst5(`${url("memory")}&refresh=true`);
+      expect(first.matches).toHaveLength(1);
+      dbState.readError = new Error("database unavailable");
+      now += 31 * 60 * 1000;
+      mockScoreboard([]);
+      const next = await getFirst5(url("memory"));
+      expect(next.matches).toEqual([]);
+      expect(next.cache.hit).toBe(false);
+      expect(next.warning).toContain("incomplete");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("preserves a healthy DB cache when a scoreboard day silently fails", async () => {
+    const old = buildScannedBody();
+    seedDbCacheRow(new Date(Date.now() + 60_000), old);
+    healthyInputs();
+    scoreboardProbe.mockImplementation(async (probeUrl) =>
+      probeUrl.includes("/eng.1/scoreboard?") ? null : { events: [] },
+    );
+    const result = await getFirst5(`${url("day-failure")}&refresh=true`);
+    expect(result.matches[0].fixtureId).toBe("fx-scan");
+    expect(result.cache.hit).toBe(true);
+    expect(result.warning).toContain("incomplete");
+    expect(dbState.writes).toHaveLength(0);
+  });
+
+  it("does not cache an empty scan or a scan missing a market", async () => {
+    mockScoreboard([]);
+    const empty = await getFirst5(`${url("empty")}&refresh=true`);
+    expect(empty.matches).toEqual([]);
+    expect(empty.warning).toContain("incomplete");
+    expect(dbState.writes).toHaveLength(0);
+
+    mockScoreboard([makeMockFixture("partial", "Arsenal", "Chelsea")]);
+    mockBzzoiroChain(1.8, 1.4);
+    const partial = await getFirst5(`${url("partial")}&refresh=true`);
+    expect(partial.matches[0].markets.map((market) => market.key)).toEqual(["goal"]);
+    expect(partial.warning).toContain("incomplete");
+    expect(dbState.writes.filter((row) => row.cacheKey === "observed-v2")).toHaveLength(0);
+  });
+
+  it("does not publish, cache, or persist a fixture that starts during a scan", async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      healthyInputs("kickoff-during-scan");
+      const fixture = makeMockFixture("kickoff-during-scan", "Arsenal", "Chelsea");
+      fixture.date = new Date(now + 60_000).toISOString();
+      mockScoreboard([fixture]);
+      let release!: () => void;
+      let entered!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const started = new Promise<void>((resolve) => { entered = resolve; });
+      const original = vi.mocked(getCachedMeshProfile).getMockImplementation()!;
+      vi.mocked(getCachedMeshProfile).mockImplementation(async (...args) => {
+        entered();
+        await gate;
+        return original(...args);
+      });
+      const pending = GET(new Request(`${url("kickoff")}&refresh=true`));
+      await started;
+      now += 60_000;
+      release();
+      const result = await (await pending).json() as First5MinutesResponse;
+      expect(result.matches).toEqual([]);
+      expect(result.totalMatches).toBe(0);
+      expect(result.totalFixturesChecked).toBe(0);
+      expect(result.warning).toContain("incomplete");
+      expect(dbState.writes).toHaveLength(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("does not replace cached future fixtures omitted from an otherwise complete scan", async () => {
+    seedDbCacheRow(new Date(Date.now() + 60_000), buildScannedBody());
+    healthyInputs("different-fixture");
+    const result = await getFirst5(`${url("lost-coverage")}&refresh=true`);
+    expect(result.matches[0].fixtureId).toBe("fx-scan");
+    expect(result.warning).toContain("previous cached");
+    expect(dbState.writes).toHaveLength(0);
+  });
+
+  it("returns cached data after a scan exception and releases the lock for a retry", async () => {
+    seedDbCacheRow(new Date(Date.now() + 60_000), buildScannedBody());
+    healthyInputs();
+    const broken = makeMeshProfile({ corners: 6, cards: 2 });
+    Object.defineProperty(broken, "corners", { get: () => { throw new Error("broken profile"); } });
+    vi.mocked(getCachedMeshProfile).mockResolvedValue(broken);
+    const fallback = await getFirst5(`${url("error")}&refresh=true`);
+    expect(fallback.cache.hit).toBe(true);
+    expect(fallback.warning).toContain("scan failed");
+    expect(dbState.writes.filter((row) => row.cacheKey === "observed-v2")).toHaveLength(0);
+
+    healthyInputs();
+    const retry = await getFirst5(`${url("error")}&refresh=true`);
+    expect(retry.cache.hit).toBe(false);
+    expect(retry.warning).toBeUndefined();
+    expect(dbState.writes.filter((row) => row.cacheKey === "observed-v2")).toHaveLength(1);
+  });
+
+  it("coalesces concurrent misses and refreshes into one scan and one cache write", async () => {
+    healthyInputs("concurrent");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    scoreboardProbe.mockImplementation(async () => { await gate; return { events: [] }; });
+    const a = GET(new Request(url("concurrent-a")));
+    const b = GET(new Request(`${url("concurrent-b")}&refresh=true`));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    release();
+    const [first, second] = await Promise.all([a, b]);
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect((await first.json()).matches[0].fixtureId).toBe("concurrent");
+    expect((await second.json()).matches[0].fixtureId).toBe("concurrent");
+    // 14 whitelisted leagues, 8 dates, once each rather than two scans.
+    expect(scoreboardProbe).toHaveBeenCalledTimes(14 * 8);
+    expect(dbState.writes.filter((row) => row.cacheKey === "observed-v2")).toHaveLength(1);
   });
 });
 
