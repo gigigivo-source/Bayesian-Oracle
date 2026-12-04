@@ -57,7 +57,14 @@ export const dailyPicks = pgTable("daily_picks", {
   pending:    integer("pending").notNull().default(0),
   status:     text("status").notNull().default("pending"), // pending | settled
   createdAt:  timestamp("created_at").defaultNow().notNull(),
-});
+}, (table) => [
+  // /api/cron settles by `status = 'pending'`; /api/cron/settle counts the
+  // same predicate on every pass. Neither had an index.
+  index("daily_picks_status_idx").on(table.status),
+  // /api/daily-picks reads a single day by (pick_date, event_id).
+  index("daily_picks_pick_date_idx").on(table.pickDate),
+  index("daily_picks_event_id_idx").on(table.eventId),
+]);
 
 // ─── Team Profiles ────────────────────────────────────────────────────────────
 // Cached real per-team stat profiles (multi-provider data mesh).
@@ -163,6 +170,34 @@ export const performanceLog = pgTable("performance_log", {
   // feature pass scans (rankingMode, outcome).
   index("performance_log_feature_outcome_idx").on(table.feature, table.outcome),
   index("performance_log_mode_idx").on(table.rankingMode),
+  // ── Read-path indexes (added after a query audit, not speculatively) ───────
+  //
+  // `match_date` is a TEXT column holding 'YYYY-MM-DD'. Every date-windowed
+  // dashboard reads it with `gte(matchDate, sinceDay)` and then pulls up to
+  // 20,000-30,000 rows:
+  //   /api/performance/leagues  → gte(matchDate, sinceDay).limit(20000)
+  //   /api/performance/modes    → gte(matchDate, window.from).limit(30000)
+  //   /api/first-5-minutes/results → range predicate + ORDER BY matchDate DESC
+  // ISO day strings sort chronologically, so a plain btree on the text column
+  // serves both the range filter and the ORDER BY.
+  index("performance_log_match_date_idx").on(table.matchDate),
+
+  // `outcome` is compared to 'pending' by every settlement sweep and by the
+  // two count() health checks in /api/cron/settle. The existing
+  // (feature, outcome) index cannot serve a bare `outcome = 'pending'` scan
+  // because `feature` is not constrained in those queries.
+  index("performance_log_outcome_idx").on(table.outcome),
+
+  // `event_id` is filtered on its own by several writers and by
+  // /api/backfill/performance (`eq(eventId, fx.id)`). The unique index
+  // performance_log_event_mode_idx leads with event_id but is PARTIAL
+  // (`WHERE feature IS NULL`), so it is not usable for feature rows and the
+  // planner may reject it entirely for unordered single-column probes.
+  index("performance_log_event_id_idx").on(table.eventId),
+
+  // The (league_slug, competition_name) pair drives the competition-name
+  // backfill sweep in /api/cron/settle, which runs on every settlement pass.
+  index("performance_log_league_slug_idx").on(table.leagueSlug),
 ]);
 
 export type PerformanceRow = typeof performanceLog.$inferSelect;
@@ -215,7 +250,18 @@ export const valueBetLog = pgTable("value_bet_log", {
   lowConfidence:   boolean("low_confidence").notNull().default(false), // confidence gate flag
   rankingMode:     text("ranking_mode").notNull().default("B"),
   createdAt:       timestamp("created_at").defaultNow().notNull(),
-});
+}, (table) => [
+  // Same date-windowed read pattern as performance_log: the leagues and modes
+  // dashboards pull up to 20,000-30,000 rows with gte(matchDate, sinceDay).
+  index("value_bet_log_match_date_idx").on(table.matchDate),
+  // /api/cron/settle counts `outcome = 'pending'` on every pass.
+  index("value_bet_log_outcome_idx").on(table.outcome),
+  // The competition-name backfill filters on league_slug with a NULL check on
+  // competition_name, exactly as performance_log does.
+  index("value_bet_log_league_slug_idx").on(table.leagueSlug),
+  // The value-bet settlement sweep matches a specific event + market + selection.
+  index("value_bet_log_event_id_idx").on(table.eventId),
+]);
 
 export const savedSlips = pgTable("saved_slips", {
   id:              serial("id").primaryKey(),
