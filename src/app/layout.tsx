@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
+import { AuthBridge } from "./_components/AuthBridge";
 import { PwaBridge } from "./_components/PwaBridge";
 import "./globals.css";
 
@@ -79,6 +80,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     <html lang="en">
       <body className="bg-[#05070d] text-slate-100 antialiased">
         <PwaBridge />
+        <AuthBridge />
         {children}
       </body>
     </html>

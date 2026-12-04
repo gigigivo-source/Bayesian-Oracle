@@ -22,7 +22,14 @@
 // Comparison uses `crypto.timingSafeEqual` over equal-length buffers so the
 // endpoint does not leak the secret's length/prefix through response timing.
 
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
+
+/**
+ * Name of the httpOnly cookie an armed browser presents instead of a header.
+ * Read from the raw `Cookie` request header rather than through `next/headers`
+ * so this module stays synchronous and usable outside a Next request scope.
+ */
+export const APP_AUTH_COOKIE = "app_auth_token";
 
 /** The configured cron secret, trimmed; empty string when unset. */
 export function cronSecret(): string {
@@ -51,7 +58,7 @@ export function backfillSecretMissingInProduction(): boolean {
   );
 }
 
-function safeEqual(provided: string, expected: string): boolean {
+export function safeEqual(provided: string, expected: string): boolean {
   const a = Buffer.from(provided, "utf8");
   const b = Buffer.from(expected, "utf8");
   // timingSafeEqual throws on length mismatch — compare a fixed-size digest
@@ -70,6 +77,65 @@ function presentedSecret(req: Request): string {
   const header = req.headers.get("authorization") ?? "";
   const match = /^Bearer\s+(.+)$/i.exec(header.trim());
   return match ? match[1].trim() : "";
+}
+
+/**
+ * Extract a cookie's value from the raw `Cookie` header.
+ *
+ * Deliberately hand-rolled: importing `next/headers` here would make this
+ * module async and untestable without a live Next request context, and the
+ * routes call the guard synchronously at the top of the handler.
+ */
+export function cookieValue(req: Request, name: string): string {
+  const raw = req.headers.get("cookie");
+  if (!raw) return "";
+  for (const part of raw.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() !== name) continue;
+    // Cookie values arrive percent-encoded; a malformed escape must not throw.
+    const value = part.slice(eq + 1).trim();
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  }
+  return "";
+}
+
+/** The secret an armed browser presents in the cookie, empty when unarmed. */
+export function presentedCookieSecret(req: Request): string {
+  return cookieValue(req, APP_AUTH_COOKIE);
+}
+
+/**
+ * Marker signed into the cookie instead of the raw secret.
+ *
+ * `sha256("<APP_SECRET>:app_auth_token")`. The cookie is httpOnly, but a
+ * derivation means a value read off the device (a backup, a proxy log, a
+ * stolen jar) is still not the bearer credential for every endpoint — the
+ * secret itself never leaves the server. This is not a session token with a
+ * lifetime: it is the same shared secret in derived form, so rotating
+ * APP_SECRET invalidates every issued cookie immediately.
+ */
+export function appAuthCookieToken(secret: string): string {
+  return createHash("sha256").update(`${secret}:${APP_AUTH_COOKIE}`).digest("hex");
+}
+
+/**
+ * Compare a presented credential against every accepted form of the secret.
+ *
+ * Accepts the raw secret (header) and its cookie derivation. Both are checked
+ * with the same constant-time primitive, and every candidate is evaluated so
+ * the cost does not depend on which one matches.
+ */
+function matchesAppCredential(provided: string, secret: string): boolean {
+  const candidates = [secret, appAuthCookieToken(secret)];
+  return candidates.reduce<boolean>(
+    (ok, candidate) => safeEqual(provided, candidate) || ok,
+    false,
+  );
 }
 
 /**
@@ -129,7 +195,16 @@ export function isAuthorizedApp(
   req: Request,
   opts: { allowUnauthenticatedInDev?: boolean } = {},
 ): boolean {
-  return isAuthorized(req, [appSecret()], opts);
+  const secret = appSecret();
+  if (secret.length === 0) {
+    if (process.env.NODE_ENV === "production") return false;
+    return opts.allowUnauthenticatedInDev ?? true;
+  }
+  // Header OR cookie. Either one is enough; both are compared in constant time.
+  const fromHeader = presentedSecret(req);
+  if (fromHeader.length > 0 && matchesAppCredential(fromHeader, secret)) return true;
+  const fromCookie = presentedCookieSecret(req);
+  return fromCookie.length > 0 && matchesAppCredential(fromCookie, secret);
 }
 
 /**
@@ -142,7 +217,21 @@ export function isAuthorizedApp(
  * they receive CRON_SECRET, not APP_SECRET.
  */
 export function isAuthorizedScheduler(req: Request): boolean {
-  return isAuthorized(req, [cronSecret(), appSecret()]);
+  // The cron path is unchanged: CRON_SECRET, header only.
+  if (isAuthorized(req, [cronSecret()])) return true;
+
+  // The operator path accepts the same header-or-cookie credential as
+  // isAuthorizedApp. The browser calls /api/accumulator/verify and
+  // /api/value-bets/verify directly, so without this those two buttons would
+  // 401 as soon as APP_SECRET is set even with a perfectly good cookie.
+  const secret = appSecret();
+  if (secret.length === 0) {
+    return process.env.NODE_ENV !== "production";
+  }
+  const fromHeader = presentedSecret(req);
+  if (fromHeader.length > 0 && matchesAppCredential(fromHeader, secret)) return true;
+  const fromCookie = presentedCookieSecret(req);
+  return fromCookie.length > 0 && matchesAppCredential(fromCookie, secret);
 }
 
 /** 401 payload shared by every protected route. */

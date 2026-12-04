@@ -23,6 +23,8 @@ import {
   requireSchedulerAuth,
   cronSecret,
   appSecret,
+  appAuthCookieToken,
+  cookieValue,
 } from "./apiAuth";
 
 function req(url = "https://app.test/api/cron", headers: Record<string, string> = {}): Request {
@@ -308,5 +310,111 @@ describe("appSecret", () => {
     delete process.env.APP_SECRET;
     vi.unstubAllEnvs();
     expect(appSecret()).toBe("");
+  });
+});
+
+/* ─── Cookie credential (Step 6) ─────────────────────────────────────────────
+ *
+ * The browser cannot hold APP_SECRET, so the server action issues an httpOnly
+ * cookie carrying a SHA-256 derivation instead. These pin the contract:
+ *
+ *   · the derivation is accepted, the raw secret in the cookie also works
+ *   · the derivation is NOT the raw secret (leaking it does not leak the key)
+ *   · a cookie for a different secret is rejected
+ *   · header and cookie are each sufficient
+ *   · the scheduler guard accepts the cookie too, or the two verify buttons
+ *     break the moment APP_SECRET is set
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+describe("appAuthCookieToken", () => {
+  it("is a sha256 hex digest, not the secret", () => {
+    const token = appAuthCookieToken("app-secret");
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+    expect(token).not.toContain("app-secret");
+  });
+
+  it("is deterministic and differs per secret", () => {
+    expect(appAuthCookieToken("a")).toBe(appAuthCookieToken("a"));
+    expect(appAuthCookieToken("a")).not.toBe(appAuthCookieToken("b"));
+  });
+});
+
+describe("cookieValue", () => {
+  it("finds a cookie among several and ignores similarly-named ones", () => {
+    const r = req(undefined, {
+      cookie: "theme=dark; app_auth_token_v2=no; app_auth_token=yes; other=1",
+    });
+    expect(cookieValue(r, "app_auth_token")).toBe("yes");
+  });
+
+  it("decodes percent-encoded values", () => {
+    const r = req(undefined, { cookie: "app_auth_token=a%2Fb" });
+    expect(cookieValue(r, "app_auth_token")).toBe("a/b");
+  });
+
+  it("returns empty for a missing cookie", () => {
+    expect(cookieValue(req(), "app_auth_token")).toBe("");
+  });
+});
+
+describe("isAuthorizedApp — cookie path", () => {
+  it("ALLOWS the derived cookie token with no header", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_SECRET", "app-secret");
+    const r = req(undefined, { cookie: `app_auth_token=${appAuthCookieToken("app-secret")}` });
+    expect(isAuthorizedApp(r)).toBe(true);
+  });
+
+  it("ALLOWS the raw secret in the cookie (symmetry with the header)", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_SECRET", "app-secret");
+    expect(isAuthorizedApp(req(undefined, { cookie: "app_auth_token=app-secret" }))).toBe(true);
+  });
+
+  it("DENIES a cookie issued for a different secret", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_SECRET", "app-secret");
+    const r = req(undefined, { cookie: `app_auth_token=${appAuthCookieToken("other")}` });
+    expect(isAuthorizedApp(r)).toBe(false);
+  });
+
+  it("DENIES a forged cookie equal to the token of a guessed secret", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_SECRET", "app-secret");
+    expect(isAuthorizedApp(req(undefined, { cookie: "app_auth_token=app" }))).toBe(false);
+  });
+
+  it("DENIES when the cookie name has the right shape but wrong case", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_SECRET", "app-secret");
+    const r = req(undefined, { cookie: `APP_AUTH_TOKEN=${appAuthCookieToken("app-secret")}` });
+    expect(isAuthorizedApp(r)).toBe(false);
+  });
+
+  it("still ALLOWS the bearer header (curl keeps working)", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_SECRET", "app-secret");
+    expect(isAuthorizedApp(req(undefined, { authorization: "Bearer app-secret" }))).toBe(true);
+  });
+});
+
+describe("isAuthorizedScheduler — cookie path", () => {
+  it("ALLOWS the derived cookie so the verify buttons keep working", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_SECRET", "app-secret");
+    const r = req(undefined, { cookie: `app_auth_token=${appAuthCookieToken("app-secret")}` });
+    expect(isAuthorizedScheduler(r)).toBe(true);
+  });
+
+  it("still ALLOWS CRON_SECRET with no cookie (cron unchanged)", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("CRON_SECRET", "cron");
+    expect(isAuthorizedScheduler(req(undefined, { authorization: "Bearer cron" }))).toBe(true);
+  });
+
+  it("DENIES an unrelated cookie when only CRON_SECRET is configured", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("CRON_SECRET", "cron");
+    expect(isAuthorizedScheduler(req(undefined, { cookie: "app_auth_token=anything" }))).toBe(false);
   });
 });

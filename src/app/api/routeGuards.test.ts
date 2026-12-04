@@ -11,6 +11,7 @@
 // reject any DB access and the assertions include "db was never called".
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { appAuthCookieToken } from "@/lib/apiAuth";
 
 const mocks = vi.hoisted(() => ({
   dbTouched: false,
@@ -237,5 +238,69 @@ describe("performance/resolve — input validation", () => {
       ),
     );
     expect(res.status).toBe(400);
+  });
+});
+
+
+/* ─── Step 6: the cookie is a real credential ────────────────────────────────
+ *
+ * The server action issues an httpOnly cookie so the browser never holds
+ * APP_SECRET. These assert the guard accepts it at the route level — the unit
+ * tests in apiAuth.test.ts prove the comparison, these prove the wiring, and
+ * they use the exact header a browser would send.
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+describe("cookie credential — reaches the real handlers", () => {
+  function withCookie(url: string, secret: string): Request {
+    return post(url, { cookie: `app_auth_token=${appAuthCookieToken(secret)}` });
+  }
+
+  it.each(["bankroll", "slips", "performance/save", "value-bets"] as const)(
+    "%s POST accepts the cookie and is no longer 401",
+    async (path) => {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("APP_SECRET", "app-secret");
+      const mod = await route(path);
+      const res = await mod.POST!(withCookie(`https://app.test/api/${path}`, "app-secret"));
+      expect(res.status).not.toBe(401);
+    },
+  );
+
+  it.each(["accumulator/verify", "value-bets/verify", "verify-slips"] as const)(
+    "%s POST accepts the cookie, so the in-app verify buttons keep working",
+    async (path) => {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("APP_SECRET", "app-secret");
+      const mod = await route(path);
+      const res = await mod.POST!(withCookie(`https://app.test/api/${path}`, "app-secret"));
+      expect(res.status).not.toBe(401);
+    },
+  );
+
+  it("rejects a cookie derived from the wrong secret", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_SECRET", "app-secret");
+    const mod = await route("bankroll");
+    const res = await mod.POST!(withCookie("https://app.test/api/bankroll", "guess"));
+    expect(res.status).toBe(401);
+    expect(mocks.dbTouched).toBe(false);
+  });
+
+  it("stats cache-hit stays public, fresh fetch still needs the cookie or header", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_SECRET", "app-secret");
+    const mod = (await import("@/app/api/stats/[...slug]/route")) as {
+      GET: (r: Request, c: { params: Promise<{ slug: string[] }> }) => Promise<Response>;
+    };
+    const ctx = { params: Promise.resolve({ slug: ["eng.1", "999"] }) };
+
+    const denied = await mod.GET(
+      new Request(
+        "https://app.test/api/stats/eng.1/999?home=A&away=B&date=2026-12-02&refresh=1",
+        { headers: { cookie: `app_auth_token=${appAuthCookieToken("guess")}` } },
+      ),
+      ctx,
+    );
+    expect(denied.status).toBe(401);
   });
 });
