@@ -102,21 +102,31 @@ export async function POST(req: Request) {
     const magnitude = Math.abs(num);
     const amt = magnitude * LEDGER_SIGN[type];
 
-    const rows = await db
-      .select()
-      .from(bankroll)
-      .orderBy(desc(bankroll.createdAt))
-      .limit(1);
+    const newBalance = await db.transaction(
+      async (tx) => {
+        const rows = await tx
+          .select()
+          .from(bankroll)
+          .orderBy(desc(bankroll.createdAt))
+          .limit(1);
 
-    const prevBalance = rows[0]?.balance ?? 0;
-    const newBalance  = prevBalance + amt;
+        const prevBalance = rows[0]?.balance ?? 0;
+        const balanceAfterEntry = prevBalance + amt;
 
-    await db.insert(bankroll).values({
-      type,
-      amount:      amt,
-      balance:     newBalance,
-      description: String(description ?? ""),
-    });
+        await tx.insert(bankroll).values({
+          type,
+          amount:      amt,
+          balance:     balanceAfterEntry,
+          description: String(description ?? ""),
+        });
+
+        return balanceAfterEntry;
+      },
+      // Prevent concurrent ledger reads from committing balances based on the
+      // same snapshot. PostgreSQL aborts one conflicting transaction; Drizzle
+      // rolls it back and the outer catch returns a server error.
+      { isolationLevel: "serializable" },
+    );
 
     return Response.json({ ok: true, balance: newBalance });
   } catch {

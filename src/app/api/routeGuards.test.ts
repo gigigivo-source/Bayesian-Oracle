@@ -17,7 +17,26 @@ const mocks = vi.hoisted(() => ({
   dbTouched: false,
   /** Rows the select chain resolves to. Empty by default (record not found). */
   rows: [] as unknown[],
+  requireCronAuth: vi.fn<(request: Request) => Response | null>(),
+  requireBackfillAuth: vi.fn<(request: Request) => Response | null>(),
+  fetchScoreboard: vi.fn(async () => {
+    mocks.dbTouched = true;
+    return [];
+  }),
+  performScan: vi.fn(async () => ({ status: 200, body: { ok: true } })),
+  runSureCornersVerify: vi.fn(async () => ({ total: 0, updated: 0, failed: 0, details: [] })),
 }));
+
+vi.mock("@/lib/apiAuth", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/apiAuth")>();
+  mocks.requireCronAuth.mockImplementation(actual.requireCronAuth);
+  mocks.requireBackfillAuth.mockImplementation(actual.requireBackfillAuth);
+  return {
+    ...actual,
+    requireCronAuth: mocks.requireCronAuth,
+    requireBackfillAuth: mocks.requireBackfillAuth,
+  };
+});
 
 vi.mock("@/db", () => {
   // A chainable stub that resolves to `[]`. Drizzle's query builder is a
@@ -41,17 +60,22 @@ vi.mock("@/db", () => {
   return { db: { select: touch, insert: touch, update: touch, delete: touch } };
 });
 
-// The verify routes import the ESPN layer, which must never be reached.
+// The protected routes' side effects are stubbed so a missing guard fails
+// locally without making a real scan, provider request, or database write.
 vi.mock("@/lib/espn", () => ({
-  fetchScoreboard: vi.fn(() => {
-    mocks.dbTouched = true;
-    return Promise.resolve([]);
-  }),
+  fetchScoreboard: mocks.fetchScoreboard,
+  fetchSummary: vi.fn(async () => null),
+}));
+vi.mock("@/lib/va/performScan", () => ({ performScan: mocks.performScan }));
+vi.mock("@/app/api/sure-corners/verify/core", () => ({
+  runSureCornersVerify: mocks.runSureCornersVerify,
+  SureCornersVerifyError: class SureCornersVerifyError extends Error {},
 }));
 
 const ORIGINAL_ENV = { ...process.env };
 
 beforeEach(() => {
+  vi.clearAllMocks();
   mocks.dbTouched = false;
   mocks.rows = [];
   delete process.env.CRON_SECRET;
@@ -102,6 +126,14 @@ const SCHEDULER_GUARDED = [
   "verify-slips",
 ] as const;
 
+const CRON_GUARDED = [
+  "va/scan",
+  "sure-corners/verify",
+  "cron",
+] as const;
+
+const BACKFILL_GUARDED = ["backfill/performance"] as const;
+
 describe("mutating routes — production with no secret DENIES everyone", () => {
   it.each(APP_GUARDED)("%s POST returns 401 and never touches the DB", async (path) => {
     vi.stubEnv("NODE_ENV", "production");
@@ -116,6 +148,46 @@ describe("mutating routes — production with no secret DENIES everyone", () => 
     const mod = await route(path);
     const res = await mod.POST!(post(`https://app.test/api/${path}`));
     expect(res.status).toBe(401);
+    expect(mocks.dbTouched).toBe(false);
+  });
+});
+
+describe("cron-protected routes — the handler invokes requireCronAuth", () => {
+  it.each(CRON_GUARDED)("%s denies before doing any work when CRON_SECRET is unset", async (path) => {
+    vi.stubEnv("NODE_ENV", "production");
+    const mod = await route(path);
+    const res = await mod.POST!(post(`https://app.test/api/${path}`));
+
+    expect(mocks.requireCronAuth).toHaveBeenCalledTimes(1);
+    expect(mocks.requireCronAuth).toHaveBeenCalledWith(expect.any(Request));
+    expect(mocks.requireBackfillAuth).not.toHaveBeenCalled();
+    expect(res.status).toBe(401);
+    expect(mocks.dbTouched).toBe(false);
+    expect(mocks.fetchScoreboard).not.toHaveBeenCalled();
+    expect(mocks.performScan).not.toHaveBeenCalled();
+    expect(mocks.runSureCornersVerify).not.toHaveBeenCalled();
+  });
+});
+
+describe("backfill-protected routes — the handler invokes requireBackfillAuth", () => {
+  it.each(BACKFILL_GUARDED)("%s denies before parsing or doing work when secrets are unset", async (path) => {
+    vi.stubEnv("NODE_ENV", "production");
+    const mod = await route(path);
+    // If the guard is removed, this allowlist matches no league, so the route
+    // safely returns without provider or DB work while the assertions fail.
+    const request = post(
+      `https://app.test/api/${path}`,
+      {},
+      '{"leagues":["__auth_wiring_test_no_such_league__"]}',
+    );
+    const jsonSpy = vi.spyOn(request, "json");
+    const res = await mod.POST!(request);
+
+    expect(mocks.requireBackfillAuth).toHaveBeenCalledTimes(1);
+    expect(mocks.requireBackfillAuth).toHaveBeenCalledWith(expect.any(Request));
+    expect(mocks.requireCronAuth).not.toHaveBeenCalled();
+    expect(res.status).toBe(401);
+    expect(jsonSpy).not.toHaveBeenCalled();
     expect(mocks.dbTouched).toBe(false);
   });
 });
