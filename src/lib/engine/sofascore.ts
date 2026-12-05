@@ -21,8 +21,8 @@ async function ej<T>(url: string): Promise<T | null> {
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface StatDistribution {
-  mean: number;
-  std:  number;
+  mean: number | null;
+  std:  number | null;
   n:    number;
 }
 
@@ -95,32 +95,39 @@ interface EspnSummaryBox {
   boxscore?: {
     teams?: Array<{
       team?:       { id?: string };
-      statistics?: Array<{ name?: string; displayValue?: string }>;
+      statistics?: Array<{ name?: string; displayValue?: string | null }>;
     }>;
   };
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function num(v: string | undefined): number {
-  if (!v) return 0;
-  const m = v.match(/[\d.]+/);
-  return m ? Number(m[0]) : 0;
+function num(v: string | undefined | null): number | null {
+  if (v == null) return null;
+  const trimmed = v.trim();
+  if (!trimmed) return null;
+  const numeric = trimmed.endsWith("%") ? trimmed.slice(0, -1).trim() : trimmed;
+  if (!/^[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)$/.test(numeric)) return null;
+  const parsed = Number(numeric.replace(/,/g, ""));
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
-function distribution(values: number[]): StatDistribution {
-  const n = values.length;
-  if (n === 0) return { mean: 0, std: 0, n: 0 };
-  const mean     = values.reduce((s, v) => s + v, 0) / n;
-  const variance = values.reduce((s, v) => s + (v - mean) ** 2, 0) / n;
+function distribution(values: Array<number | null>): StatDistribution {
+  const observed = values.filter((value): value is number =>
+    value !== null && Number.isFinite(value),
+  );
+  const n = observed.length;
+  if (n === 0) return { mean: null, std: null, n: 0 };
+  const mean     = observed.reduce((s, v) => s + v, 0) / n;
+  const variance = observed.reduce((s, v) => s + (v - mean) ** 2, 0) / n;
   return { mean, std: Math.sqrt(variance), n };
 }
 
 interface OneMatch {
-  shots: number; sot: number; corners: number; cards: number;
-  fouls: number; offsides: number; saves: number; possession: number;
-  passes: number; passAccuracy: number; crosses: number; longBalls: number;
-  tackles: number; clearances: number; interceptions: number; blockedShots: number;
+  shots: number | null; sot: number | null; corners: number | null; cards: number | null;
+  fouls: number | null; offsides: number | null; saves: number | null; possession: number | null;
+  passes: number | null; passAccuracy: number | null; crosses: number | null; longBalls: number | null;
+  tackles: number | null; clearances: number | null; interceptions: number | null; blockedShots: number | null;
 }
 
 // ─── Team ID resolution ───────────────────────────────────────────────────────
@@ -209,20 +216,24 @@ async function matchStatsForTeam(
   const side  = teams.find((t) => t.team?.id === teamId) ?? teams[0];
   const stats = side.statistics ?? [];
 
-  const g = (names: string[]): number => {
+  const g = (names: string[]): number | null => {
+    const allowed = new Set(names.map((name) => name.toLowerCase()));
     for (const s of stats) {
-      if (names.some((nm) => (s.name ?? "").toLowerCase() === nm.toLowerCase())) {
-        return num(s.displayValue);
-      }
+      if (!allowed.has((s.name ?? "").toLowerCase())) continue;
+      const parsed = num(s.displayValue);
+      if (parsed !== null) return parsed;
     }
-    return 0;
+    return null;
   };
+
+  const yellowCards = g(["yellowCards"]);
+  const redCards = g(["redCards"]);
 
   return {
     shots:         g(["totalShots",       "shotsSummary"]),
     sot:           g(["shotsOnTarget",    "onTargetShots"]),
     corners:       g(["wonCorners",       "corners"]),
-    cards:         g(["yellowCards"])     + g(["redCards"]),
+    cards:         yellowCards !== null && redCards !== null ? yellowCards + redCards : null,
     fouls:         g(["foulsCommitted",   "fouls"]),
     offsides:      g(["offsides"]),
     saves:         g(["saves",            "goalKeeperSaves"]),
@@ -290,8 +301,8 @@ export async function buildTeamStatProfile(
   // Walk the finished matches with bounded concurrency (8 in flight) instead
   // of a strictly sequential loop — each ESPN boxscore can take up to ~12s,
   // so 20 sequential calls can stall a single team profile for minutes.
-  // Same rows collected: per-call failures still degrade to a skipped row,
-  // and the usable-stat filter below is unchanged.
+  // Per-call failures still degrade to a skipped row. A reported zero is an
+  // observation, so a row is usable when any stat is non-null (not merely > 0).
   const CONCURRENCY = 8;
   const rows: OneMatch[] = [];
   for (let i = 0; i < finished.length; i += CONCURRENCY) {
@@ -300,7 +311,7 @@ export async function buildTeamStatProfile(
       batch.map((e) => matchStatsForTeam(slug, e.id!, id).catch(() => null)),
     );
     for (const st of results) {
-      if (st && (st.shots > 0 || st.corners > 0 || st.fouls > 0)) rows.push(st);
+      if (st && Object.values(st).some((value) => value !== null)) rows.push(st);
     }
   }
   // A single match's corner/card counts are a weak signal but real data —

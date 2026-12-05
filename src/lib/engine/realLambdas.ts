@@ -8,8 +8,9 @@ import { analyseFormationMismatch, getFormationProfile } from "./players";
 import type { LambdaSet } from "./lambdas";
 import type { DeepStatsVector } from "./types";
 import type { FixtureLite, MatchSummary } from "../espn";
-import type { TeamStatProfile } from "./sofascore";
-import type { CanonicalMatchStats } from "../data/types";
+import type { StatDistribution, TeamStatProfile } from "./sofascore";
+import type { StatsFetchResult } from "../data/aggregator";
+import type { CanonicalMatchStats, StatField } from "../data/types";
 
 // Mesh profiles carry an optional list of contributing real-data providers.
 export type ProfileWithProviders = TeamStatProfile & { providers?: string[] };
@@ -68,7 +69,7 @@ export function combineCornerMultipliers(
  */
 export function shrinkCorners(model: number, meshMean: number, samples: number): number {
   const n = Number.isFinite(samples) ? Math.max(0, samples) : 0;
-  if (!(meshMean > 0) || n <= 0) return Math.min(model, MAX_TEAM_CORNERS);
+  if (!Number.isFinite(meshMean) || meshMean < 0 || n <= 0) return Math.min(model, MAX_TEAM_CORNERS);
   const meshWeight = Math.min(0.65, n / (n + 10));
   const blended    = model * (1 - meshWeight) + meshMean * meshWeight;
   return Math.min(blended, MAX_TEAM_CORNERS);
@@ -198,12 +199,82 @@ function hfGamesCount(tf: { games: unknown[] } | null | undefined): number {
   return tf && Array.isArray(tf.games) ? tf.games.length : 0;
 }
 
+const PROFILE_INPUT_FIELDS = [
+  "shots", "sot", "corners", "cards", "fouls", "offsides", "saves", "interceptions", "passes",
+] as const satisfies readonly (keyof TeamStatProfile)[];
+
+function hasObservedDistribution(
+  dist: StatDistribution | null | undefined,
+): dist is StatDistribution & { mean: number } {
+  return Boolean(
+    dist && dist.n > 0 && dist.mean !== null && Number.isFinite(dist.mean),
+  );
+}
+
+function formatDistribution(dist: StatDistribution): string {
+  if (!hasObservedDistribution(dist) || dist.std === null || !Number.isFinite(dist.std)) {
+    return "n/a";
+  }
+  return `${dist.mean.toFixed(1)}±${dist.std.toFixed(1)}`;
+}
+
+/** Run-specific sources only: field suppliers from the aggregator trace plus
+ * providers that actually contributed to an observed team profile. */
+function buildRunSources(
+  stats: CanonicalMatchStats | null | undefined,
+  profiles?: RealProfiles,
+  trace?: StatsFetchResult | null,
+): DeepStatsVector["sources"] {
+  const coverageBySource = new Map<string, Set<string>>();
+  const add = (source: string, field: string) => {
+    const fields = coverageBySource.get(source) ?? new Set<string>();
+    fields.add(field);
+    coverageBySource.set(source, fields);
+  };
+
+  const successfulSources = new Set(
+    (trace?.attempts ?? [])
+      .filter((attempt) => attempt.status === "ok" && attempt.fields > 0)
+      .map((attempt) => attempt.source),
+  );
+  const hasAttemptTrace = (trace?.attempts.length ?? 0) > 0;
+
+  if (stats && trace) {
+    for (const side of ["home", "away"] as const) {
+      for (const [rawKey, source] of Object.entries(trace.fieldSources[side])) {
+        const key = rawKey as StatField;
+        if (stats[side][key] === null || stats[side][key] === undefined) continue;
+        // On a fresh walk a contributor must have an actual successful attempt.
+        // A cache hit has no new attempts, but its saved field attribution remains valid.
+        if (hasAttemptTrace && !successfulSources.has(source)) continue;
+        add(source, `${side}.${key}`);
+      }
+    }
+  }
+
+  for (const side of ["home", "away"] as const) {
+    const profile = profiles?.[side];
+    if (!profile || !PROFILE_INPUT_FIELDS.some((field) => hasObservedDistribution(profile[field]))) continue;
+    for (const provider of profile.providers ?? []) {
+      if (!provider || provider === "TheSportsDB") continue;
+      add(provider, `${side} team profile`);
+    }
+  }
+
+  return [...coverageBySource].map(([name, fields]) => ({
+    name,
+    trust: null,
+    coverage: [...fields].join(", "),
+  }));
+}
+
 export function buildRealLambdas(
   fx:       FixtureLite,
   sum:      MatchSummary | null,
   profiles?: RealProfiles,
   stats?:    CanonicalMatchStats | null,
   enrichment?: XgEnrichmentLike | null,
+  statsTrace?: StatsFetchResult | null,
 ): RealLambdaResult {
   const notes: string[] = [];
   let completeness = 30;
@@ -536,37 +607,52 @@ export function buildRealLambdas(
   // ── Step 4: Blend real per-team stat distributions (65% real / 35% model) ─
   // Corners are the exception: they use sample-size-aware shrinkage with a
   // per-team ceiling instead of the fixed 65% weight (see shrinkCorners).
-  const blend = (model: number, real: number | undefined, w = 0.65) =>
-    real && real > 0 ? model * (1 - w) + real * w : model;
+  const blend = (model: number, real: number | null | undefined, w = 0.65) =>
+    real !== null && real !== undefined && Number.isFinite(real)
+      ? model * (1 - w) + real * w
+      : model;
 
-  if (profiles?.home?.samples) {
+  if (profiles?.home) {
     const p = profiles.home;
-    sec.homeShots    = blend(sec.homeShots,    p.shots.mean);
-    sec.homeSot      = blend(sec.homeSot,      p.sot.mean);
-    sec.homeCorners  = shrinkCorners(sec.homeCorners, p.corners.mean, p.samples);
-    sec.homeCards    = blend(sec.homeCards,    p.cards.mean);
-    sec.homeFouls    = blend(sec.homeFouls,    p.fouls.mean);
-    sec.homeOffsides = blend(sec.homeOffsides, p.offsides.mean);
-    sec.homeSaves    = blend(sec.homeSaves,    p.saves.mean);
-    if (p.interceptions?.mean) sec.interceptionsHome = blend(sec.interceptionsHome, p.interceptions.mean);
-    if (p.passes?.mean)        sec.passesTotal        = blend(sec.passesTotal, p.passes.mean * 2);
-    completeness += 12;
-    const src = (profiles.home as ProfileWithProviders).providers?.join(" + ") ?? "ESPN";
-    notes.push(`REAL DATA [${src}]: ${fx.home.name} last-${p.samples} spreads (shots ${p.shots.mean.toFixed(1)}±${p.shots.std.toFixed(1)}, corners ${p.corners.mean.toFixed(1)}±${p.corners.std.toFixed(1)}, cards ${p.cards.mean.toFixed(1)}±${p.cards.std.toFixed(1)}).`);
+    if (hasObservedDistribution(p.shots))    sec.homeShots = blend(sec.homeShots, p.shots.mean);
+    if (hasObservedDistribution(p.sot))      sec.homeSot = blend(sec.homeSot, p.sot.mean);
+    if (hasObservedDistribution(p.corners))  sec.homeCorners = shrinkCorners(sec.homeCorners, p.corners.mean, p.corners.n);
+    if (hasObservedDistribution(p.cards))     sec.homeCards = blend(sec.homeCards, p.cards.mean);
+    if (hasObservedDistribution(p.fouls))     sec.homeFouls = blend(sec.homeFouls, p.fouls.mean);
+    if (hasObservedDistribution(p.offsides))  sec.homeOffsides = blend(sec.homeOffsides, p.offsides.mean);
+    if (hasObservedDistribution(p.saves))     sec.homeSaves = blend(sec.homeSaves, p.saves.mean);
+    if (hasObservedDistribution(p.interceptions)) {
+      sec.interceptionsHome = blend(sec.interceptionsHome, p.interceptions.mean);
+    }
+    if (hasObservedDistribution(p.passes)) sec.passesTotal = blend(sec.passesTotal, p.passes.mean * 2);
+    if (PROFILE_INPUT_FIELDS.some((field) => hasObservedDistribution(p[field]))) {
+      completeness += 12;
+      const src = p.providers?.filter((provider) => provider !== "TheSportsDB").join(" + ") || "team profile";
+      notes.push(
+        `REAL DATA [${src}]: ${fx.home.name} profile (${p.samples} matches; shots ${formatDistribution(p.shots)}, corners ${formatDistribution(p.corners)}, cards ${formatDistribution(p.cards)}).`,
+      );
+    }
   }
-  if (profiles?.away?.samples) {
+  if (profiles?.away) {
     const p = profiles.away;
-    sec.awayShots    = blend(sec.awayShots,    p.shots.mean);
-    sec.awaySot      = blend(sec.awaySot,      p.sot.mean);
-    sec.awayCorners  = shrinkCorners(sec.awayCorners, p.corners.mean, p.samples);
-    sec.awayCards    = blend(sec.awayCards,    p.cards.mean);
-    sec.awayFouls    = blend(sec.awayFouls,    p.fouls.mean);
-    sec.awayOffsides = blend(sec.awayOffsides, p.offsides.mean);
-    sec.awaySaves    = blend(sec.awaySaves,    p.saves.mean);
-    if (p.interceptions?.mean) sec.interceptionsAway = blend(sec.interceptionsAway, p.interceptions.mean);
-    completeness += 12;
-    const src = (profiles.away as ProfileWithProviders).providers?.join(" + ") ?? "ESPN";
-    notes.push(`REAL DATA [${src}]: ${fx.away.name} last-${p.samples} spreads (shots ${p.shots.mean.toFixed(1)}±${p.shots.std.toFixed(1)}, corners ${p.corners.mean.toFixed(1)}±${p.corners.std.toFixed(1)}, cards ${p.cards.mean.toFixed(1)}±${p.cards.std.toFixed(1)}).`);
+    if (hasObservedDistribution(p.shots))    sec.awayShots = blend(sec.awayShots, p.shots.mean);
+    if (hasObservedDistribution(p.sot))      sec.awaySot = blend(sec.awaySot, p.sot.mean);
+    if (hasObservedDistribution(p.corners))  sec.awayCorners = shrinkCorners(sec.awayCorners, p.corners.mean, p.corners.n);
+    if (hasObservedDistribution(p.cards))     sec.awayCards = blend(sec.awayCards, p.cards.mean);
+    if (hasObservedDistribution(p.fouls))     sec.awayFouls = blend(sec.awayFouls, p.fouls.mean);
+    if (hasObservedDistribution(p.offsides))  sec.awayOffsides = blend(sec.awayOffsides, p.offsides.mean);
+    if (hasObservedDistribution(p.saves))     sec.awaySaves = blend(sec.awaySaves, p.saves.mean);
+    if (hasObservedDistribution(p.interceptions)) {
+      sec.interceptionsAway = blend(sec.interceptionsAway, p.interceptions.mean);
+    }
+    if (hasObservedDistribution(p.passes)) sec.passesTotal = blend(sec.passesTotal, p.passes.mean * 2);
+    if (PROFILE_INPUT_FIELDS.some((field) => hasObservedDistribution(p[field]))) {
+      completeness += 12;
+      const src = p.providers?.filter((provider) => provider !== "TheSportsDB").join(" + ") || "team profile";
+      notes.push(
+        `REAL DATA [${src}]: ${fx.away.name} profile (${p.samples} matches; shots ${formatDistribution(p.shots)}, corners ${formatDistribution(p.corners)}, cards ${formatDistribution(p.cards)}).`,
+      );
+    }
   }
 
   // ── Step 4b: total corners ceiling ─────────────────────────────────────────
@@ -660,14 +746,7 @@ export function buildRealLambdas(
     marketHomeProb:    marketProbs ? Number((marketProbs.home * 100).toFixed(1)) : null,
     marketDrawProb:    marketProbs ? Number((marketProbs.draw * 100).toFixed(1)) : null,
     marketAwayProb:    marketProbs ? Number((marketProbs.away * 100).toFixed(1)) : null,
-    sources: [
-      { name: "FBref",              trust: 95, coverage: "SOT, interceptions, aerials, xG" },
-      { name: "FootyStats",         trust: 90, coverage: "Corners, cards, 1,500+ leagues" },
-      { name: "WhoScored / Opta",   trust: 90, coverage: "Shots, fouls, offsides, saves" },
-      { name: "SofaScore",          trust: 85, coverage: "xG, xA, big chances, possession" },
-      { name: "Understat",          trust: 85, coverage: "Expected Goals (xG) specialist" },
-      { name: "ESPN Public API",    trust: 90, coverage: "Real fixtures, rosters, live odds, H2H" },
-    ],
+    sources: buildRunSources(stats, profiles, statsTrace),
     matchContext: {
       tactics:        tacticsInsight,
       importance:     importanceInsight,
