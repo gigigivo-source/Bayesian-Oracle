@@ -14,6 +14,7 @@ import { getCachedMeshProfile } from "@/lib/engine/dataMesh";
 import type { MeshProfile } from "@/lib/engine/dataMesh";
 import { fetchEventDetail, fetchTeamXgAverage } from "@/lib/va/xgFetcher";
 import { resolveBzzoiroEvent } from "@/lib/va/oddsFetcher";
+import { settleFeaturePicks } from "@/app/api/cron/settle/core";
 
 vi.mock("@/lib/espn", async () => {
   const actual = await vi.importActual<typeof import("@/lib/espn")>("@/lib/espn");
@@ -37,9 +38,14 @@ vi.mock("@/lib/va/oddsFetcher", () => ({
   resolveBzzoiroEvent: vi.fn(),
 }));
 
+// GET cache-hit coverage must not import or execute the settlement sweep.
+vi.mock("@/app/api/cron/settle/core", () => ({
+  settleFeaturePicks: vi.fn(),
+}));
+
 // ─── Database mock ────────────────────────────────────────────────────────────
 // The route's cache helpers read/write first5_cache AND team_xg_cache through
-// drizzle. Read order for the scan response is: DB row (24h) → in-memory (1h)
+// drizzle. Read order for the scan response is: DB row (1h) → in-memory (1h)
 // → full scan. The mock is the same "rows + a write log" shape used by the
 // Value Accumulator tests: the single 'default' cache row is set per test and
 // every UPSERT lands in `writes`, so cache HIT / WRITE / fail-soft behaviour
@@ -342,7 +348,7 @@ function seedDbCacheRow(expiresAt: Date, responseJson: unknown = { seeded: true 
     id: 1,
     cacheKey: "default",
     responseJson,
-    generatedAt: new Date(Date.now() - 60 * 60 * 1000),
+    generatedAt: new Date(Date.now() - 60 * 1000),
     expiresAt,
   });
 }
@@ -520,7 +526,7 @@ describe("First 5 Minutes API (real-data-only)", () => {
   });
 });
 
-// ─── DB-backed cache (24h TTL, survives restarts) ─────────────────────────────
+// ─── DB-backed cache (1h published TTL, survives restarts) ───────────────────
 describe("First 5 Minutes DB-backed cache", () => {
   // Each test uses a distinct extra query param so the route's module-level
   // in-memory cache (1h TTL, keyed on the URL) from one test can never leak
@@ -548,12 +554,31 @@ describe("First 5 Minutes DB-backed cache", () => {
     expect(fetchEventDetail).not.toHaveBeenCalled();
     expect(fetchTeamXgAverage).not.toHaveBeenCalled();
     expect(espn.fetchSummary).not.toHaveBeenCalled();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(settleFeaturePicks).not.toHaveBeenCalled();
 
     // A HIT served from the DB row never rewrites the cache.
     expect(dbState.writes).toHaveLength(0);
   });
 
-  it("runs a fresh scan when the DB row is expired and writes a 24h expiry", async () => {
+  it("does not launch settlement work on an in-memory cache hit", async () => {
+    mockScoreboard([]);
+    const url = urlFor("memory-hit");
+    await getFirst5(`${url}&refresh=true`);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    vi.mocked(settleFeaturePicks).mockClear();
+
+    // Simulate the persistent cache being unavailable so the same process's
+    // in-memory entry serves this request instead.
+    dbState.readError = new Error("database unavailable");
+    const data = await getFirst5(url);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(data.cache.hit).toBe(true);
+    expect(settleFeaturePicks).not.toHaveBeenCalled();
+  });
+
+  it("runs a fresh scan when the DB row is expired and writes a 1h expiry", async () => {
     seedDbCacheRow(new Date(Date.now() - 60 * 60 * 1000));
     mockScoreboard([makeMockFixture("fx-stale", "Arsenal", "Chelsea")]);
     mockBzzoiroChain(1.8, 1.4);
@@ -574,8 +599,25 @@ describe("First 5 Minutes DB-backed cache", () => {
     const writtenBody = written.responseJson as First5MinutesResponse;
     expect(writtenBody.totalFixturesChecked).toBe(1);
     const writtenExpiry = (written.expiresAt as Date).getTime();
-    expect(writtenExpiry).toBeGreaterThan(before + 23 * 60 * 60 * 1000);
+    expect(writtenExpiry).toBeGreaterThan(before + 59 * 60 * 1000);
+    expect(writtenExpiry).toBeLessThan(before + 61 * 60 * 1000);
     expect(writtenBody.cache.ttlMinutes).toBe(60);
+  });
+
+  it("expires non-empty legacy DB rows at one hour despite a longer stored expiry", async () => {
+    seedDbCacheRow(
+      new Date(Date.now() + 23 * 60 * 60 * 1000),
+      buildScannedBody() satisfies First5MinutesResponse,
+    );
+    const row = dbState.cacheRows.get("default");
+    expect(row).toBeDefined();
+    row!.generatedAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    mockScoreboard([]);
+
+    const data = await getFirst5(urlFor("legacy-non-empty"));
+
+    expect(data.cache.hit).toBe(false);
+    expect(espn.fetchScoreboard).toHaveBeenCalled();
   });
 
   it("limits empty ESPN scans to a five-minute DB and in-memory recovery TTL", async () => {
@@ -616,6 +658,9 @@ describe("First 5 Minutes DB-backed cache", () => {
       totalMatches: 0,
       matches: [],
     });
+    const row = dbState.cacheRows.get("default");
+    expect(row).toBeDefined();
+    row!.generatedAt = new Date(Date.now() - 10 * 60 * 1000);
     mockScoreboard([]);
 
     const data = await getFirst5(urlFor("legacy-empty"));

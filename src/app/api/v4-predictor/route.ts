@@ -7,7 +7,17 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   try {
     const { db } = await import("@/db");
-    return Response.json(await db.select().from(v4Predictions).orderBy(desc(v4Predictions.createdAt)));
+    const history = await db
+      .select({
+        id: v4Predictions.id,
+        matchweek: v4Predictions.matchweek,
+        totalScore: v4Predictions.totalScore,
+        createdAt: v4Predictions.createdAt,
+      })
+      .from(v4Predictions)
+      .orderBy(desc(v4Predictions.createdAt))
+      .limit(50);
+    return Response.json(history);
   } catch (error) {
     console.error("V4 history error", error);
     return Response.json({ error: "Unable to load history" }, { status: 500 });

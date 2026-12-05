@@ -459,10 +459,11 @@ export type NewLeagueOddsCache = typeof leagueOddsCache.$inferInsert;
 
 // ─── First 5 Minutes response cache ───────────────────────────────────────────
 // Persists the First 5 Minutes scan response so it survives dev-server
-// restarts. TTL = 24 hours: after the first scan of the day every subsequent
-// request is served from this single row ('default') in under 1s — even
-// across a Ctrl+C and restart. Written fail-soft only after a successful
-// scan (see src/app/api/first-5-minutes/route.ts).
+// restarts. TTL = one hour for published scans (empty scans use a five-minute
+// recovery window): subsequent requests can reuse this single row ('default')
+// across a restart without keeping live fixture data stale for a full day.
+// Written fail-soft only after a successful scan (see
+// src/app/api/first-5-minutes/route.ts).
 export const first5Cache = pgTable("first5_cache", {
   id:           serial("id").primaryKey(),
   cacheKey:     text("cache_key").notNull().unique(), // 'default'
