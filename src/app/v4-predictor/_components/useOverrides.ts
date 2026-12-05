@@ -57,12 +57,15 @@ export function useOverrides(week: number) {
   const storageKey = `${KEY}.${week}`;
 
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(storageKey);
-      setOverrides(raw ? (JSON.parse(raw) as OverrideMap) : {});
-    } catch {
-      setOverrides({});
-    }
+    const loadOverrides = window.setTimeout(() => {
+      try {
+        const raw = window.localStorage.getItem(storageKey);
+        setOverrides(raw ? (JSON.parse(raw) as OverrideMap) : {});
+      } catch {
+        setOverrides({});
+      }
+    }, 0);
+    return () => window.clearTimeout(loadOverrides);
   }, [storageKey]);
 
   const commit = useCallback(

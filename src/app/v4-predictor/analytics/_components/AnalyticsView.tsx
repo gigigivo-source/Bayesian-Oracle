@@ -179,15 +179,13 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
   const [editing, setEditing] = useState<string | null>(null);
   const remaining = useCountdown(COMPETITION_CONFIG.deadlineIso);
 
-  const flagged = REVIEW_FLAGS[activeWeek] ?? {};
-  const slate = useMemo(
-    () =>
-      rows.map((row) => {
-        const key = fixtureKey(row.home, row.away);
-        return { ...row, key, reviewReason: flagged[key] ?? null };
-      }),
-    [rows, flagged],
-  );
+  const slate = useMemo(() => {
+    const flagged = REVIEW_FLAGS[activeWeek] ?? {};
+    return rows.map((row) => {
+      const key = fixtureKey(row.home, row.away);
+      return { ...row, key, reviewReason: flagged[key] ?? null };
+    });
+  }, [rows, activeWeek]);
 
   const stats = useMemo(() => {
     let max = 0;

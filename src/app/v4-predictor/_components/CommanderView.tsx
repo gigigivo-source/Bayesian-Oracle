@@ -66,16 +66,13 @@ export function CommanderView() {
   );
   const [editing, setEditing] = useState<string | null>(null);
 
-  const flagged = REVIEW_FLAGS[activeWeek] ?? {};
-
-  const slate = useMemo(
-    () =>
-      rows.map((row) => {
-        const key = fixtureKey(row.home, row.away);
-        return { ...row, key, reviewReason: flagged[key] ?? null };
-      }),
-    [rows, flagged],
-  );
+  const slate = useMemo(() => {
+    const flagged = REVIEW_FLAGS[activeWeek] ?? {};
+    return rows.map((row) => {
+      const key = fixtureKey(row.home, row.away);
+      return { ...row, key, reviewReason: flagged[key] ?? null };
+    });
+  }, [rows, activeWeek]);
 
   const stats = useMemo(() => {
     let total = 0;
