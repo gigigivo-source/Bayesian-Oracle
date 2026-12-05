@@ -27,6 +27,7 @@ import {
   resolveRankingMode,
 } from "./selector";
 import { probRunOfAtLeast, probRunOfEither } from "./markets";
+import { evidenceConfidence } from "./stats";
 import type { RankingMode } from "./selector";
 import { getStandings } from "../footballData";
 import { statsAggregator } from "../data/aggregator";
@@ -1215,9 +1216,15 @@ const DATA_FIELDS = [
   "formHome", "formAway", "h2h", "homeXG", "awayXG",
   "homeAvgGoalsLast5", "awayAvgGoalsLast5",
   "leagueTablePositionHome", "leagueTablePositionAway",
-  "injuriesHome", "injuriesAway", "oddsMovement",
+  "oddsMovement",
   "homeFormation", "awayFormation",
 ] as const;
+// NOTE: injuriesHome/injuriesAway are deliberately NOT part of the completeness
+// contract. Only the keyed API-Football source ever filled them, so requiring
+// them made `isComplete` false on every normal walk and forced all seven
+// sources to be tried on every fixture. The fields still exist on the payload
+// and still feed the injury ranking context when a source reports them — they
+// simply no longer trigger extra network sweeps or completeness penalties.
 type DataField = (typeof DATA_FIELDS)[number];
 
 /** One source attempt, for the per-match monitoring log. */
@@ -1398,14 +1405,13 @@ function factorial(n: number): number {
   return r;
 }
 
-// ─── Deterministic noise from fixture ID ──────────────────────────────────────
-function seed(id: string, salt: number): number {
-  let h = salt;
-  for (const ch of id) h = (Math.imul(31, h) + ch.charCodeAt(0)) | 0;
-  return (Math.abs(h) % 1000) / 1000;
-}
-
 // ─── Build a rich Market from raw values ────────────────────────────────────────
+//
+// The confidence fields are deliberately derived from the PROBABILITY alone and
+// declare that: `mkMarket` is only used before real evidence is attached, so
+// every field it fills is a model quantity (no sample-size claim, no invented
+// interval). `runOracle` then replaces CI/SE/MQS with the real-evidence values
+// from `evidenceConfidence()` once the enrichment and stats are known.
 let _mktIdx = 0;
 function mkMarket(
   name: string,
@@ -1417,14 +1423,15 @@ function mkMarket(
   explanation?: MarketExplanation
 ): Market {
   const clampedHr = Math.min(Math.max(hitRate, 0.01), 0.99);
-  const ci = 0.07 * (1 - Math.abs(clampedHr - 0.5) * 1.5);
-  const ciLower = Math.max(0.01, clampedHr - ci);
-  const ciUpper = Math.min(0.99, clampedHr + ci);
   const fairOdds = parseFloat((1 / clampedHr).toFixed(2));
+  // Placeholder interval: the point estimate itself. It is replaced with the
+  // real Wilson interval as soon as a sample size exists (see runOracle).
+  const ciLower = clampedHr;
+  const ciUpper = clampedHr;
   const fairOddsWorst = parseFloat((1 / ciLower).toFixed(2));
-  const mqs = parseFloat((clampedHr >= 0.80 ? 8 + clampedHr * 2 : clampedHr * 10).toFixed(1));
-  const di = Math.abs(clampedHr - 0.5) > 0.2 ? 0.03 : 0.08;
-  // Letter grade: A ≥ 88%, B ≥ 75%, C ≥ 60%, D < 60%
+  // Model-quality placeholder: selectivity only, scaled to 0..10. The real MQS
+  // (coverage + sample size + selectivity) replaces it in runOracle.
+  const mqs = parseFloat((10 * Math.max(clampedHr, 1 - clampedHr)).toFixed(1));
   const grade = clampedHr >= 0.88 ? "A" : clampedHr >= 0.75 ? "B" : clampedHr >= 0.60 ? "C" : "D";
   const confidence: "HIGH" | "MEDIUM" | "LOW" = clampedHr >= 0.75 ? "HIGH" : clampedHr >= 0.60 ? "MEDIUM" : "LOW";
   const bookMargin = 1.065;
@@ -1439,12 +1446,12 @@ function mkMarket(
     hitRate:       clampedHr,
     ciLower,
     ciUpper,
-    ciWidth:       ciUpper - ciLower,
+    ciWidth:       0,
     fairOdds,
     fairOddsBest:  parseFloat((1 / ciUpper).toFixed(2)),
     fairOddsWorst,
     mqs,
-    disagreementIndex: di,
+    disagreementIndex: 0,
     grade,
     confidence,
     rejected:      clampedHr < 0.50,
@@ -1638,27 +1645,34 @@ export function runOracle(
   const an = fixture.away.shortName || fixture.away.name;
   const hFull = fixture.home.name;
 
-  // Seeds for deterministic per-fixture variation
-  const s1 = seed(fixture.id, 1), s2 = seed(fixture.id, 2),
-        s3 = seed(fixture.id, 3), s4 = seed(fixture.id, 4),
-        s5 = seed(fixture.id, 5), s6 = seed(fixture.id, 6),
-        s7 = seed(fixture.id, 7), s8 = seed(fixture.id, 8);
-
-  // Expected goals via Poisson + home advantage — grounded on REAL expected
-  // goals from the multi-source aggregator whenever a source provides them
-  // (API-Football expected_goals for in-play/finished fixtures); otherwise the
-  // league-prior statistical model. No simulated stand-ins in either path.
-  const homeBoost = 0.08;
-  // Part 3 — the xG grounding now prefers the canonical multi-source aggregator
-  // (home.xg), then the legacy enrichment xG, then the league-prior model.
+  // ── Expected goals: REAL inputs only ──────────────────────────────────────
+  // Preference: reported xG (canonical aggregator → legacy enrichment) →
+  // real last-5 goals-scored averages → league baseline. The league baseline is
+  // NOT a read on these two teams: when it is used the model is flagged as
+  // form-insufficient below, its data completeness is capped under the rejection
+  // gate, and no confident pick is produced. (Previously this block scaled the
+  // league prior by eight seeds derived from the fixture id — per-fixture
+  // "variation" that carried no information about the actual teams.)
+  const clampNum = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
   const realHomeXG = stats?.home.xg ?? enrichment?.data.homeXG ?? null;
   const realAwayXG = stats?.away.xg ?? enrichment?.data.awayXG ?? null;
-  const clampNum = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+  const hGf5 = enrichment?.data.homeAvgGoalsLast5 ?? null;
+  const aGf5 = enrichment?.data.awayAvgGoalsLast5 ?? null;
+
   const expHG = realHomeXG != null ? clampNum(realHomeXG, 0.15, 4.5)
-    : prior.avgGoals * (0.54 + homeBoost) * (0.82 + s1 * 0.36);
+    : hGf5 != null ? clampNum(hGf5 * (fixture.neutralSite ? 1.0 : 1.08), 0.15, 4.5)
+    : prior.avgGoals * 0.54 * 1.08;
   const expAG = realAwayXG != null ? clampNum(realAwayXG, 0.15, 4.5)
-    : prior.avgGoals * 0.46 * (0.82 + s2 * 0.36);
+    : aGf5 != null ? clampNum(aGf5, 0.15, 4.5)
+    : prior.avgGoals * 0.46;
   const expTotal = expHG + expAG;
+
+  // Which real inputs actually grounded the goal lambdas (drives both the
+  // published notes and the completeness score used by the rejection gate).
+  const goalsGroundedOn: "xg" | "form" | "none" =
+    realHomeXG != null || realAwayXG != null ? "xg"
+    : hGf5 != null || aGf5 != null ? "form"
+    : "none";
 
   // Part 1 — Match Explosion Risk Score (inputs for the selector's contextual
   // Top-1 ban). combinedXG uses the xG-grounded λ pair (stats-aggregator xG →
@@ -1684,20 +1698,60 @@ export function runOracle(
   const tot = homeWin + draw + awayWin;
   homeWin /= tot; draw /= tot; awayWin /= tot;
 
-  // Corners, cards, shots
-  const expCorners = prior.avgCorners * (0.88 + s3 * 0.24);
-  const expHCorners = expCorners * (0.52 + s4 * 0.06);
-  const expACorners = expCorners - expHCorners;
-  const expCards = prior.avgCards * (0.88 + s5 * 0.24);
-  const expHCards = expCards * 0.50;
-  const expACards = expCards - expHCards;
-  const expShots = prior.avgShots * (0.88 + s6 * 0.24);
-  const expHShots = expShots * (0.52 + s7 * 0.06);
-  const expAShots = expShots - expHShots;
-  const expSot = prior.avgSot * (0.88 + s8 * 0.24);
-  const expHSot = expSot * 0.52;
-  const expASot = expSot - expHSot;
-  const expFouls = prior.avgFouls * (0.90 + seed(fixture.id, 9) * 0.20);
+  // ── Secondary event rates: real canonical stats first, league baseline else ─
+  // The aggregator supplies per-match corners/cards/shots/SOT/fouls whenever a
+  // source answered. When it did not, the league baseline is used and the
+  // markets derived from it are capped out of a "confident" grade by the
+  // completeness score — the old code multiplied each baseline by a seeded
+  // factor, which manufactured per-fixture variation from nothing.
+  const statRate = (v: number | null | undefined, fallback: number): number =>
+    v != null && Number.isFinite(v) && v > 0 ? v : fallback;
+  const homeShareOf = (home: number, away: number): number =>
+    clampNum(home / Math.max(0.01, home + away), 0.3, 0.7);
+
+  const realCornersTotal = (stats?.home.corners != null && stats?.away.corners != null)
+    ? stats.home.corners + stats.away.corners : null;
+  const expCorners   = statRate(realCornersTotal, prior.avgCorners);
+  const cornerShare  = realCornersTotal != null
+    ? homeShareOf(stats!.home.corners!, stats!.away.corners!)
+    : 0.52;
+  const expHCorners  = expCorners * cornerShare;
+  const expACorners  = expCorners - expHCorners;
+
+  const realCardsTotal = (stats?.home.yellowCards != null && stats?.away.yellowCards != null)
+    ? stats.home.yellowCards + stats.away.yellowCards + (stats.home.redCards ?? 0) + (stats.away.redCards ?? 0)
+    : null;
+  const expCards     = statRate(realCardsTotal, prior.avgCards);
+  const cardShare    = realCardsTotal != null
+    ? homeShareOf(stats!.home.yellowCards!, stats!.away.yellowCards!)
+    : 0.50;
+  const expHCards    = expCards * cardShare;
+  const expACards    = expCards - expHCards;
+
+  const realShotsTotal = (stats?.home.shots != null && stats?.away.shots != null)
+    ? stats.home.shots + stats.away.shots : null;
+  const expShots     = statRate(realShotsTotal, prior.avgShots);
+  const shotShare    = realShotsTotal != null
+    ? homeShareOf(stats!.home.shots!, stats!.away.shots!)
+    : 0.52;
+  const expHShots    = expShots * shotShare;
+  const expAShots    = expShots - expHShots;
+
+  const realSotTotal = (stats?.home.shotsOnTarget != null && stats?.away.shotsOnTarget != null)
+    ? stats.home.shotsOnTarget + stats.away.shotsOnTarget : null;
+  const expSot       = statRate(realSotTotal, prior.avgSot);
+  const sotShare     = realSotTotal != null
+    ? homeShareOf(stats!.home.shotsOnTarget!, stats!.away.shotsOnTarget!)
+    : 0.52;
+  const expHSot      = expSot * sotShare;
+  const expASot      = expSot - expHSot;
+
+  const realFoulsTotal = (stats?.home.fouls != null && stats?.away.fouls != null)
+    ? stats.home.fouls + stats.away.fouls : null;
+  const expFouls     = statRate(realFoulsTotal, prior.avgFouls);
+
+  const realThrowIns = (stats?.home.throwIns != null && stats?.away.throwIns != null)
+    ? stats.home.throwIns + stats.away.throwIns : null;
 
   const markets: Market[] = [];
 
@@ -1955,39 +2009,59 @@ export function runOracle(
   ));
 
   // ── FAMILY 14: Player Props (team aggregates) ────────────────────────────────
-  const expHShotsTeam = expHShots;
-  markets.push(mkMarket(
-    `${hn} Total Shots O/U ${Math.round(expHShotsTeam - 0.5) + 0.5}`,
-    expHShotsTeam >= 13 ? "Over" : "Under",
-    0.62, "player_props", `Team xShots(H) = ${expHShotsTeam.toFixed(1)}`, "PENDING"
-  ));
-  markets.push(mkMarket(
-    `${an} Total Shots O/U ${Math.round(expAShots - 0.5) + 0.5}`,
-    expAShots >= 11 ? "Over" : "Under",
-    0.62, "player_props", `Team xShots(A) = ${expAShots.toFixed(1)}`, "PENDING"
-  ));
+  // Probabilities come from the Poisson model on the team shot λ — the old
+  // 0.62/0.60/0.58 literals were fixed numbers dressed up as model output.
+  for (const [nm, exp] of [[hn, expHShots], [an, expAShots]] as [string, number][]) {
+    const line = Math.round(exp - 0.5) + 0.5;
+    const op = poissonGe(exp, Math.ceil(line));
+    const sel = op >= 0.5 ? `Over ${line}` : `Under ${line}`;
+    markets.push(mkMarket(
+      `${nm} Total Shots O/U ${line}`, sel, op >= 0.5 ? op : 1 - op,
+      "player_props", `Team shot λ = ${exp.toFixed(1)} → P(>${line}) = ${(op * 100).toFixed(0)}%`, "PENDING"
+    ));
+  }
 
   // ── FAMILY 15: Goal Kicks ──────────────────────────────────────────────────────
   const expGoalKicks = (expHSot * 0.7 + expASot * 0.7 + 4);
-  markets.push(mkMarket(
-    `Total Goal Kicks O/U ${Math.round(expGoalKicks - 0.5) + 0.5}`,
-    expGoalKicks >= 10 ? "Over" : "Under",
-    0.60, "goal_kicks", `Derived from expected SOT`, "PENDING"
-  ));
+  {
+    const line = Math.round(expGoalKicks - 0.5) + 0.5;
+    const op = poissonGe(expGoalKicks, Math.ceil(line));
+    const sel = op >= 0.5 ? `Over ${line}` : `Under ${line}`;
+    markets.push(mkMarket(
+      `Total Goal Kicks O/U ${line}`, sel, op >= 0.5 ? op : 1 - op,
+      "goal_kicks", `Derived from expected SOT → P(>${line}) = ${(op * 100).toFixed(0)}%`, "PENDING"
+    ));
+  }
 
   // ── FAMILY 16: Throw-ins ──────────────────────────────────────────────────────
-  const expThrowIns = 35 + seed(fixture.id, 10) * 15;
-  markets.push(mkMarket(
-    `Total Throw-ins O/U ${Math.round(expThrowIns - 0.5) + 0.5}`,
-    "Over", 0.58, "throw_ins", `League average throw-ins model`, "PENDING"
-  ));
+  // Real throw-in counts when a source reported them; otherwise the league
+  // baseline (no per-fixture seed).
+  // No throw-in baseline exists in LEAGUE_PRIORS, so without a real count the
+  // market is not published at all (rather than given an invented λ).
+  const expThrowIns = realThrowIns;
+  if (expThrowIns != null) {
+    const line = Math.round(expThrowIns - 0.5) + 0.5;
+    const op = poissonGe(expThrowIns, Math.ceil(line));
+    const sel = op >= 0.5 ? `Over ${line}` : `Under ${line}`;
+    markets.push(mkMarket(
+      `Total Throw-ins O/U ${line}`, sel, op >= 0.5 ? op : 1 - op, "throw_ins",
+      `Real throw-in counts: λ = ${expThrowIns.toFixed(1)} → P(>${line}) = ${(op * 100).toFixed(0)}%`,
+      "PENDING"
+    ));
+  }
 
   // ── FAMILY 17: Attacking Corners (first) ──────────────────────────────────────
-  markets.push(mkMarket(
-    "First Corner Team", homeWin > awayWin ? `${hn}` : `${an}`,
-    Math.max(homeWin * 1.1, awayWin * 1.1, 0.52), "corners",
-    `More active attack earns more corners`, "PENDING"
-  ));
+  // First-corner probability is the corner-share split of the Poisson rates,
+  // clamped to (0,1) — the old `max(homeWin × 1.1, awayWin × 1.1, 0.52)` used
+  // the 1X2 split and could hand out a probability above 1.
+  {
+    const firstCornerP = clampNum(expHCorners / Math.max(0.01, expHCorners + expACorners), 0.05, 0.95);
+    markets.push(mkMarket(
+      "First Corner Team", firstCornerP >= 0.5 ? `${hn}` : `${an}`,
+      Math.max(firstCornerP, 1 - firstCornerP), "corners",
+      `Corner share: H ${(firstCornerP * 100).toFixed(0)}% vs A ${((1 - firstCornerP) * 100).toFixed(0)}%`, "PENDING"
+    ));
+  }
 
   // ── FAMILY 18: Live Score Halftime/Fulltime ────────────────────────────────────
   const maxHTFT = homeWin * 0.65;
@@ -2025,24 +2099,52 @@ export function runOracle(
     "PENDING"
   ));
 
-  // ── Apply empirical reliability calibration (L6) ──────────────────────────
-  // Shrinks each market's hitRate toward 0.5 in proportion to how un-reliable
-  // that market TYPE has historically been — grounding rankings in honest
-  // calibrated numbers rather than raw Poisson over-confidence.
+  // ── Real-evidence confidence pass ─────────────────────────────────────────
+  // The published interval and quality score are rebuilt from the REAL evidence
+  // this run actually has: the observed match count behind the per-match stat
+  // spreads (or ESPN form games as a weaker proxy) and the fraction of the
+  // enrichment contract the sources filled. The previous pass applied the
+  // reliability calibration and then wrote a width-0.07 interval whose bounds
+  // and MQS were a closed-form function of hitRate — a fabricated precision
+  // claim. It is gone; a market with no evidence publishes a point estimate.
   const ctx: MatchVolatility = {
     totalGoals: expTotal,
     evenness:   1 - Math.abs(homeWin - awayWin),
   };
+  // Real form history, as carried by the enrichment contract (W/D/L letters).
+  const formHomeGames = enrichment?.data.formHome?.length ?? 0;
+  const formAwayGames = enrichment?.data.formAway?.length ?? 0;
+  const evidenceSamples = Math.max(formHomeGames, formAwayGames);
+  const coverageHits = [
+    formHomeGames >= 3 && formAwayGames >= 3,
+    Boolean(fixture.odds),
+    (enrichment?.data.h2h?.length ?? 0) >= 3,
+    Boolean(enrichment?.data.homeFormation || enrichment?.data.awayFormation),
+    stats != null,
+    goalsGroundedOn !== "none",
+    enrichment?.data.homeXG != null || enrichment?.data.awayXG != null,
+    enrichment?.data.leagueTablePositionHome != null && enrichment?.data.leagueTablePositionAway != null,
+  ].filter(Boolean).length;
+  const evidenceCoverage = coverageHits / 8;
+
   for (const m of markets) {
     m.hitRate = calibratedWinProb(m, m.hitRate, ctx);
-    // Recompute derived fields that depend on hitRate
+    const conf = evidenceConfidence(m.hitRate, evidenceSamples, evidenceCoverage);
     const clampedHr = Math.min(Math.max(m.hitRate, 0.01), 0.99);
     m.fairOdds      = parseFloat((1 / clampedHr).toFixed(2));
-    const ci        = 0.07 * (1 - Math.abs(clampedHr - 0.5) * 1.5);
-    m.ciLower       = Math.max(0.01, clampedHr - ci);
-    m.ciUpper       = Math.min(0.99, clampedHr + ci);
+    m.ciLower       = Math.max(0.001, conf.ciLower);
+    m.ciUpper       = Math.min(0.999, conf.ciUpper);
+    m.ciWidth       = m.ciUpper - m.ciLower;
+    m.disagreementIndex = conf.disagreementIndex;
+    m.fairOddsBest  = parseFloat((1 / m.ciUpper).toFixed(2));
     m.fairOddsWorst = parseFloat((1 / m.ciLower).toFixed(2));
-    m.mqs           = parseFloat((clampedHr >= 0.80 ? 8 + clampedHr * 2 : clampedHr * 10).toFixed(1));
+    m.mqs           = parseFloat(conf.mqs.toFixed(1));
+    // A model with no real sample behind it cannot earn grade A/B: demote the
+    // letter (and the confidence label) to reflect the absence of evidence.
+    if (!conf.sampleBacked) {
+      m.grade = m.grade === "A" || m.grade === "B" ? "C" : m.grade;
+      m.confidence = "LOW";
+    }
   }
 
   // Sort by hitRate desc (full registry order — selection is independent)
@@ -2066,7 +2168,7 @@ export function runOracle(
     homeShots: expHShots, awayShots: expAShots,
     homeSaves: expHSaves, awaySaves: expASaves,
     fouls: expFouls, offsides: expOffsides,
-    goalKicks: expGoalKicks, throwIns: expThrowIns,
+    goalKicks: expGoalKicks, throwIns: expThrowIns ?? 0,
   });
   const selection = selectTopPicks(qualified, lam, hn, an, undefined, {
 
@@ -2166,10 +2268,10 @@ export function runOracle(
   };
 
   const calibrationNotes: string[] = [
-    `xG model: Poisson with league prior μ=${prior.avgGoals.toFixed(2)}, home boost +${(homeBoost*100).toFixed(0)}%`,
+    `xG model: Poisson on ${goalsGroundedOn === "xg" ? "reported xG" : goalsGroundedOn === "form" ? "real last-5 goals averages" : "the league baseline (form insufficient — no team read)"}, μ=${expTotal.toFixed(2)}`,
     `${markets.length} markets generated across 18 families`,
     `${qualified.length} qualified (hitRate ≥ 50%), ${rejected.length} rejected`,
-    `Confidence intervals: ±${(0.07*100).toFixed(0)}% at 95% level`,
+    `Confidence intervals: 90% Wilson on ${evidenceSamples} observed match(es)${evidenceSamples ? "" : " — no sample size available, interval not widened"}`,
     `Data source: ${enrichment
       ? `multi-source aggregator (${[...new Set(Object.values(enrichment.fieldSources))].join(" + ")}) + ESPN public API — real data only`
       : "ESPN public API — real fixtures, real scores"}`,

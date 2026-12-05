@@ -521,3 +521,6 @@ export const v4Predictions = pgTable("v4_predictions", {
   createdAt:   timestamp("created_at").defaultNow().notNull(),
 });
 export type V4PredictionRow = typeof v4Predictions.$inferSelect;
+
+/** Insert shape for value_bet_log (used by the batched /api/match writer). */
+export type NewValueBet = typeof valueBetLog.$inferInsert;

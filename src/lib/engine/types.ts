@@ -36,6 +36,21 @@ export interface LockedMatchObject {
   keyInjuryFlags:        string[];
   dataCompletenessScore: number;  // 0..100
   fallbackMode:          boolean;
+  /**
+   * REAL evidence behind the model inputs — the only inputs the market
+   * confidence interval and quality score are allowed to use.
+   *
+   *   evidenceSamples  — matches actually observed (mesh/boxscore spread
+   *                      samples or ESPN form games). 0 = unknown.
+   *   evidenceCoverage — 0..1 fraction of the model's real input slots that
+   *                      were filled (form, odds, H2H, lineups, formations,
+   *                      per-team stat profiles, real xG).
+   *
+   * Both are computed by `buildRealLambdas` from data that was fetched; they
+   * are never derived from `dataCompletenessScore` or a hash.
+   */
+  evidenceSamples?:      number;
+  evidenceCoverage?:     number;
 }
 
 // ─── Market explanation (3-part rationale) ────────────────────────────────────

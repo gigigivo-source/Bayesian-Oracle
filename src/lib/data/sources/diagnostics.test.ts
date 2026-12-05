@@ -612,7 +612,8 @@ describe("aggregator summary + diagnostics", () => {
     expect(summary).toContain("12 sources tried");
     expect(summary).toContain("SportScore (id unresolved)");
     expect(summary).toContain("API-Football (no key)");
-    expect(summary).toContain("→ SYNTHETIC");
+    // No baseline is synthesised any more: the summary names the null result.
+    expect(summary).toContain("→ NO DATA (null)");
 
     const diag = agg.diagnostics();
     expect(diag.lastOutcome).toBe("synthetic");

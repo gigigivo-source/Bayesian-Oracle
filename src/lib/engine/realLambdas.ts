@@ -12,7 +12,7 @@ import type { TeamStatProfile } from "./sofascore";
 import type { CanonicalMatchStats } from "../data/types";
 
 // Mesh profiles carry an optional list of contributing real-data providers.
-type ProfileWithProviders = TeamStatProfile & { providers?: string[] };
+export type ProfileWithProviders = TeamStatProfile & { providers?: string[] };
 
 /**
  * Corner λ ceilings.
@@ -100,6 +100,15 @@ export interface RealLambdaResult {
   notes:        string[];
   marketProbs:  { home: number; draw: number; away: number } | null;
   deepStats:    DeepStatsVector;
+  /**
+   * Real evidence behind the inputs — the ONLY basis for market confidence.
+   *   samples  — matches actually observed (mesh/boxscore samples, else ESPN
+   *              form games, else 0 = unknown)
+   *   coverage — 0..1 fraction of the model's real input slots that were filled
+   */
+  evidence:     { samples: number; coverage: number };
+  /** True when neither team had enough real form to support a team read. */
+  formInsufficient: boolean;
 }
 
 /** Which xG layer grounded the goal lambdas (highest-preference layer used). */
@@ -108,7 +117,6 @@ export type XgSource =
   | "bzzoiro-match"
   | "bzzoiro-team-avg"
   | "aggregator"
-  | "proxy"
   | "anchor";
 
 const XG_SOURCES: readonly XgSource[] = [
@@ -116,7 +124,6 @@ const XG_SOURCES: readonly XgSource[] = [
   "bzzoiro-match",
   "bzzoiro-team-avg",
   "aggregator",
-  "proxy",
   "anchor",
 ];
 
@@ -141,15 +148,18 @@ export interface ResolvedXg {
 }
 
 /**
- * Resolve real xG through the three-layer preference chain (plus the
- * league-anchor fallback):
+ * Resolve real xG through the REPORTED-FEED chain only. There is no proxy
+ * layer: if no feed reports xG for this fixture, both values stay null and the
+ * goal lambdas are built from goals-derived form/anchors exactly as before
+ * (the engine is goals-based; xG is a grounding layer, never a stand-in).
+ *
+ * Preference (highest → lowest):
  *   1. Real xG from Bzzoiro (sum.__homeXg / sum.__awayXg; sum.__homeXgSource
  *      — "bzzoiro-match" for finished-match stats, "bzzoiro-team-avg" for the
  *      live scanner's rolling averages — names the layer for logging)
- *   2. Real xG from stats aggregator (stats.home.xg / stats.away.xg)
- *   3. Shot-based proxy from mesh distributions
- *      (xG ≈ (Shots − SOT) × 0.05 + SOT × 0.30 — the standard academic proxy)
- *   4. League-anchor fallback (nulls — existing behaviour downstream)
+ *   2. Real xG from the stats aggregator (stats.home.xg / stats.away.xg)
+ *   3. Legacy enrichment xG (oracle.ts's API-Football shape)
+ *   4. "anchor" — no xG reported; both values null
  *
  * Pure (no logging) so unit tests can pin the preference order exactly.
  */
@@ -159,11 +169,7 @@ export function resolveRealXg(
   profiles?: RealProfiles,
   enrichment?: XgEnrichmentLike | null,
 ): ResolvedXg {
-  // xG grounding preference (highest to lowest):
-  //   1. Real xG from Bzzoiro (sum.__homeXg / sum.__awayXg; __homeXgSource for logging)
-  //   2. Real xG from stats aggregator (stats.home.xg / stats.away.xg)
-  //   3. Shot-based proxy from mesh distributions
-  //   4. League-anchor fallback (existing behaviour)
+  void profiles; // profiles carry shots/SOT — used to ground stat λ, never to invent xG
   const sumXg = (sum as unknown as
     | {
         __homeXg?: number | null;
@@ -172,39 +178,24 @@ export function resolveRealXg(
         __awayXgSource?: string | null;
       }
     | null) ?? null;
-  let realHomeXG: number | null =
+
+  const realHomeXG: number | null =
     sumXg?.__homeXg ?? stats?.home.xg ?? enrichment?.data.homeXG ?? null;
-  let realAwayXG: number | null =
+  const realAwayXG: number | null =
     sumXg?.__awayXg ?? stats?.away.xg ?? enrichment?.data.awayXG ?? null;
-  let xgSource: XgSource =
-    asXgSource(sumXg?.__homeXgSource) ??
-    (sumXg?.__homeXg != null ? "bzzoiro"
-    : stats?.home.xg != null ? "aggregator"
+
+  const xgSource: XgSource =
+    asXgSource(sumXg?.__homeXgSource ?? sumXg?.__awayXgSource) ??
+    (sumXg?.__homeXg != null || sumXg?.__awayXg != null ? "bzzoiro"
+    : stats?.home.xg != null || stats?.away.xg != null ? "aggregator"
     : "anchor");
 
-  // Layer 3 — shot-based proxy from mesh distributions
-  // (uses the same conversion used by academic xG proxies:
-  //  xG ≈ (Shots - SOT) × 0.05 + SOT × 0.30)
-  if (realHomeXG == null && profiles?.home?.shots?.mean != null
-      && profiles.home.sot?.mean != null) {
-    const shots = profiles.home.shots.mean;
-    const sot   = profiles.home.sot.mean;
-    realHomeXG = Math.max(0.15, Math.min(4.5,
-      (shots - sot) * 0.05 + sot * 0.30
-    ));
-    xgSource = "proxy";
-  }
-  if (realAwayXG == null && profiles?.away?.shots?.mean != null
-      && profiles.away.sot?.mean != null) {
-    const shots = profiles.away.shots.mean;
-    const sot   = profiles.away.sot.mean;
-    realAwayXG = Math.max(0.15, Math.min(4.5,
-      (shots - sot) * 0.05 + sot * 0.30
-    ));
-    if (xgSource === "anchor") xgSource = "proxy";
-  }
-
   return { realHomeXG, realAwayXG, xgSource };
+}
+
+/** Real form games in a TeamForm (0 when the summary carried none). */
+function hfGamesCount(tf: { games: unknown[] } | null | undefined): number {
+  return tf && Array.isArray(tf.games) ? tf.games.length : 0;
 }
 
 export function buildRealLambdas(
@@ -216,6 +207,11 @@ export function buildRealLambdas(
 ): RealLambdaResult {
   const notes: string[] = [];
   let completeness = 30;
+  let formInsufficient = false;
+  /** Real matches behind the model inputs (mesh/boxscore) — not a guess. */
+  const profileSamples = Math.max(profiles?.home?.samples ?? 0, profiles?.away?.samples ?? 0);
+  /** Real ESPN form games behind the form-derived λ. */
+  const formGames = Math.max(hfGamesCount(sum?.homeForm), hfGamesCount(sum?.awayForm));
 
   const anchors = getAnchors(fx.leagueSlug);
   notes.push(`League anchors: ${fx.leagueName} avg ${anchors.avgGoals.toFixed(2)} goals/match (${anchors.avgCorners.toFixed(1)} corners, ${anchors.avgSot.toFixed(1)} SOT).`);
@@ -355,11 +351,12 @@ export function buildRealLambdas(
     }
   }
 
-  // ── xG grounding: three-layer preference chain ───────────────────────────
-  // Layers 1-2 are REAL xG (Bzzoiro per-shot totals attached to the summary by
-  // the scanner, then the stats aggregator / legacy enrichment); layer 3 is
-  // the shot-based proxy from mesh distributions; the anchor fallback leaves
-  // nulls and the goal computation below runs exactly as before.
+  // ── xG grounding: reported-feed chain only ───────────────────────────────
+  // Every layer here is REAL xG reported by a feed (Bzzoiro per-shot totals
+  // attached to the summary by the scanner, then the stats aggregator, then
+  // the legacy enrichment). When none reports xG the values stay null and the
+  // goal computation below runs on goals-derived form/anchors — no proxy is
+  // synthesised from shots.
   const { realHomeXG, realAwayXG, xgSource } = resolveRealXg(sum, stats, profiles, enrichment);
   console.log(
     `[engine] xG source for ${fx.home.name} vs ${fx.away.name}: ${xgSource} ` +
@@ -380,7 +377,16 @@ export function buildRealLambdas(
   } else {
     totalGoals = anchors.avgGoals * homeAdv;
     homeShare  = anchors.homePossession;
-    notes.push("Form insufficient — using league average baselines.");
+    // No fabricated team form: a fixture without form is flagged as
+    // insufficient and its completeness penalty is recorded, so the gate below
+    // rejects its markets instead of dressing league averages up as a read on
+    // these two teams.
+    formInsufficient = true;
+    notes.push(
+      `FORM INSUFFICIENT: fewer than 3 real form games for ${
+        [hf, af].filter((f) => (f?.games.length ?? 0) >= 3).length === 0 ? "both teams" : "one team"
+      } — λ is the league baseline only (${anchors.avgGoals.toFixed(2)} goals × ${homeAdv.toFixed(2)} home advantage). No team-specific read is claimed.`,
+    );
   }
 
   // ── Step 1b: H2H pattern recognition — adjust λ based on historic matchup ──
@@ -670,5 +676,24 @@ export function buildRealLambdas(
     },
   };
 
-  return { lam, completeness, notes, marketProbs, deepStats };
+  // ── Real evidence accounting for the confidence layer ────────────────────
+  // Samples: per-match spreads (mesh/boxscore) are the strongest evidence —
+  // they are the only source with a measured variance. ESPN form games are the
+  // fallback (they carry gf/ga per game but no per-stat spread). 0 when neither
+  // exists, which the market engine treats as "sample size unknown".
+  const samples = profileSamples > 0 ? profileSamples : formGames;
+  const coverageHits = [
+    formGames >= 3,                                        // form
+    Boolean(sum?.odds ?? fx.odds),                          // market odds
+    (sum?.h2h?.length ?? 0) >= 3,                           // head-to-head
+    Boolean(sum?.lineupAvailable),                          // confirmed lineups
+    Boolean(sum?.homeFormation && sum?.awayFormation),      // formations
+    (profiles?.home?.samples ?? 0) > 0 && (profiles?.away?.samples ?? 0) > 0, // per-team spreads
+    realHomeXG != null || realAwayXG != null,               // reported xG
+    stats != null,                                          // canonical match stats
+  ].filter(Boolean).length;
+  const coverage = coverageHits / 8;
+  notes.push(`REAL EVIDENCE: ${coverageHits}/8 input slots filled (coverage ${(coverage * 100).toFixed(0)}%), sample size ${samples > 0 ? `${samples} real matches` : "unknown (no per-match spreads or form games)"}.`);
+
+  return { lam, completeness, notes, marketProbs, deepStats, evidence: { samples, coverage }, formInsufficient };
 }

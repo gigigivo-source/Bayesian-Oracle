@@ -18,9 +18,10 @@
 // building blocks runEngineFromReal() uses internally (buildRealLambdas is
 // pure, and MarketEngine seeds its RNG from homeTeam|awayTeam|date), then
 // pairing markets by id. This mirrors the LockedMatchObject that
-// runEngineFromReal() builds for a null summary — only homeTeam/awayTeam/
-// date (RNG seed), dataCompletenessScore (Wilson effN + rejection gate)
-// and fallbackMode (agent jitter) affect the market values.
+// runEngineFromReal() builds for a null summary — only dataCompletenessScore
+// (the rejection gate) and the real evidence fields (evidenceSamples /
+// evidenceCoverage, which drive the Wilson interval and MQS) affect the
+// confidence values. There is no RNG in the market engine.
 //
 // engine.ts statically imports @/db (via ./dataMesh); mock it so the test
 // runs without a DATABASE_URL — same convention as scannerCoverage.test.ts.

@@ -1,5 +1,12 @@
 import { db } from "@/db";
-import { predictions, performanceLog, valueBetLog } from "@/db/schema";
+import {
+  predictions,
+  performanceLog,
+  valueBetLog,
+  type NewPrediction,
+  type NewPerformance,
+  type NewValueBet,
+} from "@/db/schema";
 import { fetchSummary, type FixtureLite } from "@/lib/espn";
 import type { RankingMode } from "@/lib/engine/selector";
 import { resolveRankingMode } from "@/lib/engine/selector";
@@ -15,6 +22,13 @@ import type { DeepStatsVector } from "@/lib/engine/types";
 import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
 
 export const dynamic = "force-dynamic";
+/**
+ * The route's worst case is now bounded: external calls carry a 3000 ms
+ * ceiling (constitution), the aggregator walks priority levels in parallel, the
+ * four ranking modes run concurrently over one shared market build, and DB
+ * writes are one transaction. 60 s leaves headroom without hiding a stall.
+ */
+export const maxDuration = 60;
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 
@@ -129,9 +143,13 @@ type EngineResult = Awaited<ReturnType<typeof runEngineFromRealWithProfiles>>;
 type MatchSummaryLite = Awaited<ReturnType<typeof fetchSummary>>;
 
 /**
- * Run the engine for a single ranking mode. Sets RANKING_MODE for the duration
- * of the call so the selector picks up the requested mode via
- * `resolveRankingMode`. The env var is restored in a `finally` block.
+ * Run the engine for a single ranking mode.
+ *
+ * The mode travels as an argument (`opts.rankingMode` → `resolveRankingMode`)
+ * and NOT through `process.env.RANKING_MODE`. The old env mutation was only
+ * safe because the four modes ran one after another; once they run
+ * concurrently it would be a data race that could silently hand mode A's
+ * request mode B's ranking.
  */
 async function runEngineForMode(
   fixture: FixtureLite,
@@ -139,30 +157,40 @@ async function runEngineForMode(
   liveStats: Record<string, number> | null,
   rankingMode: RankingMode,
 ): Promise<EngineResult> {
-  const prevRankingEnv = process.env.RANKING_MODE;
-  process.env.RANKING_MODE = rankingMode;
-  try {
-    return await runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode);
-  } finally {
-    if (prevRankingEnv === undefined) delete process.env.RANKING_MODE;
-    else process.env.RANKING_MODE = prevRankingEnv;
-  }
+  return runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode);
 }
 
 /**
- * Persist one prediction + performance log row, and evaluate the post-match
- * top-10 against the real boxscore when applicable. Wraps the side effects the
- * single-mode route has always performed, so the engine output reaches the
- * DB unchanged. Failures here are logged and swallowed — they must never
- * fail the request.
+ * Everything one ranking mode wants written, collected in memory.
+ *
+ * Persistence used to run inline, inside the per-mode loop: up to four modes ×
+ * (performance row + N value-bet rows + prediction row) awaited one after
+ * another — a dozen sequential round-trips on the request path. The rows are
+ * now built per mode and written in ONE transaction after the loop.
  */
-async function persistAndEvaluate(
+interface PendingWrites {
+  performance: NewPerformance | null;
+  valueBets:   NewValueBet[];
+  prediction:  NewPrediction | null;
+}
+
+function emptyWrites(): PendingWrites {
+  return { performance: null, valueBets: [], prediction: null };
+}
+
+/**
+ * Evaluate the post-match top-10 against the real boxscore and build the rows
+ * for one ranking mode. No I/O other than the boxscore fetch; nothing is
+ * written here.
+ */
+async function buildPersistRows(
   fixture: FixtureLite,
   prediction: EngineResult,
   rankingMode: RankingMode,
   valueBets: ValueBet[] = [],
-): Promise<Record<string, number> | null> {
-  // ── Post-match: fetch real boxscore, verify Top-10, log performance ──────────
+): Promise<{ writes: PendingWrites; boxscore: Record<string, number> | null }> {
+  const writes = emptyWrites();
+  // ── Post-match: fetch real boxscore, verify Top-10 ──────────────────────────
   let boxscore: Record<string, number> | null = null;
   if (fixture.state === "post" && fixture.home.score !== null) {
     boxscore = await fetchBoxscore(fixture.leagueSlug, fixture.id);
@@ -173,53 +201,49 @@ async function persistAndEvaluate(
     const miss  = prediction.top10.filter((m) => m.outcome === "MISS").length;
     const pend  = prediction.top10.filter((m) => m.outcome === "PENDING" || !m.outcome).length;
 
-    try {
-      // The partial unique index `performance_log_event_mode_idx`
-      // (event_id, ranking_mode) WHERE feature IS NULL is the real idempotency
-      // guard — /api/cron and /api/cron/settle write the same rows. A no-op
-      // insert means the match is already logged for this mode.
-      await db.insert(performanceLog).values({
-        eventId:         fixture.id,
-        matchLabel:      `${fixture.home.name} vs ${fixture.away.name}`,
-        homeTeam:        fixture.home.name,
-        awayTeam:        fixture.away.name,
-        league:          fixture.leagueName,
-        leagueSlug:      fixture.leagueSlug,
-        competitionName: fixture.leagueName,
-        matchDate:       fixture.date.slice(0, 10),
-        homeScore:       Number(fixture.home.score) || 0,
-        awayScore:       Number(fixture.away.score) || 0,
-        totalPicks:      prediction.top10.length,
-        hits:            h,
-        misses:          miss,
-        pending:         pend,
-        accuracy:        evalC > 0 ? h / evalC : 0,
-        top10Detail:     prediction.top10.map((m) => {
-          const odds = m.marketOdds ?? m.fairOdds ?? null;
-          return {
-            name:      m.name,
-            selection: m.selection,
-            hitRate:   m.hitRate,
-            outcome:   m.outcome,
-            family:    m.family,
-            reason:    m.reason,
-            odds,
-            // Edge vs market (hitRate × odds − 1); null when no market price.
-            ev:        odds !== null ? Math.round((m.hitRate * odds - 1) * 1000) / 1000 : null,
-            // Per-pick ranking-factor breakdown (factor label → 0..1
-            // contribution) so the dashboard's factor analysis uses the REAL
-            // weights the selector applied, not derived family buckets.
-            factors:   m.factors ?? null,
-          };
-        }),
-        rankingMode,
-      }).onConflictDoNothing();
-    } catch (e) {
-      console.error("performance log failed", e);
-    }
+    // The partial unique index `performance_log_event_mode_idx`
+    // (event_id, ranking_mode) WHERE feature IS NULL is the real idempotency
+    // guard — /api/cron and /api/cron/settle write the same rows. A no-op
+    // insert means the match is already logged for this mode.
+    writes.performance = {
+      eventId:         fixture.id,
+      matchLabel:      `${fixture.home.name} vs ${fixture.away.name}`,
+      homeTeam:        fixture.home.name,
+      awayTeam:        fixture.away.name,
+      league:          fixture.leagueName,
+      leagueSlug:      fixture.leagueSlug,
+      competitionName: fixture.leagueName,
+      matchDate:       fixture.date.slice(0, 10),
+      homeScore:       Number(fixture.home.score) || 0,
+      awayScore:       Number(fixture.away.score) || 0,
+      totalPicks:      prediction.top10.length,
+      hits:            h,
+      misses:          miss,
+      pending:         pend,
+      accuracy:        evalC > 0 ? h / evalC : 0,
+      top10Detail:     prediction.top10.map((m) => {
+        const odds = m.marketOdds ?? m.fairOdds ?? null;
+        return {
+          name:      m.name,
+          selection: m.selection,
+          hitRate:   m.hitRate,
+          outcome:   m.outcome,
+          family:    m.family,
+          reason:    m.reason,
+          odds,
+          // Edge vs market (hitRate × odds − 1); null when no market price.
+          ev:        odds !== null ? Math.round((m.hitRate * odds - 1) * 1000) / 1000 : null,
+          // Per-pick ranking-factor breakdown (factor label → 0..1
+          // contribution) so the dashboard's factor analysis uses the REAL
+          // weights the selector applied, not derived family buckets.
+          factors:   m.factors ?? null,
+        };
+      }),
+      rankingMode,
+    };
   }
 
-  // ── Persist value bets for this ranking mode ─────────────────────────────────
+  // ── Value bets for this ranking mode ────────────────────────────────────────
   if (valueBets.length > 0) {
     const isPost = fixture.state === "post" && fixture.home.score !== null;
     const result = isPost ? {
@@ -233,62 +257,82 @@ async function persistAndEvaluate(
     } : null;
 
     for (const vb of valueBets) {
-      try {
-        const stake = 10;
-        const outcome = result
-          ? evaluateLeg({ marketName: vb.market.name, selection: vb.market.selection }, result)
-          : "pending";
-        const actualReturn =
-          outcome === "won" ? stake * vb.bookDecimalOdds : outcome === "void" ? stake : outcome === "lost" ? 0 : null;
+      const stake = 10;
+      const outcome = result
+        ? evaluateLeg({ marketName: vb.market.name, selection: vb.market.selection }, result)
+        : "pending";
+      const actualReturn =
+        outcome === "won" ? stake * vb.bookDecimalOdds : outcome === "void" ? stake : outcome === "lost" ? 0 : null;
 
-        await db.insert(valueBetLog).values({
-          eventId:         fixture.id,
-          leagueSlug:      fixture.leagueSlug,
-          competitionName: fixture.leagueName,
-          match:           `${fixture.home.name} vs ${fixture.away.name}`,
-          matchDate:       fixture.date.slice(0, 10),
-          marketName:      vb.market.name,
-          selection:       vb.market.selection,
-          oracleProb:      vb.oracleProbability,
-          bookOdds:        vb.bookDecimalOdds,
-          valueEdge:       vb.valueEdge,
-          kellyStake:      vb.kellyStake,
-          stake,
-          potentialReturn: parseFloat((stake * vb.bookDecimalOdds).toFixed(2)),
-          outcome,
-          actualReturn,
-          pnl:             actualReturn !== null ? actualReturn - stake : null,
-          rankingMode,
-        });
-      } catch (e) {
-        console.error("value bet log failed", e);
-      }
+      writes.valueBets.push({
+        eventId:         fixture.id,
+        leagueSlug:      fixture.leagueSlug,
+        competitionName: fixture.leagueName,
+        match:           `${fixture.home.name} vs ${fixture.away.name}`,
+        matchDate:       fixture.date.slice(0, 10),
+        marketName:      vb.market.name,
+        selection:       vb.market.selection,
+        oracleProb:      vb.oracleProbability,
+        bookOdds:        vb.bookDecimalOdds,
+        valueEdge:       vb.valueEdge,
+        kellyStake:      vb.kellyStake,
+        stake,
+        potentialReturn: parseFloat((stake * vb.bookDecimalOdds).toFixed(2)),
+        outcome,
+        actualReturn,
+        pnl:             actualReturn !== null ? actualReturn - stake : null,
+        rankingMode,
+      });
     }
   }
 
-  // ── Persist the full prediction (all states) ─────────────────────────────────
+  // ── The full prediction (all states) ────────────────────────────────────────
+  writes.prediction = {
+    matchLabel:       `${fixture.home.name} vs ${fixture.away.name}`,
+    homeTeam:         fixture.home.name,
+    awayTeam:         fixture.away.name,
+    league:           fixture.leagueName,
+    leagueSlug:       fixture.leagueSlug,
+    eventId:          fixture.id,
+    matchDate:        fixture.date.slice(0, 10),
+    tournamentStage:  prediction.match.tournamentStage ?? "",
+    topPick:          prediction.top1[0]?.name ?? "N/A",
+    topHitRate:       prediction.top1[0]?.hitRate ?? 0,
+    totalMarkets:     prediction.totalMarkets,
+    qualifiedMarkets: prediction.qualifiedMarkets,
+    dataCompleteness: prediction.match.dataCompletenessScore,
+    result:           prediction,
+  };
+
+  return { writes, boxscore };
+}
+
+/**
+ * Write every mode's rows in ONE transaction (3 statements total, not 3 × modes).
+ * Failures are logged and swallowed — a write must never fail the request.
+ */
+async function persistBatch(perMode: Map<RankingMode, PendingWrites>): Promise<void> {
+  const performance = [...perMode.values()].map((w) => w.performance).filter((r): r is NewPerformance => r !== null);
+  const valueBets   = [...perMode.values()].flatMap((w) => w.valueBets);
+  const prediction  = [...perMode.values()].map((w) => w.prediction).filter((r): r is NewPrediction => r !== null);
+
+  if (!performance.length && !valueBets.length && !prediction.length) return;
+
   try {
-    await db.insert(predictions).values({
-      matchLabel:       `${fixture.home.name} vs ${fixture.away.name}`,
-      homeTeam:         fixture.home.name,
-      awayTeam:         fixture.away.name,
-      league:           fixture.leagueName,
-      leagueSlug:       fixture.leagueSlug,
-      eventId:          fixture.id,
-      matchDate:        fixture.date.slice(0, 10),
-      tournamentStage:  prediction.match.tournamentStage ?? "",
-      topPick:          prediction.top1[0]?.name ?? "N/A",
-      topHitRate:       prediction.top1[0]?.hitRate ?? 0,
-      totalMarkets:     prediction.totalMarkets,
-      qualifiedMarkets: prediction.qualifiedMarkets,
-      dataCompleteness: prediction.match.dataCompletenessScore,
-      result:           prediction,
+    await db.transaction(async (tx) => {
+      if (performance.length) {
+        await tx.insert(performanceLog).values(performance).onConflictDoNothing();
+      }
+      if (valueBets.length) {
+        await tx.insert(valueBetLog).values(valueBets);
+      }
+      if (prediction.length) {
+        await tx.insert(predictions).values(prediction);
+      }
     });
   } catch (e) {
-    console.error("persist match prediction failed", e);
+    console.error("persist batch failed", e);
   }
-
-  return boxscore;
 }
 
 /**
@@ -418,10 +462,10 @@ export interface Top10CriteriaPrediction {
 }
 
 export interface MonteCarloPrediction {
-  winner: PredictedWinner;
-  winnerProbability: number;
-  scoreline: string;
-  scorelineProbability: number;
+  winner: PredictedWinner | null;
+  winnerProbability: number | null;
+  scoreline: string | null;
+  scorelineProbability: number | null;
   dataQuality: PredictionDataQuality;
 }
 
@@ -431,9 +475,10 @@ export interface MonteCarloPrediction {
  * consumed by the match-detail panel.
  */
 export interface MatchPredictionExtras {
-  winningTeam: PredictedWinner;
-  winningTeamProbability: number;
-  expectedScoreline: string;
+  /** Null when the model published no 1X2 markets to report from. */
+  winningTeam: PredictedWinner | null;
+  winningTeamProbability: number | null;
+  expectedScoreline: string | null;
   expectedScorelineProbability: number;
   /** Existing Monte Carlo quality label. */
   dataQuality: "Real" | "Synthetic";
@@ -446,11 +491,16 @@ function round4(value: number): number {
   return Math.round(Math.min(1, Math.max(0, value)) * 10000) / 10000;
 }
 
-function finiteLambda(value: unknown, fallback: number): number {
+/**
+ * A usable goal λ for the simulation, or null. There is no default: a missing
+ * λ means the engine produced nothing to simulate, and the caller must publish
+ * an empty state rather than simulate 1.35 v 1.15 and label the result.
+ */
+function finiteLambda(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
     return Math.min(5, Math.max(0.05, value));
   }
-  return fallback;
+  return null;
 }
 
 const TOP10_UNAVAILABLE_REASON = "No reliable prediction available — data quality insufficient.";
@@ -774,23 +824,27 @@ function fallbackExtrasFromMarkets(
     return typeof hit === "number" && Number.isFinite(hit) ? hit : null;
   };
 
-  const pHome =
-    findHit((n) => n === `Match Result: ${homeName} Win`) ?? 0.33;
-  const pDraw = findHit((n) => n === "Match Result: Draw") ?? 0.33;
-  const pAway =
-    findHit((n) => n === `Match Result: ${awayName} Win`) ?? 0.34;
+  // No 0.33/0.34 defaults: when the model published no 1X2 lines there is
+  // nothing to report, and the banner must stay empty.
+  const pHome = findHit((n) => n === `Match Result: ${homeName} Win`);
+  const pDraw = findHit((n) => n === "Match Result: Draw");
+  const pAway = findHit((n) => n === `Match Result: ${awayName} Win`);
 
-  let winningTeam: PredictedWinner = "Home Win";
-  let winningTeamProbability = pHome;
-  if (pDraw >= pHome && pDraw >= pAway) {
-    winningTeam = "Draw";
-    winningTeamProbability = pDraw;
-  } else if (pAway >= pHome && pAway >= pDraw) {
-    winningTeam = "Away Win";
-    winningTeamProbability = pAway;
+  let winningTeam: PredictedWinner | null = null;
+  let winningTeamProbability: number | null = null;
+  if (pHome !== null && pDraw !== null && pAway !== null) {
+    winningTeam = "Home Win";
+    winningTeamProbability = pHome;
+    if (pDraw >= pHome && pDraw >= pAway) {
+      winningTeam = "Draw";
+      winningTeamProbability = pDraw;
+    } else if (pAway >= pHome && pAway >= pDraw) {
+      winningTeam = "Away Win";
+      winningTeamProbability = pAway;
+    }
   }
 
-  let expectedScoreline = "1-1";
+  let expectedScoreline: string | null = null;
   let expectedScorelineProbability = 0;
   for (const m of markets) {
     if (!m.name.startsWith("Correct Score ")) continue;
@@ -804,7 +858,7 @@ function fallbackExtrasFromMarkets(
 
   return {
     winningTeam,
-    winningTeamProbability: round4(winningTeamProbability),
+    winningTeamProbability: winningTeamProbability === null ? null : round4(winningTeamProbability),
     expectedScoreline,
     expectedScorelineProbability: round4(expectedScorelineProbability),
     dataQuality,
@@ -828,15 +882,21 @@ function enrichPredictionWithMonteCarlo(
       ? "Synthetic"
       : "Real";
 
+  // No goal λ available ⇒ no simulation. Simulating invented 1.35 v 1.15 λ and
+  // publishing the result as the match's most likely scoreline is exactly the
+  // fabrication the constitution forbids, so this falls through to the
+  // market-derived extras (which themselves stay empty without 1X2 data).
+  const homeLambda = finiteLambda(
+    prediction.lambdas?.["λ Home Goals"] ?? prediction.deepStats?.homeXg,
+  );
+  const awayLambda = finiteLambda(
+    prediction.lambdas?.["λ Away Goals"] ?? prediction.deepStats?.awayXg,
+  );
+
   try {
-    const homeLambda = finiteLambda(
-      prediction.lambdas?.["λ Home Goals"] ?? prediction.deepStats?.homeXg,
-      1.35,
-    );
-    const awayLambda = finiteLambda(
-      prediction.lambdas?.["λ Away Goals"] ?? prediction.deepStats?.awayXg,
-      1.15,
-    );
+    if (homeLambda === null || awayLambda === null) {
+      throw new Error("no goal λ to simulate");
+    }
     const rho = getRhoForLeague(fixture.leagueSlug);
 
     const simulation = simulateMatch({
@@ -869,14 +929,16 @@ function enrichPredictionWithMonteCarlo(
     const extras: MatchPredictionExtras = {
       winningTeam,
       winningTeamProbability: round4(winningTeamProbability),
-      expectedScoreline: top?.score ?? "1-1",
+      // The simulation always returns a modal scoreline; if it somehow does
+      // not, publish nothing rather than the 1-1 placeholder.
+      expectedScoreline: top?.score ?? null,
       expectedScorelineProbability: round4(top?.probability ?? 0),
       dataQuality,
       top10Criteria,
       monteCarlo: {
         winner: winningTeam,
         winnerProbability: round4(winningTeamProbability),
-        scoreline: top?.score ?? "1-1",
+        scoreline: top?.score ?? null,
         scorelineProbability: round4(top?.probability ?? 0),
         dataQuality,
       },
@@ -937,11 +999,16 @@ async function handlePost(req: Request): Promise<Response> {
   const { bookOdds, multiBookOdds } = await enrichBookmakerOdds(fixture, summary);
 
   // ── Run the engine for one (single mode) or four (all) ranking modes ────────
+  // The four modes differ only in ranking, so they are independent: run them
+  // concurrently. The shared market build is computed once (see
+  // engine.buildMarketsOnce), the mesh/aggregator fetch is cached per fixture,
+  // and no mode reads process-wide state any more.
   const modes: RankingMode[] = isAll ? ['A', 'B', 'C', 'D'] : [rankingMode];
   const predictions = new Map<RankingMode, EngineResult>();
-  for (const mode of modes) {
-    predictions.set(mode, await runEngineForMode(fixture, summary, liveStats, mode));
-  }
+  const modeResults = await Promise.all(
+    modes.map((mode) => runEngineForMode(fixture, summary, liveStats, mode)),
+  );
+  modes.forEach((mode, i) => predictions.set(mode, modeResults[i]));
 
   // The Deep Statistics dashboard renders `prediction.deepStats` directly.
   // Gate the Top-10 banner from that same object; a separate aggregator-cache
@@ -960,17 +1027,21 @@ async function handlePost(req: Request): Promise<Response> {
     valueBetsByMode.set(mode, computeValueBets(pred, bookOdds, fixture));
   }
 
-  // ── Side effects (DB writes + post-match evaluation) per ranking mode ───────
-  // We keep the same behaviour as the single-mode route: every mode's result
-  // is evaluated against the boxscore and persisted, so DB consumers see one
-  // row per (eventId, rankingMode).
+  // ── Side effects (post-match evaluation + DB writes) per ranking mode ──────
+  // Same behaviour as before — one row per (eventId, rankingMode) — but the
+  // rows are BUILT here and written once, in a single transaction, instead of
+  // a dozen sequential inserts on the request path.
+  const writesByMode = new Map<RankingMode, PendingWrites>();
   const boxscores = new Map<RankingMode, Record<string, number> | null>();
   for (const mode of modes) {
     const pred = predictions.get(mode);
     if (!pred) continue;
     const vbs = valueBetsByMode.get(mode) ?? [];
-    boxscores.set(mode, await persistAndEvaluate(fixture, pred, mode, vbs));
+    const { writes, boxscore } = await buildPersistRows(fixture, pred, mode, vbs);
+    writesByMode.set(mode, writes);
+    boxscores.set(mode, boxscore);
   }
+  await persistBatch(writesByMode);
 
   // ── Monte Carlo enrichment (additive, response-only) ────────────────────────
   // Ranking + markets are already finalised + persisted above; this only

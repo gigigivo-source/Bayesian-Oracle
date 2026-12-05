@@ -192,6 +192,13 @@ export async function buildMeshProfile(
 const PROFILE_TTL_MS = 6 * 60 * 60 * 1000;
 
 /**
+ * In-process cache used when no database is configured. One entry per
+ * (league, team) key, dropped lazily on read — the same 6-hour TTL the
+ * Postgres-backed cache uses, with no persistence across restarts.
+ */
+const memoryCache = new Map<string, { profile: MeshProfile; expires: number }>();
+
+/**
  * Cached wrapper around buildMeshProfile.
  * Reads from DB when a fresh profile exists within TTL,
  * otherwise fetches from providers and persists it.
@@ -204,14 +211,22 @@ export async function getCachedMeshProfile(
 ): Promise<MeshProfile | null> {
   // The persistent profile cache is optional. Without DATABASE_URL the old
   // module-level connection throw made this whole module fail to load; keep the
-  // same fail-soft behaviour now that `@/db` is lazy, instead of starting a
-  // provider-network walk that has nowhere to cache its result.
-  if (!process.env.DATABASE_URL) return null;
+  // same fail-soft behaviour now that `@/db` is lazy. The provider walk still
+  // happens — it is cached in-process instead of in Postgres, so a DB-less
+  // deployment (Termux) gets the same 6-hour reuse the DB cache provides.
+  const key = `${leagueSlug}|${teamName}`.toLowerCase().trim();
 
   // Current cache entries are not point-in-time snapshots. Never read or
   // overwrite them for a cutoff request.
   if (beforeDate !== undefined) return buildMeshProfile(teamName, leagueSlug, beforeDate);
-  const key = `${leagueSlug}|${teamName}`.toLowerCase().trim();
+
+  if (!process.env.DATABASE_URL) {
+    const hit = memoryCache.get(key);
+    if (hit && Date.now() < hit.expires) return hit.profile;
+    const fresh = await buildMeshProfile(teamName, leagueSlug);
+    if (fresh) memoryCache.set(key, { profile: fresh, expires: Date.now() + PROFILE_TTL_MS });
+    return fresh;
+  }
 
   // 1. Try cache.
   try {
