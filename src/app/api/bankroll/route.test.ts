@@ -15,6 +15,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   currentBalance: 0 as number | null,
   inserted: [] as Array<Record<string, unknown>>,
+  transactionOptions: [] as Array<string | undefined>,
+  rollbacks: 0,
+  failInsert: false,
 }));
 
 vi.mock("@/db", () => {
@@ -30,15 +33,38 @@ vi.mock("@/db", () => {
     };
     return chain;
   };
+
+  const createTransactionClient = () => ({
+    select: () => selectChain(),
+    insert: () => ({
+      values: (v: Record<string, unknown>) => Promise.resolve().then(() => {
+        mocks.inserted.push(v);
+        mocks.currentBalance = v.balance as number;
+        if (mocks.failInsert) throw new Error("insert failed");
+      }),
+    }),
+  });
+
   return {
     db: {
-      select: () => selectChain(),
-      insert: () => ({
-        values: (v: Record<string, unknown>) => {
-          mocks.inserted.push(v);
-          return Promise.resolve(undefined);
-        },
-      }),
+      ...createTransactionClient(),
+      transaction: async (
+        callback: (tx: ReturnType<typeof createTransactionClient>) => Promise<unknown>,
+        config?: { isolationLevel?: string },
+      ) => {
+        const previousBalance = mocks.currentBalance;
+        const previousInsertCount = mocks.inserted.length;
+        mocks.transactionOptions.push(config?.isolationLevel);
+        try {
+          return await callback(createTransactionClient());
+        } catch (error) {
+          // Model Drizzle/Postgres rollback for route-level failure assertions.
+          mocks.currentBalance = previousBalance;
+          mocks.inserted.length = previousInsertCount;
+          mocks.rollbacks++;
+          throw error;
+        }
+      },
     },
   };
 });
@@ -58,6 +84,9 @@ function post(body: unknown): Promise<Response> {
 beforeEach(() => {
   mocks.currentBalance = 0;
   mocks.inserted.length = 0;
+  mocks.transactionOptions.length = 0;
+  mocks.rollbacks = 0;
+  mocks.failInsert = false;
 });
 
 describe("POST /api/bankroll — sign comes from the type", () => {
@@ -70,6 +99,21 @@ describe("POST /api/bankroll — sign comes from the type", () => {
     expect(await res.json()).toEqual({ ok: true, balance: 800 });
     expect(mocks.inserted[0].amount).toBe(-200);
     expect(mocks.inserted[0].balance).toBe(800);
+    expect(mocks.transactionOptions).toEqual(["serializable"]);
+  });
+
+  it("rolls back the withdrawal if the ledger insert fails", async () => {
+    mocks.currentBalance = 1000;
+    mocks.failInsert = true;
+
+    const res = await post({ type: "withdraw", amount: 200 });
+
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "server error" });
+    expect(mocks.currentBalance).toBe(1000);
+    expect(mocks.inserted).toHaveLength(0);
+    expect(mocks.rollbacks).toBe(1);
+    expect(mocks.transactionOptions).toEqual(["serializable"]);
   });
 
   it("credits a deposit", async () => {
@@ -137,7 +181,6 @@ describe("POST /api/bankroll — sign comes from the type", () => {
       const res = await post({ type, amount });
       const body = (await res.json()) as { balance: number };
       expect(body.balance).toBe(expected);
-      mocks.currentBalance = expected; // the next call reads the stored row
     }
   });
 });
