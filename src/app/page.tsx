@@ -87,6 +87,101 @@ interface LiveData {
   updatedAt: string;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeFixture(value: unknown): FixtureLite | null {
+  if (!isRecord(value)) return null;
+  const home = value.home;
+  const away = value.away;
+  if (
+    typeof value.id !== "string" || !value.id ||
+    typeof value.leagueSlug !== "string" ||
+    typeof value.leagueName !== "string" ||
+    typeof value.date !== "string" ||
+    (value.state !== "pre" && value.state !== "in" && value.state !== "post") ||
+    !isRecord(home) || typeof home.name !== "string" ||
+    !isRecord(away) || typeof away.name !== "string"
+  ) {
+    return null;
+  }
+
+  const normalizeTeam = (team: Record<string, unknown>, homeAway: "home" | "away") => ({
+    id: typeof team.id === "string" ? team.id : `${homeAway}-${team.name}`,
+    name: team.name as string,
+    shortName: typeof team.shortName === "string" ? team.shortName : team.name as string,
+    abbrev: typeof team.abbrev === "string" ? team.abbrev : (team.name as string).slice(0, 3).toUpperCase(),
+    logo: typeof team.logo === "string" ? team.logo : null,
+    color: typeof team.color === "string" ? team.color : null,
+    score: typeof team.score === "string" || typeof team.score === "number" ? String(team.score) : null,
+    homeAway,
+    ...(typeof team.record === "string" || team.record === null ? { record: team.record } : {}),
+    ...(typeof team.form === "string" || team.form === null ? { form: team.form } : {}),
+  });
+
+  return {
+    id: value.id,
+    leagueSlug: value.leagueSlug,
+    leagueName: value.leagueName,
+    date: value.date,
+    state: value.state,
+    statusDetail: typeof value.statusDetail === "string" ? value.statusDetail : "",
+    ...(typeof value.clock === "string" ? { clock: value.clock } : {}),
+    venue: typeof value.venue === "string" ? value.venue : null,
+    neutralSite: value.neutralSite === true,
+    home: normalizeTeam(home, "home"),
+    away: normalizeTeam(away, "away"),
+    odds: isRecord(value.odds) ? value.odds as FixtureLite["odds"] : null,
+    ...(typeof value.matchweek === "number" ? { matchweek: value.matchweek } : {}),
+  };
+}
+
+function normalizeFixtures(value: unknown): FixtureLite[] {
+  return Array.isArray(value)
+    ? value.map(normalizeFixture).filter((fixture): fixture is FixtureLite => fixture !== null)
+    : [];
+}
+
+function normalizeBlocks(value: unknown): FeaturedBlock[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((candidate): FeaturedBlock[] => {
+    if (
+      !isRecord(candidate) ||
+      typeof candidate.slug !== "string" || !candidate.slug ||
+      typeof candidate.label !== "string" || !candidate.label
+    ) {
+      return [];
+    }
+
+    const fixtures = normalizeFixtures(candidate.fixtures);
+    const upcoming = Array.isArray(candidate.upcoming)
+      ? normalizeFixtures(candidate.upcoming)
+      : fixtures.filter((fixture) => fixture.state !== "post");
+    const results = Array.isArray(candidate.results)
+      ? normalizeFixtures(candidate.results)
+      : fixtures.filter((fixture) => fixture.state === "post");
+
+    return [{ slug: candidate.slug, label: candidate.label, fixtures, upcoming, results }];
+  });
+}
+
+function normalizeTopData(value: unknown): TopData {
+  if (!isRecord(value) || !Array.isArray(value.featured) || !Array.isArray(value.extra)) {
+    throw new Error("The top feed returned an invalid response.");
+  }
+
+  const live = normalizeFixtures(value.live);
+  return {
+    featured: normalizeBlocks(value.featured),
+    extra: normalizeBlocks(value.extra),
+    live,
+    liveCount: typeof value.liveCount === "number" && Number.isFinite(value.liveCount)
+      ? value.liveCount
+      : live.length,
+  };
+}
+
 const TOP_LEAGUE_PILLS = [
   { slug: "fifa.world", name: "World Cup", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/4.png" },
   { slug: "eng.1", name: "Premier League", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/23.png" },
@@ -123,11 +218,12 @@ function fetchTop(): Promise<TopData> {
   topInFlight = fetch("/api/top")
     .then((r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return r.json() as Promise<TopData>;
+      return r.json() as Promise<unknown>;
     })
-    .then((d) => {
-      topCache = { at: Date.now(), data: d };
-      return d;
+    .then((payload) => {
+      const data = normalizeTopData(payload);
+      topCache = { at: Date.now(), data };
+      return data;
     })
     .finally(() => { topInFlight = null; });
 
@@ -729,18 +825,33 @@ function TopFeed({
   onClearToday?:  () => void;
 }) {
   const [data, setData] = useState<TopData | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   // Fixtures loaded from /api/fixtures when a chip points to a league with no today matches.
   // Keyed by league slug so stale data is never shown for a different chip.
   const [chipData, setChipData] = useState<{ slug: string; upcoming: FixtureLite[]; results: FixtureLite[]; label: string } | null>(null);
   const { todayUtc, mounted } = useUtcClock();
 
+  const retryTop = useCallback(() => {
+    setLoadError(false);
+    setRetryCount((count) => count + 1);
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     fetchTop()
-      .then((d) => { if (!cancelled) setData(d); })
-      .catch(() => { if (!cancelled) setData({ featured: [], extra: [], live: [], liveCount: 0 }); });
+      .then((d) => {
+        if (cancelled) return;
+        setData(d);
+        setLoadError(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setData(null);
+        setLoadError(true);
+      });
     return () => { cancelled = true; };
-  }, []);
+  }, [retryCount]);
 
   // When a chip is selected, check if that league has data in top feed.
   // If not (off-season / no today's match), load full fixture schedule instead.
@@ -801,9 +912,9 @@ function TopFeed({
   const filteredBlocks = useMemo(() => {
     const filterToday = (fx: FixtureLite) => utcDateKey(fx.date) === todayStr;
     const keep = showTodayOnly ? filterToday : () => true;
-    // `data` is null on the first paint (and after a failed /api/top request is
-    // replaced by an empty payload). Both memos below run unconditionally —
-    // hooks must never sit behind the loading early-return, which is what threw
+    // `data` is null on the first paint and while the Top Feed is unavailable.
+    // Both memos below run unconditionally — hooks must never sit behind the
+    // loading/error early-return, which is what threw
     // React error #310 ("Rendered more hooks than during the previous render")
     // the moment /api/top answered.
     const source: FeaturedBlock[] = !data
@@ -836,6 +947,23 @@ function TopFeed({
   );
 
   // All hooks are above this line — the early returns below are safe.
+  if (loadError) {
+    return (
+      <div role="alert" className="rounded-xl border border-amber-500/30 bg-slate-900/90 p-8 text-center">
+        <h2 className="text-lg font-bold text-amber-200">Top Feed is temporarily unavailable</h2>
+        <p className="mt-2 text-sm text-slate-400">
+          We couldn&apos;t load the fixture feed. Your home page is safe; try again in a moment.
+        </p>
+        <button
+          type="button"
+          onClick={retryTop}
+          className="mt-4 rounded-lg border border-amber-400/40 bg-amber-400/15 px-4 py-2 text-sm font-semibold text-amber-200 transition hover:bg-amber-400/25"
+        >
+          Retry Top Feed
+        </button>
+      </div>
+    );
+  }
   if (!data) return <LoadingGrid label="Connecting to Football Data Mesh…" />;
   if (showTodayOnly && !mounted) return <LoadingGrid label="Loading today's fixtures…" />;
 
