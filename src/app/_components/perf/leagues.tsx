@@ -248,53 +248,92 @@ export function FactorAccuracyTable({ factors }: { factors: FactorStat[] }) {
     );
   }
   return (
-    <div className="overflow-x-auto rounded-xl border border-slate-700 bg-slate-900">
-      <table className="w-full text-left text-sm">
-        <thead className="border-b border-slate-700 bg-slate-800">
-          <tr>
-            <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Factor Name</th>
-            <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Hit Rate %</th>
-            <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Hits</th>
-            <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Total Bets</th>
-            <th className="px-3 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400">Trend</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-slate-700">
-          {factors.map((f) => {
-            const rate = f.hitRate / 100;
-            return (
-              <tr key={f.factor} className="transition hover:bg-slate-800">
-                <td className="px-3 py-2.5">
-                  <div className="font-medium text-slate-100">{f.factor}</div>
-                  <ProgressBar
-                    value={rate}
-                    tone={rate >= 0.65 ? "positive" : rate >= 0.5 ? "warning" : "negative"}
-                    className="mt-1.5 max-w-[220px]"
-                  />
-                </td>
-                <td
-                  className={cn(
-                    "px-3 py-2.5 text-right font-mono text-sm font-extrabold tabular-nums",
+    <>
+      <div className="space-y-2 sm:hidden">
+        {factors.map((factor) => {
+          const rate = factor.hitRate / 100;
+          return (
+            <article key={factor.factor} className="rounded-xl border border-slate-700 bg-slate-900 p-3">
+              <div className="flex items-start justify-between gap-3">
+                <h3 className="min-w-0 break-words text-sm font-semibold text-slate-100">{factor.factor}</h3>
+                <div className="flex shrink-0 items-center gap-2">
+                  <span className={cn(
+                    "font-mono text-sm font-extrabold tabular-nums",
                     rate >= 0.65 ? "text-emerald-300" : rate >= 0.5 ? "text-amber-300" : "text-rose-300",
-                  )}
-                >
-                  {pctNum(f.hitRate)}
-                </td>
-                <td className="px-3 py-2.5 text-right font-mono text-xs text-slate-300">{f.hits}</td>
-                <td className="px-3 py-2.5 text-right font-mono text-xs text-slate-300">{f.totalBets}</td>
-                <td className="px-3 py-2.5 text-center"><TrendArrow dir={f.trend} /></td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
+                  )}>
+                    {pctNum(factor.hitRate)}
+                  </span>
+                  <TrendArrow dir={factor.trend} />
+                </div>
+              </div>
+              <ProgressBar
+                value={rate}
+                tone={rate >= 0.65 ? "positive" : rate >= 0.5 ? "warning" : "negative"}
+                className="mt-2"
+              />
+              <p className="mt-2 font-mono text-[11px] text-slate-400">
+                <span className="text-emerald-300">{factor.hits} hits</span>
+                <span className="px-1.5 text-slate-600">/</span>
+                {factor.totalBets} bets
+              </p>
+            </article>
+          );
+        })}
+      </div>
+      <div className="hidden overflow-x-auto rounded-xl border border-slate-700 bg-slate-900 sm:block">
+        <table className="w-full text-left text-sm">
+          <thead className="border-b border-slate-700 bg-slate-800">
+            <tr>
+              <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Factor Name</th>
+              <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Hit Rate %</th>
+              <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Hits</th>
+              <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Total Bets</th>
+              <th className="px-3 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400">Trend</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-700">
+            {factors.map((f) => {
+              const rate = f.hitRate / 100;
+              return (
+                <tr key={f.factor} className="transition hover:bg-slate-800">
+                  <td className="px-3 py-2.5">
+                    <div className="font-medium text-slate-100">{f.factor}</div>
+                    <ProgressBar
+                      value={rate}
+                      tone={rate >= 0.65 ? "positive" : rate >= 0.5 ? "warning" : "negative"}
+                      className="mt-1.5 max-w-[220px]"
+                    />
+                  </td>
+                  <td
+                    className={cn(
+                      "px-3 py-2.5 text-right font-mono text-sm font-extrabold tabular-nums",
+                      rate >= 0.65 ? "text-emerald-300" : rate >= 0.5 ? "text-amber-300" : "text-rose-300",
+                    )}
+                  >
+                    {pctNum(f.hitRate)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono text-xs text-slate-300">{f.hits}</td>
+                  <td className="px-3 py-2.5 text-right font-mono text-xs text-slate-300">{f.totalBets}</td>
+                  <td className="px-3 py-2.5 text-center"><TrendArrow dir={f.trend} /></td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }
 
 // ─── Detailed bets table (sortable, colour-coded) ─────────────────────────────
 
 type BetsSortKey = "date" | "odds" | "pnl";
+
+const LEAGUE_BET_SORT_OPTIONS: Array<{ key: BetsSortKey; label: string }> = [
+  { key: "date", label: "Date" },
+  { key: "odds", label: "Odds" },
+  { key: "pnl", label: "Profit / loss" },
+];
 
 export function LeagueBetsTable({ bets }: { bets: BetRow[] }) {
   const [sortKey, setSortKey] = useState<BetsSortKey>("date");
@@ -329,56 +368,122 @@ export function LeagueBetsTable({ bets }: { bets: BetRow[] }) {
   }
 
   return (
-    <div className="max-h-[560px] overflow-auto rounded-xl border border-slate-700 bg-slate-900">
-      <table className="w-full text-left text-sm">
-        <thead className="sticky top-0 z-10 border-b border-slate-700 bg-[#0b0f1a]">
-          <tr>
-            <SortHeader label="Date" active={sortKey === "date"} dir={sortDir} onClick={() => toggle("date")} />
-            <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Match</th>
-            <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Market</th>
-            <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Selection</th>
-            <SortHeader label="Odds" active={sortKey === "odds"} dir={sortDir} onClick={() => toggle("odds")} align="right" />
-            <th className="px-3 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400">Result</th>
-            <SortHeader label="P&L" active={sortKey === "pnl"} dir={sortDir} onClick={() => toggle("pnl")} align="right" />
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-slate-700">
-          {sorted.map((b, i) => {
-            const { result, label } = classifyOutcome(b.result);
-            const rowTint =
-              result === "win" ? "border-l-emerald-500"
-              : result === "loss" ? "border-l-rose-500"
-              : result === "pending" ? "border-l-amber-500"
-              : "border-l-slate-600";
-            return (
-              <tr key={`${b.date}-${b.match}-${b.market}-${b.selection}-${i}`} className={cn("border-l-2 transition hover:bg-slate-800", rowTint)}>
-                <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-slate-400">{b.date}</td>
-                <td className="px-3 py-2">
-                  <div className="max-w-[200px] truncate font-medium text-slate-100">{b.match}</div>
-                  <div className="font-mono text-[10px] uppercase text-slate-600">{b.source}</div>
-                </td>
-                <td className="max-w-[180px] truncate px-3 py-2 text-slate-200">{b.market}</td>
-                <td className="px-3 py-2">
-                  <span className="rounded border border-emerald-500/20 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-bold text-emerald-300">
-                    {b.selection}
-                  </span>
-                </td>
-                <td className="px-3 py-2 text-right font-mono text-xs text-slate-300">{b.odds !== null ? b.odds.toFixed(2) : "—"}</td>
-                <td className="px-3 py-2 text-center"><ResultBadge result={result} label={label} /></td>
-                <td
-                  className={cn(
-                    "px-3 py-2 text-right font-mono text-xs font-bold tabular-nums",
-                    b.pnl === null ? "text-slate-500" : b.pnl >= 0 ? "text-emerald-300" : "text-rose-300",
-                  )}
-                >
-                  {b.pnl === null ? "—" : money(b.pnl)}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
+    <>
+      <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 sm:hidden">
+        <label className="flex min-w-0 items-center gap-2 text-[11px] text-slate-400">
+          Sort by
+          <select
+            value={sortKey}
+            onChange={(event) => toggle(event.currentTarget.value as BetsSortKey)}
+            className="min-w-0 rounded border border-slate-700 bg-slate-800 px-2 py-1.5 text-slate-200"
+          >
+            {LEAGUE_BET_SORT_OPTIONS.map((option) => (
+              <option key={option.key} value={option.key}>{option.label}</option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={() => setSortDir((value) => (value === "asc" ? "desc" : "asc"))}
+          aria-label="Reverse league bet sort direction"
+          className="shrink-0 rounded border border-slate-700 bg-slate-800 px-2 py-1.5 text-[11px] text-slate-200"
+        >
+          {sortDir === "asc" ? "Ascending ↑" : "Descending ↓"}
+        </button>
+      </div>
+      <div className="max-h-[560px] space-y-2 overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 p-2 sm:hidden">
+        {sorted.map((bet, index) => {
+          const { result, label } = classifyOutcome(bet.result);
+          const rowTint =
+            result === "win" ? "border-l-emerald-500"
+            : result === "loss" ? "border-l-rose-500"
+            : result === "pending" ? "border-l-amber-500"
+            : "border-l-slate-600";
+          const pnlTone =
+            bet.pnl === null ? "text-slate-500" : bet.pnl >= 0 ? "text-emerald-300" : "text-rose-300";
+          return (
+            <article
+              key={`${bet.date}-${bet.match}-${bet.market}-${bet.selection}-${index}`}
+              className={cn("rounded-lg border border-l-2 border-slate-700 bg-slate-950/70 p-3", rowTint)}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="truncate font-mono text-[10px] text-slate-500">{bet.date} · {bet.source}</p>
+                  <h3 className="mt-1 truncate text-sm font-semibold text-slate-100" title={bet.match}>{bet.match}</h3>
+                </div>
+                <div className="shrink-0">
+                  <ResultBadge result={result} label={label} />
+                </div>
+              </div>
+              <p className="mt-2 truncate text-[11px] text-slate-400" title={bet.market}>{bet.market}</p>
+              <p className="mt-1 break-words rounded border border-emerald-500/20 bg-emerald-500/10 px-2 py-1 font-mono text-xs font-bold text-emerald-300">
+                {bet.selection}
+              </p>
+              <dl className="mt-2 grid grid-cols-2 gap-2 border-t border-slate-800 pt-2">
+                <div>
+                  <dt className="text-[10px] text-slate-500">Odds</dt>
+                  <dd className="font-mono text-xs text-slate-200">{bet.odds !== null ? bet.odds.toFixed(2) : "—"}</dd>
+                </div>
+                <div>
+                  <dt className="text-[10px] text-slate-500">Profit / loss</dt>
+                  <dd className={cn("font-mono text-xs font-bold", pnlTone)}>{bet.pnl === null ? "—" : money(bet.pnl)}</dd>
+                </div>
+              </dl>
+            </article>
+          );
+        })}
+      </div>
+      <div className="hidden max-h-[560px] overflow-auto rounded-xl border border-slate-700 bg-slate-900 sm:block">
+        <table className="w-full text-left text-sm">
+          <thead className="sticky top-0 z-10 border-b border-slate-700 bg-[#0b0f1a]">
+            <tr>
+              <SortHeader label="Date" active={sortKey === "date"} dir={sortDir} onClick={() => toggle("date")} />
+              <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Match</th>
+              <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Market</th>
+              <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Selection</th>
+              <SortHeader label="Odds" active={sortKey === "odds"} dir={sortDir} onClick={() => toggle("odds")} align="right" />
+              <th className="px-3 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400">Result</th>
+              <SortHeader label="P&L" active={sortKey === "pnl"} dir={sortDir} onClick={() => toggle("pnl")} align="right" />
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-700">
+            {sorted.map((b, i) => {
+              const { result, label } = classifyOutcome(b.result);
+              const rowTint =
+                result === "win" ? "border-l-emerald-500"
+                : result === "loss" ? "border-l-rose-500"
+                : result === "pending" ? "border-l-amber-500"
+                : "border-l-slate-600";
+              return (
+                <tr key={`${b.date}-${b.match}-${b.market}-${b.selection}-${i}`} className={cn("border-l-2 transition hover:bg-slate-800", rowTint)}>
+                  <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-slate-400">{b.date}</td>
+                  <td className="px-3 py-2">
+                    <div className="max-w-[200px] truncate font-medium text-slate-100">{b.match}</div>
+                    <div className="font-mono text-[10px] uppercase text-slate-600">{b.source}</div>
+                  </td>
+                  <td className="max-w-[180px] truncate px-3 py-2 text-slate-200">{b.market}</td>
+                  <td className="px-3 py-2">
+                    <span className="rounded border border-emerald-500/20 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-bold text-emerald-300">
+                      {b.selection}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2 text-right font-mono text-xs text-slate-300">{b.odds !== null ? b.odds.toFixed(2) : "—"}</td>
+                  <td className="px-3 py-2 text-center"><ResultBadge result={result} label={label} /></td>
+                  <td
+                    className={cn(
+                      "px-3 py-2 text-right font-mono text-xs font-bold tabular-nums",
+                      b.pnl === null ? "text-slate-500" : b.pnl >= 0 ? "text-emerald-300" : "text-rose-300",
+                    )}
+                  >
+                    {b.pnl === null ? "—" : money(b.pnl)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }
 

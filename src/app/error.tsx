@@ -14,6 +14,7 @@
 //
 // Rollback: delete this file. Error handling returns to the Next.js default.
 
+import Link from "next/link";
 import { useEffect } from "react";
 
 const PAGE_BG = "#05070d";
@@ -137,7 +138,7 @@ export default function GlobalError({
               Try again
             </button>
 
-            <a
+            <Link
               href="/"
               style={{
                 padding: "10px 18px",
@@ -152,7 +153,7 @@ export default function GlobalError({
               }}
             >
               Back to hub
-            </a>
+            </Link>
           </div>
         </div>
       </body>

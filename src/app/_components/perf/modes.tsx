@@ -610,77 +610,132 @@ export function ComprehensiveModeComparison({
     { key: "calibrationDelta", label: "Calibration Delta", render: (r) => r.calibrationDelta !== null ? `${r.calibrationDelta > 0 ? "+" : ""}${r.calibrationDelta.toFixed(1)}pp` : "—" },
     { key: "brierScore", label: "Brier Score", render: (r) => num(r.brierScore, 3) },
   ];
+  const mobileMetrics = METRIC_ROWS.filter(({ key }) =>
+    key === "overallScore" || key === "consistencyScore" || key === "hitRate" ||
+    key === "roi" || key === "totalPnl" || key === "totalBets",
+  );
 
   return (
-    <div className="overflow-x-auto rounded-2xl border border-slate-700 bg-slate-900">
-      <table className="w-full min-w-[760px] text-xs">
-        <thead>
-          <tr className="border-b border-slate-700 bg-slate-950/60 font-mono text-[11px] text-slate-400">
-            <th className="px-4 py-3 text-left">Metric</th>
-            {rows.map((row) => {
-              const active = row.mode === selected;
-              const medal = MEDAL_BADGES[row.rank] ?? MEDAL_BADGES[4];
-              return (
-                <th
-                  key={row.mode}
-                  onClick={() => onSelect(row.mode)}
-                  className={cn(
-                    "cursor-pointer px-4 py-3 text-center transition hover:bg-slate-800/80",
-                    active && "bg-slate-800/90",
-                  )}
-                >
-                  <div className="flex flex-col items-center gap-1">
-                    <span className={cn("rounded border px-2 py-0.5 text-[10px] font-black", medal.bg)}>
-                      {medal.text}
-                    </span>
-                    <span className={cn("text-sm font-extrabold", MODE_STYLES[row.mode].text)}>
-                      {row.label}
-                    </span>
-                    <span className="text-[10px] text-slate-400">{row.currentStreak}</span>
-                  </div>
-                </th>
-              );
-            })}
-          </tr>
-        </thead>
-        <tbody>
-          {METRIC_ROWS.map((m, idx) => (
-            <tr
-              key={m.key}
-              className={cn("border-t border-slate-800 transition hover:bg-slate-800/40", idx % 2 === 0 ? "bg-slate-900" : "bg-slate-900/50")}
+    <>
+      <div className="space-y-3 sm:hidden">
+        {rows.map((row) => {
+          const active = row.mode === selected;
+          const medal = MEDAL_BADGES[row.rank] ?? MEDAL_BADGES[4];
+          return (
+            <button
+              key={row.mode}
+              type="button"
+              onClick={() => onSelect(row.mode)}
+              aria-pressed={active}
+              className={cn(
+                "w-full rounded-xl border p-3 text-left transition",
+                active
+                  ? "border-amber-400/60 bg-slate-800/90"
+                  : "border-slate-700 bg-slate-900 hover:bg-slate-800/70",
+              )}
             >
-              <td className="px-4 py-2.5 font-medium text-slate-300">{m.label}</td>
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className={cn("shrink-0 rounded border px-2 py-0.5 text-[10px] font-black", medal.bg)}>
+                    {medal.text}
+                  </span>
+                  <span className={cn("truncate text-sm font-extrabold", MODE_STYLES[row.mode].text)}>
+                    {row.label}
+                  </span>
+                </div>
+                <span className="shrink-0 text-[10px] text-slate-400">{row.currentStreak}</span>
+              </div>
+              <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2">
+                {mobileMetrics.map((metric) => {
+                  const isBest = row.bestIn.includes(metric.key);
+                  return (
+                    <div key={metric.key} className="min-w-0">
+                      <dt className="truncate text-[10px] text-slate-500">{metric.label}</dt>
+                      <dd className={cn(
+                        "mt-0.5 truncate font-mono text-xs tabular-nums",
+                        isBest ? "font-bold text-amber-300" : "text-slate-200",
+                      )}>
+                        {isBest ? <span className="mr-1 text-[10px]">★</span> : null}
+                        {metric.render(row)}
+                      </dd>
+                    </div>
+                  );
+                })}
+              </dl>
+            </button>
+          );
+        })}
+      </div>
+      <div className="hidden overflow-x-auto rounded-2xl border border-slate-700 bg-slate-900 sm:block">
+        <table className="w-full min-w-[760px] text-xs">
+          <thead>
+            <tr className="border-b border-slate-700 bg-slate-950/60 font-mono text-[11px] text-slate-400">
+              <th className="px-4 py-3 text-left">Metric</th>
               {rows.map((row) => {
-                const isBest = row.bestIn.includes(m.key);
                 const active = row.mode === selected;
+                const medal = MEDAL_BADGES[row.rank] ?? MEDAL_BADGES[4];
                 return (
-                  <td
+                  <th
                     key={row.mode}
                     onClick={() => onSelect(row.mode)}
                     className={cn(
-                      "cursor-pointer px-4 py-2.5 text-center font-mono tabular-nums",
-                      active && "bg-slate-800/60",
+                      "cursor-pointer px-4 py-3 text-center transition hover:bg-slate-800/80",
+                      active && "bg-slate-800/90",
                     )}
                   >
-                    <span
-                      className={cn(
-                        "inline-flex items-center gap-1 px-2 py-0.5 rounded transition",
-                        isBest
-                          ? "border border-amber-400/80 bg-amber-400/15 font-bold text-amber-300 shadow-[0_0_12px_rgba(251,191,36,0.2)]"
-                          : "text-slate-200",
-                      )}
-                    >
-                      {isBest ? <span className="text-[10px] text-amber-400">★</span> : null}
-                      {m.render(row)}
-                    </span>
-                  </td>
+                    <div className="flex flex-col items-center gap-1">
+                      <span className={cn("rounded border px-2 py-0.5 text-[10px] font-black", medal.bg)}>
+                        {medal.text}
+                      </span>
+                      <span className={cn("text-sm font-extrabold", MODE_STYLES[row.mode].text)}>
+                        {row.label}
+                      </span>
+                      <span className="text-[10px] text-slate-400">{row.currentStreak}</span>
+                    </div>
+                  </th>
                 );
               })}
             </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody>
+            {METRIC_ROWS.map((m, idx) => (
+              <tr
+                key={m.key}
+                className={cn("border-t border-slate-800 transition hover:bg-slate-800/40", idx % 2 === 0 ? "bg-slate-900" : "bg-slate-900/50")}
+              >
+                <td className="px-4 py-2.5 font-medium text-slate-300">{m.label}</td>
+                {rows.map((row) => {
+                  const isBest = row.bestIn.includes(m.key);
+                  const active = row.mode === selected;
+                  return (
+                    <td
+                      key={row.mode}
+                      onClick={() => onSelect(row.mode)}
+                      className={cn(
+                        "cursor-pointer px-4 py-2.5 text-center font-mono tabular-nums",
+                        active && "bg-slate-800/60",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1 px-2 py-0.5 rounded transition",
+                          isBest
+                            ? "border border-amber-400/80 bg-amber-400/15 font-bold text-amber-300 shadow-[0_0_12px_rgba(251,191,36,0.2)]"
+                            : "text-slate-200",
+                        )}
+                      >
+                        {isBest ? <span className="text-[10px] text-amber-400">★</span> : null}
+                        {m.render(row)}
+                      </span>
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }
 
@@ -864,6 +919,20 @@ type BetSortKey =
   | "modelProb";
 
 const PAGE_SIZES = [25, 50, 100];
+const BET_SORT_OPTIONS: Array<{ key: BetSortKey; label: string }> = [
+  { key: "date", label: "Date" },
+  { key: "match", label: "Match" },
+  { key: "league", label: "League" },
+  { key: "rank", label: "Rank" },
+  { key: "market", label: "Market" },
+  { key: "selection", label: "Selection" },
+  { key: "odds", label: "Odds" },
+  { key: "ev", label: "Expected value" },
+  { key: "confidenceLevel", label: "Confidence" },
+  { key: "result", label: "Result" },
+  { key: "pnl", label: "Profit / loss" },
+  { key: "modelProb", label: "Model probability" },
+];
 
 const RESULT_ROW_BG: Record<ModeBet["result"], string> = {
   WIN: "bg-emerald-500/[0.07] hover:bg-emerald-500/[0.13]",
@@ -923,123 +992,209 @@ export function BetsTable({
 
   return (
     <div className="space-y-3">
-      <div className="overflow-x-auto rounded-xl border border-slate-700 bg-slate-900">
+      <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 sm:hidden">
+        <label className="flex min-w-0 items-center gap-2 text-[11px] text-slate-400">
+          Sort by
+          <select
+            value={sort}
+            onChange={(event) => toggleSort(event.currentTarget.value as BetSortKey)}
+            className="min-w-0 rounded border border-slate-700 bg-slate-800 px-2 py-1.5 text-slate-200"
+          >
+            {BET_SORT_OPTIONS.map((option) => (
+              <option key={option.key} value={option.key}>{option.label}</option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={() => setDir((value) => (value === "asc" ? "desc" : "asc"))}
+          aria-label="Reverse bet sort direction"
+          className="shrink-0 rounded border border-slate-700 bg-slate-800 px-2 py-1.5 text-[11px] text-slate-200"
+        >
+          {dir === "asc" ? "Ascending ↑" : "Descending ↓"}
+        </button>
+      </div>
+      <div className="space-y-2 sm:hidden">
+        {rows.map((bet) => {
+          const open = expanded === bet.id;
+          const style = MODE_STYLES[bet.mode];
+          const pnlClass =
+            bet.pnl === null ? "text-slate-500" : bet.pnl > 0 ? "text-emerald-300" : bet.pnl < 0 ? "text-rose-300" : "text-slate-400";
+          return (
+            <article
+              key={bet.id}
+              className={cn("rounded-xl border border-slate-700 p-3", RESULT_ROW_BG[bet.result])}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="truncate font-mono text-[10px] text-slate-500">{bet.date} · {bet.league}</p>
+                  <h3 className="mt-1 truncate text-sm font-semibold text-white" title={bet.match}>{bet.match}</h3>
+                </div>
+                <div className="flex shrink-0 flex-col items-end gap-1">
+                  <ResultBadge result={uiResult(bet.result)} label={bet.result} />
+                  <span className={cn("font-mono text-xs font-bold tabular-nums", pnlClass)}>
+                    {bet.pnl === null ? "—" : money(bet.pnl)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="mt-3 flex items-start justify-between gap-3 border-t border-slate-800/80 pt-2">
+                <div className="min-w-0">
+                  <p className="truncate text-[10px] text-slate-500" title={bet.market}>{bet.market}</p>
+                  <p className="break-words text-sm font-medium text-slate-100">{bet.selection}</p>
+                </div>
+                <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+                  {bet.rank !== null ? `#${bet.rank}` : "Unranked"}
+                </span>
+              </div>
+
+              <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 border-t border-slate-800/80 pt-2">
+                <div>
+                  <dt className="text-[10px] text-slate-500">Odds · expected value</dt>
+                  <dd className="font-mono text-xs text-slate-200">
+                    {num(bet.odds)} · {bet.ev === null ? "—" : `${(bet.ev * 100).toFixed(1)}%`}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[10px] text-slate-500">Confidence</dt>
+                  <dd className="font-mono text-xs text-slate-200">{bet.confidenceLevel}</dd>
+                </div>
+                <div>
+                  <dt className="text-[10px] text-slate-500">Ranking mode</dt>
+                  <dd className={cn("font-mono text-xs font-bold", style.text)}>{bet.mode}</dd>
+                </div>
+              </dl>
+
+              <button
+                type="button"
+                onClick={() => setExpanded(open ? null : bet.id)}
+                aria-expanded={open}
+                className="mt-3 w-full border-t border-slate-800/80 pt-2 text-left text-[11px] font-semibold text-amber-300"
+              >
+                {open ? "Hide" : "Show"} factor breakdown ({bet.factors.length})
+              </button>
+              {open ? <div className="mt-3 border-t border-slate-800 pt-3"><BetDetail bet={bet} /></div> : null}
+            </article>
+          );
+        })}
+      </div>
+      <div className="hidden overflow-x-auto rounded-xl border border-slate-700 bg-slate-900 sm:block">
         <table className="w-full min-w-[1100px] text-left text-xs">
-          <thead className="bg-slate-950/80">
-            <tr className="border-b border-slate-700">
-              <th className="w-8 px-2 py-2.5" />
-              <SortHeader label="Date" active={sort === "date"} dir={dir} onClick={() => toggleSort("date")} />
-              <SortHeader label="Match" active={sort === "match"} dir={dir} onClick={() => toggleSort("match")} />
-              <SortHeader label="League" active={sort === "league"} dir={dir} onClick={() => toggleSort("league")} />
-              <SortHeader label="Rank" active={sort === "rank"} dir={dir} onClick={() => toggleSort("rank")} align="center" />
-              <SortHeader label="Market" active={sort === "market"} dir={dir} onClick={() => toggleSort("market")} />
-              <th className="px-3 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Selection
-              </th>
-              <SortHeader label="Odds" active={sort === "odds"} dir={dir} onClick={() => toggleSort("odds")} align="right" />
-              <SortHeader label="EV" active={sort === "ev"} dir={dir} onClick={() => toggleSort("ev")} align="right" />
-              <SortHeader label="Confidence" active={sort === "confidenceLevel"} dir={dir} onClick={() => toggleSort("confidenceLevel")} align="center" />
-              <SortHeader label="Result" active={sort === "result"} dir={dir} onClick={() => toggleSort("result")} align="center" />
-              <SortHeader label="Profit / Loss" active={sort === "pnl"} dir={dir} onClick={() => toggleSort("pnl")} align="right" />
-              <th className="px-3 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Mode
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((bet) => {
-              const open = expanded === bet.id;
-              const style = MODE_STYLES[bet.mode];
-              return (
-                <FragmentRow key={bet.id}>
-                  <tr className={cn("border-t border-slate-800 transition", RESULT_ROW_BG[bet.result])}>
-                    <td className="px-2 py-2">
-                      <button
-                        onClick={() => setExpanded(open ? null : bet.id)}
-                        aria-label={open ? "Hide factor breakdown" : "Show factor breakdown"}
-                        className="cursor-pointer rounded px-1 text-slate-500 transition hover:text-amber-300"
-                      >
-                        {open ? "▾" : "▸"}
-                      </button>
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2 font-mono text-slate-300">{bet.date}</td>
-                    <td className="max-w-[200px] truncate px-3 py-2 text-white font-medium" title={bet.match}>
-                      {bet.match}
-                    </td>
-                    <td className="max-w-[140px] truncate px-3 py-2 text-slate-400" title={bet.league}>
-                      {bet.league}
-                    </td>
-                    <td className="px-3 py-2 text-center font-mono">
-                      {bet.rank !== null ? (
-                        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] font-bold text-amber-300">
-                          #{bet.rank}
-                        </span>
-                      ) : (
-                        "—"
-                      )}
-                    </td>
-                    <td className="max-w-[180px] truncate px-3 py-2 text-slate-300" title={bet.market}>
-                      {bet.market}
-                    </td>
-                    <td className="max-w-[150px] truncate px-3 py-2 text-slate-300" title={bet.selection}>
-                      {bet.selection}
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono text-slate-200">{num(bet.odds)}</td>
-                    <td
-                      className={cn(
-                        "px-3 py-2 text-right font-mono",
-                        bet.ev === null ? "text-slate-500" : bet.ev >= 0 ? "text-emerald-300" : "text-rose-300",
-                      )}
-                    >
-                      {bet.ev === null ? "—" : `${(bet.ev * 100).toFixed(1)}%`}
-                    </td>
-                    <td className="px-3 py-2 text-center">
-                      <span
+            <thead className="bg-slate-950/80">
+              <tr className="border-b border-slate-700">
+                <th className="w-8 px-2 py-2.5" />
+                <SortHeader label="Date" active={sort === "date"} dir={dir} onClick={() => toggleSort("date")} />
+                <SortHeader label="Match" active={sort === "match"} dir={dir} onClick={() => toggleSort("match")} />
+                <SortHeader label="League" active={sort === "league"} dir={dir} onClick={() => toggleSort("league")} />
+                <SortHeader label="Rank" active={sort === "rank"} dir={dir} onClick={() => toggleSort("rank")} align="center" />
+                <SortHeader label="Market" active={sort === "market"} dir={dir} onClick={() => toggleSort("market")} />
+                <th className="px-3 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Selection
+                </th>
+                <SortHeader label="Odds" active={sort === "odds"} dir={dir} onClick={() => toggleSort("odds")} align="right" />
+                <SortHeader label="EV" active={sort === "ev"} dir={dir} onClick={() => toggleSort("ev")} align="right" />
+                <SortHeader label="Confidence" active={sort === "confidenceLevel"} dir={dir} onClick={() => toggleSort("confidenceLevel")} align="center" />
+                <SortHeader label="Result" active={sort === "result"} dir={dir} onClick={() => toggleSort("result")} align="center" />
+                <SortHeader label="Profit / Loss" active={sort === "pnl"} dir={dir} onClick={() => toggleSort("pnl")} align="right" />
+                <th className="px-3 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Mode
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((bet) => {
+                const open = expanded === bet.id;
+                const style = MODE_STYLES[bet.mode];
+                return (
+                  <FragmentRow key={bet.id}>
+                    <tr className={cn("border-t border-slate-800 transition", RESULT_ROW_BG[bet.result])}>
+                      <td className="px-2 py-2">
+                        <button
+                          onClick={() => setExpanded(open ? null : bet.id)}
+                          aria-label={open ? "Hide factor breakdown" : "Show factor breakdown"}
+                          className="cursor-pointer rounded px-1 text-slate-500 transition hover:text-amber-300"
+                        >
+                          {open ? "▾" : "▸"}
+                        </button>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono text-slate-300">{bet.date}</td>
+                      <td className="max-w-[200px] truncate px-3 py-2 text-white font-medium" title={bet.match}>
+                        {bet.match}
+                      </td>
+                      <td className="max-w-[140px] truncate px-3 py-2 text-slate-400" title={bet.league}>
+                        {bet.league}
+                      </td>
+                      <td className="px-3 py-2 text-center font-mono">
+                        {bet.rank !== null ? (
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] font-bold text-amber-300">
+                            #{bet.rank}
+                          </span>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td className="max-w-[180px] truncate px-3 py-2 text-slate-300" title={bet.market}>
+                        {bet.market}
+                      </td>
+                      <td className="max-w-[150px] truncate px-3 py-2 text-slate-300" title={bet.selection}>
+                        {bet.selection}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono text-slate-200">{num(bet.odds)}</td>
+                      <td
                         className={cn(
-                          "inline-block rounded px-1.5 py-0.5 font-mono text-[10px] font-bold",
-                          bet.confidenceLevel === "HIGH"
-                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                            : bet.confidenceLevel === "MEDIUM"
-                              ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
-                              : "bg-orange-500/20 text-orange-300 border border-orange-500/40",
+                          "px-3 py-2 text-right font-mono",
+                          bet.ev === null ? "text-slate-500" : bet.ev >= 0 ? "text-emerald-300" : "text-rose-300",
                         )}
                       >
-                        {bet.confidenceLevel}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2 text-center">
-                      <ResultBadge result={uiResult(bet.result)} label={bet.result} />
-                    </td>
-                    <td
-                      className={cn(
-                        "px-3 py-2 text-right font-mono font-bold",
-                        bet.pnl === null
-                          ? "text-slate-500"
-                          : bet.pnl > 0
-                            ? "text-emerald-300"
-                            : bet.pnl < 0
-                              ? "text-rose-300"
-                              : "text-slate-400",
-                      )}
-                    >
-                      {bet.pnl === null ? "—" : money(bet.pnl)}
-                    </td>
-                    <td className="px-3 py-2 text-center">
-                      <span className={cn("font-mono text-[11px] font-bold", style.text)}>{bet.mode}</span>
-                    </td>
-                  </tr>
-                  {open ? (
-                    <tr className="border-t border-slate-800 bg-slate-950/70">
-                      <td colSpan={13} className="px-6 py-3">
-                        <BetDetail bet={bet} />
+                        {bet.ev === null ? "—" : `${(bet.ev * 100).toFixed(1)}%`}
+                      </td>
+                      <td className="px-3 py-2 text-center">
+                        <span
+                          className={cn(
+                            "inline-block rounded px-1.5 py-0.5 font-mono text-[10px] font-bold",
+                            bet.confidenceLevel === "HIGH"
+                              ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                              : bet.confidenceLevel === "MEDIUM"
+                                ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
+                                : "bg-orange-500/20 text-orange-300 border border-orange-500/40",
+                          )}
+                        >
+                          {bet.confidenceLevel}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-center">
+                        <ResultBadge result={uiResult(bet.result)} label={bet.result} />
+                      </td>
+                      <td
+                        className={cn(
+                          "px-3 py-2 text-right font-mono font-bold",
+                          bet.pnl === null
+                            ? "text-slate-500"
+                            : bet.pnl > 0
+                              ? "text-emerald-300"
+                              : bet.pnl < 0
+                                ? "text-rose-300"
+                                : "text-slate-400",
+                        )}
+                      >
+                        {bet.pnl === null ? "—" : money(bet.pnl)}
+                      </td>
+                      <td className="px-3 py-2 text-center">
+                        <span className={cn("font-mono text-[11px] font-bold", style.text)}>{bet.mode}</span>
                       </td>
                     </tr>
-                  ) : null}
-                </FragmentRow>
-              );
-            })}
-          </tbody>
-        </table>
+                    {open ? (
+                      <tr className="border-t border-slate-800 bg-slate-950/70">
+                        <td colSpan={13} className="px-6 py-3">
+                          <BetDetail bet={bet} />
+                        </td>
+                      </tr>
+                    ) : null}
+                  </FragmentRow>
+                );
+              })}
+            </tbody>
+          </table>
       </div>
 
       {/* Pagination bar */}
@@ -1402,59 +1557,108 @@ export function BreakdownTable({
     return <EmptyState title="Nothing here yet" message={emptyLabel} />;
   }
   return (
-    <div className="overflow-x-auto rounded-xl border border-slate-700 bg-slate-900">
-      <table className="w-full min-w-[560px] text-left text-xs">
-        <thead>
-          <tr className="border-b border-slate-700 text-[11px] uppercase tracking-wider text-slate-400">
-            <th className="px-3 py-2">{keyLabel}</th>
-            <th className="px-3 py-2 text-right">Bets</th>
-            <th className="px-3 py-2 text-right">W / L</th>
-            <th className="px-3 py-2 text-right">Hit rate</th>
-            <th className="px-3 py-2 text-right">Avg odds</th>
-            <th className="px-3 py-2 text-right">P&L</th>
-            <th className="px-3 py-2 text-right">ROI</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.slice(0, limit).map((row) => (
-            <tr key={row.key} className="border-t border-slate-800">
-              <td className="max-w-[240px] truncate px-3 py-2 text-slate-200 font-medium" title={row.label}>
-                {row.label}
-              </td>
-              <td className="px-3 py-2 text-right font-mono text-slate-300">{row.bets}</td>
-              <td className="px-3 py-2 text-right font-mono">
-                <span className="text-emerald-300">{row.wins}</span>
-                <span className="text-slate-600"> / </span>
-                <span className="text-rose-300">{row.losses}</span>
-              </td>
-              <td className="px-3 py-2 text-right">
-                <div className="flex items-center justify-end gap-2">
-                  <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-slate-800 sm:block">
-                    <div className={cn("h-full", heatClass(row.hitRate))} style={{ width: `${row.hitRate}%` }} />
-                  </div>
-                  <span className="font-mono text-slate-200">{pctNum(row.hitRate)}</span>
-                </div>
-              </td>
-              <td className="px-3 py-2 text-right font-mono text-slate-300">{num(row.averageOdds)}</td>
-              <td
-                className={cn(
-                  "px-3 py-2 text-right font-mono font-bold",
+    <>
+      <div className="space-y-2 sm:hidden">
+        {rows.slice(0, limit).map((row) => (
+          <article key={row.key} className="rounded-xl border border-slate-700 bg-slate-900 p-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[10px] text-slate-500">{keyLabel}</p>
+                <h3 className="break-words text-sm font-semibold text-slate-100" title={row.label}>
+                  {row.label}
+                </h3>
+              </div>
+              <span className="shrink-0 font-mono text-sm font-bold text-slate-200">{pctNum(row.hitRate)}</span>
+            </div>
+            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-800">
+              <div className={cn("h-full", heatClass(row.hitRate))} style={{ width: `${row.hitRate}%` }} />
+            </div>
+            <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2">
+              <div>
+                <dt className="text-[10px] text-slate-500">Bets · W / L</dt>
+                <dd className="font-mono text-xs text-slate-200">
+                  {row.bets} · <span className="text-emerald-300">{row.wins}</span>
+                  <span className="text-slate-600"> / </span><span className="text-rose-300">{row.losses}</span>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[10px] text-slate-500">Average odds</dt>
+                <dd className="font-mono text-xs text-slate-200">{num(row.averageOdds)}</dd>
+              </div>
+              <div>
+                <dt className="text-[10px] text-slate-500">Profit / loss</dt>
+                <dd className={cn(
+                  "font-mono text-xs font-bold",
                   row.pnl > 0 ? "text-emerald-300" : row.pnl < 0 ? "text-rose-300" : "text-slate-400",
-                )}
-              >
-                {row.pnl === 0 ? "—" : money(row.pnl)}
-              </td>
-              <td className="px-3 py-2 text-right font-mono text-slate-300">{pctNum(row.roi)}</td>
+                )}>
+                  {row.pnl === 0 ? "—" : money(row.pnl)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[10px] text-slate-500">ROI</dt>
+                <dd className="font-mono text-xs text-slate-200">{pctNum(row.roi)}</dd>
+              </div>
+            </dl>
+          </article>
+        ))}
+        {rows.length > limit ? (
+          <p className="font-mono text-[10px] text-slate-500">Showing top {limit} of {rows.length} rows.</p>
+        ) : null}
+      </div>
+      <div className="hidden overflow-x-auto rounded-xl border border-slate-700 bg-slate-900 sm:block">
+        <table className="w-full min-w-[560px] text-left text-xs">
+          <thead>
+            <tr className="border-b border-slate-700 text-[11px] uppercase tracking-wider text-slate-400">
+              <th className="px-3 py-2">{keyLabel}</th>
+              <th className="px-3 py-2 text-right">Bets</th>
+              <th className="px-3 py-2 text-right">W / L</th>
+              <th className="px-3 py-2 text-right">Hit rate</th>
+              <th className="px-3 py-2 text-right">Avg odds</th>
+              <th className="px-3 py-2 text-right">P&L</th>
+              <th className="px-3 py-2 text-right">ROI</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.slice(0, limit).map((row) => (
+              <tr key={row.key} className="border-t border-slate-800">
+                <td className="max-w-[240px] truncate px-3 py-2 text-slate-200 font-medium" title={row.label}>
+                  {row.label}
+                </td>
+                <td className="px-3 py-2 text-right font-mono text-slate-300">{row.bets}</td>
+                <td className="px-3 py-2 text-right font-mono">
+                  <span className="text-emerald-300">{row.wins}</span>
+                  <span className="text-slate-600"> / </span>
+                  <span className="text-rose-300">{row.losses}</span>
+                </td>
+                <td className="px-3 py-2 text-right">
+                  <div className="flex items-center justify-end gap-2">
+                    <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-slate-800 sm:block">
+                      <div className={cn("h-full", heatClass(row.hitRate))} style={{ width: `${row.hitRate}%` }} />
+                    </div>
+                    <span className="font-mono text-slate-200">{pctNum(row.hitRate)}</span>
+                  </div>
+                </td>
+                <td className="px-3 py-2 text-right font-mono text-slate-300">{num(row.averageOdds)}</td>
+                <td
+                  className={cn(
+                    "px-3 py-2 text-right font-mono font-bold",
+                    row.pnl > 0 ? "text-emerald-300" : row.pnl < 0 ? "text-rose-300" : "text-slate-400",
+                  )}
+                >
+                  {row.pnl === 0 ? "—" : money(row.pnl)}
+                </td>
+                <td className="px-3 py-2 text-right font-mono text-slate-300">{pctNum(row.roi)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       {rows.length > limit ? (
         <div className="border-t border-slate-800 px-3 py-2 font-mono text-[10px] text-slate-500">
           Showing top {limit} of {rows.length} rows.
         </div>
       ) : null}
-    </div>
+      </div>
+    </>
   );
 }
 

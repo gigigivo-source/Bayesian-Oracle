@@ -178,7 +178,15 @@ export function useSlate(week: number | null, onResolvedWeek?: (week: number) =>
   );
 
   useEffect(() => {
-    void load(week);
+    let current = true;
+    // Start after this effect commits; the loader updates its own loading state.
+    void Promise.resolve().then(() => {
+      if (current) void load(week);
+    });
+    return () => {
+      current = false;
+      requestRef.current += 1;
+    };
   }, [week, load]);
 
   return { rows, resolvedWeek, loading, error, reload: () => load(week) };
