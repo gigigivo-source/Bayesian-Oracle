@@ -3,6 +3,19 @@ import { GET, type SureCornersResponse } from "./route";
 import * as espn from "@/lib/espn";
 import { statsAggregator } from "@/lib/data/aggregator";
 
+const aggregatorMocks = vi.hoisted(() => {
+  const fetch = vi.fn();
+  return {
+    fetch,
+    fetchWithTrace: vi.fn(async (query: unknown) => ({
+      stats: await fetch(query),
+      cacheKey: "test-cache-key",
+      attempts: [],
+      fieldSources: { home: {}, away: {} },
+    })),
+  };
+});
+
 vi.mock("@/lib/espn", async () => {
   const actual = await vi.importActual<typeof import("@/lib/espn")>("@/lib/espn");
   return {
@@ -14,7 +27,8 @@ vi.mock("@/lib/espn", async () => {
 
 vi.mock("@/lib/data/aggregator", () => ({
   statsAggregator: {
-    fetch: vi.fn(),
+    fetch: aggregatorMocks.fetch,
+    fetchWithTrace: aggregatorMocks.fetchWithTrace,
   },
 }));
 

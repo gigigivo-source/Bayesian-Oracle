@@ -1423,21 +1423,27 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
       </div>
       <div>
         <div className="mb-2 text-xs font-semibold text-slate-300 uppercase tracking-wider">
-          Autonomous Multi-Source Data Mesh (100% Fetched — Zero Simulation)
+          Observed Source Provenance
         </div>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 text-xs font-mono">
-          {stats.sources.map((src) => (
-            <div key={src.name} className="rounded-md border border-slate-700 p-2">
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-slate-200">{src.name}</span>
-                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300 font-bold">
-                  Trust {src.trust}
-                </span>
+        {stats.sources.length > 0 ? (
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 text-xs font-mono">
+            {stats.sources.map((src) => (
+              <div key={src.name} className="rounded-md border border-slate-700 p-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-200">{src.name}</span>
+                  {src.trust != null ? (
+                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300 font-bold">
+                      Trust {src.trust}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="mt-1 text-[10px] text-slate-400">{src.coverage}</div>
               </div>
-              <div className="mt-1 text-[10px] text-slate-400 truncate">{src.coverage}</div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500">No per-field source provenance was available for this run.</p>
+        )}
       </div>
     </div>
   );

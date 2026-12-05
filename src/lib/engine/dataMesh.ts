@@ -81,7 +81,7 @@ async function espnCoreSeasonStats(
     const fouls = pick("general",   "foulsCommitted");
     const saves = pick("goalKeeping", "saves");
 
-    if (shots || sot || fouls || saves) {
+    if ([shots, sot, fouls, saves].some((value) => value != null && Number.isFinite(value))) {
       return { provider: "ESPN Core (season)", shots, sot, fouls, saves };
     }
   }
@@ -114,11 +114,14 @@ function blendInto(
   value: number | undefined,
   weight: number,
 ): StatDistribution {
-  if (value === undefined || value <= 0) return dist;
-  if (dist.n === 0) return { mean: value, std: value * 0.3, n: 1 };
+  if (value === undefined || !Number.isFinite(value)) return dist;
+  if (dist.n <= 0 || dist.mean === null) {
+    return { mean: value, std: Math.abs(value) * 0.3, n: 1 };
+  }
   const totalW = 1 + weight;
-  const mean   = (dist.mean * 1 + value * weight) / totalW;
-  return { mean, std: dist.std, n: dist.n + 1 };
+  const mean   = (dist.mean + value * weight) / totalW;
+  const std    = dist.std ?? Math.abs(value) * 0.3;
+  return { mean, std, n: dist.n + 1 };
 }
 
 // ─── Main mesh builder ────────────────────────────────────────────────────────
@@ -139,9 +142,10 @@ export async function buildMeshProfile(
   const base = await buildTeamStatProfile(teamName, leagueSlug, beforeDate).catch(() => null);
   if (base) providers.push("ESPN Boxscore");
 
-  // Provider 4: resolve cross-provider IDs via TheSportsDB.
+  // Provider 4: resolve cross-provider IDs via TheSportsDB. Resolution alone
+  // does not contribute match statistics, so it is deliberately not listed in
+  // `providers` (which is reserved for sources that supplied profile data).
   const ids = await tsdbResolve(teamName).catch(() => null);
-  if (ids?.espnId || ids?.tsdbId) providers.push("TheSportsDB");
 
   // Provider 2: ESPN Core season aggregates (second independent ESPN signal).
   const espnId = base?.teamId ?? ids?.espnId;
@@ -154,7 +158,7 @@ export async function buildMeshProfile(
 
   if (!base && !core) return null;
 
-  const empty: StatDistribution = { mean: 0, std: 0, n: 0 };
+  const empty: StatDistribution = { mean: null, std: null, n: 0 };
   const start: TeamStatProfile = base ?? {
     teamId:        espnId ?? "",
     samples:       0,

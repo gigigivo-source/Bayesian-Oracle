@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildRealLambdas,
   combineCornerMultipliers,
+  shrinkCorners,
   MAX_COMBINED_CORNER_MULT,
   MAX_TOTAL_CORNERS,
 } from "./realLambdas";
@@ -66,6 +67,12 @@ describe("buildRealLambdas — market O/U sanity guard", () => {
     const t = total(bundesligaFixture(3.5));
 
     expect(t).toBeGreaterThan(3.0);
+  });
+});
+
+describe("shrinkCorners — observed zeroes", () => {
+  it("treats a sampled zero as an observation instead of missing data", () => {
+    expect(shrinkCorners(5, 0, 10)).toBe(2.5);
   });
 });
 

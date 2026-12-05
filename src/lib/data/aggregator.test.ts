@@ -89,9 +89,61 @@ describe("StatsAggregator fallback chain", () => {
       },
     };
     const agg = new StatsAggregator({ handlers: { "API-Football": countingSource } });
-    await agg.fetch(MATCH);
-    await agg.fetch(MATCH);
+    const first = await agg.fetchWithTrace(MATCH);
+    const second = await agg.fetchWithTrace(MATCH);
+
     expect(calls).toBe(1);
+    expect(first.stats?.away.goals).toBe(0); // reported zero is not treated as missing
+    expect(second.stats?.away.goals).toBe(0); // the cache retains that observed zero
+    expect(first.stats?.home.corners).toBeNull(); // absent fields stay null
+    expect(second.stats?.home.corners).toBeNull();
+    expect(second.attempts).toEqual([]); // no new attempts are fabricated on a cache hit
+  });
+
+  it("retains home/away field contributors across cache hits", async () => {
+    let homeCalls = 0;
+    let awayCalls = 0;
+    const homeCorners: SourceHandler = {
+      name: "SportScore",
+      capabilities: ["corners"],
+      available: () => true,
+      fetch: async () => {
+        homeCalls++;
+        return { home: { corners: 8 }, away: {} };
+      },
+    };
+    const awayCorners: SourceHandler = {
+      name: "API-Football",
+      capabilities: ["corners"],
+      available: () => true,
+      fetch: async () => {
+        awayCalls++;
+        return { home: {}, away: { corners: 0 } };
+      },
+    };
+    const agg = new StatsAggregator({
+      handlers: { SportScore: homeCorners, "API-Football": awayCorners },
+    });
+
+    const fresh = await agg.fetchWithTrace(MATCH);
+    const cached = await agg.fetchWithTrace(MATCH);
+
+    expect(fresh.fieldSources).toEqual({
+      home: { corners: "SportScore" },
+      away: { corners: "API-Football" },
+    });
+    expect(fresh.stats?.metadata.sources).toEqual(["SportScore", "API-Football"]);
+    expect(fresh.stats?.away.corners).toBe(0);
+    expect(cached.fieldSources).toEqual(fresh.fieldSources);
+    expect(cached.stats?.metadata.sources).toEqual(fresh.stats?.metadata.sources);
+    expect(cached.attempts).toEqual([]);
+    expect(homeCalls).toBe(1);
+    expect(awayCalls).toBe(1);
+
+    // The caller receives a defensive copy of cached field provenance.
+    cached.fieldSources.home.corners = "mutated by caller";
+    const cachedAgain = await agg.fetchWithTrace(MATCH);
+    expect(cachedAgain.fieldSources.home.corners).toBe("SportScore");
   });
 
   it("breaks early when API-Football covers every per-match stat", async () => {

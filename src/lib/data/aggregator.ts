@@ -45,6 +45,7 @@ import {
   type CanonicalMatchStats,
   type MatchStatsQuery,
   type SourcePayload,
+  type StatField,
   type StatKey,
   type StatSourceName,
 } from "./types";
@@ -160,12 +161,20 @@ export interface SourceAttempt {
   http?: SourceHttpCall[];
 }
 
+export interface StatsFieldSources {
+  /** Source that supplied each non-null home-team field. */
+  home: Partial<Record<StatField, string>>;
+  /** Source that supplied each non-null away-team field. */
+  away: Partial<Record<StatField, string>>;
+}
+
 export interface StatsFetchResult {
   stats: CanonicalMatchStats | null;
   cacheKey: string;
+  /** Sources actually attempted for this request; empty on cache hits. */
   attempts: SourceAttempt[];
-  /** Which source filled each home/away field (observability). */
-  fieldSources: Partial<Record<StatKey, string>>;
+  /** Exact source attribution for each non-null home/away stat field. */
+  fieldSources: StatsFieldSources;
 }
 
 // ─── Diagnostics (per-source health + last-walk failure trace) ───────────────
@@ -249,7 +258,7 @@ function mergePayload(
   payload: SourcePayload,
   source: string,
   contributions: Map<string, number>,
-  fieldSources: Partial<Record<StatKey, string>>,
+  fieldSources: StatsFieldSources,
 ): number {
   let filled = 0;
 
@@ -258,14 +267,14 @@ function mergePayload(
     if (hv !== null && hv !== undefined && target.home[key] === null) {
       (target.home[key] as number | null) = hv;
       contributions.set(source, (contributions.get(source) ?? 0) + 1);
-      fieldSources[key] = source;
+      fieldSources.home[key] = source;
       filled++;
     }
     const av = payload.away[key];
     if (av !== null && av !== undefined && target.away[key] === null) {
       (target.away[key] as number | null) = av;
       contributions.set(source, (contributions.get(source) ?? 0) + 1);
-      fieldSources[key] = source;
+      fieldSources.away[key] = source;
       filled++;
     }
   }
@@ -275,17 +284,30 @@ function mergePayload(
     if (hv !== null && hv !== undefined && target.home[key] === null) {
       (target.home[key] as boolean | null) = hv;
       contributions.set(source, (contributions.get(source) ?? 0) + 1);
+      fieldSources.home[key] = source;
       filled++;
     }
     const av = payload.away[key];
     if (av !== null && av !== undefined && target.away[key] === null) {
       (target.away[key] as boolean | null) = av;
       contributions.set(source, (contributions.get(source) ?? 0) + 1);
+      fieldSources.away[key] = source;
       filled++;
     }
   }
 
   return filled;
+}
+
+function emptyFieldSources(): StatsFieldSources {
+  return { home: {}, away: {} };
+}
+
+function cloneFieldSources(fieldSources: StatsFieldSources): StatsFieldSources {
+  return {
+    home: { ...fieldSources.home },
+    away: { ...fieldSources.away },
+  };
 }
 
 /** Every per-match stat (both teams) filled — i.e. historical averages aside. */
@@ -382,7 +404,11 @@ function describeFailure(
 export class StatsAggregator {
   private sourcePriority: string[] = [...DEFAULT_PRIORITY];
   private cooldowns: Map<string, number> = new Map();
-  private cache: Map<string, { data: CanonicalMatchStats; expires: number }> = new Map();
+  private cache: Map<string, {
+    data: CanonicalMatchStats;
+    expires: number;
+    fieldSources: StatsFieldSources;
+  }> = new Map();
 
   /** Per-source health observed in this process (unix ms timestamps). */
   private health: Map<string, {
@@ -441,7 +467,11 @@ export class StatsAggregator {
 
   /** Full cache snapshot (for the debug endpoint). */
   snapshot(): Array<{ key: string; data: CanonicalMatchStats; expires: number }> {
-    return [...this.cache.entries()].map(([key, entry]) => ({ key, ...entry }));
+    return [...this.cache.entries()].map(([key, entry]) => ({
+      key,
+      data: entry.data,
+      expires: entry.expires,
+    }));
   }
 
   /** Current cooldown map (source → unix ms until available again). */
@@ -716,7 +746,12 @@ export class StatsAggregator {
           `[aggregator] ${match.leagueSlug}:${match.eventId} — cache hit ` +
           `(source ${hit.data.metadata.source}, ${nonNullFieldCount(hit.data)} fields, ${ttlLeftS}s left) — no sources tried`,
         );
-        return { stats: hit.data, cacheKey: key, attempts: [], fieldSources: {} };
+        return {
+          stats: hit.data,
+          cacheKey: key,
+          attempts: [], // no source was attempted for this cache-hit request
+          fieldSources: cloneFieldSources(hit.fieldSources),
+        };
       }
     }
 
@@ -726,7 +761,7 @@ export class StatsAggregator {
 
     const stats = emptyCanonicalMatchStats(match);
     const contributions = new Map<string, number>();
-    const fieldSources: Partial<Record<StatKey, string>> = {};
+    const fieldSources = emptyFieldSources();
     const attempts: SourceAttempt[] = [];
 
     // Log the chain up front so a truncated/hanging walk is visible in the log.
@@ -863,7 +898,11 @@ export class StatsAggregator {
     stats.metadata.matchDate = match.date.slice(0, 10);
     stats.metadata.leagueSlug = match.leagueSlug;
 
-    this.cache.set(key, { data: stats, expires: Date.now() + this.cacheTtlMs });
+    this.cache.set(key, {
+      data: stats,
+      expires: Date.now() + this.cacheTtlMs,
+      fieldSources: cloneFieldSources(fieldSources),
+    });
     this.pruneCache();
 
     const fieldCount = nonNullFieldCount(stats);
@@ -895,7 +934,7 @@ export class StatsAggregator {
     stats: CanonicalMatchStats | null,
     primarySource: string | null,
     fieldCount: number,
-    fieldSources: Partial<Record<StatKey, string>>,
+    fieldSources: StatsFieldSources,
   ): StatsFetchResult {
     for (const attempt of attempts) this.recordAttempt(attempt);
 

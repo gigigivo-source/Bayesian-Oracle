@@ -56,7 +56,7 @@ function scheduleResponse(eventIds: string[]): unknown {
 }
 
 function boxscoreResponse(
-  stats: Array<{ name: string; displayValue: string }>,
+  stats: Array<{ name: string; displayValue?: string | null }>,
 ): unknown {
   return {
     boxscore: {
@@ -137,6 +137,54 @@ describe("buildTeamStatProfile — minimum-sample & look-back policy", () => {
     const profile = await buildTeamStatProfile("Arsenal", "eng.1");
 
     expect(profile).toBeNull();
+  });
+
+  it("preserves observed zeroes and computes distributions only from non-null observations", async () => {
+    stubEspn({
+      "ev-1": boxscoreResponse([
+        { name: "totalShots", displayValue: "0" },
+        { name: "shotsOnTarget", displayValue: "not reported" },
+        { name: "wonCorners", displayValue: "4" },
+        { name: "yellowCards", displayValue: "1" },
+        { name: "redCards", displayValue: "0" },
+        { name: "foulsCommitted", displayValue: "10" },
+        { name: "possessionPct", displayValue: "55%" },
+      ]),
+      "ev-2": boxscoreResponse([
+        { name: "totalShots", displayValue: "4" },
+        { name: "wonCorners", displayValue: "not-a-number" },
+        { name: "yellowCards", displayValue: "0" }, // missing redCards => cards is unknown
+        { name: "foulsCommitted", displayValue: "" },
+      ]),
+    });
+
+    const profile = await buildTeamStatProfile("Arsenal", "eng.1");
+
+    expect(profile).not.toBeNull();
+    expect(profile!.shots).toEqual({ mean: 2, std: 2, n: 2 });
+    expect(profile!.sot).toEqual({ mean: null, std: null, n: 0 });
+    expect(profile!.corners).toEqual({ mean: 4, std: 0, n: 1 });
+    expect(profile!.cards).toEqual({ mean: 1, std: 0, n: 1 });
+    expect(profile!.fouls).toEqual({ mean: 10, std: 0, n: 1 });
+    expect(profile!.possession).toEqual({ mean: 55, std: 0, n: 1 });
+    expect(profile!.offsides).toEqual({ mean: null, std: null, n: 0 });
+  });
+
+  it("keeps a zero-only boxscore row as an observed sample", async () => {
+    stubEspn({
+      "ev-zero": boxscoreResponse([
+        { name: "totalShots", displayValue: "0" },
+        { name: "foulsCommitted", displayValue: "0" },
+      ]),
+    });
+
+    const profile = await buildTeamStatProfile("Arsenal", "eng.1");
+
+    expect(profile).not.toBeNull();
+    expect(profile!.samples).toBe(1);
+    expect(profile!.shots).toEqual({ mean: 0, std: 0, n: 1 });
+    expect(profile!.fouls).toEqual({ mean: 0, std: 0, n: 1 });
+    expect(profile!.corners).toEqual({ mean: null, std: null, n: 0 });
   });
 
   it("uses up to 20 recent finished matches (default lastN), keeping the most recent", async () => {

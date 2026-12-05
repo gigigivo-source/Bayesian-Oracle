@@ -15,8 +15,9 @@ import {
   type RankingMode,
 } from "./selector";
 import { round } from "./stats";
-import { statsAggregator } from "../data/aggregator";
+import { statsAggregator, type StatsFetchResult } from "../data/aggregator";
 import type { CanonicalMatchStats } from "../data/types";
+import type { TeamStatProfile } from "./sofascore";
 import type { AgentSignal, EngineResult, LockedMatchObject, Market, PredictInput, DeepStatsVector } from "./types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
 
@@ -184,11 +185,14 @@ export function runEngineFromReal(
   sum:      MatchSummary | null,
   profiles?: RealProfiles,
   opts?:    SelectOptions,
+  statsTrace?: StatsFetchResult | null,
 ): EngineResult {
-  // Layer-2 xG: the aggregator stats (when the caller ran the walk) flow into
-  // the lambda builder so stats.home.xg / stats.away.xg ground the goal λ.
+  // Carry the complete aggregator result into real-lambda provenance. When a
+  // trace is supplied it is authoritative for both the stats and its source map.
+  const stats = statsTrace ? statsTrace.stats : opts?.stats ?? null;
+  const buildOpts = statsTrace ? { ...opts, stats } : opts;
   const { lam, completeness, notes, deepStats, evidence, formInsufficient } =
-    buildRealLambdas(fx, sum, profiles, opts?.stats ?? null);
+    buildRealLambdas(fx, sum, profiles, stats, undefined, statsTrace);
 
   const stage = /final/i.test(fx.statusDetail ?? "")
     ? "Final"
@@ -230,7 +234,7 @@ export function runEngineFromReal(
     date:   fx.date.slice(0, 10),
   };
 
-  return assemble(match, lam, input, notes, deepStats, opts);
+  return assemble(match, lam, input, notes, deepStats, buildOpts);
 }
 
 /** In-flight mesh-profile fetch, keyed per (team, league, cutoff). */
@@ -247,26 +251,55 @@ function meshProfileOnce(team: string, leagueSlug: string, beforeDate?: string) 
   return walk;
 }
 
-/** In-flight aggregator walk, keyed per fixture (one walk, N waiters). */
-const statsInFlight = new Map<string, Promise<CanonicalMatchStats | null>>();
+// These are the per-team profile fields buildRealLambdas consumes. A profile
+// sample count alone is insufficient: missing fields are still missing.
+const REQUIRED_PROFILE_FIELDS = [
+  "shots", "sot", "corners", "cards", "fouls", "offsides", "saves", "interceptions", "passes",
+] as const satisfies readonly (keyof TeamStatProfile)[];
 
-function fetchStatsOnce(fx: FixtureLite): Promise<CanonicalMatchStats | null> {
+function missingProfileFields(profiles?: RealProfiles): string[] {
+  const missing: string[] = [];
+  for (const side of ["home", "away"] as const) {
+    const profile = profiles?.[side] ?? null;
+    for (const field of REQUIRED_PROFILE_FIELDS) {
+      const distribution = profile?.[field];
+      if (
+        !distribution || distribution.n <= 0 || distribution.mean === null ||
+        !Number.isFinite(distribution.mean)
+      ) {
+        missing.push(`${side}.${field}`);
+      }
+    }
+  }
+  return missing;
+}
+
+/** In-flight aggregator walk, keyed per fixture (one walk, N waiters). */
+const statsInFlight = new Map<string, Promise<StatsFetchResult>>();
+
+function fetchStatsOnce(fx: FixtureLite): Promise<StatsFetchResult> {
   const key = `${fx.leagueSlug}|${fx.id}|${fx.state ?? ""}`;
   const existing = statsInFlight.get(key);
   if (existing) return existing;
 
+  const query = {
+    leagueSlug: fx.leagueSlug,
+    eventId:    fx.id,
+    homeTeam:   fx.home.name,
+    awayTeam:   fx.away.name,
+    date:       fx.date,
+    // Pre-match fixtures have no match statistics yet — sources route to
+    // historical team stats instead of an empty /fixtures/statistics call.
+    state:      fx.state,
+  };
   const walk = statsAggregator
-    .fetch({
-      leagueSlug: fx.leagueSlug,
-      eventId:    fx.id,
-      homeTeam:   fx.home.name,
-      awayTeam:   fx.away.name,
-      date:       fx.date,
-      // Pre-match fixtures have no match statistics yet — sources route to
-      // historical team stats instead of an empty /fixtures/statistics call.
-      state:      fx.state,
-    })
-    .catch(() => null)
+    .fetchWithTrace(query)
+    .catch((): StatsFetchResult => ({
+      stats: null,
+      cacheKey: statsAggregator.cacheKey(query),
+      attempts: [], // the failed wrapper did not observe an aggregator attempt
+      fieldSources: { home: {}, away: {} },
+    }))
     .finally(() => {
       statsInFlight.delete(key);
     });
@@ -294,21 +327,20 @@ export async function runEngineFromRealWithProfiles(
     profiles = undefined;
   }
 
-  // ── Fast path: mesh profiles present → skip the aggregator walk ───────────
-  // The mesh wins on source quality (it is the only source with measured
-  // per-match variance) and the 12-source walk costs seconds per fixture. When
-  // BOTH profiles carry samples the aggregator cannot add anything, so it is
-  // skipped entirely.
-  const haveMesh =
-    (profiles?.home?.samples ?? 0) > 0 &&
-    (profiles?.away?.samples ?? 0) > 0;
+  // Skip the aggregator only when both team profiles cover every per-team
+  // statistic consumed by the real lambda builder. A non-zero match count alone
+  // does not prove that a particular field was observed.
+  const missingProfileCoverage = missingProfileFields(profiles);
+  const profilesCoverInputs = missingProfileCoverage.length === 0;
 
   // The aggregator has no as-of guarantee even in pre-match mode; in a
   // point-in-time run use only the cutoff-filtered mesh and model fallbacks.
-  if (haveMesh || beforeDate !== undefined) {
+  if (profilesCoverInputs || beforeDate !== undefined) {
+    const skipReason = beforeDate !== undefined
+      ? "point-in-time mode"
+      : "team profiles cover all consumed fields";
     console.log(
-      `[engine] ${beforeDate !== undefined ? "point-in-time mode" : "mesh profiles present"} for ${fx.home.name} vs ${fx.away.name} ` +
-      `— skipping aggregator walk`
+      `[engine] ${skipReason} for ${fx.home.name} vs ${fx.away.name} — skipping aggregator walk`,
     );
     const fastOpts: SelectOptions = {
       stats: null,
@@ -324,6 +356,11 @@ export async function runEngineFromRealWithProfiles(
     return fastResult;
   }
 
+  console.log(
+    `[engine] profile coverage missing ${missingProfileCoverage.join(", ")} for ` +
+    `${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
+  );
+
   // ── Canonical stats from the multi-source aggregator (fail-soft) ──────────
   // Grounds the 12-factor ranking in REAL per-match stats. Null when no source
   // has anything for the fixture — the stats-backed factors are then excluded
@@ -335,7 +372,8 @@ export async function runEngineFromRealWithProfiles(
   // burning sockets and provider quota. Concurrent callers (the four ranking
   // modes of one request) share a single in-flight walk instead of starting
   // four.
-  const stats = await fetchStatsOnce(fx);
+  const statsTrace = await fetchStatsOnce(fx);
+  const stats = statsTrace.stats;
 
   const opts: SelectOptions = {
     stats,
@@ -344,7 +382,7 @@ export async function runEngineFromRealWithProfiles(
     rankingMode,
   };
 
-  const result = runEngineFromReal(fx, sum, profiles, opts);
+  const result = runEngineFromReal(fx, sum, profiles, opts, statsTrace);
 
   // In-play re-calibration — lock markets already decided mid-match
   if (fx.state === "in" && liveStats) {

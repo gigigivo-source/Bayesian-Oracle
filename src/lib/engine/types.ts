@@ -237,11 +237,11 @@ export interface DeepStatsVector {
   marketHomeProb:     number | null;
   marketDrawProb:     number | null;
   marketAwayProb:     number | null;
-  sources:            Array<{ name: string; trust: number; coverage: string }>;
+  sources:            Array<{ name: string; trust?: number | null; coverage: string }>;
 }
 
 /** @deprecated — DataSource now inlined in DeepStatsVector.sources */
-export interface DataSource { name: string; trust: number; coverage: string; }
+export interface DataSource { name: string; trust?: number | null; coverage: string; }
 
 // ─── Full engine result ───────────────────────────────────────────────────────
 
