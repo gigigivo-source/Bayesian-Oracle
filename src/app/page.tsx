@@ -8,9 +8,12 @@ import type { FixtureLite } from "@/lib/espn";
 import type { LeagueDef } from "@/lib/leagues";
 import {
   compareFixturesByPriority,
-  compareLeagueBlockPriority,
   compareLeaguePriority,
 } from "@/lib/leaguePriority";
+import {
+  compareHomeFeedBlocks,
+  compareHomeFeedFixtures,
+} from "@/lib/homeFeedPriority";
 
 import { FixtureCard, formatUtcDate, useUtcClock, utcDateKey } from "./_components/ui";
 import { BackgroundSlideshow } from "./_components/BackgroundSlideshow";
@@ -892,10 +895,9 @@ function TopFeed({
   // UTC day is computed in useUtcClock() after mount and refreshed every minute.
   const todayStr = todayUtc ?? "";
 
-  // Today must be one globally sorted list. Rendering `extra` before
-  // `featured` meant a T4/T5 league could appear above Champions League even
-  // though each array was individually sorted. Combine first, filter second,
-  // then run the shared T1 → T6 comparator once across the whole tab.
+  // Today must be one globally sorted list. Combine `featured` and `extra`
+  // before filtering and sorting so the source array cannot override a
+  // league's Home Feed tier or kickoff order.
   //
   // MEMOISED because this spreads every block and allocates two filtered arrays
   // per block. It used to run on every render, and this component re-renders on
@@ -932,7 +934,7 @@ function TopFeed({
         results:  (b.results  ?? []).filter(keep),
       }))
       .filter((b) => b.upcoming.length > 0 || b.results.length > 0)
-      .sort(compareLeagueBlockPriority);
+      .sort(compareHomeFeedBlocks);
   }, [data, showTodayOnly, filterSlug, todayStr]);
 
   const todayMatchCount = useMemo(
@@ -1116,7 +1118,7 @@ function TopFeed({
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {data.extra
               .flatMap((b) => b.fixtures)
-              .sort(compareLeaguePriority)
+              .sort(compareHomeFeedFixtures)
               .slice(0, 12)
               .map((fx, i) => (
                 <FixtureCard key={`extra-${fx.leagueSlug}-${fx.id}`} fx={fx} onSelect={onSelect} accentIndex={i} />
