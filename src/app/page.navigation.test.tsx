@@ -98,3 +98,139 @@ describe("main menu navigation", () => {
     });
   });
 });
+
+/**
+ * Regression guard for React error #310 — "Rendered more hooks than during the
+ * previous render".
+ *
+ * The Top feed skipped its two `useMemo` calls while `/api/top` was still in
+ * flight (`if (!data) return <LoadingGrid/>` sat above them), so the very
+ * moment the fetch resolved the component rendered MORE hooks than the previous
+ * render and React crashed the tab. With ESPN down, `/api/top` resolves to an
+ * empty payload — the exact shape that used to fire the mismatch.
+ */
+describe("home feed hook order", () => {
+  afterEach(() => {
+    document.body.innerHTML = "";
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const renderWith = async (
+    Component: () => React.JSX.Element,
+    fetchImpl: () => Promise<Response>,
+  ) => {
+    vi.stubGlobal("fetch", vi.fn(fetchImpl));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<Component />);
+    });
+    // Flush the in-flight /api/top promise so the post-load render happens.
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    return { container, root };
+  };
+
+  const renderHome = (fetchImpl: () => Promise<Response>) => renderWith(Home, fetchImpl);
+
+  const emptyTop = async () =>
+    ({
+      ok: true,
+      json: async () => ({ featured: [], extra: [], live: [], liveCount: 0 }),
+    } as Response);
+
+  it("renders an empty top feed without a hook-order crash", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { container, root } = await renderHome(emptyTop);
+
+    const hookErrors = errors.mock.calls
+      .map((call) => call.map(String).join(" "))
+      .filter((line) => /hooks|#310|error boundary/i.test(line));
+    expect(hookErrors).toEqual([]);
+    expect(container.textContent).toContain("No matches available right now");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("renders an empty top feed when the feed request outright fails", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { container, root } = await renderHome(async () => {
+      throw new TypeError("fetch failed");
+    });
+
+    const hookErrors = errors.mock.calls
+      .map((call) => call.map(String).join(" "))
+      .filter((line) => /hooks|#310|error boundary/i.test(line));
+    expect(hookErrors).toEqual([]);
+    expect(container.textContent).toContain("No matches available right now");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("still renders fixtures when the feed returns data", async () => {
+    // The Top feed keeps a module-level 20 s response cache; earlier cases in
+    // this file already filled it with an empty payload. Reset the module
+    // registry so this case starts from a genuinely cold cache.
+    vi.resetModules();
+    const { default: FreshHome } = await import("./page");
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const team = (name: string, side: "home" | "away") => ({
+      id: `${side}-${name}`,
+      name,
+      shortName: name,
+      abbrev: name.slice(0, 3).toUpperCase(),
+      logo: null,
+      color: null,
+      score: null,
+      homeAway: side,
+    });
+    const fixture = {
+      id: "1",
+      leagueSlug: "eng.1",
+      leagueName: "Premier League",
+      date: new Date(Date.now() + 3_600_000).toISOString(),
+      state: "pre",
+      statusDetail: "Scheduled",
+      venue: null,
+      home: team("Arsenal", "home"),
+      away: team("Chelsea", "away"),
+      neutralSite: false,
+      odds: null,
+    };
+    const { container, root } = await renderWith(FreshHome, async () => ({
+      ok: true,
+      json: async () => ({
+        featured: [{
+          slug: "eng.1",
+          label: "Premier League",
+          fixtures: [fixture],
+          upcoming: [fixture],
+          results: [],
+        }],
+        extra: [],
+        live: [],
+        liveCount: 0,
+      }),
+    } as Response));
+
+    const hookErrors = errors.mock.calls
+      .map((call) => call.map(String).join(" "))
+      .filter((line) => /hooks|#310|error boundary/i.test(line));
+    expect(hookErrors).toEqual([]);
+    expect(container.textContent).toContain("Arsenal");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+});

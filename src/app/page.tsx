@@ -775,9 +775,6 @@ function TopFeed({
     return () => { cancelled = true; };
   }, [filterSlug, needsChipFixtures]);
 
-  if (!data) return <LoadingGrid label="Connecting to Football Data Mesh…" />;
-  if (showTodayOnly && !mounted) return <LoadingGrid label="Loading today's fixtures…" />;
-
   const chipFixtures = needsChipFixtures && chipData && chipData.slug === filterSlug ? chipData : null;
   const chipLoading  = needsChipFixtures && !chipFixtures;
 
@@ -804,11 +801,18 @@ function TopFeed({
   const filteredBlocks = useMemo(() => {
     const filterToday = (fx: FixtureLite) => utcDateKey(fx.date) === todayStr;
     const keep = showTodayOnly ? filterToday : () => true;
-    const source: FeaturedBlock[] = showTodayOnly
-      ? [...data.featured, ...data.extra]
-      : filterSlug
-        ? data.featured.filter((b) => b.slug === filterSlug)
-        : data.featured;
+    // `data` is null on the first paint (and after a failed /api/top request is
+    // replaced by an empty payload). Both memos below run unconditionally —
+    // hooks must never sit behind the loading early-return, which is what threw
+    // React error #310 ("Rendered more hooks than during the previous render")
+    // the moment /api/top answered.
+    const source: FeaturedBlock[] = !data
+      ? []
+      : showTodayOnly
+        ? [...data.featured, ...data.extra]
+        : filterSlug
+          ? data.featured.filter((b) => b.slug === filterSlug)
+          : data.featured;
 
     return source
       .map((b) => ({
@@ -830,6 +834,10 @@ function TopFeed({
         : 0,
     [filteredBlocks, showTodayOnly],
   );
+
+  // All hooks are above this line — the early returns below are safe.
+  if (!data) return <LoadingGrid label="Connecting to Football Data Mesh…" />;
+  if (showTodayOnly && !mounted) return <LoadingGrid label="Loading today's fixtures…" />;
 
   return (
     <div className="space-y-10">
@@ -907,6 +915,19 @@ function TopFeed({
         <div className="bg-slate-900 rounded-lg p-10 text-center">
           <div className="text-lg font-bold text-slate-300 mb-2">No matches found for today</div>
           <p className="text-sm text-slate-400 font-mono">Check back later or view all upcoming matches.</p>
+        </div>
+      )}
+
+      {/* Nothing anywhere: the feed answered but carried no fixtures at all.
+          Without this the tab rendered an empty page, which reads as a broken
+          app rather than an upstream outage. */}
+      {filteredBlocks.length === 0 && !showTodayOnly && !filterSlug && (
+        <div className="bg-slate-900 rounded-lg p-10 text-center">
+          <div className="text-2xl mb-3">⚽</div>
+          <div className="text-lg font-bold text-slate-300 mb-2">No matches available right now</div>
+          <p className="text-sm text-slate-400 font-mono">
+            The live data feed returned no fixtures. Scores and fixtures refresh automatically — check back in a few minutes.
+          </p>
         </div>
       )}
 

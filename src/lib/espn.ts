@@ -13,16 +13,32 @@ const BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 const OPENFOOTBALL_REPO = "openfootball/football.json";
 const OPENFOOTBALL_TTL_MS = 30 * 60_000;
 
+/**
+ * ESPN JSON GET with a hard "never throws" contract.
+ *
+ * `resilientJson` already resolves to `null` on transport failure, but it can
+ * still reject when a *parser* blows up (a 200 carrying an HTML error page, a
+ * truncated body, a proxy interstitial). Every public fetcher in this module
+ * feeds a UI page, so a rejection here used to surface as an unhandled
+ * promise the page had no safe answer for. Catch it, log once, and hand the
+ * caller the same `null` the transport path uses — callers already treat
+ * `null` as "no data from the feed" and degrade to their empty state.
+ */
 async function espnFetch<T>(
   url: string,
   cacheTtlMs = 60_000,
   opts?: { retries?: number; timeoutMs?: number; totalTimeoutMs?: number },
 ): Promise<T | null> {
-  return resilientJson<T>(url, {
-    revalidate: Math.max(1, Math.ceil(cacheTtlMs / 1000)),
-    cacheTtlMs,
-    ...opts,
-  });
+  try {
+    return await resilientJson<T>(url, {
+      revalidate: Math.max(1, Math.ceil(cacheTtlMs / 1000)),
+      cacheTtlMs,
+      ...opts,
+    });
+  } catch (error) {
+    console.warn(`[espn] request failed: ${url} — ${String(error)}`);
+    return null;
+  }
 }
 
 // ─── Core types ───────────────────────────────────────────────────────────────
@@ -606,6 +622,24 @@ export async function fetchScoreboard(
   dates?: string | null,
   week?:  number,
 ): Promise<FixtureLite[]> {
+  // Safe wrapper: this function is a UI data source, so it must resolve to a
+  // fixture list (possibly empty) and never reject. Any unexpected throw — a
+  // malformed ESPN payload, a schedule parse failure, a bad date — degrades to
+  // "no fixtures from this feed" so the page can render its empty state
+  // instead of crashing on an unhandled rejection.
+  try {
+    return await fetchScoreboardUnsafe(slug, dates, week);
+  } catch (error) {
+    console.warn(`[espn] scoreboard failed for ${slug} (${dates ?? "default window"}): ${String(error)}`);
+    return [];
+  }
+}
+
+async function fetchScoreboardUnsafe(
+  slug:   string,
+  dates?: string | null,
+  week?:  number,
+): Promise<FixtureLite[]> {
   const leagueName = LEAGUE_MAP[slug]?.name ?? slug;
 
   if (typeof week === "number" && Number.isInteger(week) && week > 0 && !dates) {
@@ -860,6 +894,17 @@ function parseSummaryBoxscore(data: EspnSummary): EspnBoxscoreStats | null {
 // ─── Public: match summary ────────────────────────────────────────────────────
 
 export async function fetchSummary(slug: string, eventId: string): Promise<MatchSummary | null> {
+  // Safe wrapper — see `fetchScoreboard`. `null` is the documented "no data"
+  // answer and every caller already handles it; a rejected promise is not.
+  try {
+    return await fetchSummaryUnsafe(slug, eventId);
+  } catch (error) {
+    console.warn(`[espn] summary failed for ${slug}/${eventId}: ${String(error)}`);
+    return null;
+  }
+}
+
+async function fetchSummaryUnsafe(slug: string, eventId: string): Promise<MatchSummary | null> {
   const data = await espnFetch<EspnSummary>(`${BASE}/${slug}/summary?event=${eventId}`);
   if (!data) return null;
 
