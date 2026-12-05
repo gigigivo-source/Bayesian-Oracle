@@ -65,11 +65,13 @@ export const maxDuration = 300;
 
 /** Fixture window shown on the page. */
 const LOOKAHEAD_DAYS = 7;
-/** In-process results are cached for one hour. */
+/** In-process results are cached for one hour when the scan publishes matches. */
 const CACHE_TTL_MS = 60 * 60 * 1000;
+/** Empty scans are transient by nature (including fail-soft provider outages). */
+const EMPTY_CACHE_TTL_MS = 5 * 60 * 1000;
 /** DB-backed cache row key — one 'default' response per scan window. */
 const FIRST5_CACHE_KEY = "default";
-/** DB-backed cache TTL: the persisted scan response is valid for 24 hours. */
+/** DB-backed cache TTL for non-empty scans; empty scans use EMPTY_CACHE_TTL_MS. */
 const FIRST5_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 /** The prediction window, in minutes. */
 const WINDOW_MINUTES = 5;
@@ -220,6 +222,7 @@ export interface First5MinutesResponse {
 interface CacheEntry {
   data: First5MinutesResponse;
   timestamp: number;
+  ttlMs: number;
 }
 
 const cache = new Map<string, CacheEntry>();
@@ -234,11 +237,11 @@ function getCacheKey(url: URL): string {
   return `first-5-minutes:${LOOKAHEAD_DAYS}d:${paramString}`;
 }
 
-// ─── DB-backed cache (24h TTL, survives restarts) ─────────────────────────────
-// The DB row is an optimisation on top of the in-memory cache: the first scan
-// of the day is persisted so every later request — even in a brand-new process
-// after a dev-server restart — is served in under a second. Both the read and
-// the write fail soft: a database problem must never break the feed.
+// ─── DB-backed cache (24h for published scans, 5m for empty scans) ───────────
+// The DB row is an optimisation on top of the in-memory cache: published scans
+// survive restarts, while empty responses recover quickly from provider outages
+// or an ESPN scoreboard with no fixtures. Both read and write fail soft: a
+// database problem must never break the feed.
 
 function formatAge(ms: number): string {
   const totalMinutes = Math.max(0, Math.floor(ms / 60_000));
@@ -261,9 +264,9 @@ function toTimestamp(value: unknown): number {
 
 /**
  * Read the persisted scan response (cache_key = 'default'). Returns the body
- * when the row exists and is still inside its 24h TTL; null on a miss, an
- * expired or unparseable row, or a database error (logged once, then the
- * caller falls through to the in-memory cache / a fresh scan).
+ * when the row is inside its stored TTL; empty legacy rows are additionally
+ * limited to five minutes from generatedAt so pre-fix 24h empties recover.
+ * Returns null on a miss, expiry, malformed row, or DB error.
  */
 async function readDbCache(): Promise<First5MinutesResponse | null> {
   try {
@@ -285,6 +288,15 @@ async function readDbCache(): Promise<First5MinutesResponse | null> {
     const parsed = row.responseJson as First5MinutesResponse;
     if (parsed == null || typeof parsed !== "object") return null;
 
+    // Existing rows written before the short-empty TTL may still advertise a
+    // 24h expiry. Enforce the recovery window from generatedAt during rollout.
+    const isEmpty = parsed.totalMatches === 0 ||
+      (Array.isArray(parsed.matches) && parsed.matches.length === 0);
+    if (isEmpty) {
+      const generatedAt = toTimestamp(row.generatedAt);
+      if (!Number.isFinite(generatedAt) || Date.now() - generatedAt >= EMPTY_CACHE_TTL_MS) return null;
+    }
+
     console.info(`[First5] DB cache HIT (age: ${formatAge(Date.now() - toTimestamp(row.generatedAt))})`);
     return parsed;
   } catch (error) {
@@ -294,18 +306,17 @@ async function readDbCache(): Promise<First5MinutesResponse | null> {
 }
 
 /**
- * UPSERT the scan response under cache_key = 'default' with a fresh 24h
- * expiry. Called only after a successful scan. Fail-soft: a write failure is
- * logged and swallowed — the caller still returns the fresh response.
+ * UPSERT the scan response under cache_key = 'default' with the supplied TTL.
+ * Empty scans use the short recovery window; published scans retain 24h. Called
+ * after a completed scan. Fail-soft: a write failure never blocks the response.
  */
-async function writeDbCache(body: First5MinutesResponse): Promise<void> {
+async function writeDbCache(body: First5MinutesResponse, ttlMs: number): Promise<void> {
   try {
     const { db } = await import("@/db");
     const { first5Cache } = await import("@/db/schema");
-    const { sql } = await import("drizzle-orm");
 
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + FIRST5_CACHE_TTL_MS);
+    const expiresAt = new Date(now.getTime() + ttlMs);
 
     await db
       .insert(first5Cache)
@@ -315,7 +326,7 @@ async function writeDbCache(body: First5MinutesResponse): Promise<void> {
         set: {
           responseJson: body,
           generatedAt: now,
-          expiresAt: sql`now() + interval '24 hours'`,
+          expiresAt,
         },
       });
 
@@ -1450,8 +1461,8 @@ export async function GET(req: Request): Promise<Response> {
     // Forced refresh bypasses both caches; the in-memory entry is dropped.
     cache.delete(cacheKey);
   } else {
-    // Read order: DB row (24h, survives restarts) → in-memory (1h, process
-    // lifetime) → full scan. Each layer falls through to the next.
+    // Read order: DB row (24h for published scans, 5m for empty ones) →
+    // in-memory (1h or 5m respectively) → full scan. Each layer falls through.
     const dbCached = await readDbCache();
     if (dbCached) {
       // A cached response is still a page load — settle in the background.
@@ -1463,8 +1474,8 @@ export async function GET(req: Request): Promise<Response> {
     }
 
     const cached = cache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-      // Same here: the 1h in-memory hit must settle too.
+    if (cached && Date.now() - cached.timestamp < cached.ttlMs) {
+      // Same here: an in-memory hit must settle too.
       triggerFeatureSettlePass();
       return Response.json(
         { ...cached.data, cache: { ...cached.data.cache, hit: true } },
@@ -1523,16 +1534,20 @@ export async function GET(req: Request): Promise<Response> {
     // feature's dedicated track record.
     await persistFirst5Picks(matches);
 
+    const isEmpty = matches.length === 0;
+    const memoryTtlMs = isEmpty ? EMPTY_CACHE_TTL_MS : CACHE_TTL_MS;
+    const dbTtlMs = isEmpty ? EMPTY_CACHE_TTL_MS : FIRST5_CACHE_TTL_MS;
     const body = emptyResponse({
       totalFixturesChecked: fixtures.length,
       totalMatches: matches.length,
       matches,
+      cache: { ttlMinutes: memoryTtlMs / 60_000, hit: false },
     });
 
-    // Write order: in-memory first (existing behaviour), then the DB-backed
-    // 24h row so later requests — even after a restart — skip the scan.
-    cache.set(cacheKey, { data: body, timestamp: Date.now() });
-    await writeDbCache(body);
+    // Empty scans are retried quickly so a temporary ESPN outage or empty
+    // fixture feed cannot become a day-long result in either cache layer.
+    cache.set(cacheKey, { data: body, timestamp: Date.now(), ttlMs: memoryTtlMs });
+    await writeDbCache(body, dbTtlMs);
 
     // Fire and forget — do not await. Same pattern as /api/match's
     // post-response settle for its own features: the settle pass runs after

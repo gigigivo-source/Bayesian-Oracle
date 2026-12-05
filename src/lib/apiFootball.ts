@@ -88,24 +88,31 @@ async function fixturesOnDate(date: string): Promise<AfFixtureResponse["response
   return fixtures;
 }
 
-/** Search API-Football for a fixture by team names and date */
+function normaliseTeamName(name: string | null | undefined): string {
+  return typeof name === "string" ? name.trim().toLowerCase().replace(/\s+/g, " ") : "";
+}
+
+/** Search API-Football for an unambiguous, correctly oriented fixture. */
 export async function searchFixture(
   home: string,
   away: string,
   date: string,
 ): Promise<number | null> {
-  const fixtures = await fixturesOnDate(date);
-  if (fixtures.length === 0) return null;
+  const wantedHome = normaliseTeamName(home);
+  const wantedAway = normaliseTeamName(away);
+  if (!wantedHome || !wantedAway || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
 
-  const match = fixtures.find((f) => {
-    const h = f.teams.home.name.toLowerCase();
-    const a = f.teams.away.name.toLowerCase();
-    return (
-      h.includes(home.toLowerCase().slice(0, 5)) ||
-      a.includes(away.toLowerCase().slice(0, 5))
-    );
-  });
-  return match?.fixture.id ?? null;
+  // The API request is already date-scoped. Require both full team names in
+  // the expected home/away orientation; if the provider's spelling differs or
+  // the date contains duplicate candidates, fail closed rather than borrowing
+  // odds from a plausible-looking but different fixture.
+  const fixtures = await fixturesOnDate(date);
+  const matches = fixtures.filter(
+    (fixture) =>
+      normaliseTeamName(fixture.teams.home.name) === wantedHome &&
+      normaliseTeamName(fixture.teams.away.name) === wantedAway,
+  );
+  return matches.length === 1 ? matches[0].fixture.id : null;
 }
 
 /** Get multi-bookmaker odds for a fixture */

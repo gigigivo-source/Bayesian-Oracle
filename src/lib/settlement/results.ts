@@ -1021,6 +1021,14 @@ function footballDataIso(raw: string): string | null {
   return m ? `${m[3]}-${m[2]}-${m[1]}` : null;
 }
 
+/** Parse a non-negative integer score; blank CSV cells are missing, not 0. */
+export function parseFootballDataScore(raw: string | undefined): number | null {
+  const value = raw?.trim() ?? "";
+  if (value === "") return null;
+  const score = Number(value);
+  return Number.isInteger(score) && score >= 0 ? score : null;
+}
+
 /** Load the current-season EPL results CSV, memoized for 30 minutes. */
 async function loadFootballDataRows(): Promise<FootballDataRow[]> {
   if (footballDataMemo && Date.now() - footballDataMemo.at < FOOTBALL_DATA_TTL_MS) {
@@ -1055,13 +1063,11 @@ async function loadFootballDataRows(): Promise<FootballDataRow[]> {
       const cols = line.split(",");
       if (divI >= 0 && cols[divI] && cols[divI].trim() !== "E0") continue;
       const isoDate = footballDataIso(cols[dI] ?? "");
-      const homeScore = Number(cols[fI]);
-      const awayScore = Number(cols[gI]);
+      const homeScore = parseFootballDataScore(cols[fI]);
+      const awayScore = parseFootballDataScore(cols[gI]);
       const homeTeam = (cols[hI] ?? "").trim();
       const awayTeam = (cols[aI] ?? "").trim();
-      if (!isoDate || !homeTeam || !awayTeam) continue;
-      if (!Number.isInteger(homeScore) || !Number.isInteger(awayScore)) continue;
-      if (homeScore < 0 || awayScore < 0) continue;
+      if (!isoDate || !homeTeam || !awayTeam || homeScore === null || awayScore === null) continue;
       rows.push({ isoDate, homeTeam, awayTeam, homeScore, awayScore });
     }
     footballDataMemo = { at: Date.now(), rows };
