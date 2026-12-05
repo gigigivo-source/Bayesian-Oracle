@@ -556,6 +556,7 @@ describe("First 5 Minutes DB-backed cache", () => {
   it("runs a fresh scan when the DB row is expired and writes a 24h expiry", async () => {
     seedDbCacheRow(new Date(Date.now() - 60 * 60 * 1000));
     mockScoreboard([makeMockFixture("fx-stale", "Arsenal", "Chelsea")]);
+    mockBzzoiroChain(1.8, 1.4);
     vi.mocked(getCachedMeshProfile)
       .mockResolvedValueOnce(null) // Arsenal
       .mockResolvedValueOnce(null); // Chelsea
@@ -572,8 +573,57 @@ describe("First 5 Minutes DB-backed cache", () => {
     expect(written.cacheKey).toBe("default");
     const writtenBody = written.responseJson as First5MinutesResponse;
     expect(writtenBody.totalFixturesChecked).toBe(1);
-    const writtenExpiry = new Date(written.expiresAt as string).getTime();
+    const writtenExpiry = (written.expiresAt as Date).getTime();
     expect(writtenExpiry).toBeGreaterThan(before + 23 * 60 * 60 * 1000);
+    expect(writtenBody.cache.ttlMinutes).toBe(60);
+  });
+
+  it("limits empty ESPN scans to a five-minute DB and in-memory recovery TTL", async () => {
+    mockScoreboard([]);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+
+    try {
+      const data = await getFirst5(`${urlFor("empty")}&refresh=true`);
+
+      expect(data.totalFixturesChecked).toBe(0);
+      expect(data.totalMatches).toBe(0);
+      expect(data.cache.ttlMinutes).toBe(5);
+      expect(dbState.writes).toHaveLength(1);
+      const persistedExpiry = (dbState.writes[0].expiresAt as Date).getTime();
+      expect(persistedExpiry).toBeGreaterThanOrEqual(start + 4 * 60 * 1000);
+      expect(persistedExpiry).toBeLessThanOrEqual(start + 5 * 60 * 1000 + 1000);
+
+      const inMemoryHit = await getFirst5(urlFor("empty"));
+      expect(inMemoryHit.cache.hit).toBe(true);
+      const callsBeforeExpiry = vi.mocked(espn.fetchScoreboard).mock.calls.length;
+
+      // The exact same empty response should not trap the route beyond its
+      // short recovery window; it must fetch the scoreboard again after expiry.
+      clock.mockReturnValue(start + 5 * 60 * 1000 + 1);
+      const afterExpiry = await getFirst5(urlFor("empty"));
+      expect(afterExpiry.cache.hit).toBe(false);
+      expect(vi.mocked(espn.fetchScoreboard).mock.calls.length).toBeGreaterThan(callsBeforeExpiry);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("ignores legacy empty DB rows written with a 24h expiry", async () => {
+    seedDbCacheRow(new Date(Date.now() + 23 * 60 * 60 * 1000), {
+      ...buildScannedBody(),
+      totalFixturesChecked: 0,
+      totalMatches: 0,
+      matches: [],
+    });
+    mockScoreboard([]);
+
+    const data = await getFirst5(urlFor("legacy-empty"));
+
+    expect(data.cache.hit).toBe(false);
+    expect(espn.fetchScoreboard).toHaveBeenCalled();
+    expect(dbState.writes).toHaveLength(1);
+    expect((dbState.writes[0].responseJson as First5MinutesResponse).cache.ttlMinutes).toBe(5);
   });
 
   it("?refresh=true bypasses a valid DB cache row and runs a fresh scan", async () => {

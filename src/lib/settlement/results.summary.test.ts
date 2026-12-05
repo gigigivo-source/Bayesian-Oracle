@@ -35,11 +35,24 @@ const {
   fetchSettlementResults,
   getSettlementBoxscore,
   espnSlugCandidates,
+  parseFootballDataScore,
 } = await import("@/lib/settlement/results");
 import type { SettlementQueues } from "@/lib/settlement/results";
 import type { MatchResult } from "./evaluate";
 
 const EVENT_ID = "401915443";
+
+describe("parseFootballDataScore — CSV score cells", () => {
+  it("treats empty cells as missing but keeps legitimate zero scores", () => {
+    expect(parseFootballDataScore("")).toBeNull();
+    expect(parseFootballDataScore("   \t ")).toBeNull();
+    expect(parseFootballDataScore(undefined)).toBeNull();
+    expect(parseFootballDataScore("0")).toBe(0);
+    expect(parseFootballDataScore(" 0 ")).toBe(0);
+    expect(parseFootballDataScore("2")).toBe(2);
+    expect(parseFootballDataScore("not-a-score")).toBeNull();
+  });
+});
 
 /** Minimal SettlementQueues — rows are cast, only the read fields matter here. */
 function queues(rows: {
