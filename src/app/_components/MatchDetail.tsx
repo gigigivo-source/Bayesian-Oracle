@@ -137,10 +137,10 @@ type Top10CriteriaPrediction = {
 };
 
 type MonteCarloPrediction = {
-  winner: PredictedWinnerLabel;
-  winnerProbability: number;
-  scoreline: string;
-  scorelineProbability: number;
+  winner: PredictedWinnerLabel | null;
+  winnerProbability: number | null;
+  scoreline: string | null;
+  scorelineProbability: number | null;
   dataQuality: PredictionDataQuality;
 };
 
@@ -225,7 +225,9 @@ function fallbackMonteCarloFromMarkets(
     winnerProbability = a;
   }
 
-  let scoreline = "1-1";
+  // No 1-1 placeholder: the scoreline stays null (and the tile hidden) unless a
+  // Correct Score market actually carries probability mass.
+  let scoreline: string | null = null;
   let scorelineProbability = 0;
   for (const market of markets) {
     if (!market.name.startsWith("Correct Score ")) continue;
@@ -236,7 +238,7 @@ function fallbackMonteCarloFromMarkets(
       scorelineProbability = market.hitRate;
     }
   }
-  if (scorelineProbability <= 0) return null;
+  if (scoreline === null || scorelineProbability <= 0) return null;
 
   return {
     winner,
@@ -436,7 +438,8 @@ function Top10PredictionBanner({
         )}
       </section>
 
-      {monteCarlo ? (
+      {monteCarlo?.winner && monteCarlo.scoreline &&
+      monteCarlo.winnerProbability !== null && monteCarlo.scorelineProbability !== null ? (
         <section aria-labelledby="monte-carlo-heading">
           <div className="px-4 pt-3 font-mono text-[10px] font-bold uppercase tracking-widest text-slate-400">
             <span id="monte-carlo-heading">MONTE CARLO</span>

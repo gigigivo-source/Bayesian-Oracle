@@ -7,6 +7,8 @@
 // 3. Fail-soft: when every source returns nothing, fetch() returns null.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { StatsAggregator } from "./aggregator";
 import type { SourceHandler } from "./sources/context";
 import type { MatchStatsQuery } from "./types";
@@ -294,7 +296,9 @@ describe("StatsAggregator failure attribution", () => {
     expect(lines.some((l) => l.includes("— walk ") && l.includes("SportScore → API-Football"))).toBe(true);
     expect(lines.some((l) => l.includes(" SportScore → FAIL"))).toBe(true);
     expect(lines.some((l) => l.includes(" API-Football → SKIP key missing"))).toBe(true);
-    expect(lines.some((l) => l.includes("SYNTHETIC BASELINE"))).toBe(true);
+    // The no-data path returns null and says so — it never labels a fabricated
+    // baseline as the result.
+    expect(lines.some((l) => l.includes("NO DATA"))).toBe(true);
   });
 
   it("reports the dominant cause as blocked egress when nothing can reach its host", async () => {
@@ -368,5 +372,66 @@ describe("StatsAggregator priority and readiness", () => {
     expect(english["TheSportsDB"].registered).toBe(true);
     expect(english["TheSportsDB"].applicable).toBe(true);
     expect(english["OpenFootAPI"].registered).toBe(true);
+  });
+});
+
+// ─── Parallel walk + 3000 ms ceiling ─────────────────────────────────────────
+//
+// The serial chain cost up to (sources × timeout) per fixture. The walk is now
+// priority-batched and fetches each level concurrently, and the per-source
+// budget is the constitution's 3000 ms ceiling.
+
+describe("StatsAggregator parallel walk", () => {
+  it("fetches sources at the same priority level concurrently", async () => {
+    // FBref → fouls, Understat → corners: the second cannot shadow the first.
+    const slow = (name: SourceHandler["name"]): SourceHandler => ({
+      name,
+      capabilities: [name === "FBref" ? "fouls" : "corners"],
+      available: () => true,
+      fetch: async () => {
+        await new Promise((r) => setTimeout(r, 60));
+        return name === "FBref"
+          ? { home: { fouls: 11 }, away: { fouls: 12 } }
+          : { home: { corners: 6 }, away: {} };
+      },
+    });
+
+    const agg = new StatsAggregator({ handlers: { FBref: slow("FBref"), Understat: slow("Understat") } });
+    const started = Date.now();
+    const result = await agg.fetchWithTrace(MATCH);
+    const elapsed = Date.now() - started;
+
+    // Disjoint capabilities ⇒ one level ⇒ concurrent. Serial would be ≥ 120 ms.
+    expect(elapsed).toBeLessThan(115);
+    expect(result.stats).not.toBeNull();
+    expect(result.stats!.away.fouls).toBe(12);
+    expect(result.stats!.home.corners).toBe(6);
+  });
+
+  it("keeps overlapping sources in ordered levels so priority still wins", async () => {
+    const order: string[] = [];
+    // Both claim corners ⇒ they must NOT run concurrently: the higher-priority
+    // value has to be merged first for first-wins to hold.
+    const both = (name: SourceHandler["name"], corners: number): SourceHandler => ({
+      name,
+      capabilities: ["corners", "fouls"],
+      available: () => true,
+      fetch: async () => {
+        order.push(name);
+        return { home: { corners }, away: {} };
+      },
+    });
+    const agg = new StatsAggregator({
+      handlers: { SportScore: both("SportScore", 12), FBref: both("FBref", 3) },
+    });
+    const stats = await agg.fetch(MATCH);
+    expect(stats!.home.corners).toBe(12);
+    expect(order).toEqual(["SportScore", "FBref"]);
+  });
+
+  it("defaults the per-source budget to the 3000 ms constitution ceiling", async () => {
+    const src = readFileSync(join(process.cwd(), "src/lib/data/aggregator.ts"), "utf8");
+    expect(src).toMatch(/STATS_SOURCE_TIMEOUT_MS\)\s*\|\|\s*3_000/);
+    expect(src).not.toMatch(/12_000/);
   });
 });

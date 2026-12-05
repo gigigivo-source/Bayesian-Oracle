@@ -114,9 +114,8 @@ describe("MarketEngine 1X2 + Correct Score markets", () => {
     const home = result.find((m) => m.name.includes("Arsenal Win"))!;
     const draw = result.find((m) => m.name.includes("Draw"))!;
     const away = result.find((m) => m.name.includes("Chelsea Win"))!;
-    // The 8-agent ensemble jitter moves each cell by a few thousandths, so the
-    // published split sums to 1 within that band (and no longer drifts to the
-    // 1.02+ that a uniform τ would leave behind).
+    // The published split is the corrected grid's own outcome mass (the old
+    // seeded-jitter ensemble is gone, so the sum is now exact up to rounding).
     const total = home.hitRate + draw.hitRate + away.hitRate;
     expect(total).toBeGreaterThan(0.98);
     expect(total).toBeLessThan(1.02);
@@ -142,8 +141,8 @@ describe("MarketEngine 1X2 + Correct Score markets", () => {
       const label = market.name.replace("Correct Score ", "");
       const [h, a] = label.split("-").map(Number);
       const cell = grid.cells.find((c) => c.homeGoals === h && c.awayGoals === a)!;
-      // Ensemble jitter is ±0.025 per market; the published value tracks the
-      // corrected grid cell, never the raw Poisson product.
+      // The published value is the corrected grid cell itself (no jitter),
+      // never the raw Poisson product.
       expect(Math.abs(market.hitRate - cell.probability)).toBeLessThan(0.05);
       expect(Math.abs(market.hitRate - cell.poissonProbability)).toBeLessThan(0.05);
     }

@@ -3,7 +3,7 @@ import { buildMatchContext } from "./context";
 import { buildLambdas, type LambdaSet } from "./lambdas";
 import { buildRealLambdas, type RealProfiles } from "./realLambdas";
 import { getCachedMeshProfile } from "./dataMesh";
-import { MarketEngine } from "./markets";
+import { MarketEngine, type CorrectScoreGrid } from "./markets";
 import {
   selectTopPicks,
   isRankingExcluded,
@@ -30,6 +30,14 @@ const AGENTS: AgentSignal[] = [
   { name: "Psychological Agent",  weight: 0.11, description: "Momentum swings & recent-form spirals." },
   { name: "Referee Agent",        weight: 0.12, description: "Discipline profile vs team styles." },
 ];
+
+/**
+ * The four ranking modes differ ONLY in how the selector ranks an identical
+ * market set, so the market build (λ → 285 markets → Dixon–Coles grid) is
+ * deterministic for a fixture and is computed ONCE per fixture instead of four
+ * times per `?ranking=all` request. See `buildMarketsOnce`.
+ */
+const ENGINE_BUILD_TTL_MS = 2_000;
 
 function isActionablePick(m: Market): boolean {
   if (m.rejected) return false;
@@ -70,6 +78,31 @@ function rankByHit(qualified: Market[], size: number): Market[] {
   return picked;
 }
 
+/**
+ * The market set + score grid for one (match, λ) pair. Deterministic and
+ * ranking-mode independent, so the four-mode route builds it once per fixture
+ * (see `ENGINE_BUILD_TTL_MS` above) instead of four times.
+ */
+const marketBuildCache = new Map<string, { markets: Market[]; scoreGrid: CorrectScoreGrid; expires: number }>();
+
+function buildMarketsOnce(match: LockedMatchObject, lam: LambdaSet) {
+  const key = [
+    match.homeTeam, match.awayTeam, match.date, match.venueType,
+    match.dataCompletenessScore, match.evidenceSamples ?? 0,
+    (match.evidenceCoverage ?? 0).toFixed(3),
+    ...Object.entries(lam).map(([k, v]) => `${k}=${typeof v === "number" ? v.toFixed(4) : ""}`),
+  ].join("|");
+  const hit = marketBuildCache.get(key);
+  if (hit && Date.now() < hit.expires) return hit;
+
+  const engine = new MarketEngine(match, lam);
+  const built = { markets: engine.buildAll(), scoreGrid: engine.correctScoreGrid(), expires: Date.now() + ENGINE_BUILD_TTL_MS };
+  // Bound the map: it exists for the duration of a multi-mode request.
+  if (marketBuildCache.size > 32) marketBuildCache.clear();
+  marketBuildCache.set(key, built);
+  return built;
+}
+
 function assemble(
   match:      LockedMatchObject,
   lam:        LambdaSet,
@@ -78,11 +111,9 @@ function assemble(
   deepStats?: DeepStatsVector,
   opts?:      SelectOptions,
 ): EngineResult {
-  const engine     = new MarketEngine(match, lam);
-  const markets    = engine.buildAll();
   // The corrected score grid the 1X2 + Correct Score families were priced from
   // — published on the result so consumers never re-derive it.
-  const scoreGrid  = engine.correctScoreGrid();
+  const { markets, scoreGrid } = buildMarketsOnce(match, lam);
   const qualified  = markets.filter((m) => !m.rejected);
   const rejected   = markets.filter((m) => m.rejected);
 
@@ -156,7 +187,8 @@ export function runEngineFromReal(
 ): EngineResult {
   // Layer-2 xG: the aggregator stats (when the caller ran the walk) flow into
   // the lambda builder so stats.home.xg / stats.away.xg ground the goal λ.
-  const { lam, completeness, notes, deepStats } = buildRealLambdas(fx, sum, profiles, opts?.stats ?? null);
+  const { lam, completeness, notes, deepStats, evidence, formInsufficient } =
+    buildRealLambdas(fx, sum, profiles, opts?.stats ?? null);
 
   const stage = /final/i.test(fx.statusDetail ?? "")
     ? "Final"
@@ -164,9 +196,11 @@ export function runEngineFromReal(
       ? "Knockout / Group"
       : "League Match";
 
-  const injuryFlags = sum?.lineupAvailable
-    ? ["Confirmed lineups available in feed"]
-    : ["Lineups not yet released — predicted XI (pre-match window)"];
+  // Only a referee the feed actually named is published (`statusDetail` carries
+  // "Referee: <name>" when ESPN supplies one); otherwise the field says so
+  // instead of inventing an official.
+  const refereeName =
+    fx.statusDetail?.match(/Referee:\s*([^,]+)/)?.[1]?.trim() || "Not reported by feed";
 
   const match: LockedMatchObject = {
     homeTeam:  fx.home.name,
@@ -176,11 +210,17 @@ export function runEngineFromReal(
     date:      fx.date.slice(0, 10),
     timeUtc:   new Date(fx.date).toISOString().slice(11, 16) + " UTC",
     tournamentStage:       stage,
-    refereeName:           "Assigned near kickoff",
-    weatherForecast:       "Live venue conditions applied at kickoff",
-    keyInjuryFlags:        injuryFlags,
-    dataCompletenessScore: Math.round(completeness),
-    fallbackMode:          completeness < 45,
+    refereeName,
+    // No weather feed is integrated: saying so is the honest value, and
+    // `weatherMultipliers("")` correctly applies no adjustment.
+    weatherForecast:       "No weather feed integrated",
+    // Injury/suspension data is not fetched on this path, so no flags are
+    // claimed (previously this published prose that looked like data).
+    keyInjuryFlags:        [],
+    dataCompletenessScore: formInsufficient ? Math.min(44, Math.round(completeness)) : Math.round(completeness),
+    fallbackMode:          formInsufficient || completeness < 45,
+    evidenceSamples:       evidence.samples,
+    evidenceCoverage:      evidence.coverage,
   };
 
   const input: PredictInput = {
@@ -191,6 +231,48 @@ export function runEngineFromReal(
   };
 
   return assemble(match, lam, input, notes, deepStats, opts);
+}
+
+/** In-flight mesh-profile fetch, keyed per (team, league, cutoff). */
+const meshInFlight = new Map<string, Promise<Awaited<ReturnType<typeof getCachedMeshProfile>>>>();
+
+function meshProfileOnce(team: string, leagueSlug: string, beforeDate?: string) {
+  const key = `${leagueSlug}|${team}|${beforeDate ?? ""}`;
+  const existing = meshInFlight.get(key);
+  if (existing) return existing;
+  const walk = getCachedMeshProfile(team, leagueSlug, beforeDate)
+    .catch(() => null)
+    .finally(() => meshInFlight.delete(key));
+  meshInFlight.set(key, walk);
+  return walk;
+}
+
+/** In-flight aggregator walk, keyed per fixture (one walk, N waiters). */
+const statsInFlight = new Map<string, Promise<CanonicalMatchStats | null>>();
+
+function fetchStatsOnce(fx: FixtureLite): Promise<CanonicalMatchStats | null> {
+  const key = `${fx.leagueSlug}|${fx.id}|${fx.state ?? ""}`;
+  const existing = statsInFlight.get(key);
+  if (existing) return existing;
+
+  const walk = statsAggregator
+    .fetch({
+      leagueSlug: fx.leagueSlug,
+      eventId:    fx.id,
+      homeTeam:   fx.home.name,
+      awayTeam:   fx.away.name,
+      date:       fx.date,
+      // Pre-match fixtures have no match statistics yet — sources route to
+      // historical team stats instead of an empty /fixtures/statistics call.
+      state:      fx.state,
+    })
+    .catch(() => null)
+    .finally(() => {
+      statsInFlight.delete(key);
+    });
+
+  statsInFlight.set(key, walk);
+  return walk;
 }
 
 /** Real-data + mesh profiles (async — used by live single-match route). */
@@ -204,8 +286,8 @@ export async function runEngineFromRealWithProfiles(
   let profiles: RealProfiles | undefined;
   try {
     const [home, away] = await Promise.all([
-      getCachedMeshProfile(fx.home.name, fx.leagueSlug, beforeDate).catch(() => null),
-      getCachedMeshProfile(fx.away.name, fx.leagueSlug, beforeDate).catch(() => null),
+      meshProfileOnce(fx.home.name, fx.leagueSlug, beforeDate),
+      meshProfileOnce(fx.away.name, fx.leagueSlug, beforeDate),
     ]);
     if (home || away) profiles = { home, away };
   } catch {
@@ -213,9 +295,10 @@ export async function runEngineFromRealWithProfiles(
   }
 
   // ── Fast path: mesh profiles present → skip the aggregator walk ───────────
-  // The mesh wins on source quality and the 12-source walk returns SYNTHETIC
-  // for every fixture while costing ~5s per match. When BOTH profiles carry
-  // samples the aggregator cannot add anything, so skip it entirely.
+  // The mesh wins on source quality (it is the only source with measured
+  // per-match variance) and the 12-source walk costs seconds per fixture. When
+  // BOTH profiles carry samples the aggregator cannot add anything, so it is
+  // skipped entirely.
   const haveMesh =
     (profiles?.home?.samples ?? 0) > 0 &&
     (profiles?.away?.samples ?? 0) > 0;
@@ -245,26 +328,14 @@ export async function runEngineFromRealWithProfiles(
   // Grounds the 12-factor ranking in REAL per-match stats. Null when no source
   // has anything for the fixture — the stats-backed factors are then excluded
   // and their weight redistributed (no simulated values).
-  // NOTE: only reached when the mesh fast-path above misses (rare). Budget is
-  // 4s — most sources fail fast and the slow ones never succeed anyway.
-  let stats: CanonicalMatchStats | null = null;
-  try {
-    stats = await Promise.race([
-      statsAggregator.fetch({
-        leagueSlug: fx.leagueSlug,
-        eventId:    fx.id,
-        homeTeam:   fx.home.name,
-        awayTeam:   fx.away.name,
-        date:       fx.date,
-        // Pre-match fixtures have no match statistics yet — sources route to
-        // historical team stats instead of an empty /fixtures/statistics call.
-        state:      fx.state,
-      }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
-    ]);
-  } catch {
-    stats = null;
-  }
+  //
+  // The walk itself is bounded by the aggregator's per-source 3000 ms ceiling
+  // and its parallel priority levels; the old 4 s `Promise.race` left the walk
+  // running in the background after abandoning it, so a slow fixture kept
+  // burning sockets and provider quota. Concurrent callers (the four ranking
+  // modes of one request) share a single in-flight walk instead of starting
+  // four.
+  const stats = await fetchStatsOnce(fx);
 
   const opts: SelectOptions = {
     stats,

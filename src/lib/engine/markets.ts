@@ -24,12 +24,8 @@ import {
   poissonSf,
   negBinomOver,
   betaBinomOver,
-  wilsonInterval,
-  coefficientOfVariation,
-  trimmedMean,
+  evidenceConfidence,
   binaryEntropy,
-  hashString,
-  seededRng,
   clamp,
   round,
 } from "./stats";
@@ -326,13 +322,15 @@ export function probRunOfEither(goalShare: number, lambdaTotal: number, k = 3): 
 
 export class MarketEngine {
   private markets: Market[] = [];
-  private rng: () => number;
-  private effN: number;
   private counter = 0;
+  /** Real matches behind the inputs (never a completeness-derived guess). */
+  private readonly samples: number;
+  /** Fraction of the model's real input slots that were actually filled. */
+  private readonly coverage: number;
 
   constructor(private match: LockedMatchObject, private lam: LambdaSet) {
-    this.rng  = seededRng(hashString(`${match.homeTeam}|${match.awayTeam}|${match.date}|mk`));
-    this.effN = Math.round(45 + (match.dataCompletenessScore / 100) * 90);
+    this.samples  = Math.max(0, Math.floor(match.evidenceSamples ?? 0));
+    this.coverage = clamp(match.evidenceCoverage ?? 0, 0, 1);
   }
 
   // ─── Core factory ──────────────────────────────────────────────────────────
@@ -354,34 +352,28 @@ export class MarketEngine {
     const selection = pickA ? sideA : sideB;
     const base      = pickA ? pA : 1 - pA;
 
-    // L5: 8-agent ensemble consensus
-    const agents: number[] = [];
-    for (let i = 0; i < 8; i++) {
-      const jitter = (this.rng() - 0.5) * 0.05 * (1 + (this.match.fallbackMode ? 0.8 : 0));
-      agents.push(clamp(base + jitter, 0.001, 0.999));
-    }
-    const di  = coefficientOfVariation(agents);
-    let hit   = trimmedMean(agents, 0.1);
-    if (di >= 0.05 && di < 0.15) hit -= 0.015;
-    hit = clamp(hit, 0.001, 0.999);
+    // Confidence is derived from REAL evidence only: the real match count
+    // behind the inputs (mesh/boxscore samples or ESPN form games) and the
+    // coverage of the model's real input slots. There is no seeded jitter, no
+    // agent ensemble and no completeness-derived pseudo sample size — a market
+    // with no observations behind it publishes a degenerate interval instead
+    // of a fabricated one.
+    const conf = evidenceConfidence(base, this.samples, this.coverage);
+    const hit  = clamp(base, 0.001, 0.999);
 
-    const { lower, upper } = wilsonInterval(hit, this.effN);
-    const ciWidth  = upper - lower;
+    const { ciLower: lower, ciUpper: upper, ciWidth, mqs, disagreementIndex: di } = conf;
     const entropy  = binaryEntropy(hit);
-
-    let mqs = 10 - di * 35 - ciWidth * 30 - entropy * 2.0 + (hit - 0.5) * 1.5;
-    mqs = clamp(mqs, 0, 10);
 
     let grade: Grade;
     let rejected      = false;
     let rejectReason: string | undefined;
 
-    if (di > 0.15) {
-      grade = "D"; rejected = true; rejectReason = `DI too high (${(di * 100).toFixed(0)}%)`;
+    if (this.match.dataCompletenessScore < 45) {
+      grade = "D"; rejected = true; rejectReason = "Insufficient data (< 45% of real input slots filled)";
+    } else if (di > 0.15) {
+      grade = "D"; rejected = true; rejectReason = `Standard error too high (${(di * 100).toFixed(0)}%)`;
     } else if (entropy > 0.9 && hit < 0.60) {
       grade = "D"; rejected = true; rejectReason = `Entropy too high (${entropy.toFixed(2)})`;
-    } else if (this.match.dataCompletenessScore < 45) {
-      grade = "D"; rejected = true; rejectReason = "Insufficient data (< 5 matches)";
     } else if (di < 0.05 && ciWidth < 0.05 && mqs > 8.8) {
       grade = "A";
     } else if (di < 0.10 && ciWidth < 0.09 && mqs > 7.2) {
@@ -392,8 +384,12 @@ export class MarketEngine {
       grade = "D"; rejected = true; rejectReason = `Below Grade C thresholds (MQS ${mqs.toFixed(1)})`;
     }
 
+    const sampleNote = conf.sampleBacked
+      ? `${this.samples} real matches`
+      : "sample size unknown (interval not widened)";
+
     const explanation: PickExplanation = customExplanation ?? {
-      whyQualified:        `Passed 5-step gate with MQS ${mqs.toFixed(1)}/10, DI ${(di * 100).toFixed(1)}% (< 8%), 90% Wilson CI [${(lower * 100).toFixed(1)}%–${(upper * 100).toFixed(1)}%].`,
+      whyQualified:        `Quality gate: MQS ${mqs.toFixed(1)}/10, standard error ${(di * 100).toFixed(1)}%, 90% Wilson CI [${(lower * 100).toFixed(1)}%–${(upper * 100).toFixed(1)}%] on ${sampleNote}; input coverage ${(this.coverage * 100).toFixed(0)}%.`,
       whySelectedForMatch: `${this.match.homeTeam} vs ${this.match.awayTeam} (${this.match.tournamentStage}): expected intensity rate aligns with line ${selection}.`,
       whyOutcomePossible:  `Mathematical distribution yields ${(hit * 100).toFixed(1)}% probability based on historical base rates & team form.`,
     };

@@ -100,12 +100,14 @@ const SOURCE_ENV_REQUIREMENTS: Partial<Record<StatSourceName, string[]>> = {
 };
 
 /**
- * Per-source fetch budget. 12s matches the HTTP layer default; raise it via
- * STATS_SOURCE_TIMEOUT_MS only if sources are legitimately slow — a longer
- * budget means a hung source stalls the whole fixture feed for longer.
+ * Per-source fetch budget. The repository constitution sets a hard 3000 ms
+ * ceiling on external calls; a source that cannot answer inside it is treated
+ * as unavailable (the walk moves on), never allowed to stall the fixture.
  */
-const DEFAULT_SOURCE_TIMEOUT_MS = Number(process.env.STATS_SOURCE_TIMEOUT_MS) || 12_000;
+const DEFAULT_SOURCE_TIMEOUT_MS = Number(process.env.STATS_SOURCE_TIMEOUT_MS) || 3_000;
 const DEFAULT_COOLDOWN_MS = 5 * 60_000;
+/** Max sources fetched concurrently inside one priority level. */
+const PARALLEL_LEVEL_CAP = 4;
 const DEFAULT_CACHE_TTL_MS = 2 * 60 * 60_000;
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -578,6 +580,49 @@ export class StatsAggregator {
     else this.cache.clear();
   }
 
+  /**
+   * Group an ordered source list into priority levels.
+   *
+   * Two sources share a level when the earlier one cannot shadow the later:
+   * either they declare no overlapping capability, or the earlier one has
+   * already proven healthy and complete in this process. Sources that do
+   * overlap are kept in separate, ordered levels so "higher priority wins per
+   * field" holds exactly as it did in the serial walk. Levels never exceed
+   * `PARALLEL_LEVEL_CAP` so a bad registry cannot open a flood of sockets.
+   */
+  private priorityLevels(priority: string[]): string[][] {
+    const levels: string[][] = [];
+    for (const source of priority) {
+      const caps = this.capabilitiesOf(source);
+      let placed = false;
+      for (const level of levels) {
+        if (level.length >= PARALLEL_LEVEL_CAP) continue;
+        const shadowed = level.some((other) => {
+          if (this.provenComplete(other)) return false;
+          const otherCaps = this.capabilitiesOf(other);
+          // An empty capability list proves nothing about disjointness, so the
+          // pair is treated as overlapping and kept in ordered levels.
+          if (caps.size === 0 || otherCaps.size === 0) return true;
+          return [...caps].some((c) => otherCaps.has(c));
+        });
+        if (!shadowed) { level.push(source); placed = true; break; }
+      }
+      if (!placed) levels.push([source]);
+    }
+    return levels;
+  }
+
+  private capabilitiesOf(source: string): Set<string> {
+    const handler = this.handlers[source as StatSourceName];
+    return new Set(handler?.capabilities ?? []);
+  }
+
+  /** A source that has previously returned a complete payload for a fixture. */
+  private provenComplete(source: string): boolean {
+    const health = this.health.get(source);
+    return (health?.lastSuccessFields ?? 0) >= TOTAL_STAT_SLOTS;
+  }
+
   private isCoolingDown(source: string, now = Date.now()): boolean {
     const until = this.cooldowns.get(source);
     return until !== undefined && until > now;
@@ -687,83 +732,106 @@ export class StatsAggregator {
     // Log the chain up front so a truncated/hanging walk is visible in the log.
     this.logSink(`[stats] ${key} — walk ${priority.join(" → ")} (timeout ${this.sourceTimeoutMs}ms/source)`);
 
-    for (const [index, source] of priority.entries()) {
-      const step = `${index + 1}/${priority.length}`;
+    // ── Parallel, priority-batched walk ──────────────────────────────────────
+    // Sources at the same priority level are independent, so they are fetched
+    // concurrently (`Promise.allSettled`) instead of one after another: the
+    // serial chain cost up to 12 × timeout per fixture. Merge stays strictly
+    // priority-ordered — level N is merged before level N+1 is even attempted —
+    // so the per-field "higher priority wins" contract is unchanged, and the
+    // walk stops at the first level where `isComplete(stats)` is true.
+    const levels = this.priorityLevels(priority);
+    let step = 0;
+    for (const level of levels) {
+      const live: string[] = [];
+      for (const source of level) {
+        step += 1;
+        const stepLabel = `${step}/${priority.length}`;
+
+        if (this.isCoolingDown(source)) {
+          const until = this.cooldowns.get(source) ?? 0;
+          const detail = `rate-limited earlier — cooldown active (${Math.max(0, Math.round((until - Date.now()) / 1000))}s left)`;
+          attempts.push({ source, status: "cooldown", fields: 0, detail, reason: "cooldown", http: [] });
+          this.logSink(`[stats] ${key} ${stepLabel} ${source} → SKIP ${detail}`);
+          continue;
+        }
+
+        const handler = this.handlers[source as StatSourceName];
+        if (!handler) {
+          attempts.push({ source, status: "unavailable", fields: 0, detail: "no handler registered", reason: "no-handler", http: [] });
+          this.logSink(`[stats] ${key} ${stepLabel} ${source} → SKIP no handler registered`);
+          continue;
+        }
+
+        if (!this.gateAllows(handler, match, source)) {
+          const missing = missingEnvVars(source);
+          const detail = missing.length
+            ? `key missing (${missing.join(" or ")} unset in env)`
+            : `not applicable to ${match.leagueSlug} / event ${match.eventId}`;
+          attempts.push({
+            source,
+            status: "unavailable",
+            fields: 0,
+            detail,
+            reason: missing.length ? "key-missing" : "not-applicable",
+            http: [],
+          });
+          this.logSink(`[stats] ${key} ${stepLabel} ${source} → SKIP ${detail}`);
+          continue;
+        }
+
+        live.push(source);
+      }
+
+      if (!live.length) continue;
+
       const attemptStart = Date.now();
+      const settled = await Promise.all(
+        live.map((source) => this.trySource(source, match)),
+      );
 
-      // ── Gate 1: rate-limit cooldown ────────────────────────────────────────
-      if (this.isCoolingDown(source)) {
-        const until = this.cooldowns.get(source) ?? 0;
-        const detail = `rate-limited earlier — cooldown active (${Math.max(0, Math.round((until - Date.now()) / 1000))}s left)`;
-        attempts.push({ source, status: "cooldown", fields: 0, detail, reason: "cooldown", http: [] });
-        this.logSink(`[stats] ${key} ${step} ${source} → SKIP ${detail}`);
-        continue;
-      }
+      // Merge in priority order (live[] preserves the level's order).
+      for (let i = 0; i < live.length; i++) {
+        const source = live[i];
+        const { payload, error, http } = settled[i];
 
-      // ── Gate 2: handler registered? ────────────────────────────────────────
-      const handler = this.handlers[source];
-      if (!handler) {
-        attempts.push({ source, status: "unavailable", fields: 0, detail: "no handler registered", reason: "no-handler", http: [] });
-        this.logSink(`[stats] ${key} ${step} ${source} → SKIP no handler registered`);
-        continue;
-      }
+        if (!payload) {
+          const failure = describeFailure(http, error);
+          attempts.push({
+            source,
+            status: error ? "error" : "empty",
+            fields: 0,
+            detail: error ? `${error} | ${failure.detail}` : failure.detail,
+            reason: failure.reason,
+            http,
+          });
+          this.logSink(
+            `[stats] ${key} ${source} → FAIL ${failure.detail} (${Date.now() - attemptStart}ms)`,
+          );
+          continue;
+        }
 
-      // ── Gate 3: no-network applicability (key present? league covered?) ────
-      if (!this.gateAllows(handler, match, source)) {
-        const missing = missingEnvVars(source);
-        const detail = missing.length
-          ? `key missing (${missing.join(" or ")} unset in env)`
-          : `not applicable to ${match.leagueSlug} / event ${match.eventId}`;
+        const filled = mergePayload(stats, payload, source, contributions, fieldSources);
         attempts.push({
           source,
-          status: "unavailable",
-          fields: 0,
-          detail,
-          reason: missing.length ? "key-missing" : "not-applicable",
-          http: [],
-        });
-        this.logSink(`[stats] ${key} ${step} ${source} → SKIP ${detail}`);
-        continue;
-      }
-
-      // ── Fetch + merge ──────────────────────────────────────────────────────
-      const { payload, error, http } = await this.trySource(source, match);
-
-      if (!payload) {
-        const failure = describeFailure(http, error);
-        attempts.push({
-          source,
-          status: error ? "error" : "empty",
-          fields: 0,
-          detail: error ? `${error} | ${failure.detail}` : failure.detail,
-          reason: failure.reason,
+          status: filled > 0 ? "ok" : "empty",
+          fields: filled,
+          detail:
+            filled > 0
+              ? `merged ${filled} field(s) in ${Date.now() - attemptStart}ms`
+              : `payload returned but no field was still empty (${httpSummary(http)})`,
+          reason: filled > 0 ? "merged" : "empty-payload",
           http,
         });
         this.logSink(
-          `[stats] ${key} ${step} ${source} → FAIL ${failure.detail} (${Date.now() - attemptStart}ms)`,
+          `[stats] ${key} ${source} → ${filled > 0 ? "OK" : "EMPTY"} ` +
+          `${filled} field(s) | ${httpSummary(http)} | total ${nonNullFieldCount(stats)}/${TOTAL_STAT_SLOTS} (${Date.now() - attemptStart}ms)`,
         );
-        continue;
       }
 
-      const filled = mergePayload(stats, payload, source, contributions, fieldSources);
-      attempts.push({
-        source,
-        status: filled > 0 ? "ok" : "empty",
-        fields: filled,
-        detail:
-          filled > 0
-            ? `merged ${filled} field(s) in ${Date.now() - attemptStart}ms`
-            : `payload returned but no field was still empty (${httpSummary(http)})`,
-        reason: filled > 0 ? "merged" : "empty-payload",
-        http,
-      });
-      this.logSink(
-        `[stats] ${key} ${step} ${source} → ${filled > 0 ? "OK" : "EMPTY"} ` +
-        `${filled} field(s) | ${httpSummary(http)} | total ${nonNullFieldCount(stats)}/${TOTAL_STAT_SLOTS} (${Date.now() - attemptStart}ms)`,
-      );
-
-      if (source === "API-Football" && isComplete(stats)) {
-        this.logSink(`[stats] ${key} — API-Football covered every per-match stat; breaking early (remaining sources skipped)`);
+      // Stop as soon as a level completed the payload — later (lower-priority)
+      // levels cannot add anything once every slot is filled.
+      if (isComplete(stats)) {
+        this.logSink(`[stats] ${key} — every per-match stat filled at priority level ${levels.indexOf(level) + 1}; remaining sources skipped`);
         break;
       }
     }
@@ -780,7 +848,7 @@ export class StatsAggregator {
             ? `${gated} source(s) skipped for a missing API key — check .env.local`
             : "sources responded but normalised no usable fields";
       this.logSink(
-        `[stats] ${key} — no source contributed any field → SYNTHETIC BASELINE | ${verdict} | ` +
+        `[stats] ${key} — no source contributed any field → NO DATA (null returned, no baseline is synthesised) | ${verdict} | ` +
         `attempts ${attempts.map((a) => `${a.source}=${a.status}${a.reason ? `:${a.reason}` : ""}`).join(", ") || "no sources"}`,
       );
       return this.finishWalk(match, key, attempts, null, null, 0, fieldSources);
@@ -848,7 +916,7 @@ export class StatsAggregator {
       : "no failures";
     const outcome = stats
       ? `source ${primarySource ?? "unknown"} (${fieldCount} fields)`
-      : "SYNTHETIC";
+      : "NO DATA (null)";
     this.logSink(
       `[aggregator] ${match.leagueSlug}:${match.eventId} — ${attempts.length} sources tried. ` +
       `${failedPart} → ${outcome}`,
