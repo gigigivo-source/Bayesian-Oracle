@@ -10,15 +10,15 @@
 //
 // The resolution is that the secret never travels. This action runs on the
 // server, and stores a SHA-256 derivation of APP_SECRET in an httpOnly cookie.
-// The guard (`isAuthorizedApp`) accepts that derivation as a credential. The
-// browser holds something it cannot use anywhere else and cannot reverse.
+// The guard (`isAuthorizedApp`) accepts that derived value as a bearer
+// credential for this app; the raw server secret never enters the browser
+// bundle. Rotating APP_SECRET invalidates every issued cookie.
 //
-// This is NOT a login flow. There is no user table and no session store; the
-// "session" is possession of the derivation, and rotating APP_SECRET expires
-// every cookie that was ever issued. That is the right scope for a
-// single-operator app, and it avoids the schema change Step 6 ruled out.
+// This is NOT a login flow. There is no user table and no session store; it is
+// the smallest single-operator mechanism that satisfies Step 6 without a
+// schema change.
 
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import {
   APP_AUTH_COOKIE,
   appAuthCookieToken,
@@ -36,24 +36,89 @@ export interface ArmResult {
 /** One year. The cookie is a credential, not a session; it is refreshed on use. */
 const MAX_AGE_S = 60 * 60 * 24 * 365;
 
+function isLoopbackHost(authority: string | null): boolean {
+  if (!authority) return false;
+
+  // Host and X-Forwarded-Host may include a port or a proxy list. Only permit
+  // exact loopback hostnames; private/LAN IPs are intentionally not trusted
+  // because any other device on the same network could reach them too.
+  const values = authority.split(",");
+  return values.length > 0 && values.every((candidate) => {
+    const value = candidate.trim().toLowerCase();
+    if (!value || /[\/\\@?#\s]/.test(value)) return false;
+
+    let hostname = value;
+    if (value.startsWith("[")) {
+      const close = value.indexOf("]");
+      if (close < 0) return false;
+      hostname = value.slice(1, close);
+    } else {
+      const colon = value.lastIndexOf(":");
+      if (colon >= 0 && value.indexOf(":") === colon) {
+        hostname = value.slice(0, colon);
+      }
+    }
+
+    hostname = hostname.replace(/\.$/, "");
+    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+  });
+}
+
+/**
+ * Called by the root-layout bridge on mount. In a local development run, the
+ * server can arm a loopback browser automatically from its server-only
+ * APP_SECRET. This is deliberately unavailable in production and through
+ * non-loopback hosts: otherwise an anonymous request could mint its own
+ * credential and nullify the route guards. Remote/production devices continue
+ * through the one-time key form below.
+ */
+export async function bootstrapAuthAction(): Promise<{ armed: boolean; protected: boolean }> {
+  const secret = appSecret();
+  if (secret.length === 0) return { armed: false, protected: false };
+
+  const jar = await cookies();
+  const token = jar.get(APP_AUTH_COOKIE)?.value ?? "";
+  const expected = appAuthCookieToken(secret);
+  const armed = [expected, secret].reduce(
+    (valid, candidate) => safeEqual(token, candidate) || valid,
+    false,
+  );
+  if (armed) return { armed: true, protected: true };
+
+  // No zero-click credential minting in production. Restrict local automatic
+  // setup to loopback hostnames; do not trust a LAN IP or a public deployment.
+  const secureCookie = process.env.NODE_ENV === "production";
+  if (secureCookie) {
+    return { armed: false, protected: true };
+  }
+  const requestHeaders = await headers();
+  const requestHost = requestHeaders.get("host");
+  const forwardedHost = requestHeaders.get("x-forwarded-host");
+  if (
+    !isLoopbackHost(requestHost) ||
+    (forwardedHost !== null && !isLoopbackHost(forwardedHost))
+  ) {
+    return { armed: false, protected: true };
+  }
+
+  jar.set(APP_AUTH_COOKIE, expected, {
+    httpOnly: true,
+    sameSite: "strict",
+    secure: secureCookie,
+    path: "/",
+    maxAge: MAX_AGE_S,
+  });
+  return { armed: true, protected: true };
+}
+
 /**
  * Issue the httpOnly cookie when the caller proves it may.
  *
  * The proof is `setupKey`, compared to APP_SECRET with the same constant-time
- * primitive the routes use. The browser never needs this value: the page calls
- * `armAction()` with no argument, and the action reports `disabled`.
- *
- * WHY THERE IS NO ZERO-CLICK PATH.
- *
- * An earlier draft armed the cookie automatically on app load. It cannot work
- * here. `secure: true` is required in production (this app deploys to Vercel),
- * and browsers refuse to store a `Secure` cookie that arrives over plain HTTP.
- * So on http://localhost or a Termux http://<lan-ip>:3000, the automatic path
- * would set a cookie the browser silently drops — the UI would look fine and
- * every write would 401. Worse, in production a zero-click arm endpoint would
- * be a public route that hands a working credential to any unauthenticated
- * caller, making the whole lockdown cosmetic. Requiring the key removes both
- * failures at the cost of one one-time entry on the device.
+ * primitive the routes use. The browser submits it only from the password
+ * field on `/setup`; it is never compiled into the client bundle. The local
+ * development bridge can arm loopback browsers automatically, but production
+ * and non-loopback hosts always require this explicit proof.
  */
 export async function armAction(setupKey?: string): Promise<ArmResult> {
   const secret = appSecret();
@@ -114,8 +179,11 @@ export async function armStatus(): Promise<{ armed: boolean; protected: boolean 
   if (secret.length === 0) return { armed: false, protected: false };
   const jar = await cookies();
   const token = jar.get(APP_AUTH_COOKIE)?.value ?? "";
-  if (token.length === 0) return { armed: false, protected: true };
-  return { armed: safeEqual(token, appAuthCookieToken(secret)), protected: true };
+  const armed = [secret, appAuthCookieToken(secret)].reduce(
+    (valid, candidate) => safeEqual(token, candidate) || valid,
+    false,
+  );
+  return { armed, protected: true };
 }
 
 /** Clear the cookie. Used by the setup page's "disarm" control. */

@@ -12,9 +12,9 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const armStatusMock = vi.fn();
+const bootstrapAuthMock = vi.fn();
 vi.mock("@/app/actions/auth", () => ({
-  armStatus: () => armStatusMock(),
+  bootstrapAuthAction: () => bootstrapAuthMock(),
 }));
 
 import { AuthBridge } from "./AuthBridge";
@@ -29,7 +29,7 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   assignMock.mockReset();
-  armStatusMock.mockReset();
+  bootstrapAuthMock.mockReset();
 
   // happy-dom's location is read-only; replace just the two members we use.
   Object.defineProperty(globalThis, "location", {
@@ -56,38 +56,39 @@ async function mount(): Promise<void> {
 
 describe("AuthBridge", () => {
   it("sends an unarmed device to /setup when writes are protected", async () => {
-    armStatusMock.mockResolvedValue({ armed: false, protected: true });
+    bootstrapAuthMock.mockResolvedValue({ armed: false, protected: true });
     await mount();
+    expect(bootstrapAuthMock).toHaveBeenCalledTimes(1);
     expect(assignMock).toHaveBeenCalledWith("/setup");
   });
 
   it("does nothing when the device is already armed", async () => {
-    armStatusMock.mockResolvedValue({ armed: true, protected: true });
+    bootstrapAuthMock.mockResolvedValue({ armed: true, protected: true });
     await mount();
     expect(assignMock).not.toHaveBeenCalled();
   });
 
   it("does nothing when no APP_SECRET is configured (nothing to arm)", async () => {
-    armStatusMock.mockResolvedValue({ armed: false, protected: false });
+    bootstrapAuthMock.mockResolvedValue({ armed: false, protected: false });
     await mount();
     expect(assignMock).not.toHaveBeenCalled();
   });
 
   it("does not bounce someone who is already on /setup", async () => {
     (globalThis.location as unknown as { pathname: string }).pathname = "/setup";
-    armStatusMock.mockResolvedValue({ armed: false, protected: true });
+    bootstrapAuthMock.mockResolvedValue({ armed: false, protected: true });
     await mount();
     expect(assignMock).not.toHaveBeenCalled();
   });
 
   it("swallows a failed probe instead of taking the hub down", async () => {
-    armStatusMock.mockRejectedValue(new Error("network"));
+    bootstrapAuthMock.mockRejectedValue(new Error("network"));
     await expect(mount()).resolves.toBeUndefined();
     expect(assignMock).not.toHaveBeenCalled();
   });
 
   it("renders nothing", async () => {
-    armStatusMock.mockResolvedValue({ armed: true, protected: true });
+    bootstrapAuthMock.mockResolvedValue({ armed: true, protected: true });
     await mount();
     expect(host.innerHTML).toBe("");
   });

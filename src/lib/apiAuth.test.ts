@@ -280,10 +280,17 @@ describe("requireAppAuth / requireSchedulerAuth responses", () => {
     expect(body.reason).toBeUndefined();
   });
 
-  it("requireAppAuth returns null for a valid secret", () => {
+  it("requireAppAuth returns null for a valid bearer secret", () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("APP_SECRET", "app");
     expect(requireAppAuth(req(undefined, { authorization: "Bearer app" }))).toBeNull();
+  });
+
+  it("requireAppAuth returns null for the httpOnly cookie credential", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("APP_SECRET", "app");
+    const cookie = appAuthCookieToken("app");
+    expect(requireAppAuth(req(undefined, { cookie: `app_auth_token=${cookie}` }))).toBeNull();
   });
 
   it("requireSchedulerAuth returns 401 naming CRON_SECRET when both are missing", async () => {

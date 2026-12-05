@@ -20,9 +20,11 @@ export default function SetupPage() {
       <header className="space-y-2">
         <h1 className="text-xl font-semibold text-slate-100">Unlock this device</h1>
         <p className="text-sm leading-relaxed text-slate-400">
-          The write endpoints are protected by an app secret. Enter it once on
-          each device. It is exchanged for an <code className="text-slate-300">httpOnly</code>{" "}
-          cookie and never stored in the browser bundle.
+          The write endpoints are protected by an app secret. On localhost in
+          development, this device is armed automatically. On production or
+          another host, enter the key once here. The server exchanges it for an{" "}
+          <code className="text-slate-300">httpOnly</code> cookie; the secret is
+          never stored in the browser bundle.
         </p>
       </header>
 
