@@ -118,7 +118,7 @@ describe("home feed hook order", () => {
 
   const renderWith = async (
     Component: () => React.JSX.Element,
-    fetchImpl: () => Promise<Response>,
+    fetchImpl: (input?: RequestInfo | URL) => Promise<Response>,
   ) => {
     vi.stubGlobal("fetch", vi.fn(fetchImpl));
     const container = document.createElement("div");
@@ -160,9 +160,11 @@ describe("home feed hook order", () => {
     });
   });
 
-  it("renders an empty top feed when the feed request outright fails", async () => {
+  it("shows a retry state when the feed request outright fails", async () => {
+    vi.resetModules();
+    const { default: FreshHome } = await import("./page");
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    const { container, root } = await renderHome(async () => {
+    const { container, root } = await renderWith(FreshHome, async () => {
       throw new TypeError("fetch failed");
     });
 
@@ -170,6 +172,43 @@ describe("home feed hook order", () => {
       .map((call) => call.map(String).join(" "))
       .filter((line) => /hooks|#310|error boundary/i.test(line));
     expect(hookErrors).toEqual([]);
+    expect(container.textContent).toContain("Top Feed is temporarily unavailable");
+    expect(container.querySelector('button[type="button"]')?.textContent).toContain("Retry Top Feed");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("normalizes incomplete blocks and retries malformed top-level payloads", async () => {
+    vi.resetModules();
+    const { default: FreshHome } = await import("./page");
+    let topCalls = 0;
+    const { container, root } = await renderWith(FreshHome, async (input) => {
+      if (String(input) !== "/api/top") {
+        return { ok: true, json: async () => ({ picks: [] }) } as Response;
+      }
+      topCalls += 1;
+      return {
+        ok: true,
+        json: async () => topCalls === 1
+          ? { featured: null, extra: [] }
+          : { featured: [{ slug: "eng.1", label: "Premier League" }], extra: [] },
+      } as Response;
+    });
+
+    expect(container.textContent).toContain("Top Feed is temporarily unavailable");
+    const retryButton = [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.includes("Retry Top Feed"));
+    expect(retryButton).toBeDefined();
+
+    await act(async () => {
+      retryButton?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(topCalls).toBe(2);
+    expect(container.textContent).not.toContain("Top Feed is temporarily unavailable");
     expect(container.textContent).toContain("No matches available right now");
 
     await act(async () => {

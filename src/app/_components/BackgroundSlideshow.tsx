@@ -4,16 +4,9 @@ import { useEffect, useState } from "react";
 
 // Dark atmospheric football images — no fake player labels on stock photos
 const SLIDES = [
-  // AI-generated player-style images
-  { url: "/slides/slide1.jpg" },
-  { url: "/slides/slide2.jpg" },
-  { url: "/slides/slide3.jpg" },
-  { url: "/slides/slide4.jpg" },
-  { url: "/slides/slide5.jpg" },
-  { url: "/slides/slide6.jpg" },
-  { url: "/slides/slide7.jpg" },
-  { url: "/slides/slide8.jpg" },
-  // Dark moody real football photography
+  // Dark moody real football photography. Keep the list limited to assets that
+  // are actually shipped/available; the previous local /slides entries were
+  // absent from public/ and left the home backdrop cycling through 404s.
   { url: "https://images.pexels.com/photos/36737328/pexels-photo-36737328.jpeg?auto=compress&cs=tinysrgb&fit=crop&h=1080&w=1920" },
   { url: "https://images.pexels.com/photos/16826138/pexels-photo-16826138.jpeg?auto=compress&cs=tinysrgb&fit=crop&h=1080&w=1920" },
   { url: "https://images.pexels.com/photos/36737326/pexels-photo-36737326.jpeg?auto=compress&cs=tinysrgb&fit=crop&h=1080&w=1920" },
