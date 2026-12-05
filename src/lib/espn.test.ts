@@ -323,3 +323,56 @@ describe("fetchScoreboard — matchweek handling", () => {
     expect(unknown === null || unknown === 11).toBe(true);
   });
 });
+
+describe("safe fallbacks — the feed never throws at the UI", () => {
+  it("returns an empty array when the transport rejects", async () => {
+    fetchMock.mockImplementation(async () => {
+      throw new TypeError("fetch failed");
+    });
+
+    await expect(fetchScoreboard("eng.1", "20260916")).resolves.toEqual([]);
+  });
+
+  it("returns an empty array when the body cannot be parsed", async () => {
+    fetchMock.mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      // A proxy interstitial or truncated body — JSON.parse throws.
+      json: async () => JSON.parse("<html>upstream error</html>"),
+    }) as unknown as Response);
+
+    await expect(fetchScoreboard("eng.1", "20260916")).resolves.toEqual([]);
+  });
+
+  it("keeps the successful days when another day rejects mid-range", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (dayOf(url) === "20260917") throw new TypeError("fetch failed");
+      return scoreboard([espnEvent(dayOf(url) === "20260916" ? "100" : "300", "2026-09-16T18:30:00Z")]);
+    });
+
+    const fixtures = await fetchScoreboard("eng.1", "20260916-20260918");
+    expect(fixtures.map((f) => f.id)).toEqual(["100", "300"]);
+  });
+
+  it("returns null from fetchSummary instead of rejecting", async () => {
+    const { fetchSummary } = await import("./espn");
+    fetchMock.mockImplementation(async () => {
+      throw new TypeError("fetch failed");
+    });
+
+    await expect(fetchSummary("eng.1", "401")).resolves.toBeNull();
+  });
+
+  it("returns null from fetchSummary when the payload is unparseable", async () => {
+    const { fetchSummary } = await import("./espn");
+    fetchMock.mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => JSON.parse("not json"),
+    }) as unknown as Response);
+
+    await expect(fetchSummary("eng.1", "401")).resolves.toBeNull();
+  });
+});
