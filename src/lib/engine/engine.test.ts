@@ -1,30 +1,6 @@
-// Engine assembly tests — the scanner path emits RAW model probabilities.
-//
-// assemble() must NOT apply calibrateAgainstBacktest to any market. The
-// backtest calibration curve was fitted against the /api/match pipeline,
-// which fetches the ESPN summary and therefore produces different raw
-// probabilities; applying it to the scanner path (runEngineFromReal(fx, null),
-// anchor-only lambdas) over-shrinks by 6–13 points. The scanner path stays
-// raw until the curve is refitted against this baseline.
-//
-// These tests are the guard against silently re-introducing the pass: they
-// pin every Goals-family market — the family the reverted loop targeted — to
-// byte-for-byte equality with the raw Poisson pipeline, and additionally
-// assert the value is NOT the calibrated one wherever the curve would move
-// it (raw > 0.5). calibration.ts and calibration.test.ts are untouched; the
-// function stays exported for the refit.
-//
-// The raw pipeline is reconstructed by re-running the same deterministic
-// building blocks runEngineFromReal() uses internally (buildRealLambdas is
-// pure, and MarketEngine seeds its RNG from homeTeam|awayTeam|date), then
-// pairing markets by id. This mirrors the LockedMatchObject that
-// runEngineFromReal() builds for a null summary — only dataCompletenessScore
-// (the rejection gate) and the real evidence fields (evidenceSamples /
-// evidenceCoverage, which drive the Wilson interval and MQS) affect the
-// confidence values. There is no RNG in the market engine.
-//
-// engine.ts statically imports @/db (via ./dataMesh); mock it so the test
-// runs without a DATABASE_URL — same convention as scannerCoverage.test.ts.
+// Engine assembly tests — real inputs stay raw, while unsupported market
+// families are omitted rather than populated from model or league defaults.
+// engine.ts statically imports @/db through dataMesh; no database is needed here.
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -34,131 +10,240 @@ import { runEngineFromReal } from "./engine";
 import { buildRealLambdas } from "./realLambdas";
 import { MarketEngine } from "./markets";
 import { calibrateAgainstBacktest } from "./calibration";
-import type { FixtureLite } from "../espn";
+import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
+import type { CanonicalMatchStats, TeamStats } from "../data/types";
 import type { LockedMatchObject, Market } from "./types";
 
-// Minimal synthetic fixture — esp.1 (La Liga), pre-match, no summary,
-// no profiles: exactly the shape the VA scanner passes to runEngineFromReal.
-function espn1Fixture(): FixtureLite {
+function fixture(): FixtureLite {
   const team = (side: "home" | "away", name: string) => ({
-    id:       `${side}-id`,
+    id: `${side}-id`,
     name,
     shortName: name,
-    abbrev:   side === "home" ? "BAR" : "RMA",
-    logo:     null,
-    color:    null,
-    score:    null,
+    abbrev: side === "home" ? "HOM" : "AWY",
+    logo: null,
+    color: null,
+    score: null,
     homeAway: side,
   });
-
   return {
-    id:           "901",
-    leagueSlug:   "esp.1",
-    leagueName:   "La Liga",
-    date:         "2026-09-19T19:00:00Z",
-    state:        "pre",
+    id: "engine-real-fixture",
+    leagueSlug: "eng.1",
+    leagueName: "Premier League",
+    date: "2026-09-20T15:00:00Z",
+    state: "pre",
     statusDetail: "Scheduled",
-    venue:        null,
-    home:         team("home", "FC Barcelona"),
-    away:         team("away", "Real Madrid"),
-    neutralSite:  false,
+    venue: null,
+    home: team("home", "Home FC"),
+    away: team("away", "Away FC"),
+    neutralSite: false,
   };
 }
 
-/** The raw (uncalibrated) market pipeline for a fixture, paired by id. */
-function rawPipeline(fx: FixtureLite): Map<string, Market> {
-  const { lam, completeness } = buildRealLambdas(fx, null, undefined);
+function form(teamId: string, teamName: string, gfAvg: number, gaAvg: number, games = 5): TeamForm {
+  return {
+    teamId,
+    teamName,
+    gfAvg,
+    gaAvg,
+    points: games,
+    games: Array.from({ length: games }, (_, index) => ({
+      date: `2026-09-${String(index + 1).padStart(2, "0")}`,
+      opponent: "Opponent",
+      opponentLogo: null,
+      result: "D",
+      scoreFor: gfAvg,
+      scoreAgainst: gaAvg,
+      atVs: "vs",
+      competition: "League",
+    })),
+  };
+}
+
+function summaryWithForm(): MatchSummary {
+  return {
+    odds: null,
+    homeForm: form("home-id", "Home FC", 1.6, 1.2),
+    awayForm: form("away-id", "Away FC", 1.4, 1.1),
+    h2h: [],
+    homeLineup: [],
+    awayLineup: [],
+    lineupAvailable: false,
+    homeFormation: null,
+    awayFormation: null,
+    venue: null,
+    boxscore: null,
+  } as unknown as MatchSummary;
+}
+
+const EMPTY_TEAM_STATS: TeamStats = {
+  goals: null,
+  xg: null,
+  xgPerShot: null,
+  shots: null,
+  shotsOnTarget: null,
+  shotsOffTarget: null,
+  blockedShots: null,
+  corners: null,
+  goalKicks: null,
+  throwIns: null,
+  freeKicks: null,
+  penalties: null,
+  yellowCards: null,
+  redCards: null,
+  fouls: null,
+  offsides: null,
+  possession: null,
+  passes: null,
+  passAccuracy: null,
+  saves: null,
+  goalsConceded: null,
+  cleanSheet: null,
+  dribbling: null,
+  aerialBattlesWon: null,
+  interceptions: null,
+  tackles: null,
+  clearances: null,
+  avgCornersPerGame: null,
+  avgCardsPerGame: null,
+};
+
+function statsWithCorners(homeCorners: number, awayCorners: number): CanonicalMatchStats {
+  return {
+    home: { ...EMPTY_TEAM_STATS, corners: homeCorners },
+    away: { ...EMPTY_TEAM_STATS, corners: awayCorners },
+    metadata: {
+      source: "test-observation",
+      fetchedAt: "2026-09-20T12:00:00Z",
+      matchDate: "2026-09-20",
+      leagueSlug: "eng.1",
+    },
+  };
+}
+
+/** Rebuild the uncalibrated market set from the same real-evidence inputs. */
+function rawPipeline(
+  fx: FixtureLite,
+  sum: MatchSummary,
+  stats?: CanonicalMatchStats,
+): Map<string, Market> {
+  const { lam, completeness, evidence, formInsufficient } =
+    buildRealLambdas(fx, sum, undefined, stats);
   const match: LockedMatchObject = {
-    homeTeam:              fx.home.name,
-    awayTeam:              fx.away.name,
-    venue:                 `${fx.home.name} (Home)`,
-    venueType:             "HOME",
-    date:                  fx.date.slice(0, 10),
-    timeUtc:               new Date(fx.date).toISOString().slice(11, 16) + " UTC",
-    tournamentStage:       "League Match",
-    refereeName:           "Assigned near kickoff",
-    weatherForecast:       "Live venue conditions applied at kickoff",
-    keyInjuryFlags:        ["Lineups not yet released — predicted XI (pre-match window)"],
-    dataCompletenessScore: Math.round(completeness),
-    fallbackMode:          completeness < 45,
+    homeTeam: fx.home.name,
+    awayTeam: fx.away.name,
+    venue: sum.venue ?? fx.venue ?? `${fx.home.name} (Home)`,
+    venueType: fx.neutralSite ? "NEUTRAL" : "HOME",
+    date: fx.date.slice(0, 10),
+    timeUtc: new Date(fx.date).toISOString().slice(11, 16) + " UTC",
+    tournamentStage: "League Match",
+    refereeName: "Not reported by feed",
+    weatherForecast: "No weather feed integrated",
+    keyInjuryFlags: [],
+    dataCompletenessScore: formInsufficient
+      ? Math.min(44, Math.round(completeness))
+      : Math.round(completeness),
+    fallbackMode: formInsufficient || completeness < 45,
+    evidenceSamples: evidence.samples,
+    evidenceCoverage: evidence.coverage,
   };
-  return new Map(new MarketEngine(match, lam).buildAll().map((m) => [m.id, m]));
+  return new Map(new MarketEngine(match, lam).buildAll().map((market) => [market.id, market]));
 }
 
-/**
- * The calibration curve is the identity for raw ≤ 0.50 and strictly below it
- * above, so raw > 0.5 is the region where "equals raw" and "equals
- * calibrated" are mutually exclusive — i.e. where the negative assertions
- * below actually discriminate.
- */
 const CURVE_MOVES = (raw: number) => raw > 0.5;
 
 describe("assemble() — scanner path emits raw probabilities (no backtest calibration)", () => {
-  const fx     = espn1Fixture();
-  const result = runEngineFromReal(fx, null);
-  const raw    = rawPipeline(fx);
+  const fx = fixture();
+  const sum = summaryWithForm();
+  const stats = statsWithCorners(5.2, 4.1);
+  const result = runEngineFromReal(fx, sum, undefined, { stats });
+  const raw = rawPipeline(fx, sum, stats);
 
-  const goals   = result.markets.filter((m) => m.family === "Goals");
-  const corners = result.markets.filter((m) => m.family === "Corners");
+  const goals = result.markets.filter((market) => market.family === "Goals");
+  const corners = result.markets.filter((market) => market.family === "Corners");
 
-  it("A. leaves every Goals-family market exactly as the raw pipeline produced it", () => {
+  it("leaves every Goals-family market exactly as the raw pipeline produced it", () => {
     expect(goals.length).toBeGreaterThan(0);
-
-    for (const m of goals) {
-      const r = raw.get(m.id);
-      expect(r, `raw counterpart for ${m.id} (${m.name})`).toBeDefined();
-      // Untouched: byte-for-byte the raw pipeline's hitRate…
-      expect(m.hitRate).toBe(r!.hitRate);
-      // …and NOT the calibrated value wherever the curve would move it. If
-      // the calibration pass came back, this is the assertion that catches
-      // it: above 0.5 the curve is strictly below the identity, so equality
-      // with the calibrated value could not be a coincidence.
-      if (CURVE_MOVES(r!.hitRate)) {
-        expect(m.hitRate).not.toBe(calibrateAgainstBacktest(r!.hitRate));
+    for (const market of goals) {
+      const rawMarket = raw.get(market.id);
+      expect(rawMarket, `raw counterpart for ${market.id} (${market.name})`).toBeDefined();
+      expect(market.hitRate).toBe(rawMarket!.hitRate);
+      if (CURVE_MOVES(rawMarket!.hitRate)) {
+        expect(market.hitRate).not.toBe(calibrateAgainstBacktest(rawMarket!.hitRate));
       }
     }
-
-    // Non-vacuous: at least one goals line sits in the region where the
-    // "not calibrated" check above is discriminating.
-    const aboveHalf = goals.filter((m) => CURVE_MOVES(raw.get(m.id)?.hitRate ?? 0));
-    expect(aboveHalf.length).toBeGreaterThan(0);
+    expect(goals.some((market) => CURVE_MOVES(raw.get(market.id)?.hitRate ?? 0))).toBe(true);
   });
 
-  it("B. leaves Corners-family markets exactly as the raw pipeline produced them", () => {
+  it("leaves Corners-family markets exactly as the raw pipeline produced them", () => {
     expect(corners.length).toBeGreaterThan(0);
-
-    for (const m of corners) {
-      const r = raw.get(m.id);
-      expect(r, `raw counterpart for ${m.id} (${m.name})`).toBeDefined();
-      expect(m.hitRate).toBe(r!.hitRate);
-      if (CURVE_MOVES(r!.hitRate)) {
-        expect(m.hitRate).not.toBe(calibrateAgainstBacktest(r!.hitRate));
+    for (const market of corners) {
+      const rawMarket = raw.get(market.id);
+      expect(rawMarket, `raw counterpart for ${market.id} (${market.name})`).toBeDefined();
+      expect(market.hitRate).toBe(rawMarket!.hitRate);
+      if (CURVE_MOVES(rawMarket!.hitRate)) {
+        expect(market.hitRate).not.toBe(calibrateAgainstBacktest(rawMarket!.hitRate));
       }
     }
-
-    // Non-vacuous: at least one corners line sits in the discriminating region.
-    expect(corners.some((m) => CURVE_MOVES(raw.get(m.id)?.hitRate ?? 0))).toBe(true);
+    expect(corners.some((market) => CURVE_MOVES(raw.get(market.id)?.hitRate ?? 0))).toBe(true);
   });
 
-  it("C. applies no calibration to ANY market family", () => {
+  it("does not calibrate any generated market family", () => {
     expect(result.markets.length).toBeGreaterThan(0);
-
     const drifted: string[] = [];
-    for (const m of result.markets) {
-      const r = raw.get(m.id);
-      expect(r, `raw counterpart for ${m.id} (${m.name})`).toBeDefined();
-      if (m.hitRate !== r!.hitRate) drifted.push(`${m.id} (${m.family}): ${r!.hitRate} → ${m.hitRate}`);
+    for (const market of result.markets) {
+      const rawMarket = raw.get(market.id);
+      expect(rawMarket, `raw counterpart for ${market.id} (${market.name})`).toBeDefined();
+      if (market.hitRate !== rawMarket!.hitRate) {
+        drifted.push(`${market.id} (${market.family}): ${rawMarket!.hitRate} → ${market.hitRate}`);
+      }
     }
-    expect(drifted, "markets whose hitRate differs from the raw pipeline").toEqual([]);
+    expect(drifted).toEqual([]);
   });
 
-  it("D. is deterministic — two runs produce byte-identical corners markets", () => {
-    const again = runEngineFromReal(fx, null);
-    const cornersJson = (r: typeof result) =>
-      JSON.stringify(r.markets.filter((m) => m.family === "Corners"));
+  it("is deterministic for repeated runs with identical evidence", () => {
+    const again = runEngineFromReal(fx, sum, undefined, { stats });
+    const cornersJson = (markets: Market[]) => JSON.stringify(markets.filter((m) => m.family === "Corners"));
+    expect(cornersJson(again.markets)).toBe(cornersJson(result.markets));
+  });
+});
 
-    expect(cornersJson(again)).toBe(cornersJson(result));
-    expect(again.markets.filter((m) => m.family === "Corners").length)
-      .toBe(corners.length);
+describe("runEngineFromReal — evidence-gated market assembly", () => {
+  it("keeps missing goal/secondary lambdas null and explicitly reports omitted families", () => {
+    const result = runEngineFromReal(fixture(), null);
+
+    expect(result.lambdas["λ Home Goals"]).toBeNull();
+    expect(result.lambdas["λ Away Goals"]).toBeNull();
+    expect(result.lambdaStatuses?.["λ Home Goals"].status).toBe("insufficient_data");
+    expect(result.lambdaStatuses?.["λ Home Corners"].status).toBe("insufficient_data");
+    expect(result.markets).toHaveLength(0);
+    expect(result.scoreGrid).toBeUndefined();
+
+    const goalOmission = result.omittedMarketFamilies?.find((entry) => entry.family === "Goals");
+    expect(goalOmission).toBeDefined();
+    expect(goalOmission?.status).toBe("insufficient_data");
+    expect(goalOmission?.missingLambdas).toEqual(["homeGoals", "awayGoals"]);
+    expect(goalOmission?.reason).toMatch(/form-derived goal λ requires/);
+    expect(result.omittedMarketFamilies?.some((entry) => entry.family === "Corners")).toBe(true);
+    expect(result.totalMarkets).toBe(0);
+  });
+
+  it("builds only the independently supported family and does not synthesize other lambdas", () => {
+    const result = runEngineFromReal(fixture(), null, undefined, {
+      stats: statsWithCorners(5.2, 4.1),
+    });
+
+    expect(result.lambdas["λ Home Corners"]).toBe(5.2);
+    expect(result.lambdas["λ Away Corners"]).toBe(4.1);
+    expect(result.lambdas["λ Home Goals"]).toBeNull();
+    expect(result.lambdas["λ Home Interceptions"]).toBeNull();
+    expect(result.lambdas["λ Home Dribbling"]).toBeNull();
+    expect(result.markets.length).toBeGreaterThan(0);
+    expect(result.markets.every((market) => market.family === "Corners")).toBe(true);
+    expect(result.familyCounts).toEqual({ Corners: 26 });
+
+    const goalOmission = result.omittedMarketFamilies?.find((entry) => entry.family === "Goals");
+    expect(goalOmission?.reason).toMatch(/No reported home xG/);
+    expect(result.omittedMarketFamilies?.some((entry) => entry.family === "Interceptions")).toBe(true);
+    expect(result.omittedMarketFamilies?.some((entry) => entry.marketGroup === "Successful Dribbles")).toBe(true);
   });
 });

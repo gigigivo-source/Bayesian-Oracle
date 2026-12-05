@@ -47,6 +47,11 @@ export interface LambdaSet {
   calibrationNotes:    string[];
 }
 
+/** Lambda vector used at evidence-gated boundaries; unavailable rates stay null. */
+export type NullableLambdaSet = {
+  [K in Exclude<keyof LambdaSet, "calibrationNotes">]: number | null;
+} & Pick<LambdaSet, "calibrationNotes">;
+
 // ─── Stage modifiers ──────────────────────────────────────────────────────────
 
 function stageAttackMult(stage: string): number {

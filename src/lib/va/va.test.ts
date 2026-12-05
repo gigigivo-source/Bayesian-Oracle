@@ -1190,70 +1190,11 @@ describe("Engine — xG preference chain (realLambdas)", () => {
   });
 });
 
-// ─── Corners mesh shrinkage, one leg per match, leg probability cap ───────────
-//
-// FIX 1 — realLambdas.shrinkCorners(): sample-size-aware shrinkage of the model
-// corner λ toward the mesh mean, with per-team (9.0) and per-match (13.0)
-// ceilings. Corners swing 3-4 per match on a mean of ~5, so a 5-match mesh mean
-// must not be trusted at the fixed 0.65 weight the other stats use.
-//
-// FIX 2 — ticket.ts: at most one leg per eventId, full stop (both modes).
-//
-// FIX 3 — scanner.ts: a leg's model probability is capped at 0.90 before the EV
-// maths and before it is stored / ticketed.
+// ─── Observed corners remain source-grounded on the real path ─────────────────
+// The builder publishes only sufficiently sampled profile values; no synthetic
+// baseline, shrinkage toward an anchor, or hard-coded cap is applied.
 
-describe("Engine — corners mesh shrinkage (realLambdas)", () => {
-  it("1. blends with weight samples/(samples+10): 5 matches → 5/15, giving 5.83 not 6.625", async () => {
-    const { shrinkCorners } = await import("@/lib/engine/realLambdas");
-
-    const modelCorners = 5.0;
-    const meshMean     = 7.5;
-    const samples      = 5;
-
-    // meshWeight = min(0.65, 5 / 15) = 1/3
-    const blended = shrinkCorners(modelCorners, meshMean, samples);
-
-    expect(blended).toBeCloseTo(5.0 * (1 - 5 / 15) + 7.5 * (5 / 15), 6); // 5.8333
-    expect(blended).toBeCloseTo(5.83, 2);
-
-    // The old fixed-0.65 weight gave 6.625 — the shrinkage must NOT.
-    const oldFixedWeight = modelCorners * 0.35 + meshMean * 0.65;
-    expect(oldFixedWeight).toBeCloseTo(6.625, 3);
-    expect(blended).not.toBeCloseTo(oldFixedWeight, 2);
-    expect(blended).toBeLessThan(oldFixedWeight);
-  });
-
-  it("1b. the weight grows with the sample size and saturates at 0.65", async () => {
-    const { shrinkCorners } = await import("@/lib/engine/realLambdas");
-
-    // n = 20 → 20/30 = 0.65, i.e. the old fixed weight is the large-sample limit.
-    expect(shrinkCorners(5.0, 7.5, 20)).toBeCloseTo(5.0 * 0.35 + 7.5 * 0.65, 6);
-    expect(shrinkCorners(5.0, 7.5, 40)).toBeCloseTo(shrinkCorners(5.0, 7.5, 20), 6);
-
-    // Small samples trust the mesh less than large ones.
-    expect(shrinkCorners(5.0, 7.5, 5)).toBeLessThan(shrinkCorners(5.0, 7.5, 10));
-    expect(shrinkCorners(5.0, 7.5, 10)).toBeLessThan(shrinkCorners(5.0, 7.5, 20));
-  });
-
-  it("2. never exceeds 9.0 per team, even when the mesh mean is a wild 15", async () => {
-    const { shrinkCorners, MAX_TEAM_CORNERS } = await import("@/lib/engine/realLambdas");
-
-    expect(MAX_TEAM_CORNERS).toBe(9.0);
-
-    // Large sample → weight 0.65 → 5.0*0.35 + 15*0.65 = 11.5 → capped at 9.0.
-    const large = shrinkCorners(5.0, 15, 40);
-    expect(large).toBe(MAX_TEAM_CORNERS);
-    expect(large).toBeLessThan(5.0 * 0.35 + 15 * 0.65);
-
-    // Small sample, same wild mean → 5.0*(2/3) + 15*(1/3) = 8.33, under the cap.
-    const small = shrinkCorners(5.0, 15, 5);
-    expect(small).toBeCloseTo(5.0 * (1 - 5 / 15) + 15 * (5 / 15), 6);
-    expect(small).toBeLessThanOrEqual(MAX_TEAM_CORNERS);
-    expect(small).toBeLessThan(large);
-  });
-
-  // End-to-end through the shipped builder: a Serie A fixture whose mesh claims
-  // 15 corners per match for both sides (a small-sample hot streak).
+describe("Engine — observed corners (realLambdas)", () => {
   function serieAFixture(): FixtureLite {
     const team = (side: "home" | "away", name: string, abbrev: string) => ({
       id: `${side}-id`, name, shortName: name, abbrev,
@@ -1284,51 +1225,38 @@ describe("Engine — corners mesh shrinkage (realLambdas)", () => {
     };
   }
 
-  it("2b. end-to-end: buildRealLambdas caps team corners at 9.0 and the match total at 13.0", async () => {
-    const { buildRealLambdas, MAX_TEAM_CORNERS, MAX_TOTAL_CORNERS } =
-      await import("@/lib/engine/realLambdas");
-
-    const { lam, notes } = buildRealLambdas(serieAFixture(), null, {
+  it("publishes adequately sampled corner means exactly as observed", async () => {
+    const { buildRealLambdas } = await import("@/lib/engine/realLambdas");
+    const result = buildRealLambdas(serieAFixture(), null, {
       home: profile(40, 15),
-      away: profile(40, 15),
+      away: profile(40, 12),
     });
 
-    // Uncapped this would be 5.3*0.35 + 15*0.65 ≈ 11.6 per side (23.2 in total).
-    expect(lam.homeCorners).toBeLessThanOrEqual(MAX_TEAM_CORNERS);
-    expect(lam.awayCorners).toBeLessThanOrEqual(MAX_TEAM_CORNERS);
-    expect(lam.homeCorners + lam.awayCorners).toBeCloseTo(MAX_TOTAL_CORNERS, 6);
-    expect(notes.some((n) => n.startsWith("CORNERS CAP"))).toBe(true);
+    expect(result.lam.homeCorners).toBe(15);
+    expect(result.lam.awayCorners).toBe(12);
+    expect(result.lambdaStatuses.homeCorners.status).toBe("observed");
+    expect(result.lambdaStatuses.awayCorners.status).toBe("observed");
   });
 
-  it("2c. end-to-end: a 5-match mesh pulls the corners λ toward its mean far less than a 40-match mesh", async () => {
+  it("leaves corners null without profile evidence instead of creating a model baseline", async () => {
     const { buildRealLambdas } = await import("@/lib/engine/realLambdas");
+    const result = buildRealLambdas(serieAFixture(), null);
 
-    // Mesh mean well below the model λ, and low enough that neither the 9.0
-    // team cap nor the 13.0 total cap binds — so what is measured here is the
-    // sample-size shrinkage itself.
-    const base  = buildRealLambdas(serieAFixture(), null, undefined);
-    const thin  = buildRealLambdas(serieAFixture(), null, { home: profile(5, 3),  away: profile(5, 3)  });
-    const thick = buildRealLambdas(serieAFixture(), null, { home: profile(40, 3), away: profile(40, 3) });
-
-    const modelHome = base.lam.homeCorners;
-    expect(modelHome).toBeGreaterThan(thin.lam.homeCorners);   // the mesh does pull it down
-    expect(thin.lam.homeCorners).toBeGreaterThan(thick.lam.homeCorners);
-
-    // Distance from the model λ shrinks as the sample grows.
-    expect(Math.abs(thin.lam.homeCorners - modelHome))
-      .toBeLessThan(Math.abs(thick.lam.homeCorners - modelHome));
+    expect(result.lam.homeCorners).toBeNull();
+    expect(result.lam.awayCorners).toBeNull();
+    expect(result.lambdaStatuses.homeCorners.status).toBe("insufficient_data");
   });
 
-  it("2d. end-to-end: the 13.0 total ceiling dominates even when the team cap does not bind first", async () => {
-    const { buildRealLambdas, MAX_TOTAL_CORNERS } = await import("@/lib/engine/realLambdas");
+  it("rejects profile distributions below the minimum sample threshold", async () => {
+    const { buildRealLambdas, MIN_PROFILE_SAMPLES } = await import("@/lib/engine/realLambdas");
+    const result = buildRealLambdas(serieAFixture(), null, {
+      home: profile(MIN_PROFILE_SAMPLES - 1, 6),
+      away: profile(MIN_PROFILE_SAMPLES - 1, 4),
+    });
 
-    // A 5-match mesh of 15 corners: weight 1/3 gives ~8.6/~8.2 per side, so the
-    // 9.0 team cap never fires — but 16.8 in total still breaches the ceiling.
-    const thin = buildRealLambdas(serieAFixture(), null, { home: profile(5, 15), away: profile(5, 15) });
-
-    expect(thin.lam.homeCorners).toBeLessThan(9.0);
-    expect(thin.lam.homeCorners + thin.lam.awayCorners).toBeCloseTo(MAX_TOTAL_CORNERS, 6);
-    expect(thin.notes.some((n) => n.startsWith("CORNERS CAP"))).toBe(true);
+    expect(result.lam.homeCorners).toBeNull();
+    expect(result.lam.awayCorners).toBeNull();
+    expect(result.lambdaStatuses.homeCorners.status).toBe("insufficient_data");
   });
 });
 

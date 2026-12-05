@@ -216,24 +216,45 @@ export interface PredictResult {
 
 // ─── Deep stats vector ────────────────────────────────────────────────────────
 
+export type LambdaEvidenceStatus = "observed" | "form-derived" | "insufficient_data";
+
+/** Provenance for one expected-rate input. `insufficient_data` values are null. */
+export interface LambdaStatusDetail {
+  status: LambdaEvidenceStatus;
+  reason: string;
+  source?: string;
+  samples?: number;
+}
+
+/** A market family or sub-family withheld because one or more required rates are unavailable. */
+export interface OmittedMarketFamily {
+  /** Registry family name, e.g. "Goals" or "Goalkeeper". */
+  family: string;
+  /** Optional independent market group within a registry family. */
+  marketGroup?: string;
+  status: "insufficient_data";
+  missingLambdas: string[];
+  reason: string;
+}
+
 export interface DeepStatsVector {
-  homeXg:             number;
-  awayXg:             number;
+  homeXg:             number | null;
+  awayXg:             number | null;
   matchContext?:      MatchContextInsight;
-  homeGfAvg:          number;
-  homeGaAvg:          number;
-  awayGfAvg:          number;
-  awayGaAvg:          number;
-  homeSotAvg:         number;
-  awaySotAvg:         number;
-  homeCornersAvg:     number;
-  awayCornersAvg:     number;
-  homeCardsAvg:       number;
-  awayCardsAvg:       number;
-  homeFoulsAvg:       number;
-  awayFoulsAvg:       number;
-  homePossessionPct:  number;
-  awayPossessionPct:  number;
+  homeGfAvg:          number | null;
+  homeGaAvg:          number | null;
+  awayGfAvg:          number | null;
+  awayGaAvg:          number | null;
+  homeSotAvg:         number | null;
+  awaySotAvg:         number | null;
+  homeCornersAvg:     number | null;
+  awayCornersAvg:     number | null;
+  homeCardsAvg:       number | null;
+  awayCardsAvg:       number | null;
+  homeFoulsAvg:       number | null;
+  awayFoulsAvg:       number | null;
+  homePossessionPct:  number | null;
+  awayPossessionPct:  number | null;
   marketHomeProb:     number | null;
   marketDrawProb:     number | null;
   marketAwayProb:     number | null;
@@ -248,7 +269,11 @@ export interface DataSource { name: string; trust?: number | null; coverage: str
 export interface EngineResult {
   match:             LockedMatchObject;
   input:             PredictInput;
-  lambdas:           Record<string, number>;
+  lambdas:           Record<string, number | null>;
+  /** Real-data provenance keyed by the displayed lambda label. */
+  lambdaStatuses?:   Record<string, LambdaStatusDetail>;
+  /** Families/sub-families withheld because their required real lambdas are unavailable. */
+  omittedMarketFamilies?: OmittedMarketFamily[];
   /**
    * Dixon–Coles corrected 1X2 + Correct Score grid the score-dependent
    * markets were priced from (see `buildCorrectScoreGrid`). Optional for

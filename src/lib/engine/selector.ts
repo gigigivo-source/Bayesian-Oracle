@@ -105,8 +105,8 @@
 
 import { poissonPmf, clamp } from "./stats";
 import { marketReliability, type MatchVolatility } from "./calibration";
-import type { Market } from "./types";
-import type { LambdaSet } from "./lambdas";
+import type { LambdaStatusDetail, Market } from "./types";
+import type { NullableLambdaSet } from "./lambdas";
 import { LEAGUE_ANCHORS, getAnchors } from "./statisticalAnchors";
 import { analyseFormationMismatch } from "./players";
 import type { OddsInfo } from "../espn";
@@ -570,29 +570,36 @@ export function statFellBack(m: Market, stats: CanonicalMatchStats | null | unde
   return statConfidenceFor(m, stats) === 0.5;
 }
 
-/** Override a LambdaSet with real canonical stats where available. */
+function isFiniteLambda(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** Override a NullableLambdaSet with real canonical stats where available. */
 export function effectiveLambdas(
-  lam: LambdaSet,
+  lam: NullableLambdaSet,
   stats: CanonicalMatchStats | null | undefined,
-): LambdaSet {
-  if (!stats) return lam;
+  lambdaStatuses?: Record<string, LambdaStatusDetail>,
+): NullableLambdaSet {
+  // A real run's lambda vector is already built from the selected evidence and
+  // carries explicit availability status. Do not let this legacy scorer-side
+  // convenience path replace an unavailable/form-derived input with a separate
+  // canonical value after markets have been gated. Manual/simulator runs do not
+  // pass provenance and retain their historical behavior.
+  if (!stats || lambdaStatuses) return lam;
   const h = stats.home;
   const a = stats.away;
 
   const resolvePair = (
     realH: number | null,
     realA: number | null,
-    modelH: number,
-    modelA: number,
+    modelH: number | null,
+    modelA: number | null,
     avgH: number | null = null,
     avgA: number | null = null,
-  ): [number, number] => {
-    const hh = realH ?? avgH ?? null;
-    const aa = realA ?? avgA ?? null;
-    if (hh !== null && aa !== null) return [hh, aa];
-    if (hh !== null) return [hh, modelA];
-    if (aa !== null) return [modelH, aa];
-    return [modelH, modelA];
+  ): [number | null, number | null] => {
+    const hh = isFiniteLambda(realH) ? realH : isFiniteLambda(avgH) ? avgH : null;
+    const aa = isFiniteLambda(realA) ? realA : isFiniteLambda(avgA) ? avgA : null;
+    return [hh ?? modelH, aa ?? modelA];
   };
 
   const [homeGoals, awayGoals] = resolvePair(h.xg ?? h.goals, a.xg ?? a.goals, lam.homeGoals, lam.awayGoals);
@@ -617,7 +624,7 @@ export function effectiveLambdas(
   const [dribblingHome, dribblingAway] = resolvePair(
     h.dribbling, a.dribbling, lam.dribblingHome, lam.dribblingAway,
   );
-  const passesTotal = h.passes !== null && a.passes !== null
+  const passesTotal = isFiniteLambda(h.passes) && isFiniteLambda(a.passes)
     ? h.passes + a.passes
     : lam.passesTotal;
 
@@ -641,28 +648,33 @@ export function effectiveLambdas(
 
 // ─── λ resolver ───────────────────────────────────────────────────────────────
 
-function lambdaFor(m: Market, lam: LambdaSet, homeName: string, awayName: string): number | null {
-  const n   = m.name;
-  const sum = (a: number, b: number) => a + b;
-  if (n.includes("Total Goals"))          return sum(lam.homeGoals,    lam.awayGoals);
-  if (teamMentions(n, homeName) && n.includes("Goals")) return lam.homeGoals;
-  if (teamMentions(n, awayName) && n.includes("Goals")) return lam.awayGoals;
-  if (n.includes("Total Corners"))        return sum(lam.homeCorners,  lam.awayCorners);
-  if (teamMentions(n, homeName) && n.includes("Corners")) return lam.homeCorners;
-  if (teamMentions(n, awayName) && n.includes("Corners")) return lam.awayCorners;
-  if (n.includes("Total Cards"))          return sum(lam.homeCards,    lam.awayCards);
-  if (teamMentions(n, homeName) && n.includes("Cards")) return lam.homeCards;
-  if (teamMentions(n, awayName) && n.includes("Cards")) return lam.awayCards;
-  if (n.includes("Total SOT"))            return sum(lam.homeSot,      lam.awaySot);
-  if (teamMentions(n, homeName) && n.includes("SOT")) return lam.homeSot;
-  if (teamMentions(n, awayName) && n.includes("SOT")) return lam.awaySot;
-  if (n.includes("Total Shots"))          return sum(lam.homeShots,    lam.awayShots);
-  if (teamMentions(n, homeName) && n.includes("Shots")) return lam.homeShots;
-  if (teamMentions(n, awayName) && n.includes("Shots")) return lam.awayShots;
-  if (n.includes("Total Offsides"))       return sum(lam.homeOffsides, lam.awayOffsides);
-  if (n.includes("Total Saves"))          return sum(lam.homeSaves,    lam.awaySaves);
-  if (teamMentions(n, homeName) && n.includes("GK Saves")) return lam.homeSaves;
-  if (teamMentions(n, awayName) && n.includes("GK Saves")) return lam.awaySaves;
+function lambdaFor(m: Market, lam: NullableLambdaSet, homeName: string, awayName: string): number | null {
+  const n = m.name;
+  const value = (rate: number | null): number | null => isFiniteLambda(rate) ? rate : null;
+  const sum = (home: number | null, away: number | null): number | null => {
+    const h = value(home);
+    const a = value(away);
+    return h !== null && a !== null ? h + a : null;
+  };
+  if (n.includes("Total Goals")) return sum(lam.homeGoals, lam.awayGoals);
+  if (teamMentions(n, homeName) && n.includes("Goals")) return value(lam.homeGoals);
+  if (teamMentions(n, awayName) && n.includes("Goals")) return value(lam.awayGoals);
+  if (n.includes("Total Corners")) return sum(lam.homeCorners, lam.awayCorners);
+  if (teamMentions(n, homeName) && n.includes("Corners")) return value(lam.homeCorners);
+  if (teamMentions(n, awayName) && n.includes("Corners")) return value(lam.awayCorners);
+  if (n.includes("Total Cards")) return sum(lam.homeCards, lam.awayCards);
+  if (teamMentions(n, homeName) && n.includes("Cards")) return value(lam.homeCards);
+  if (teamMentions(n, awayName) && n.includes("Cards")) return value(lam.awayCards);
+  if (n.includes("Total SOT")) return sum(lam.homeSot, lam.awaySot);
+  if (teamMentions(n, homeName) && n.includes("SOT")) return value(lam.homeSot);
+  if (teamMentions(n, awayName) && n.includes("SOT")) return value(lam.awaySot);
+  if (n.includes("Total Shots")) return sum(lam.homeShots, lam.awayShots);
+  if (teamMentions(n, homeName) && n.includes("Shots")) return value(lam.homeShots);
+  if (teamMentions(n, awayName) && n.includes("Shots")) return value(lam.awayShots);
+  if (n.includes("Total Offsides")) return sum(lam.homeOffsides, lam.awayOffsides);
+  if (n.includes("Total Saves")) return sum(lam.homeSaves, lam.awaySaves);
+  if (teamMentions(n, homeName) && n.includes("GK Saves")) return value(lam.homeSaves);
+  if (teamMentions(n, awayName) && n.includes("GK Saves")) return value(lam.awaySaves);
   return null;
 }
 
@@ -728,7 +740,7 @@ function isResultMarket(m: Market): boolean {
  * market has no direct λ-pair mapping). Always [home, away] — consumers pick
  * the relevant side themselves. Feeds the deep-vector factor.
  */
-function lambdaPairFor(m: Market, lam: LambdaSet): [number, number] | null {
+function lambdaPairFor(m: Market, lam: NullableLambdaSet): [number | null, number | null] | null {
   const n = m.name;
   if (n.includes("Goal Kick"))                     return [lam.homeGoalKicks, lam.awayGoalKicks];
   if (n.includes("Goals"))                         return [lam.homeGoals,     lam.awayGoals];
@@ -741,6 +753,24 @@ function lambdaPairFor(m: Market, lam: LambdaSet): [number, number] | null {
   if (n.includes("Throw-ins"))                     return [lam.homeThrowIns,  lam.awayThrowIns];
   if (n.includes("Fouls"))                         return [lam.homeFouls,     lam.awayFouls];
   return null;
+}
+
+function matchVolatilityFor(
+  lam: NullableLambdaSet,
+  lambdaStatuses?: Record<string, LambdaStatusDetail>,
+): MatchVolatility | null {
+  if (
+    lambdaStatuses?.homeGoals?.status === "insufficient_data" ||
+    lambdaStatuses?.awayGoals?.status === "insufficient_data"
+  ) return null;
+  const home = isFiniteLambda(lam.homeGoals) ? lam.homeGoals : null;
+  const away = isFiniteLambda(lam.awayGoals) ? lam.awayGoals : null;
+  if (home === null || away === null) return null;
+  const totalGoals = home + away;
+  return {
+    totalGoals,
+    evenness: 1 - Math.min(1, Math.abs(home - away) / Math.max(0.5, totalGoals)),
+  };
 }
 
 // ─── Ranking context (optional enrichment data) ───────────────────────────────
@@ -907,6 +937,8 @@ export interface SelectOptions {
    * each market's λ-factor weight is multiplied by its stat-confidence.
    */
   stats?:         CanonicalMatchStats | null;
+  /** Internal real-lambda provenance; disables scorer-side lambda substitution. */
+  lambdaStatuses?: Record<string, LambdaStatusDetail>;
   /**
    * Match-explosion risk inputs for the contextual Top-1 ban (Part 1). When
    * provided, Total/Team Goals "Under X.5" (X ≥ 4) markets are demoted out of
@@ -954,7 +986,7 @@ const DEEP_VECTOR_FIELDS: StatKey[] = [
 
 /** Factor 11 — Poisson: P(selection wins) under the Poisson model. */
 function scorePoisson(
-  m: Market, lam: LambdaSet, homeName: string, awayName: string,
+  m: Market, lam: NullableLambdaSet, homeName: string, awayName: string,
 ): FactorResult {
   const lambda = lambdaFor(m, lam, homeName, awayName);
   if (lambda === null) {
@@ -972,7 +1004,7 @@ function scorePoisson(
 /** Factor 10 — Conditional λ values: margin of the real-stat-conditioned λ. */
 function scoreConditionalLambda(
   m: Market,
-  effLam: LambdaSet,
+  effLam: NullableLambdaSet,
   stats: CanonicalMatchStats | null,
   homeName: string,
   awayName: string,
@@ -1187,7 +1219,7 @@ function scoreAllDataMesh(
  */
 function scoreStats(
   m: Market,
-  ctx: MatchVolatility,
+  ctx: MatchVolatility | null,
   effectiveHitRate: number,
   stats: CanonicalMatchStats | null,
   homeName: string,
@@ -1199,7 +1231,7 @@ function scoreStats(
   const calibrationComponent =
     effectiveHitRate !== m.hitRate
       ? clamp(effectiveHitRate, 0, 1)
-      : clamp(marketReliability(m, ctx), 0, 1);
+      : clamp(marketReliability(m, ctx ?? undefined), 0, 1);
 
   const field = statFieldFor(m);
   if (stats && field) {
@@ -1283,7 +1315,12 @@ function scoreForm(
 
 /** Factor 4 — Tactical analysis (home/away, H2H, formation). */
 function scoreTactical(
-  m: Market, lam: LambdaSet, homeName: string, awayName: string, context: RankingContext | null,
+  m: Market,
+  lam: NullableLambdaSet,
+  homeName: string,
+  awayName: string,
+  context: RankingContext | null,
+  lambdaStatuses?: Record<string, LambdaStatusDetail>,
 ): FactorResult {
   const tac = context?.tactical ?? null;
   let score = 0.5;
@@ -1299,15 +1336,20 @@ function scoreTactical(
 
   // H2H scoring history — adjusts goal markets toward the historical pattern.
   const h2hUsable = !!tac && (tac.h2hGames ?? 0) >= 3;
-  if (h2hUsable && tac?.h2hGoalsAvg != null) {
+  const homeGoalLambda = isFiniteLambda(lam.homeGoals) ? lam.homeGoals : null;
+  const awayGoalLambda = isFiniteLambda(lam.awayGoals) ? lam.awayGoals : null;
+  if (
+    h2hUsable && tac?.h2hGoalsAvg != null && isGoals &&
+    lambdaStatuses?.homeGoals?.status !== "insufficient_data" &&
+    lambdaStatuses?.awayGoals?.status !== "insufficient_data" &&
+    homeGoalLambda !== null && awayGoalLambda !== null
+  ) {
     hasSignal = true;
-    const modelTotal = lam.homeGoals + lam.awayGoals;
+    const modelTotal = homeGoalLambda + awayGoalLambda;
     const ratio = tac.h2hGoalsAvg / Math.max(0.5, modelTotal);
     const adj = clamp(ratio - 1, -0.4, 0.4); // + = historically higher scoring
-    if (isGoals) {
-      if (over) score += adj * 0.5;
-      if (under) score -= adj * 0.5;
-    }
+    if (over) score += adj * 0.5;
+    if (under) score -= adj * 0.5;
   }
   // H2H result dominance (real W/D/L strings from the multi-source aggregator,
   // from the perspective of the current fixture's home team).
@@ -1397,14 +1439,32 @@ function scoreImportance(context: RankingContext | null, opts?: SelectOptions): 
 
 /** Factor 8 — Zero bias (neutralise home/away favouritism). */
 function scoreBias(
-  m: Market, lam: LambdaSet, homeName: string, awayName: string, context: RankingContext | null,
+  m: Market,
+  lam: NullableLambdaSet,
+  homeName: string,
+  awayName: string,
+  context: RankingContext | null,
+  lambdaStatuses?: Record<string, LambdaStatusDetail>,
 ): FactorResult {
   const neutral = context?.tactical?.neutralSite ?? false;
   const side = marketSide(m, homeName, awayName);
   // Total/neutral markets and neutral-venue fixtures carry no home/away exposure.
   if (side === "total" || neutral) return { score: 1.0 };
+  const homeGoalLambda = isFiniteLambda(lam.homeGoals) ? lam.homeGoals : null;
+  const awayGoalLambda = isFiniteLambda(lam.awayGoals) ? lam.awayGoals : null;
+  if (
+    lambdaStatuses?.homeGoals?.status === "insufficient_data" ||
+    lambdaStatuses?.awayGoals?.status === "insufficient_data" ||
+    homeGoalLambda === null || awayGoalLambda === null
+  ) {
+    return {
+      score: 0.5,
+      available: false,
+      gap: "goal lambdas unavailable — zero-bias factor excluded, weight redistributed",
+    };
+  }
 
-  const h = lam.homeGoals, a = lam.awayGoals;
+  const h = homeGoalLambda, a = awayGoalLambda;
   const sum = Math.max(0.5, h + a);
   const homeAdv = clamp((h - a) / sum, -1, 1);
   // A team-specific market aligned with the home/away asymmetry inherits venue
@@ -1567,15 +1627,13 @@ function scorePlayerVsPlayerForms(
 
 function scoreCalibrationClassic(
   m: Market,
-  effLam: LambdaSet,
+  _effLam: NullableLambdaSet,
   _homeName: string,
   _awayName: string,
   stats: CanonicalMatchStats | null | undefined,
+  ctx: MatchVolatility | null,
 ): FactorResult {
-  const totalGoals = effLam.homeGoals + effLam.awayGoals;
-  const evenness = 1 - Math.min(1, Math.abs(effLam.homeGoals - effLam.awayGoals) / Math.max(0.5, totalGoals));
-  const ctx: MatchVolatility = { totalGoals, evenness };
-  let raw = marketReliability(m, ctx);
+  let raw = marketReliability(m, ctx ?? undefined);
   // Under-4.5 penalty: Goals market, Under, line >=4.5, raw >0.93
   if (isUnderSelection(m)) {
     const line = lineOf(m);
@@ -1589,7 +1647,7 @@ function scoreCalibrationClassic(
 
 function scorePoissonClassic(
   m: Market,
-  effLam: LambdaSet,
+  effLam: NullableLambdaSet,
   homeName: string,
   awayName: string,
 ): FactorResult {
@@ -1765,7 +1823,7 @@ export interface ClassicMarketScore {
 
 export function scoreMarketClassic(
   m:             Market,
-  lam:           LambdaSet,
+  lam:           NullableLambdaSet,
   homeName:      string,
   awayName:      string,
   confidenceMap?: Record<string, number>,
@@ -1774,25 +1832,24 @@ export function scoreMarketClassic(
   const context = opts?.context ?? null;
   const stats   = opts?.stats ?? null;
 
-  const effLam = effectiveLambdas(lam, stats);
+  const effLam = effectiveLambdas(lam, stats, opts?.lambdaStatuses);
   const statConfidence = statConfidenceFor(m, stats);
   const statField = statFieldFor(m);
   const statFallback = statFellBack(m, stats);
 
-  const totalGoals = effLam.homeGoals + effLam.awayGoals;
-  const evenness = 1 - Math.min(1, Math.abs(effLam.homeGoals - effLam.awayGoals) / Math.max(0.5, totalGoals));
+  const volatilityContext = matchVolatilityFor(effLam, opts?.lambdaStatuses);
 
   // 11-factor scorecard
-  const calibration      = scoreCalibrationClassic(m, effLam, homeName, awayName, stats);
+  const calibration      = scoreCalibrationClassic(m, effLam, homeName, awayName, stats, volatilityContext);
   const poisson          = scorePoissonClassic(m, effLam, homeName, awayName);
   const form             = scoreForm(m, homeName, awayName, context);
   const injury           = scoreInjuryComponent(m, homeName, awayName, context);
   const volatility       = scoreVolatilityClassic(m, context);
-  const tactical         = scoreTactical(m, effLam, homeName, awayName, context);
+  const tactical         = scoreTactical(m, effLam, homeName, awayName, context, opts?.lambdaStatuses);
   const importance       = scoreImportance(context, opts);
   const leagueDepth      = scoreLeagueDepthClassic(context);
   const marketConfidence = scoreMarketConfidenceClassic(m, confidenceMap, context);
-  const zeroBias         = scoreBias(m, effLam, homeName, awayName, context);
+  const zeroBias         = scoreBias(m, effLam, homeName, awayName, context, opts?.lambdaStatuses);
   const weather          = scoreWeatherClassic(context);
 
   const factorResults: Record<ClassicFactorKey, FactorResult> = {
@@ -1994,7 +2051,7 @@ function hardSafetyRejectReasonClassic(
 
 export function selectTopPicksClassic(
   markets:        Market[],
-  lam:            LambdaSet,
+  lam:            NullableLambdaSet,
   homeName:       string,
   awayName:       string,
   confidenceMap?: Record<string, number>,
@@ -2260,7 +2317,7 @@ export interface MarketScore {
  */
 export function scoreMarket(
   m:             Market,
-  lam:           LambdaSet,
+  lam:           NullableLambdaSet,
   homeName:      string,
   awayName:      string,
   confidenceMap?: Record<string, number>,
@@ -2272,14 +2329,12 @@ export function scoreMarket(
 
   // Ground λ in real canonical stats (Part 3), and compute the market's
   // stat-confidence (1.0 = real stat for both teams, 0.5 = fallback).
-  const effLam = effectiveLambdas(lam, stats);
+  const effLam = effectiveLambdas(lam, stats, opts?.lambdaStatuses);
   const statConfidence = statConfidenceFor(m, stats);
   const statField = statFieldFor(m);
   const statFallback = statFellBack(m, stats);
 
-  const totalGoals = effLam.homeGoals + effLam.awayGoals;
-  const evenness = 1 - Math.min(1, Math.abs(effLam.homeGoals - effLam.awayGoals) / Math.max(0.5, totalGoals));
-  const ctx: MatchVolatility = { totalGoals, evenness };
+  const ctx = matchVolatilityFor(effLam, opts?.lambdaStatuses);
 
   // Under 4.5 probability calibration: markets with a raw hit rate above 0.93
   // are ranked with the penalised hit rate (adjusted = raw − (raw − 0.93) × 0.4)
@@ -2295,11 +2350,11 @@ export function scoreMarket(
   const deepStatisticalAnalysis   = scoreDeepStatisticalAnalysis(m, stats, homeName, awayName);
   const allDataMesh               = scoreAllDataMesh(context, stats, opts);
   const statsFactor               = scoreStats(m, ctx, hitRateCal.effective, stats, homeName, awayName);
-  const tacticalAnalysis          = scoreTactical(m, effLam, homeName, awayName, context);
+  const tacticalAnalysis          = scoreTactical(m, effLam, homeName, awayName, context, opts?.lambdaStatuses);
   const matchImportance           = scoreImportance(context, opts);
   const playerVsPlayerForms       = scorePlayerVsPlayerForms(m, homeName, awayName, context);
   const deepStatisticalVector     = scoreDeepStatisticalVector(stats);
-  const zeroBias                  = scoreBias(m, effLam, homeName, awayName, context);
+  const zeroBias                  = scoreBias(m, effLam, homeName, awayName, context, opts?.lambdaStatuses);
   const form                      = scoreForm(m, homeName, awayName, context);
   const conditionalLambda         = scoreConditionalLambda(m, effLam, stats, homeName, awayName);
   const poisson                   = scorePoisson(m, effLam, homeName, awayName);
@@ -2825,7 +2880,7 @@ function hardSafetyRejectReason(
 
 export function selectTopPicks(
   markets:        Market[],
-  lam:            LambdaSet,
+  lam:            NullableLambdaSet,
   homeName:       string,
   awayName:       string,
   confidenceMap?: Record<string, number>,
@@ -2849,7 +2904,7 @@ export function selectTopPicks(
 /** Rank B — balanced 12-factor engine (no mode dispatch). */
 export function rankNew(
   markets:        Market[],
-  lam:            LambdaSet,
+  lam:            NullableLambdaSet,
   homeName:       string,
   awayName:       string,
   confidenceMap?: Record<string, number>,
@@ -3225,7 +3280,7 @@ function averageMatchConfidence(
 
 export function rankHybrid(
   markets:        Market[],
-  lam:            LambdaSet,
+  lam:            NullableLambdaSet,
   homeName:       string,
   awayName:       string,
   confidenceMap?: Record<string, number>,
@@ -3587,7 +3642,7 @@ function consensusNote(s: ConsensusScore): string {
 
 export function rankConsensus(
   markets:        Market[],
-  lam:            LambdaSet,
+  lam:            NullableLambdaSet,
   homeName:       string,
   awayName:       string,
   confidenceMap?: Record<string, number>,

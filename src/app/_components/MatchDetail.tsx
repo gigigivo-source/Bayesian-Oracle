@@ -948,16 +948,54 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             ) : null}
 
             {/* Lambda Vector */}
-            <Section title="CONDITIONAL λ VALUES (EXPECTED EVENT RATES)" subtitle="Grounded strictly in deep statistics & de-vigged market odds">
+            <Section title="CONDITIONAL λ VALUES (EXPECTED EVENT RATES)" subtitle="Only evidence-backed rates are published; unavailable inputs stay null.">
               <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4 font-mono">
-                {Object.entries(result.lambdas).map(([k, v]) => (
-                  <div key={k} className="rounded-md border border-slate-700 px-3 py-2">
-                    <div className="text-[11px] text-slate-400">{k}</div>
-                    <div className="text-base font-bold text-amber-300">{v}</div>
-                  </div>
-                ))}
+                {Object.entries(result.lambdas).map(([k, v]) => {
+                  const status = result.lambdaStatuses?.[k];
+                  return (
+                    <div key={k} title={status?.reason} className="rounded-md border border-slate-700 px-3 py-2">
+                      <div className="text-[11px] text-slate-400">{k}</div>
+                      <div className={`text-base font-bold ${v === null ? "text-slate-500" : "text-amber-300"}`}>
+                        {v === null ? "Unavailable" : v}
+                      </div>
+                      {status ? (
+                        <div className={`mt-1 text-[10px] uppercase tracking-wide ${
+                          status.status === "observed" ? "text-emerald-300" :
+                          status.status === "form-derived" ? "text-sky-300" : "text-rose-300"
+                        }`}>
+                          {status.status.replace("_", " ")}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
               </div>
             </Section>
+
+            {result.omittedMarketFamilies?.length ? (
+              <Section
+                title="UNAVAILABLE MARKET FAMILIES"
+                subtitle="Markets are omitted when their required real-data lambdas are unavailable."
+              >
+                <ul className="space-y-2">
+                  {result.omittedMarketFamilies.map((omission, index) => (
+                    <li
+                      key={`${omission.family}-${omission.marketGroup ?? ""}-${index}`}
+                      className="rounded-md border border-slate-700 bg-slate-800/60 px-3 py-2"
+                    >
+                      <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-200">
+                        <span>{omission.family}</span>
+                        {omission.marketGroup ? <span className="text-slate-400">· {omission.marketGroup}</span> : null}
+                        <span className="rounded bg-rose-500/10 px-1.5 py-0.5 text-[10px] uppercase text-rose-300">
+                          {omission.status.replace("_", " ")}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-400">{omission.reason}</p>
+                    </li>
+                  ))}
+                </ul>
+              </Section>
+            ) : null}
 
             {/* Ranking debug panel — always visible so modes can be compared without switching */}
             <RankingDebugPanel
@@ -1384,6 +1422,22 @@ const IX_BASE =
   "cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60 active:scale-95";
 
 function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVector; homeName: string; awayName: string }) {
+  const format = (value: number | null, digits = 1, suffix = "") =>
+    value === null || !Number.isFinite(value) ? "Unavailable" : `${value.toFixed(digits)}${suffix}`;
+  const rows: Array<[string, string, string]> = [
+    [format(stats.homeXg, 2), "Expected Goals (xG)", format(stats.awayXg, 2)],
+    [
+      `${format(stats.homeGfAvg, 2)} / ${format(stats.homeGaAvg, 2)}`,
+      "Goals Scored / Conceded per 90",
+      `${format(stats.awayGfAvg, 2)} / ${format(stats.awayGaAvg, 2)}`,
+    ],
+    [format(stats.homeSotAvg), "SOT per match", format(stats.awaySotAvg)],
+    [format(stats.homeCornersAvg), "Corners per match", format(stats.awayCornersAvg)],
+    [format(stats.homeCardsAvg), "Yellow Cards per match", format(stats.awayCardsAvg)],
+    [format(stats.homeFoulsAvg), "Fouls Committed per match", format(stats.awayFoulsAvg)],
+    [format(stats.homePossessionPct, 0, "%"), "Possession Share Baseline", format(stats.awayPossessionPct, 0, "%")],
+  ];
+
   return (
     <div className="space-y-4">
       <div className="overflow-x-auto rounded-lg border border-slate-700 bg-slate-800 p-4">
@@ -1396,22 +1450,14 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-700 text-slate-200">
-            {[
-              [stats.homeXg.toFixed(2), "Expected Goals (xG)", stats.awayXg.toFixed(2)],
-              [`${stats.homeGfAvg.toFixed(2)} / ${stats.homeGaAvg.toFixed(2)}`, "Goals Scored / Conceded per 90", `${stats.awayGfAvg.toFixed(2)} / ${stats.awayGaAvg.toFixed(2)}`],
-              [stats.homeSotAvg.toFixed(1), "SOT per match", stats.awaySotAvg.toFixed(1)],
-              [stats.homeCornersAvg.toFixed(1), "Corners per match", stats.awayCornersAvg.toFixed(1)],
-              [stats.homeCardsAvg.toFixed(1), "Yellow Cards per match", stats.awayCardsAvg.toFixed(1)],
-              [stats.homeFoulsAvg.toFixed(1), "Fouls Committed per match", stats.awayFoulsAvg.toFixed(1)],
-              [`${stats.homePossessionPct}%`, "Possession Share Baseline", `${stats.awayPossessionPct}%`],
-            ].map(([h, label, a], i) => (
+            {rows.map(([h, label, a], i) => (
               <tr key={i}>
                 <td className="py-2 text-left font-bold text-amber-300">{h}</td>
                 <td className="py-2 px-3 text-slate-400 font-sans">{label}</td>
                 <td className="py-2 text-right font-bold text-amber-300">{a}</td>
               </tr>
             ))}
-            {stats.marketHomeProb !== null && (
+            {stats.marketHomeProb !== null && stats.marketDrawProb !== null && stats.marketAwayProb !== null && (
               <tr className="bg-amber-400/5">
                 <td className="py-2 text-left font-bold text-emerald-300">{stats.marketHomeProb}%</td>
                 <td className="py-2 px-3 text-slate-300 font-sans font-medium">De-vigged Bookmaker Implied Probs (1X2)</td>

@@ -497,8 +497,8 @@ function round4(value: number): number {
  * an empty state rather than simulate 1.35 v 1.15 and label the result.
  */
 function finiteLambda(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    return Math.min(5, Math.max(0.05, value));
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return Math.min(5, value);
   }
   return null;
 }
@@ -886,12 +886,10 @@ function enrichPredictionWithMonteCarlo(
   // publishing the result as the match's most likely scoreline is exactly the
   // fabrication the constitution forbids, so this falls through to the
   // market-derived extras (which themselves stay empty without 1X2 data).
-  const homeLambda = finiteLambda(
-    prediction.lambdas?.["λ Home Goals"] ?? prediction.deepStats?.homeXg,
-  );
-  const awayLambda = finiteLambda(
-    prediction.lambdas?.["λ Away Goals"] ?? prediction.deepStats?.awayXg,
-  );
+  // An explicit null lambda means the real-data builder had insufficient
+  // evidence. Do not bypass that status through a deep-stats fallback.
+  const homeLambda = finiteLambda(prediction.lambdas?.["λ Home Goals"]);
+  const awayLambda = finiteLambda(prediction.lambdas?.["λ Away Goals"]);
 
   try {
     if (homeLambda === null || awayLambda === null) {

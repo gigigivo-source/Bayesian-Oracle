@@ -11,12 +11,13 @@ import {
   effectiveLambdas,
   selectTopPicks,
   scoreMarket,
+  scoreMarketClassic,
   RANKING_WEIGHTS,
   FACTOR_LABELS,
   type FactorKey,
 } from "./selector";
 import type { Market } from "./types";
-import type { LambdaSet } from "./lambdas";
+import type { LambdaSet, NullableLambdaSet } from "./lambdas";
 import {
   emptyCanonicalMatchStats,
   STAT_FIELDS,
@@ -126,6 +127,44 @@ describe("effectiveLambdas", () => {
     const lam = baseLam();
     const out = effectiveLambdas(lam, null);
     expect(out).toBe(lam);
+  });
+});
+
+describe("selector null-lambda boundary", () => {
+  const unavailableGoals = {
+    homeGoals: { status: "insufficient_data" as const, reason: "No goal evidence." },
+    awayGoals: { status: "insufficient_data" as const, reason: "No goal evidence." },
+  };
+
+  function withMissingGoals(): NullableLambdaSet {
+    return { ...baseLam(), homeGoals: null, awayGoals: null };
+  }
+
+  it("scores a supported team-corners market without coercing missing goal lambdas to zero", () => {
+    const corners = market("Arsenal Corners O/U 4.5", "corners", "Over 4.5");
+    const lambdas = withMissingGoals();
+    const options = { lambdaStatuses: unavailableGoals };
+
+    const balanced = scoreMarket(corners, lambdas, HOME, AWAY, undefined, options);
+    const classic = scoreMarketClassic(corners, lambdas, HOME, AWAY, undefined, options);
+
+    expect(Number.isFinite(balanced.composite)).toBe(true);
+    expect(Number.isFinite(classic.composite)).toBe(true);
+    expect(balanced.breakdown.poisson).toBeGreaterThan(0);
+    expect(balanced.excludedFactors).toContain("zeroBias");
+    expect(balanced.excludedFactors).not.toContain("poisson");
+  });
+
+  it("excludes goal-dependent scores when a goal market is passed with missing rates", () => {
+    const goals = market("Total Goals O/U 2.5", "goals", "Over 2.5");
+    const balanced = scoreMarket(goals, withMissingGoals(), HOME, AWAY, undefined, {
+      lambdaStatuses: unavailableGoals,
+    });
+
+    expect(Number.isFinite(balanced.composite)).toBe(true);
+    expect(balanced.excludedFactors).toContain("conditionalLambda");
+    expect(balanced.excludedFactors).toContain("poisson");
+    expect(balanced.marginUnits).toBe(0);
   });
 });
 

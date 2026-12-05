@@ -1,9 +1,16 @@
 // ĞIGI GIVØ — Orchestrator (L0→L11)
 import { buildMatchContext } from "./context";
 import { buildLambdas, type LambdaSet } from "./lambdas";
-import { buildRealLambdas, type RealProfiles } from "./realLambdas";
+import {
+  buildRealLambdas,
+  MIN_PROFILE_SAMPLES,
+  type RealLambdaField,
+  type RealLambdaSet,
+  type RealLambdaStatuses,
+  type RealProfiles,
+} from "./realLambdas";
 import { getCachedMeshProfile } from "./dataMesh";
-import { MarketEngine, type CorrectScoreGrid } from "./markets";
+import { MarketEngine, type CorrectScoreGrid, type MarketLambdaSet } from "./markets";
 import {
   selectTopPicks,
   isRankingExcluded,
@@ -18,7 +25,16 @@ import { round } from "./stats";
 import { statsAggregator, type StatsFetchResult } from "../data/aggregator";
 import type { CanonicalMatchStats } from "../data/types";
 import type { TeamStatProfile } from "./sofascore";
-import type { AgentSignal, EngineResult, LockedMatchObject, Market, PredictInput, DeepStatsVector } from "./types";
+import type {
+  AgentSignal,
+  EngineResult,
+  LambdaStatusDetail,
+  LockedMatchObject,
+  Market,
+  OmittedMarketFamily,
+  PredictInput,
+  DeepStatsVector,
+} from "./types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
 
 const AGENTS: AgentSignal[] = [
@@ -84,37 +100,144 @@ function rankByHit(qualified: Market[], size: number): Market[] {
  * ranking-mode independent, so the four-mode route builds it once per fixture
  * (see `ENGINE_BUILD_TTL_MS` above) instead of four times.
  */
-const marketBuildCache = new Map<string, { markets: Market[]; scoreGrid: CorrectScoreGrid; expires: number }>();
+const marketBuildCache = new Map<string, {
+  markets: Market[];
+  scoreGrid?: CorrectScoreGrid;
+  omittedMarketFamilies: OmittedMarketFamily[];
+  expires: number;
+}>();
 
-function buildMarketsOnce(match: LockedMatchObject, lam: LambdaSet) {
+function buildMarketsOnce(
+  match: LockedMatchObject,
+  lam: MarketLambdaSet,
+  lambdaStatuses?: Partial<Record<RealLambdaField, LambdaStatusDetail>>,
+) {
   const key = [
     match.homeTeam, match.awayTeam, match.date, match.venueType,
     match.dataCompletenessScore, match.evidenceSamples ?? 0,
     (match.evidenceCoverage ?? 0).toFixed(3),
-    ...Object.entries(lam).map(([k, v]) => `${k}=${typeof v === "number" ? v.toFixed(4) : ""}`),
+    ...Object.entries(lam).map(([k, v]) =>
+      `${k}=${typeof v === "number" ? v.toFixed(4) : v === null ? "null" : ""}`),
+    JSON.stringify(lambdaStatuses ?? null),
   ].join("|");
   const hit = marketBuildCache.get(key);
   if (hit && Date.now() < hit.expires) return hit;
 
-  const engine = new MarketEngine(match, lam);
-  const built = { markets: engine.buildAll(), scoreGrid: engine.correctScoreGrid(), expires: Date.now() + ENGINE_BUILD_TTL_MS };
+  const engine = new MarketEngine(match, lam, lambdaStatuses);
+  const markets = engine.buildAll();
+  const scoreGrid = engine.hasLambdas("homeGoals", "awayGoals")
+    ? engine.correctScoreGrid()
+    : undefined;
+  const built = {
+    markets,
+    scoreGrid,
+    omittedMarketFamilies: engine.omittedMarketFamilies,
+    expires: Date.now() + ENGINE_BUILD_TTL_MS,
+  };
   // Bound the map: it exists for the duration of a multi-mode request.
   if (marketBuildCache.size > 32) marketBuildCache.clear();
   marketBuildCache.set(key, built);
   return built;
 }
 
+interface DisplayLambdaDefinition {
+  label: string;
+  fields: RealLambdaField[];
+  sum?: boolean;
+}
+
+const REAL_LAMBDA_DISPLAY: DisplayLambdaDefinition[] = [
+  { label: "λ Home Goals", fields: ["homeGoals"] },
+  { label: "λ Away Goals", fields: ["awayGoals"] },
+  { label: "λ Home Corners", fields: ["homeCorners"] },
+  { label: "λ Away Corners", fields: ["awayCorners"] },
+  { label: "λ Home Cards", fields: ["homeCards"] },
+  { label: "λ Away Cards", fields: ["awayCards"] },
+  { label: "λ Home SOT", fields: ["homeSot"] },
+  { label: "λ Away SOT", fields: ["awaySot"] },
+  { label: "λ Home Shots", fields: ["homeShots"] },
+  { label: "λ Away Shots", fields: ["awayShots"] },
+  { label: "λ Total Shots", fields: ["homeShots", "awayShots"], sum: true },
+  { label: "λ Home Offsides", fields: ["homeOffsides"] },
+  { label: "λ Away Offsides", fields: ["awayOffsides"] },
+  { label: "λ Home Goal Kicks", fields: ["homeGoalKicks"] },
+  { label: "λ Away Goal Kicks", fields: ["awayGoalKicks"] },
+  { label: "λ Home Saves", fields: ["homeSaves"] },
+  { label: "λ Away Saves", fields: ["awaySaves"] },
+  { label: "λ Home Throw-ins", fields: ["homeThrowIns"] },
+  { label: "λ Away Throw-ins", fields: ["awayThrowIns"] },
+  { label: "λ Total Throw-ins", fields: ["homeThrowIns", "awayThrowIns"], sum: true },
+  { label: "λ Home Fouls", fields: ["homeFouls"] },
+  { label: "λ Away Fouls", fields: ["awayFouls"] },
+  { label: "λ Total Aerial Duels Won", fields: ["aerialTotal"] },
+  { label: "λ Total Passes", fields: ["passesTotal"] },
+  { label: "λ Home Interceptions", fields: ["interceptionsHome"] },
+  { label: "λ Away Interceptions", fields: ["interceptionsAway"] },
+  { label: "λ Home Dribbling", fields: ["dribblingHome"] },
+  { label: "λ Away Dribbling", fields: ["dribblingAway"] },
+  { label: "P(Red Card)", fields: ["redCardProb"] },
+  { label: "P(Penalty)", fields: ["penaltyProb"] },
+];
+
+function realLambdaDisplay(realLam: RealLambdaSet): Record<string, number | null> {
+  const out: Record<string, number | null> = {};
+  for (const definition of REAL_LAMBDA_DISPLAY) {
+    const values = definition.fields.map((field) => realLam[field]);
+    out[definition.label] = values.some((value) => value === null)
+      ? null
+      : definition.sum
+        ? (values as number[]).reduce((total, value) => total + value, 0)
+        : values[0] ?? null;
+  }
+  return out;
+}
+
+function combineLambdaStatuses(
+  fields: RealLambdaField[],
+  statuses: RealLambdaStatuses,
+): LambdaStatusDetail {
+  const entries = fields.map((field) => statuses[field]);
+  const status = entries.some((entry) => entry.status === "insufficient_data")
+    ? "insufficient_data"
+    : entries.some((entry) => entry.status === "form-derived")
+      ? "form-derived"
+      : "observed";
+  const samples = entries.map((entry) => entry.samples).filter((value): value is number => value !== undefined);
+  return {
+    status,
+    reason: entries.map((entry, index) => `${fields[index]}: ${entry.reason}`).join(" "),
+    ...(entries.every((entry) => entry.source !== undefined)
+      ? { source: entries.map((entry) => entry.source).join(" + ") }
+      : {}),
+    ...(samples.length ? { samples: Math.min(...samples) } : {}),
+  };
+}
+
+function realLambdaDisplayStatuses(statuses: RealLambdaStatuses): Record<string, LambdaStatusDetail> {
+  return Object.fromEntries(REAL_LAMBDA_DISPLAY.map((definition) => [
+    definition.label,
+    combineLambdaStatuses(definition.fields, statuses),
+  ]));
+}
+
 function assemble(
   match:      LockedMatchObject,
-  lam:        LambdaSet,
+  lam:        MarketLambdaSet,
   input:      PredictInput,
   extraNotes: string[],
   deepStats?: DeepStatsVector,
   opts?:      SelectOptions,
+  realLam?:   RealLambdaSet,
+  realStatuses?: RealLambdaStatuses,
 ): EngineResult {
   // The corrected score grid the 1X2 + Correct Score families were priced from
-  // — published on the result so consumers never re-derive it.
-  const { markets, scoreGrid } = buildMarketsOnce(match, lam);
+  // — published only when both goal rates are available.
+  const marketLambdas: MarketLambdaSet = realLam ?? lam;
+  const { markets, scoreGrid, omittedMarketFamilies } =
+    buildMarketsOnce(match, marketLambdas, realStatuses);
+  const selectionOptions = realStatuses
+    ? { ...opts, lambdaStatuses: realStatuses }
+    : opts;
   const qualified  = markets.filter((m) => !m.rejected);
   const rejected   = markets.filter((m) => m.rejected);
 
@@ -124,7 +247,7 @@ function assemble(
     confidenceMap[m.id] = 1 - i / Math.max(1, rankOrder.length - 1);
   });
 
-  const selection = selectTopPicks(qualified, lam, match.homeTeam, match.awayTeam, confidenceMap, opts);
+  const selection = selectTopPicks(qualified, lam, match.homeTeam, match.awayTeam, confidenceMap, selectionOptions);
   const { top10, top5, top3, top1 } = selection;
 
   // Chip-only families (Consecutive Goals) never occupy ranked/tiered output
@@ -144,28 +267,36 @@ function assemble(
   const familyCounts: Record<string, number> = {};
   for (const m of markets) familyCounts[m.family] = (familyCounts[m.family] ?? 0) + 1;
 
-  const lambdas: Record<string, number> = {
-    "λ Home Goals":     round(lam.homeGoals, 2),
-    "λ Away Goals":     round(lam.awayGoals, 2),
-    "λ Home Corners":   round(lam.homeCorners, 2),
-    "λ Away Corners":   round(lam.awayCorners, 2),
-    "λ Home Cards":     round(lam.homeCards, 2),
-    "λ Away Cards":     round(lam.awayCards, 2),
-    "λ Home SOT":       round(lam.homeSot, 2),
-    "λ Away SOT":       round(lam.awaySot, 2),
-    "λ Total Shots":    round(lam.homeShots + lam.awayShots, 2),
-    "λ Total Throw-ins":round(lam.homeThrowIns + lam.awayThrowIns, 2),
-    "P(Red Card)":      round(lam.redCardProb, 3),
-    "P(Penalty)":       round(lam.penaltyProb, 3),
+  const roundNullable = (value: number | null, digits: number): number | null =>
+    value === null ? null : round(value, digits);
+  const roundNullableSum = (home: number | null, away: number | null, digits: number): number | null =>
+    home === null || away === null ? null : round(home + away, digits);
+  const legacyLambdas: Record<string, number | null> = {
+    "λ Home Goals":      roundNullable(lam.homeGoals, 2),
+    "λ Away Goals":      roundNullable(lam.awayGoals, 2),
+    "λ Home Corners":    roundNullable(lam.homeCorners, 2),
+    "λ Away Corners":    roundNullable(lam.awayCorners, 2),
+    "λ Home Cards":      roundNullable(lam.homeCards, 2),
+    "λ Away Cards":      roundNullable(lam.awayCards, 2),
+    "λ Home SOT":        roundNullable(lam.homeSot, 2),
+    "λ Away SOT":        roundNullable(lam.awaySot, 2),
+    "λ Total Shots":     roundNullableSum(lam.homeShots, lam.awayShots, 2),
+    "λ Total Throw-ins": roundNullableSum(lam.homeThrowIns, lam.awayThrowIns, 2),
+    "P(Red Card)":       roundNullable(lam.redCardProb, 3),
+    "P(Penalty)":        roundNullable(lam.penaltyProb, 3),
   };
+  const lambdas = realLam ? realLambdaDisplay(realLam) : legacyLambdas;
+  const displayStatuses = realStatuses ? realLambdaDisplayStatuses(realStatuses) : undefined;
 
   return {
     match, input, lambdas, scoreGrid, deepStats, agents: AGENTS,
+    ...(displayStatuses ? { lambdaStatuses: displayStatuses } : {}),
+    omittedMarketFamilies,
     markets, top1, top3, top5, top10,
     safeMode, ultraSafe, rejected, familyCounts,
     totalMarkets:    markets.length,
     qualifiedMarkets: qualified.length,
-    calibrationNotes: [...extraNotes, "Empirical calibration applied across 13 market families."],
+    calibrationNotes: [...extraNotes, "Market families were evaluated only when their required lambda inputs were available."],
     generatedAt:     new Date().toISOString(),
   };
 }
@@ -190,9 +321,9 @@ export function runEngineFromReal(
   // Carry the complete aggregator result into real-lambda provenance. When a
   // trace is supplied it is authoritative for both the stats and its source map.
   const stats = statsTrace ? statsTrace.stats : opts?.stats ?? null;
-  const buildOpts = statsTrace ? { ...opts, stats } : opts;
-  const { lam, completeness, notes, deepStats, evidence, formInsufficient } =
+  const { lam, completeness, notes, deepStats, evidence, formInsufficient, lambdaStatuses } =
     buildRealLambdas(fx, sum, profiles, stats, undefined, statsTrace);
+  const buildOpts = { ...opts, stats, lambdaStatuses };
 
   const stage = /final/i.test(fx.statusDetail ?? "")
     ? "Final"
@@ -234,7 +365,19 @@ export function runEngineFromReal(
     date:   fx.date.slice(0, 10),
   };
 
-  return assemble(match, lam, input, notes, deepStats, buildOpts);
+  // Keep unavailable rates nullable through ranking as well as assembly. The
+  // selector's λ resolvers treat missing/non-finite mappings as unavailable;
+  // this avoids relying on a cast or JavaScript null-to-zero coercion.
+  return assemble(
+    match,
+    lam,
+    input,
+    notes,
+    deepStats,
+    buildOpts,
+    lam,
+    lambdaStatuses,
+  );
 }
 
 /** In-flight mesh-profile fetch, keyed per (team, league, cutoff). */
@@ -264,8 +407,8 @@ function missingProfileFields(profiles?: RealProfiles): string[] {
     for (const field of REQUIRED_PROFILE_FIELDS) {
       const distribution = profile?.[field];
       if (
-        !distribution || distribution.n <= 0 || distribution.mean === null ||
-        !Number.isFinite(distribution.mean)
+        !distribution || !Number.isFinite(distribution.n) || distribution.n < MIN_PROFILE_SAMPLES ||
+        distribution.mean === null || !Number.isFinite(distribution.mean) || distribution.mean < 0
       ) {
         missing.push(`${side}.${field}`);
       }

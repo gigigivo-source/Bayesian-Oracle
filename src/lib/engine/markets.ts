@@ -30,8 +30,15 @@ import {
   round,
 } from "./stats";
 import { dixonColesTau } from "../data/dixonColes";
-import type { LambdaSet } from "./lambdas";
-import type { LockedMatchObject, Market, Grade, PickExplanation } from "./types";
+import type { LambdaSet, NullableLambdaSet } from "./lambdas";
+import type {
+  LambdaStatusDetail,
+  LockedMatchObject,
+  Market,
+  Grade,
+  OmittedMarketFamily,
+  PickExplanation,
+} from "./types";
 
 // ─── Dixon–Coles low-score correction (score-dependent markets) ───────────────
 //
@@ -320,17 +327,75 @@ export function probRunOfEither(goalShare: number, lambdaTotal: number, k = 3): 
   return clamp(prob, 0, 1);
 }
 
+type MarketLambdaField = Exclude<keyof LambdaSet, "calibrationNotes">;
+export type MarketLambdaSet = NullableLambdaSet;
+
 export class MarketEngine {
   private markets: Market[] = [];
   private counter = 0;
+  private readonly lambdaValues: MarketLambdaSet;
+  private readonly lambdaStatuses?: Partial<Record<MarketLambdaField, LambdaStatusDetail>>;
+  private readonly omitted: OmittedMarketFamily[] = [];
   /** Real matches behind the inputs (never a completeness-derived guess). */
   private readonly samples: number;
   /** Fraction of the model's real input slots that were actually filled. */
   private readonly coverage: number;
 
-  constructor(private match: LockedMatchObject, private lam: LambdaSet) {
+  /** Families omitted by real-data availability gates, with their missing inputs. */
+  get omittedMarketFamilies(): OmittedMarketFamily[] {
+    return [...this.omitted];
+  }
+
+  constructor(
+    private match: LockedMatchObject,
+    lambdaValues: MarketLambdaSet,
+    lambdaStatuses?: Partial<Record<MarketLambdaField, LambdaStatusDetail>>,
+  ) {
+    this.lambdaValues = lambdaValues as MarketLambdaSet;
+    this.lambdaStatuses = lambdaStatuses;
+    // Builders retain the historic numeric LambdaSet contract. They are invoked
+    // only after the corresponding fields have been checked as finite numbers.
+    this.lam = lambdaValues as LambdaSet;
     this.samples  = Math.max(0, Math.floor(match.evidenceSamples ?? 0));
     this.coverage = clamp(match.evidenceCoverage ?? 0, 0, 1);
+  }
+
+  // Builder methods are guarded by `withLambdas` before they may read this.
+  private lam: LambdaSet;
+
+  hasLambdas(...fields: MarketLambdaField[]): boolean {
+    return fields.every((field) => {
+      const value = this.lambdaValues[field];
+      return typeof value === "number" && Number.isFinite(value) && value >= 0;
+    });
+  }
+
+  private withLambdas(
+    family: string,
+    marketGroup: string | undefined,
+    required: readonly MarketLambdaField[],
+    build: () => void,
+  ): boolean {
+    const missingLambdas = required.filter((field) => !this.hasLambdas(field));
+    if (missingLambdas.length === 0) {
+      build();
+      return true;
+    }
+
+    const reason = missingLambdas.map((field) => {
+      const provenance = this.lambdaStatuses?.[field];
+      return provenance
+        ? `${field}: ${provenance.reason}`
+        : `${field}: required lambda is unavailable`;
+    }).join(" ");
+    this.omitted.push({
+      family,
+      ...(marketGroup ? { marketGroup } : {}),
+      status: "insufficient_data",
+      missingLambdas,
+      reason,
+    });
+    return false;
   }
 
   // ─── Core factory ──────────────────────────────────────────────────────────
@@ -627,36 +692,50 @@ export class MarketEngine {
     }
   }
 
-  // ─── FAMILY 9: POSSESSION / METRICS (28 lines) ────────────────────────────
+  // ─── FAMILY 9: POSSESSION / METRICS ────────────────────────────────────────
+  // These sub-families are availability-gated independently: an observed
+  // interception value cannot stand in for missing dribbles or aerials.
   private buildMetrics() {
-    const F  = "Possession / Metrics";
-    const TF = "Throw-ins";
-    // Aerials: 2
-    for (const l of [20.5, 21.5]) {
-      this.ou("AER_TOT", "Total Aerial Duels Won", F, l, poissonOver(l, this.lam.aerialTotal), this.lam.aerialTotal);
-    }
-    // Interceptions: 3 (total + team ×2, labelled "Interceptions")
-    this.ou("INT_TOT", "Total Interceptions", "Interceptions", 16,   poissonOver(16,  this.lam.interceptionsHome + this.lam.interceptionsAway), this.lam.interceptionsHome + this.lam.interceptionsAway);
-    this.ou("INT_T1",  `${this.match.homeTeam} Interceptions`, "Interceptions", 8.5, poissonOver(8.5, this.lam.interceptionsHome), this.lam.interceptionsHome);
-    this.ou("INT_T2",  `${this.match.awayTeam} Interceptions`, "Interceptions", 8.5, poissonOver(8.5, this.lam.interceptionsAway), this.lam.interceptionsAway);
-    // Dribbles: 1
-    this.ou("DRB_TOT", "Total Successful Dribbles", F, 16.5, poissonOver(16.5, this.lam.dribblingHome + this.lam.dribblingAway), this.lam.dribblingHome + this.lam.dribblingAway);
-    // Throw-ins: 11 total + 6 × 2 team = 23
-    const tiTotal = this.lam.homeThrowIns + this.lam.awayThrowIns;
-    for (const l of [25.5, 26.5, 27.5, 28.5, 29.5, 30.5, 31.5, 32.5, 33.5, 34.5, 35.5]) {
-      this.ou("TI_TOT", "Total Throw-ins", TF, l, poissonOver(l, tiTotal), tiTotal);
-    }
-    for (const l of [12.5, 13.5, 14.5, 15.5, 16.5, 17.5]) {
-      this.ou("TI_T1", `${this.match.homeTeam} Throw-ins`, TF, l, poissonOver(l, this.lam.homeThrowIns), this.lam.homeThrowIns);
-      this.ou("TI_T2", `${this.match.awayTeam} Throw-ins`, TF, l, poissonOver(l, this.lam.awayThrowIns), this.lam.awayThrowIns);
-    }
+    const F = "Possession / Metrics";
+    this.withLambdas(F, "Aerial Duels", ["aerialTotal"], () => {
+      for (const l of [20.5, 21.5]) {
+        this.ou("AER_TOT", "Total Aerial Duels Won", F, l, poissonOver(l, this.lam.aerialTotal), this.lam.aerialTotal);
+      }
+    });
+
+    this.withLambdas("Interceptions", undefined, ["interceptionsHome", "interceptionsAway"], () => {
+      const total = this.lam.interceptionsHome + this.lam.interceptionsAway;
+      this.ou("INT_TOT", "Total Interceptions", "Interceptions", 16, poissonOver(16, total), total);
+      this.ou("INT_T1", `${this.match.homeTeam} Interceptions`, "Interceptions", 8.5, poissonOver(8.5, this.lam.interceptionsHome), this.lam.interceptionsHome);
+      this.ou("INT_T2", `${this.match.awayTeam} Interceptions`, "Interceptions", 8.5, poissonOver(8.5, this.lam.interceptionsAway), this.lam.interceptionsAway);
+    });
+
+    this.withLambdas(F, "Successful Dribbles", ["dribblingHome", "dribblingAway"], () => {
+      const total = this.lam.dribblingHome + this.lam.dribblingAway;
+      this.ou("DRB_TOT", "Total Successful Dribbles", F, 16.5, poissonOver(16.5, total), total);
+    });
+
+    this.withLambdas("Throw-ins", undefined, ["homeThrowIns", "awayThrowIns"], () => {
+      const total = this.lam.homeThrowIns + this.lam.awayThrowIns;
+      for (const l of [25.5, 26.5, 27.5, 28.5, 29.5, 30.5, 31.5, 32.5, 33.5, 34.5, 35.5]) {
+        this.ou("TI_TOT", "Total Throw-ins", "Throw-ins", l, poissonOver(l, total), total);
+      }
+      for (const l of [12.5, 13.5, 14.5, 15.5, 16.5, 17.5]) {
+        this.ou("TI_T1", `${this.match.homeTeam} Throw-ins`, "Throw-ins", l, poissonOver(l, this.lam.homeThrowIns), this.lam.homeThrowIns);
+        this.ou("TI_T2", `${this.match.awayTeam} Throw-ins`, "Throw-ins", l, poissonOver(l, this.lam.awayThrowIns), this.lam.awayThrowIns);
+      }
+    });
   }
 
-  // ─── FAMILY 10: PENALTY / SENDING OFF (2 lines) ───────────────────────────
+  // ─── FAMILY 10: PENALTY / SENDING OFF ─────────────────────────────────────
   private buildPenalty() {
     const F = "Penalty / Sending Off";
-    this.add("PEN_YES", "Penalty Awarded", F, "Yes", "No", this.lam.penaltyProb, false);
-    this.add("PEN_RED", "Red Card Shown",  F, "Yes", "No", this.lam.redCardProb, false);
+    this.withLambdas(F, "Penalty Awarded", ["penaltyProb"], () => {
+      this.add("PEN_YES", "Penalty Awarded", F, "Yes", "No", this.lam.penaltyProb, false);
+    });
+    this.withLambdas(F, "Red Card Shown", ["redCardProb"], () => {
+      this.add("PEN_RED", "Red Card Shown", F, "Yes", "No", this.lam.redCardProb, false);
+    });
   }
 
   // ─── FAMILY 11: ADVANCED EVENTS (1 line) ──────────────────────────────────
@@ -675,17 +754,19 @@ export class MarketEngine {
     this.add("GSEQ_3", "3+ Consecutive Goals (Same Team)", F, "Yes", "No", poissonOver(2.5, maxG), false);
   }
 
-  // ─── FAMILY 13: GOALKEEPER (8 lines) ──────────────────────────────────────
+  // ─── FAMILY 13: GOALKEEPER ────────────────────────────────────────────────
   private buildGoalkeeper() {
     const F = "Goalkeeper";
-    // Clean sheets: 2
-    this.add("GK_CS1", `${this.match.homeTeam} GK Clean Sheet`, F, "Yes", "No", poissonPmf(0, this.lam.awayGoals), false);
-    this.add("GK_CS2", `${this.match.awayTeam} GK Clean Sheet`, F, "Yes", "No", poissonPmf(0, this.lam.homeGoals), false);
-    // Team saves O/U: 3 × 2 = 6
-    for (const l of [2.5, 3.5, 4.5]) {
-      this.ou("GK_SV1", `${this.match.homeTeam} GK Saves`, F, l, poissonOver(l, this.lam.homeSaves), this.lam.homeSaves);
-      this.ou("GK_SV2", `${this.match.awayTeam} GK Saves`, F, l, poissonOver(l, this.lam.awaySaves), this.lam.awaySaves);
-    }
+    this.withLambdas(F, "Clean Sheets", ["homeGoals", "awayGoals"], () => {
+      this.add("GK_CS1", `${this.match.homeTeam} GK Clean Sheet`, F, "Yes", "No", poissonPmf(0, this.lam.awayGoals), false);
+      this.add("GK_CS2", `${this.match.awayTeam} GK Clean Sheet`, F, "Yes", "No", poissonPmf(0, this.lam.homeGoals), false);
+    });
+    this.withLambdas(F, "Team Saves", ["homeSaves", "awaySaves"], () => {
+      for (const l of [2.5, 3.5, 4.5]) {
+        this.ou("GK_SV1", `${this.match.homeTeam} GK Saves`, F, l, poissonOver(l, this.lam.homeSaves), this.lam.homeSaves);
+        this.ou("GK_SV2", `${this.match.awayTeam} GK Saves`, F, l, poissonOver(l, this.lam.awaySaves), this.lam.awaySaves);
+      }
+    });
   }
 
   // ─── FAMILY 14: CONSECUTIVE GOALS (3 lines — chip-only markets) ─────────────
@@ -748,25 +829,28 @@ export class MarketEngine {
    * Engine published instead of re-deriving them.
    */
   correctScoreGrid(): CorrectScoreGrid {
+    if (!this.hasLambdas("homeGoals", "awayGoals")) {
+      throw new Error("Correct-score grid unavailable: both goal lambdas require real evidence.");
+    }
     return buildCorrectScoreGrid(this.lam.homeGoals, this.lam.awayGoals, DIXON_COLES_RHO);
   }
 
   buildAll(): Market[] {
-    this.buildGoals();       // F1  —115 lines
-    this.buildCorners();     // F2  — 26 lines
-    this.buildCards();       // F3  —  9 lines
-    this.buildSot();         // F4  — 25 lines
-    this.buildShots();       // F5  — 43 lines
-    this.buildOffsides();    // F6  —  7 lines
-    this.buildGoalKicks();   // F7  —  9 lines
-    this.buildSaves();       // F8  —  6 lines
-    this.buildMetrics();     // F9  — 28 lines
-    this.buildPenalty();     // F10 —  2 lines
-    this.buildAdvanced();    // F11 —  1 line
-    this.buildGoalSequence();// F12 —  2 lines
-    this.buildGoalkeeper();  // F13 —  8 lines
-    this.buildConsecutiveGoals(); // F14 —  3 lines (chip-only)
-    return this.markets;     // TOTAL: 284 + 1 race-corner = 285
+    this.withLambdas("Goals", undefined, ["homeGoals", "awayGoals"], () => this.buildGoals());
+    this.withLambdas("Corners", undefined, ["homeCorners", "awayCorners"], () => this.buildCorners());
+    this.withLambdas("Yellow Cards", undefined, ["homeCards", "awayCards"], () => this.buildCards());
+    this.withLambdas("Shots on Target", undefined, ["homeSot", "awaySot"], () => this.buildSot());
+    this.withLambdas("Shots Towards Goal", undefined, ["homeShots", "awayShots"], () => this.buildShots());
+    this.withLambdas("Offsides", undefined, ["homeOffsides", "awayOffsides"], () => this.buildOffsides());
+    this.withLambdas("Goal Kicks", undefined, ["homeGoalKicks", "awayGoalKicks"], () => this.buildGoalKicks());
+    this.withLambdas("Saves", undefined, ["homeSaves", "awaySaves"], () => this.buildSaves());
+    this.buildMetrics();
+    this.buildPenalty();
+    this.withLambdas("Advanced Events", undefined, ["homeGoals", "awayGoals"], () => this.buildAdvanced());
+    this.withLambdas("Goal Sequence", undefined, ["homeGoals", "awayGoals"], () => this.buildGoalSequence());
+    this.buildGoalkeeper();
+    this.withLambdas("Consecutive Goals", undefined, ["homeGoals", "awayGoals"], () => this.buildConsecutiveGoals());
+    return this.markets;
   }
 }
 

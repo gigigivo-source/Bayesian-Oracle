@@ -160,7 +160,7 @@ describe("resolveRealXg — no proxy layer", () => {
     const out = resolveRealXg(null, null, meshShots);
     expect(out.realHomeXG).toBeNull();
     expect(out.realAwayXG).toBeNull();
-    expect(out.xgSource).toBe("anchor");
+    expect(out.xgSource).toBe("unavailable");
   });
 
   it("still uses real reported xG when a feed supplies it", () => {
@@ -175,7 +175,7 @@ describe("buildRealLambdas — real evidence accounting", () => {
   it("flags form insufficiency instead of dressing league averages up as a read", () => {
     const out = buildRealLambdas(fixture(), null);
     expect(out.formInsufficient).toBe(true);
-    expect(out.notes.join(" ")).toMatch(/FORM INSUFFICIENT/);
+    expect(out.notes.join(" ")).toMatch(/GOAL LAMBDAS UNAVAILABLE/);
     // Evidence is real (form games = 0 here), never derived from completeness.
     expect(out.evidence.samples).toBe(0);
     expect(out.evidence.coverage).toBeGreaterThanOrEqual(0);
@@ -197,7 +197,7 @@ describe("buildRealLambdas — real evidence accounting", () => {
       home: profile(17),
       away: profile(12),
     });
-    expect(out.evidence.samples).toBe(17);
+    expect(out.evidence.samples).toBe(12);
     expect(out.formInsufficient).toBe(true); // no ESPN form on a null summary
   });
 });
