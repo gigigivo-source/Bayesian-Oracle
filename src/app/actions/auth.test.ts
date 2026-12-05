@@ -1,5 +1,6 @@
-// The setup action is the only thing that hands the browser a credential, so
-// its contract is narrow on purpose:
+// The proof-based setup action has a deliberately narrow contract. The
+// bootstrap action only mints a cookie for loopback requests in development;
+// its host/environment gates are covered separately below.
 //
 //   · no key            → reports `disabled`, sets nothing
 //   · wrong key         → reports `wrong-key`, sets nothing
@@ -17,12 +18,23 @@ const jar = vi.hoisted(() => ({
   get: vi.fn(),
   delete: vi.fn(),
 }));
+const requestHeaders = vi.hoisted(() => ({
+  host: "localhost:3000",
+  forwardedHost: "",
+}));
 
 vi.mock("next/headers", () => ({
   cookies: async () => jar,
+  headers: async () =>
+    new Headers({
+      host: requestHeaders.host,
+      ...(requestHeaders.forwardedHost
+        ? { "x-forwarded-host": requestHeaders.forwardedHost }
+        : {}),
+    }),
 }));
 
-import { armAction, armStatus, disarmAction } from "./auth";
+import { armAction, armStatus, bootstrapAuthAction, disarmAction } from "./auth";
 import { appAuthCookieToken, APP_AUTH_COOKIE } from "@/lib/apiAuth";
 
 const ORIGINAL_ENV = { ...process.env };
@@ -31,6 +43,8 @@ beforeEach(() => {
   jar.set.mockReset();
   jar.get.mockReset();
   jar.delete.mockReset();
+  requestHeaders.host = "localhost:3000";
+  requestHeaders.forwardedHost = "";
   delete process.env.APP_SECRET;
   delete process.env.NEXT_PUBLIC_APP_SECRET;
   vi.unstubAllEnvs();
@@ -39,6 +53,90 @@ beforeEach(() => {
 afterEach(() => {
   process.env = { ...ORIGINAL_ENV };
   vi.unstubAllEnvs();
+});
+
+describe("bootstrapAuthAction — local automatic setup", () => {
+  it("arms localhost on app load in development without exposing the secret", async () => {
+    vi.stubEnv("APP_SECRET", "app-secret");
+    vi.stubEnv("NODE_ENV", "development");
+
+    const res = await bootstrapAuthAction();
+    expect(res).toEqual({ armed: true, protected: true });
+    expect(jar.set).toHaveBeenCalledTimes(1);
+    const [name, value, options] = jar.set.mock.calls[0] as [
+      string,
+      string,
+      Record<string, unknown>,
+    ];
+    expect(name).toBe(APP_AUTH_COOKIE);
+    expect(value).toBe(appAuthCookieToken("app-secret"));
+    expect(value).not.toContain("app-secret");
+    expect(options).toMatchObject({
+      httpOnly: true,
+      sameSite: "strict",
+      secure: false,
+      path: "/",
+    });
+  });
+
+  it("does not mint a credential for a non-loopback host", async () => {
+    vi.stubEnv("APP_SECRET", "app-secret");
+    vi.stubEnv("NODE_ENV", "development");
+    requestHeaders.host = "app.example.com";
+
+    expect(await bootstrapAuthAction()).toEqual({ armed: false, protected: true });
+    expect(jar.set).not.toHaveBeenCalled();
+  });
+
+  it("does not trust a public forwarded host even when Host says localhost", async () => {
+    vi.stubEnv("APP_SECRET", "app-secret");
+    vi.stubEnv("NODE_ENV", "development");
+    requestHeaders.forwardedHost = "app.example.com";
+
+    expect(await bootstrapAuthAction()).toEqual({ armed: false, protected: true });
+    expect(jar.set).not.toHaveBeenCalled();
+  });
+
+  it("rejects a forwarded-host list containing a non-loopback host", async () => {
+    vi.stubEnv("APP_SECRET", "app-secret");
+    vi.stubEnv("NODE_ENV", "development");
+    requestHeaders.forwardedHost = "localhost:3000, app.example.com";
+
+    expect(await bootstrapAuthAction()).toEqual({ armed: false, protected: true });
+    expect(jar.set).not.toHaveBeenCalled();
+  });
+
+  it("does not let a forwarded localhost value override a public Host", async () => {
+    vi.stubEnv("APP_SECRET", "app-secret");
+    vi.stubEnv("NODE_ENV", "development");
+    requestHeaders.host = "app.example.com";
+    requestHeaders.forwardedHost = "localhost:3000";
+
+    expect(await bootstrapAuthAction()).toEqual({ armed: false, protected: true });
+    expect(jar.set).not.toHaveBeenCalled();
+  });
+
+  it("never auto-arms in production, including on localhost", async () => {
+    vi.stubEnv("APP_SECRET", "app-secret");
+    vi.stubEnv("NODE_ENV", "production");
+
+    expect(await bootstrapAuthAction()).toEqual({ armed: false, protected: true });
+    expect(jar.set).not.toHaveBeenCalled();
+  });
+
+  it("leaves an already-armed cookie unchanged", async () => {
+    vi.stubEnv("APP_SECRET", "app-secret");
+    vi.stubEnv("NODE_ENV", "development");
+    jar.get.mockReturnValue({ value: appAuthCookieToken("app-secret") });
+
+    expect(await bootstrapAuthAction()).toEqual({ armed: true, protected: true });
+    expect(jar.set).not.toHaveBeenCalled();
+  });
+
+  it("does nothing when APP_SECRET is not configured", async () => {
+    expect(await bootstrapAuthAction()).toEqual({ armed: false, protected: false });
+    expect(jar.set).not.toHaveBeenCalled();
+  });
 });
 
 describe("armAction — refuses to issue a credential without proof", () => {

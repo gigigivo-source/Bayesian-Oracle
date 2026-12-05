@@ -1,21 +1,21 @@
 "use client";
 
 /**
- * Thin client boundary that runs once on app load and, if this device holds no
- * credential while the write endpoints are protected, sends the operator to
- * /setup. Renders nothing.
+ * Thin client boundary that runs once on app load. The server action arms a
+ * loopback browser automatically in local development; if this device remains
+ * unarmed while writes are protected, send the operator to /setup. Renders
+ * nothing.
  *
  * Mounted in the root layout rather than inside a feature, for the same reason
  * PwaBridge is: an installed app can be launched straight into a deep link, and
  * a missing key has to be surfaced there too.
  *
- * It does NOT arm the cookie automatically — see the comment in
- * `src/app/actions/auth.ts` for why a zero-click arm is both non-functional
- * over http and unsafe in production.
+ * Automatic issuance is limited to localhost in non-production mode. Public
+ * deployments never hand credentials to anonymous visitors; they use /setup.
  */
 
 import { useEffect } from "react";
-import { armStatus } from "@/app/actions/auth";
+import { bootstrapAuthAction } from "@/app/actions/auth";
 
 /** Don't bounce someone who is already on the page that fixes the problem. */
 const SETUP_PATH = "/setup";
@@ -25,7 +25,7 @@ export function AuthBridge() {
     let cancelled = false;
     void (async () => {
       try {
-        const { armed, protected: isProtected } = await armStatus();
+        const { armed, protected: isProtected } = await bootstrapAuthAction();
         if (cancelled || armed || !isProtected) return;
         if (globalThis.location?.pathname === SETUP_PATH) return;
         globalThis.location?.assign?.(SETUP_PATH);

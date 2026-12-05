@@ -17,7 +17,8 @@
 //                                     half of the app routes.
 //
 // Secrets are NEVER accepted from the query string: `?key=` / `?secret=` end up
-// in access logs, proxy logs, browser history and Referer headers. Header only.
+// in access logs, proxy logs, browser history and Referer headers. Cron secrets
+// remain header-only; the app guard also accepts its scoped httpOnly cookie.
 //
 // Comparison uses `crypto.timingSafeEqual` over equal-length buffers so the
 // endpoint does not leak the secret's length/prefix through response timing.
@@ -112,12 +113,10 @@ export function presentedCookieSecret(req: Request): string {
 /**
  * Marker signed into the cookie instead of the raw secret.
  *
- * `sha256("<APP_SECRET>:app_auth_token")`. The cookie is httpOnly, but a
- * derivation means a value read off the device (a backup, a proxy log, a
- * stolen jar) is still not the bearer credential for every endpoint — the
- * secret itself never leaves the server. This is not a session token with a
- * lifetime: it is the same shared secret in derived form, so rotating
- * APP_SECRET invalidates every issued cookie immediately.
+ * `sha256("<APP_SECRET>:app_auth_token")`. The raw APP_SECRET never leaves
+ * the server, but this derived value is still a bearer credential for this
+ * app if the cookie itself is stolen. httpOnly limits JavaScript access;
+ * rotating APP_SECRET invalidates every issued cookie immediately.
  */
 export function appAuthCookieToken(secret: string): string {
   return createHash("sha256").update(`${secret}:${APP_AUTH_COOKIE}`).digest("hex");
@@ -210,11 +209,10 @@ export function isAuthorizedApp(
 /**
  * Whether this request may run a route that only a scheduler should reach.
  *
- * Accepts EITHER CRON_SECRET (Vercel cron) OR APP_SECRET (a human with curl,
- * in case the schedule is ever disabled and the job has to be run by hand).
- * Both are read from the `Authorization` header only. This is what the two
- * verify routes need: they are listed in `vercel.json` as cron targets, so
- * they receive CRON_SECRET, not APP_SECRET.
+ * Accepts CRON_SECRET (Vercel cron) in the Authorization header, or the
+ * APP_SECRET credential in a header/cookie for browser/operator actions. This
+ * preserves the Vercel schedule contract while allowing the browser verify
+ * buttons to use the scoped httpOnly cookie.
  */
 export function isAuthorizedScheduler(req: Request): boolean {
   // The cron path is unchanged: CRON_SECRET, header only.
@@ -281,8 +279,9 @@ export function requireBackfillAuth(req: Request): Response | null {
  *   const denied = requireAppAuth(req);
  *   if (denied) return denied;
  *
- * Header only (`Authorization: Bearer <APP_SECRET>`), constant-time compare,
- * fail closed in production when APP_SECRET is unset.
+ * Accepts either `Authorization: Bearer <APP_SECRET>` or the server-issued
+ * `app_auth_token` cookie. Both paths use constant-time comparison and fail
+ * closed in production when APP_SECRET is unset.
  */
 export function requireAppAuth(req: Request): Response | null {
   if (isAuthorizedApp(req)) return null;
