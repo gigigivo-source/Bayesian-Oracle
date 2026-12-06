@@ -1,70 +1,61 @@
 // ĞIGI GIVØ — Stats source registry.
 //
-// Registers every stats source with its capability matrix (which stat fields
-// its normaliser can fill) and exposes the reverse map (which sources provide
-// each stat) for the debug endpoint, PR documentation and runtime validation.
-//
-// 2026-09-17 cleanup: nine of the eleven sources are dead for verified
-// reasons (see DISABLED markers below). Their handler files are left on disk
-// untouched — only the registration is commented out, so a future PR can
-// re-enable any of them by uncommenting two lines. The aggregator treats a
-// missing handler as "no handler registered" (no network, no wait), which is
-// what removes the 1-3 min of dead-source probing from every scan.
+// Registers every source currently considered safe to try, in the same order
+// as the aggregator's priority list. League- and state-scoped handlers use
+// cheap no-network availability gates, so they are skipped outside the data
+// they can actually provide. FBref and GitHubDatasets remain deregistered for
+// the reported/verified availability and performance issues recorded below.
 
 import type { SourceHandler } from "./context";
 import type { StatField, StatSourceName } from "../types";
 
-import { apiFootballSource } from "./apiFootball";
-import { datafcSource } from "./datafc";
-// import { fbrefSource } from "./fbref";
-// import { githubDatasetsSource } from "./githubDatasets";
-import { highlightlySource } from "./highlightly";
-// import { openligadbSource } from "./openligadb";
-// import { statsbombSource } from "./statsbomb";
-// import { understatSource } from "./understat";
-// import { worldcup2026Source } from "./worldcup2026";
-import { openfootSource } from "./openfoot";
 import { sportscoreSource } from "./sportscore";
+import { apiFootballSource } from "./apiFootball";
+import { openfootSource } from "./openfoot";
+import { statsbombSource } from "./statsbomb";
+import { datafcSource } from "./datafc";
+import { worldcup2026Source } from "./worldcup2026";
+// import { fbrefSource } from "./fbref";
 import { thesportsdbSource } from "./thesportsdb";
+import { understatSource } from "./understat";
+import { openligadbSource } from "./openligadb";
+import { highlightlySource } from "./highlightly";
+// import { githubDatasetsSource } from "./githubDatasets";
 
 /**
  * All registered source handlers, keyed by canonical name.
- * Partial: deregistered (commented-out) sources are simply absent, and the
- * aggregator skips them without any network attempt.
+ * Partial: deregistered sources are absent and the aggregator records them as
+ * "no handler registered" without making a network request.
  */
 export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   "SportScore": sportscoreSource,
-  // ENABLED (keyed, opt-in). The 2026-09-17 note recorded an exhausted free
-  // tier, not a broken integration. `available()` is false without
-  // API_FOOTBALL_KEY/FOOTBALL_API_KEY, so registering costs nothing until a key
-  // is present — and once it is, this is the richest source in the app (28 stat
-  // fields, including xg and xgPerShot). Leaving it unregistered made setting
-  // the key a no-op, which is the definition of disconnected wiring.
   "API-Football": apiFootballSource,
-  // DISABLED 2026-09-17 — open data is historical only; no 2026 fixtures
-  // "StatsBomb": statsbombSource,
-  // ENABLED (keyed, opt-in). Gated on DATAFCC_ENDPOINT, so it is inert unless
-  // the operator actually runs the sidecar. Previously a self-hosted endpoint
-  // that was switched on could never be reached because the handler was never
-  // registered.
-  "datafc": datafcSource,
-  // DISABLED 2026-09-17 — 403 from Cloudflare WAF on the user's network
-  // "FBref": fbrefSource,
-  // DISABLED 2026-09-17 — 2026 pages do not exist yet (404)
-  // "Understat": understatSource,
-  // DISABLED 2026-09-17 — German leagues only
-  // "OpenLigaDB": openligadbSource,
-  // ENABLED (keyed, opt-in). Gated on HIGHLIGHTLY_KEY and fail-soft, so a
-  // blocked host costs one timed-out probe per scan, not a failed run.
-  // Registering it means setting the key is sufficient to activate it.
-  "Highlightly": highlightlySource,
-  // DISABLED 2026-09-17 — World Cup 2026 only
-  // "worldcup2026": worldcup2026Source,
-  "TheSportsDB": thesportsdbSource,
-  // DISABLED 2026-09-17 — all configured dataset URLs return 404
-  // "GitHubDatasets": githubDatasetsSource,
-  // Enabled 2026-09-17 — free tier 5000 req/month at openfootapi.com
   "OpenFootAPI": openfootSource,
+  // Enabled for completed top-five-league matches only. Open data is primarily
+  // historical; available() prevents speculative lookups for upcoming fixtures.
+  "StatsBomb": statsbombSource,
+  // Keyed/self-hosted sidecar; inert until DATAFCC_ENDPOINT is configured.
+  "datafc": datafcSource,
+  // Registered for completed World Cup fixtures only; gated by tournament slug.
+  "worldcup2026": worldcup2026Source,
+  // DISABLED — FBref was reported to return 403 from deployed egress despite
+  // browser headers. The handler also throttles to one request/second; re-enable
+  // only after confirming the production egress path can reach the site.
+  // "FBref": fbrefSource,
+  // Uses the public free test key when THESPORTSDB_KEY is unset (rate-limited).
+  "TheSportsDB": thesportsdbSource,
+  // Enabled for completed Big-5 matches only. This is match-event xG, not a
+  // pre-match season-average source; a missing/current schedule fails softly.
+  "Understat": understatSource,
+  // German leagues only; only goals/goal-conceded/clean-sheet are currently
+  // normalized. The handler's league gate prevents unrelated network probes.
+  "OpenLigaDB": openligadbSource,
+  // Keyed opt-in and fail-soft; no probe without HIGHLIGHTLY_KEY.
+  "Highlightly": highlightlySource,
+  // DISABLED — the default matches.csv endpoint is 404 (repository data is
+  // organized as dataset subdirectories), and the handler requires a large CSV
+  // download with a 20s minimum timeout. Re-enable with a valid URL and budget.
+  // "GitHubDatasets": githubDatasetsSource,
 };
 
 /** Capability matrix: source name → stat fields its normaliser can fill. */
@@ -75,7 +66,7 @@ export const SOURCE_CAPABILITIES: Partial<Record<StatSourceName, StatField[]>> =
   ]),
 ) as Partial<Record<StatSourceName, StatField[]>>;
 
-/** Reverse matrix: stat field → sources that can provide it (priority order). */
+/** Reverse matrix: stat field → sources that provide it, in priority order. */
 export const STAT_SOURCES: Partial<Record<StatField, StatSourceName[]>> = (() => {
   const map = {} as Partial<Record<StatField, StatSourceName[]>>;
   for (const source of Object.keys(SOURCE_HANDLERS) as StatSourceName[]) {
@@ -86,5 +77,5 @@ export const STAT_SOURCES: Partial<Record<StatField, StatSourceName[]>> = (() =>
   return map;
 })();
 
-/** The names of all registered sources, in registration order. */
+/** The names of all registered sources, in priority/registration order. */
 export const REGISTERED_SOURCES: StatSourceName[] = Object.keys(SOURCE_HANDLERS) as StatSourceName[];

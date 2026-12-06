@@ -292,20 +292,13 @@ function buildRunSources(
     coverageBySource.set(source, fields);
   };
 
-  const successfulSources = new Set(
-    (trace?.attempts ?? [])
-      .filter((attempt) => attempt.status === "ok" && attempt.fields > 0)
-      .map((attempt) => attempt.source),
-  );
-  const hasAttemptTrace = (trace?.attempts.length ?? 0) > 0;
-
   if (stats && trace) {
     for (const side of ["home", "away"] as const) {
       for (const [key, source] of Object.entries(trace.fieldSources[side])) {
         if (stats[side][key as keyof typeof stats[typeof side]] == null) continue;
-        // On a fresh walk a contributor must have an actual successful attempt.
-        // A cache hit has no new attempts, but its saved field attribution remains valid.
-        if (hasAttemptTrace && !successfulSources.has(source)) continue;
+        // fieldSources records the real source that filled each field. It also
+        // preserves valid attribution when a partial cache is seeded and then
+        // refreshed by a new walk whose attempts cover only the missing fields.
         add(source, `${side}.${key}`);
       }
     }

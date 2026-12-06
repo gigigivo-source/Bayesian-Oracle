@@ -10,14 +10,14 @@
 
 import type { SourceContext, SourceHandler } from "./context";
 import {
-  asArray, asNumberLoose, asRecord, asString, namesMatch,
+  asArray, asNumberLoose, asRecord, asString, namesMatch, roundTo,
 } from "./shared";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatKey } from "../types";
 
 const BASE = "https://sportscore.com";
 
 export const SPORTSCORE_CAPABILITIES: StatKey[] = [
-  "goals", "xg", "shots", "shotsOnTarget", "corners", "yellowCards", "redCards",
+  "goals", "xg", "xgPerShot", "shots", "shotsOnTarget", "corners", "yellowCards", "redCards",
   "fouls", "possession", "passes", "saves", "throwIns", "offsides", "dribbling",
   "aerialBattlesWon", "interceptions",
 ];
@@ -59,7 +59,7 @@ const KEY_ALIASES: Record<string, StatKey> = {
   successfuldribbles: "dribbling",
   aerials: "aerialBattlesWon",
   aerialbattleswon: "aerialBattlesWon",
-  aerialsWon: "aerialBattlesWon",
+  aerialswon: "aerialBattlesWon",
   interceptions: "interceptions",
 };
 
@@ -170,6 +170,14 @@ export const sportscoreSource: SourceHandler = {
       // No clear home/away split — walk the whole payload and accept the
       // fields only if we can attribute them (home/away unknown → skip).
       return null;
+    }
+
+    // Shot quality is derived only from total shots, never shots on target.
+    if (home.xg != null && home.shots != null && home.shots > 0) {
+      home.xgPerShot = roundTo(home.xg / home.shots, 3);
+    }
+    if (away.xg != null && away.shots != null && away.shots > 0) {
+      away.xgPerShot = roundTo(away.xg / away.shots, 3);
     }
 
     const hasAny =

@@ -13,8 +13,9 @@
 //
 // Merge rule: sources are walked in priority order and every field is filled
 // on a FIRST-WINS basis — a higher-priority source's value can never be
-// overwritten by a lower-priority one. If API-Football (the most comprehensive
-// live source) contributes every per-match stat, the walk breaks early.
+// overwritten by a lower-priority one. The walk only stops when every
+// canonical field (including historical averages) has been filled; a partial
+// payload always continues through sources that may fill its remaining fields.
 //
 // OBSERVABILITY: every source attempt is logged AND recorded in the returned
 // `attempts` trace, with the *reason* it produced nothing — cooldown, missing
@@ -27,7 +28,7 @@
 // GET /api/diagnostics/data-sources (diagnostics.perSourceFailures):
 //
 //   [aggregator] eng.1:401879288 — 12 sources tried.
-//     Failed: API-Football (403), FBref (403), TheSportsDB (no key), … → SYNTHETIC
+//     Failed: API-Football (403), TheSportsDB (no usable event stats), … → NO DATA
 //
 // so a silent synthetic fallback can never happen again: every skipped or
 // failed source is named with its exact reason.
@@ -37,7 +38,6 @@ import { SOURCE_HANDLERS } from "./sources";
 import type { SourceContext, SourceHandler } from "./sources/context";
 import {
   BOOLEAN_FIELDS,
-  MATCH_STAT_FIELDS,
   STAT_FIELDS,
   emptyCanonicalMatchStats,
   nonNullFieldCount,
@@ -73,10 +73,9 @@ import {
  * their `available()` gate rejects every other league anyway, and where both
  * apply Understat's xG coverage is the richer signal.
  *
- * NOTE 2026-09-17: deregistered sources stay listed here (the priority order
- * is the documented data-quality policy) but have no handler in
- * SOURCE_HANDLERS, so the walk reports them as "no handler registered"
- * without any network attempt.
+ * Scope-gated sources are registered but report unavailable outside their
+ * league/state. FBref and GitHubDatasets remain listed for documented priority
+ * and diagnostics, but have no handler and therefore make no network request.
  */
 const DEFAULT_PRIORITY: StatSourceName[] = [
   "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",
@@ -310,12 +309,23 @@ function cloneFieldSources(fieldSources: StatsFieldSources): StatsFieldSources {
   };
 }
 
-/** Every per-match stat (both teams) filled — i.e. historical averages aside. */
+function cloneCanonicalStats(stats: CanonicalMatchStats): CanonicalMatchStats {
+  return {
+    home: { ...stats.home },
+    away: { ...stats.away },
+    metadata: {
+      ...stats.metadata,
+      ...(stats.metadata.sources ? { sources: [...stats.metadata.sources] } : {}),
+    },
+  };
+}
+
+/** Every canonical numeric and boolean field for both teams has been filled. */
 function isComplete(stats: CanonicalMatchStats): boolean {
-  for (const key of MATCH_STAT_FIELDS) {
-    if (stats.home[key] === null || stats.away[key] === null) return false;
+  for (const key of STAT_FIELDS) {
+    if (stats.home[key] == null || stats.away[key] == null) return false;
   }
-  return stats.home.cleanSheet !== null && stats.away.cleanSheet !== null;
+  return stats.home.cleanSheet != null && stats.away.cleanSheet != null;
 }
 
 /** Total fillable slots, both teams — the denominator for the log's `n/total`. */
@@ -494,6 +504,37 @@ export class StatsAggregator {
     });
   }
 
+  /**
+   * A partial cached merge is reusable only while no currently eligible
+   * registered handler advertises any of its still-missing fields. Otherwise
+   * the next fetch must re-walk so a recovered/newly configured source can
+   * complete that data before the engine reports insufficient evidence.
+   */
+  private hasAvailableSourceForMissingField(
+    stats: CanonicalMatchStats,
+    match: MatchStatsQuery,
+    priority: readonly string[],
+  ): boolean {
+    const missing = new Set<StatField>();
+    for (const field of STAT_FIELDS) {
+      if (stats.home[field] == null || stats.away[field] == null) missing.add(field);
+    }
+    for (const field of BOOLEAN_FIELDS) {
+      if (stats.home[field] == null || stats.away[field] == null) missing.add(field);
+    }
+    if (missing.size === 0) return false;
+
+    return priority.some((source) => {
+      const handler = this.handlers[source as StatSourceName];
+      return Boolean(
+        handler &&
+        handler.capabilities.some((field) => missing.has(field)) &&
+        !this.isCoolingDown(source) &&
+        this.gateAllows(handler, match, source),
+      );
+    });
+  }
+
   /** Full cache snapshot (for the debug endpoint). */
   snapshot(): Array<{ key: string; data: CanonicalMatchStats; expires: number }> {
     return [...this.cache.entries()].map(([key, entry]) => ({
@@ -543,8 +584,7 @@ export class StatsAggregator {
         requiresEnv: requires,
         keyPresent,
         coolingDown: this.isCoolingDown(source),
-        // Only meaningful for league-scoped sources (Understat, OpenLigaDB),
-        // which gate on the league slug rather than on an env var.
+        // No-network match gate: may check league, state, or key configuration.
         applicable:
           probe && handler ? this.gateAllows(handler, probe, source) : null,
       };
@@ -765,32 +805,52 @@ export class StatsAggregator {
   /** Like fetch(), but also returns the per-source attempt trace + field sources. */
   async fetchWithTrace(match: MatchStatsQuery, opts: StatsFetchOptions = {}): Promise<StatsFetchResult> {
     const key = this.cacheKey(match);
-
-    // Cache first — never re-walk while a fresh entry exists (unless forced).
-    if (!opts.force) {
-      const hit = this.cache.get(key);
-      if (hit && Date.now() < hit.expires) {
-        const ttlLeftS = Math.max(0, Math.round((hit.expires - Date.now()) / 1000));
-        this.logSink(
-          `[aggregator] ${match.leagueSlug}:${match.eventId} — cache hit ` +
-          `(source ${hit.data.metadata.source}, ${nonNullFieldCount(hit.data)} fields, ${ttlLeftS}s left) — no sources tried`,
-        );
-        return {
-          stats: hit.data,
-          cacheKey: key,
-          attempts: [], // no source was attempted for this cache-hit request
-          fieldSources: cloneFieldSources(hit.fieldSources),
-        };
-      }
-    }
-
     const priority = opts.priority?.length
       ? opts.priority.filter((p): p is StatSourceName => p in this.handlers)
       : (this.sourcePriority as StatSourceName[]);
 
-    const stats = emptyCanonicalMatchStats(match);
+    let cacheSeed: { data: CanonicalMatchStats; fieldSources: StatsFieldSources } | null = null;
+    if (!opts.force) {
+      const hit = this.cache.get(key);
+      if (hit && Date.now() < hit.expires) {
+        if (this.hasAvailableSourceForMissingField(hit.data, match, priority)) {
+          // A partial cache must not suppress an eligible fallback source. Keep
+          // the real cached values as first-wins seeds, then walk the sources
+          // that can fill the remaining fields.
+          cacheSeed = hit;
+          this.logSink(
+            `[aggregator] ${match.leagueSlug}:${match.eventId} — partial cache ` +
+            `(${nonNullFieldCount(hit.data)} fields) has unresolved fields with eligible sources — rewalking`,
+          );
+        } else {
+          const ttlLeftS = Math.max(0, Math.round((hit.expires - Date.now()) / 1000));
+          this.logSink(
+            `[aggregator] ${match.leagueSlug}:${match.eventId} — cache hit ` +
+            `(source ${hit.data.metadata.source}, ${nonNullFieldCount(hit.data)} fields, ${ttlLeftS}s left) — no sources tried (no source can fill remaining fields)`,
+          );
+          return {
+            stats: hit.data,
+            cacheKey: key,
+            attempts: [], // no source was attempted for this cache-hit request
+            fieldSources: cloneFieldSources(hit.fieldSources),
+          };
+        }
+      }
+    }
+
+    const stats = cacheSeed ? cloneCanonicalStats(cacheSeed.data) : emptyCanonicalMatchStats(match);
+    const fieldSources = cacheSeed ? cloneFieldSources(cacheSeed.fieldSources) : emptyFieldSources();
     const contributions = new Map<string, number>();
-    const fieldSources = emptyFieldSources();
+    if (cacheSeed) {
+      for (const side of ["home", "away"] as const) {
+        for (const field of [...STAT_FIELDS, ...BOOLEAN_FIELDS]) {
+          const source = fieldSources[side][field];
+          if (source && stats[side][field] != null) {
+            contributions.set(source, (contributions.get(source) ?? 0) + 1);
+          }
+        }
+      }
+    }
     const attempts: SourceAttempt[] = [];
 
     // Log the chain up front so a truncated/hanging walk is visible in the log.
@@ -801,8 +861,8 @@ export class StatsAggregator {
     // concurrently (`Promise.allSettled`) instead of one after another: the
     // serial chain cost up to 12 × timeout per fixture. Merge stays strictly
     // priority-ordered — level N is merged before level N+1 is even attempted —
-    // so the per-field "higher priority wins" contract is unchanged, and the
-    // walk stops at the first level where `isComplete(stats)` is true.
+    // so the per-field "higher priority wins" contract is unchanged. A partial
+    // result never ends the walk; it stops only when every canonical field is filled.
     const levels = this.priorityLevels(priority);
     let step = 0;
     for (const level of levels) {
@@ -892,10 +952,10 @@ export class StatsAggregator {
         );
       }
 
-      // Stop as soon as a level completed the payload — later (lower-priority)
-      // levels cannot add anything once every slot is filled.
+      // Stop only when no canonical slot (including historical averages) is
+      // missing. A source that returns a partial payload always falls through.
       if (isComplete(stats)) {
-        this.logSink(`[stats] ${key} — every per-match stat filled at priority level ${levels.indexOf(level) + 1}; remaining sources skipped`);
+        this.logSink(`[stats] ${key} — every canonical stat field filled at priority level ${levels.indexOf(level) + 1}; remaining sources skipped`);
         break;
       }
     }
@@ -949,7 +1009,7 @@ export class StatsAggregator {
    * every aggregator call:
    *
    *   [aggregator] eng.1:401879288 — 12 sources tried. Failed: API-Football (403),
-   *     FBref (403), TheSportsDB (no key), … → SYNTHETIC
+   *     TheSportsDB (no usable event stats), … → NO DATA
    *   [aggregator] eng.1:401879288 — 12 sources tried. Failed: StatsBomb (no data)
    *     → source API-Football (52 fields)
    *

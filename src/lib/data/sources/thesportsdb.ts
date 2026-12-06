@@ -254,7 +254,18 @@ export const thesportsdbSource: SourceHandler = {
       }
     }
 
-    // Pre-match / unresolved fallback: last-5 goal averages per team via
+    // Historical fallback is valid for pre-match (and legacy state-unknown)
+    // requests only. A live/finished fixture with unavailable event stats must
+    // stay unavailable rather than receive another match's last-5 goal average.
+    if (match.state === "in" || match.state === "post") {
+      ctx.log(
+        `[TheSportsDB] No usable event stats for state ${match.state} — ` +
+          "not substituting pre-match last-5 averages.",
+      );
+      return null;
+    }
+
+    // Pre-match / state-unknown fallback: last-5 goal averages per team via
     // searchteams + eventslast — the same endpoints dataMesh.ts and oracle.ts
     // use successfully. Per-match AVERAGES are the correct pre-match model
     // inputs (cf. the other sources' historical paths).

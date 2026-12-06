@@ -42,7 +42,7 @@ const LEAGUE_COMPETITIONS: Record<string, number> = {
 export const STATSBOMB_CAPABILITIES: StatField[] = [
   "goals", "xg", "xgPerShot", "shots", "shotsOnTarget", "shotsOffTarget",
   "blockedShots", "corners", "goalKicks", "throwIns", "freeKicks", "penalties",
-  "yellowCards", "redCards", "fouls", "offsides", "possession", "passes",
+  "yellowCards", "redCards", "fouls", "offsides", "passes",
   "passAccuracy", "saves", "goalsConceded", "cleanSheet", "dribbling",
   "aerialBattlesWon", "interceptions", "tackles", "clearances",
 ];
@@ -111,7 +111,6 @@ function toPartial(acc: TeamAccumulator, opponentGoals: number): PartialTeamStat
     redCards: acc.redCards,
     fouls: acc.fouls,
     offsides: acc.offsides,
-    possession: null, // filled after both sides are known
     passes: acc.passes,
     passAccuracy: pct(acc.passesCompleted, acc.passes),
     saves: acc.saves,
@@ -226,11 +225,6 @@ export function normaliseStatsBombEvents(
 
   const homeOut = toPartial(home, away.goals);
   const awayOut = toPartial(away, home.goals);
-  const totalPasses = home.passes + away.passes;
-  if (totalPasses > 0) {
-    homeOut.possession = roundTo((home.passes / totalPasses) * 100, 2);
-    awayOut.possession = roundTo((away.passes / totalPasses) * 100, 2);
-  }
 
   const hasAny =
     Object.values(homeOut).some((v) => v !== null) ||
@@ -324,7 +318,10 @@ export const statsbombSource: SourceHandler = {
   name: "StatsBomb",
   capabilities: STATSBOMB_CAPABILITIES,
 
-  available: () => true,
+  // The open-data repository is useful only for completed supported matches;
+  // never query it for an upcoming/live fixture or an unrelated competition.
+  available: (match) =>
+    match.state === "post" && LEAGUE_COMPETITIONS[match.leagueSlug] !== undefined,
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
     const outcome = await resolveMatch(match, ctx);

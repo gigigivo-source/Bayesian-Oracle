@@ -15,7 +15,7 @@ export const WORLDCUP2026_CAPABILITIES: StatField[] = [
 
 /**
  * ESPN league slugs this feed actually covers. It is a community fixture feed
- * scoped to the 2026 FIFA World Cup (and the qualifiers it tracks) — querying
+ * scoped to the 2026 FIFA World Cup — querying
  * it with a domestic-league match always 404s, so we gate on the league slug
  * and skip every other competition with a clear log instead of burning a
  * request.
@@ -55,17 +55,23 @@ export const worldcup2026Source: SourceHandler = {
   name: "worldcup2026",
   capabilities: WORLDCUP2026_CAPABILITIES,
 
-  // Gate on covered leagues (no network): only the World Cup feed exists in
-  // this source, so every other league is skipped before a request is made.
+  // Gate on league + completed state (no network): only the World Cup feed
+  // exists in this source, and its score fields are not a pre-match average.
   available: (match, ctx) => {
-    if (leagueCovered(match.leagueSlug)) return true;
-    ctx.log(`[worldcup2026] League not covered — skipping.`);
-    return false;
+    if (!leagueCovered(match.leagueSlug)) {
+      ctx.log(`[worldcup2026] League not covered — skipping.`);
+      return false;
+    }
+    if (match.state !== "post") {
+      ctx.log(`[worldcup2026] Fixture is not completed — skipping.`);
+      return false;
+    }
+    return true;
   },
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
-    if (!leagueCovered(match.leagueSlug)) {
-      ctx.log(`[worldcup2026] League not covered — skipping.`);
+    if (!leagueCovered(match.leagueSlug) || match.state !== "post") {
+      ctx.log(`[worldcup2026] Fixture is outside the completed World Cup scope — skipping.`);
       return null;
     }
     const res = await ctx.http(`${BASE}/matches/${encodeURIComponent(match.eventId)}`, {

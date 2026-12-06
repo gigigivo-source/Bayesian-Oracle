@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { StatsAggregator } from "./aggregator";
+import { REGISTERED_SOURCES, SOURCE_CAPABILITIES } from "./sources";
 import type { SourceHandler } from "./sources/context";
 import type { MatchStatsQuery } from "./types";
 
@@ -151,16 +152,107 @@ describe("StatsAggregator fallback chain", () => {
     expect(cachedAgain.fieldSources.home.corners).toBe("SportScore");
   });
 
-  it("breaks early when API-Football covers every per-match stat", async () => {
-    // Fill every MATCH_STAT_FIELDS value for both teams + cleanSheet.
-    const complete: Record<string, number> = {
+  it("queries a lower-priority source when a higher-priority payload leaves a field null", async () => {
+    let fallbackCalled = false;
+    const primary: SourceHandler = {
+      name: "SportScore",
+      capabilities: ["corners"],
+      available: () => true,
+      fetch: async () => ({ home: { corners: null }, away: {} }),
+    };
+    const fallback: SourceHandler = {
+      name: "API-Football",
+      capabilities: ["corners"],
+      available: () => true,
+      fetch: async () => {
+        fallbackCalled = true;
+        return { home: { corners: 7 }, away: { corners: 4 } };
+      },
+    };
+    const agg = new StatsAggregator({ handlers: { SportScore: primary, "API-Football": fallback } });
+
+    const trace = await agg.fetchWithTrace(MATCH);
+
+    expect(fallbackCalled).toBe(true);
+    expect(trace.stats?.home.corners).toBe(7);
+    expect(trace.stats?.away.corners).toBe(4);
+    expect(trace.fieldSources.home.corners).toBe("API-Football");
+  });
+
+  it("re-walks eligible sources for fields missing from a partial cache", async () => {
+    let calls = 0;
+    const source: SourceHandler = {
+      name: "API-Football",
+      capabilities: ["goals", "corners"],
+      available: () => true,
+      fetch: async () => {
+        calls++;
+        return calls === 1
+          ? { home: { goals: 1 }, away: { goals: 0 } }
+          : { home: { corners: 5 }, away: { corners: 3 } };
+      },
+    };
+    const agg = new StatsAggregator({ handlers: { "API-Football": source } });
+
+    const first = await agg.fetchWithTrace(MATCH);
+    const second = await agg.fetchWithTrace(MATCH);
+
+    expect(first.stats?.home.corners).toBeNull();
+    expect(second.stats?.home.goals).toBe(1);
+    expect(second.stats?.away.goals).toBe(0);
+    expect(second.stats?.home.corners).toBe(5);
+    expect(second.stats?.away.corners).toBe(3);
+    expect(second.attempts.some((attempt) => attempt.source === "API-Football" && attempt.fields > 0)).toBe(true);
+    expect(calls).toBe(2);
+  });
+
+  it("keeps walking when per-match fields are full but historical averages are missing", async () => {
+    const completeMatchStats: Record<string, number> = {
       goals: 1, xg: 1, xgPerShot: 0.1, shots: 10, shotsOnTarget: 4, shotsOffTarget: 5,
       blockedShots: 1, corners: 6, goalKicks: 8, throwIns: 20, freeKicks: 12, penalties: 0,
       yellowCards: 2, redCards: 0, fouls: 10, offsides: 2, possession: 50, passes: 400,
       passAccuracy: 80, saves: 3, goalsConceded: 1, dribbling: 8, aerialBattlesWon: 12,
       interceptions: 9, tackles: 14, clearances: 20,
     };
-    let statsBombCalled = false;
+    let historicalSourceCalled = false;
+    const completeApiFootball: SourceHandler = {
+      name: "API-Football",
+      capabilities: Object.keys(completeMatchStats) as SourceHandler["capabilities"],
+      available: () => true,
+      fetch: async () => ({
+        home: { ...completeMatchStats, cleanSheet: false },
+        away: { ...completeMatchStats, cleanSheet: false },
+      }),
+    };
+    const historicalSource: SourceHandler = {
+      name: "TheSportsDB",
+      capabilities: ["goals", "avgCornersPerGame"],
+      available: () => true,
+      fetch: async () => {
+        historicalSourceCalled = true;
+        return { home: { avgCornersPerGame: 4.5 }, away: { avgCornersPerGame: 3.5 } };
+      },
+    };
+    const agg = new StatsAggregator({
+      handlers: { "API-Football": completeApiFootball, "TheSportsDB": historicalSource },
+    });
+
+    const stats = await agg.fetch(MATCH);
+
+    expect(historicalSourceCalled).toBe(true);
+    expect(stats?.home.avgCornersPerGame).toBe(4.5);
+    expect(stats?.away.avgCornersPerGame).toBe(3.5);
+  });
+
+  it("stops early only after every canonical field is filled", async () => {
+    const complete: Record<string, number> = {
+      goals: 1, xg: 1, xgPerShot: 0.1, shots: 10, shotsOnTarget: 4, shotsOffTarget: 5,
+      blockedShots: 1, corners: 6, goalKicks: 8, throwIns: 20, freeKicks: 12, penalties: 0,
+      yellowCards: 2, redCards: 0, fouls: 10, offsides: 2, possession: 50, passes: 400,
+      passAccuracy: 80, saves: 3, goalsConceded: 1, dribbling: 8, aerialBattlesWon: 12,
+      interceptions: 9, tackles: 14, clearances: 20, avgCornersPerGame: 4, avgCardsPerGame: 2,
+    };
+    let lowerPriorityCalled = false;
     const completeApiFootball: SourceHandler = {
       name: "API-Football",
       capabilities: Object.keys(complete) as SourceHandler["capabilities"],
@@ -170,16 +262,19 @@ describe("StatsAggregator fallback chain", () => {
         away: { ...complete, cleanSheet: false },
       }),
     };
-    const statsBomb: SourceHandler = {
+    const lowerPriority: SourceHandler = {
       name: "StatsBomb",
-      capabilities: [],
+      capabilities: ["goals"],
       available: () => true,
-      fetch: async () => { statsBombCalled = true; return { home: { goals: 9 }, away: { goals: 9 } }; },
+      fetch: async () => { lowerPriorityCalled = true; return { home: { goals: 9 }, away: { goals: 9 } }; },
     };
-    const agg = new StatsAggregator({ handlers: { "API-Football": completeApiFootball, "StatsBomb": statsBomb } });
+    const agg = new StatsAggregator({
+      handlers: { "API-Football": completeApiFootball, "StatsBomb": lowerPriority },
+    });
+
     await agg.fetch(MATCH);
-    // StatsBomb sits below API-Football and must never be consulted.
-    expect(statsBombCalled).toBe(false);
+
+    expect(lowerPriorityCalled).toBe(false);
   });
 
   it("first-wins by priority: a higher-priority source cannot be overwritten", async () => {
@@ -423,28 +518,35 @@ describe("StatsAggregator priority and readiness", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("evaluates the league gate for a probe match in readiness output", () => {
-    const german = Object.fromEntries(
-      new StatsAggregator().sourceReadiness({ ...MATCH, leagueSlug: "ger.1" }).map((r) => [r.source, r]),
-    );
-    const english = Object.fromEntries(
-      new StatsAggregator().sourceReadiness({ ...MATCH, leagueSlug: "eng.1" }).map((r) => [r.source, r]),
-    );
+  it("registers ten sources and gates historical/scope-specific handlers", () => {
+    expect(REGISTERED_SOURCES).toEqual([
+      "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",
+      "worldcup2026", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
+    ]);
+    expect(SOURCE_CAPABILITIES?.Understat).toContain("shots");
+    expect(SOURCE_CAPABILITIES?.OpenLigaDB).toEqual(["goals", "goalsConceded", "cleanSheet"]);
 
-    // Deregistered 2026-09-17 (dead sources): no handler, so the gate cannot
-    // be evaluated — applicable is null and registered is false.
-    expect(german["OpenLigaDB"].registered).toBe(false);
-    expect(german["OpenLigaDB"].applicable).toBeNull();
-    expect(english["OpenLigaDB"].applicable).toBeNull();
-    expect(german["Understat"].registered).toBe(false);
-    expect(german["Understat"].applicable).toBeNull();
-    expect(english["Understat"].applicable).toBeNull();
-    // Registered sources still evaluate their gate normally.
-    expect(english["SportScore"].registered).toBe(true);
-    expect(english["SportScore"].applicable).toBe(true);
-    expect(english["TheSportsDB"].registered).toBe(true);
-    expect(english["TheSportsDB"].applicable).toBe(true);
-    expect(english["OpenFootAPI"].registered).toBe(true);
+    const readiness = (match: MatchStatsQuery) =>
+      Object.fromEntries(new StatsAggregator().sourceReadiness(match).map((r) => [r.source, r]));
+    const englishPre = readiness({ ...MATCH, leagueSlug: "eng.1", state: "pre" });
+    const englishPost = readiness({ ...MATCH, leagueSlug: "eng.1", state: "post" });
+    const germanPost = readiness({ ...MATCH, leagueSlug: "ger.1", state: "post" });
+    const worldCupPost = readiness({ ...MATCH, leagueSlug: "fifa.world", state: "post" });
+
+    expect(englishPre["StatsBomb"].registered).toBe(true);
+    expect(englishPre["StatsBomb"].applicable).toBe(false);
+    expect(englishPost["StatsBomb"].applicable).toBe(true);
+    expect(englishPre["Understat"].applicable).toBe(false);
+    expect(englishPost["Understat"].applicable).toBe(true);
+    expect(germanPost["OpenLigaDB"].applicable).toBe(true);
+    expect(englishPost["OpenLigaDB"].applicable).toBe(false);
+    expect(worldCupPost.worldcup2026.registered).toBe(true);
+    expect(worldCupPost.worldcup2026.applicable).toBe(true);
+    expect(englishPost.worldcup2026.applicable).toBe(false);
+
+    // These two sources remain intentionally unregistered.
+    expect(englishPost.FBref.registered).toBe(false);
+    expect(englishPost.GitHubDatasets.registered).toBe(false);
   });
 });
 

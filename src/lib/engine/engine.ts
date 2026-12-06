@@ -24,7 +24,7 @@ import {
 } from "./selector";
 import { round } from "./stats";
 import { statsAggregator, type StatsFetchResult } from "../data/aggregator";
-import type { CanonicalMatchStats, MatchStatsQuery } from "../data/types";
+import type { CanonicalMatchStats, MatchStatsQuery, StatField } from "../data/types";
 import type { TeamStatProfile } from "./sofascore";
 import type {
   AgentSignal,
@@ -401,6 +401,12 @@ const REQUIRED_PROFILE_FIELDS = [
   "shots", "sot", "corners", "cards", "fouls", "offsides", "saves", "interceptions", "passes",
 ] as const satisfies readonly (keyof TeamStatProfile)[];
 
+// These lambda inputs have no team-profile fallback, so a complete profile
+// cannot justify skipping a registered stats source that could supply them.
+const CANONICAL_ONLY_LAMBDA_FIELDS = [
+  "goalKicks", "throwIns", "aerialBattlesWon", "dribbling",
+] as const satisfies readonly StatField[];
+
 function missingProfileFields(profiles?: RealProfiles): string[] {
   const missing: string[] = [];
   for (const side of ["home", "away"] as const) {
@@ -475,9 +481,9 @@ export async function runEngineFromRealWithProfiles(
     profiles = undefined;
   }
 
-  // Profiles cover the secondary per-team rates, but they do not contain xG.
-  // Keep the fast path only when xG is already reported/cached or no registered
-  // xG-capable source is currently available for this fixture.
+  // Profiles cover secondary rates, but not xG or every canonical-only lambda
+  // input. Keep the fast path only when reported/cached xG is resolved and no
+  // currently eligible source can fill a missing canonical-only input.
   const missingProfileCoverage = missingProfileFields(profiles);
   const profilesCoverInputs = missingProfileCoverage.length === 0;
   const statsQuery = statsQueryForFixture(fx);
@@ -487,35 +493,37 @@ export async function runEngineFromRealWithProfiles(
   const cachedStats = cachedStatsTrace?.stats ?? null;
   const existingXg = resolveRealXg(sum, cachedStats, profiles);
   const hasResolvedXgPair = existingXg.realHomeXG !== null && existingXg.realAwayXG !== null;
-  const cachedStatsHasXg = Boolean(
-    cachedStats && (cachedStats.home.xg !== null || cachedStats.away.xg !== null),
-  );
   const xgSourceAvailable =
     profilesCoverInputs && beforeDate === undefined && !hasResolvedXgPair
       ? statsAggregator.hasAvailableSourceForField("xg", statsQuery)
       : false;
-  const needsXgLookup = xgSourceAvailable;
+  const missingCanonicalOnlyFields = CANONICAL_ONLY_LAMBDA_FIELDS.filter(
+    (field) => cachedStats?.home[field] == null || cachedStats?.away[field] == null,
+  );
+  const canonicalOnlySourceAvailable =
+    profilesCoverInputs && beforeDate === undefined &&
+    missingCanonicalOnlyFields.some((field) => statsAggregator.hasAvailableSourceForField(field, statsQuery));
+  const needsSourceLookup = xgSourceAvailable || canonicalOnlySourceAvailable;
 
   // The aggregator has no as-of guarantee even in pre-match mode; in a
   // point-in-time run use only the cutoff-filtered mesh and model fallbacks.
-  if ((profilesCoverInputs && !needsXgLookup) || beforeDate !== undefined) {
+  if ((profilesCoverInputs && !needsSourceLookup) || beforeDate !== undefined) {
     const skipReason = beforeDate !== undefined
       ? "point-in-time mode"
       : hasResolvedXgPair
-        ? "reported xG and team profiles cover the consumed fields"
-        : "team profiles cover the inputs and no xG source is available";
+        ? "reported xG and profiles cover required inputs; no source can fill remaining canonical-only fields"
+        : "profiles cover required inputs and no xG or canonical-only source is available";
     console.log(
       `[engine] ${skipReason} for ${fx.home.name} vs ${fx.away.name} — skipping aggregator walk`,
     );
-    const cachedXgTrace = cachedStatsHasXg ? cachedStatsTrace : null;
-    const fastStats = cachedXgTrace?.stats ?? null;
+    const fastStats = cachedStatsTrace?.stats ?? null;
     const fastOpts: SelectOptions = {
       stats: fastStats,
       context:       buildRankingContext(fx, sum),
       sourceQuality: buildSourceQuality(sum, fastStats, profiles),
       rankingMode,
     };
-    const fastResult = runEngineFromReal(fx, sum, profiles, fastOpts, cachedXgTrace);
+    const fastResult = runEngineFromReal(fx, sum, profiles, fastOpts, cachedStatsTrace);
     // In-play re-calibration — lock markets already decided mid-match
     if (fx.state === "in" && liveStats) {
       applyLiveLock(fx, fastResult, liveStats);
@@ -529,9 +537,14 @@ export async function runEngineFromRealWithProfiles(
       `${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
     );
   } else {
+    const lookupReasons = [
+      xgSourceAvailable ? "reported xG is incomplete and an xG-capable source is available" : null,
+      canonicalOnlySourceAvailable
+        ? "canonical-only lambda inputs are missing and a capable source is available"
+        : null,
+    ].filter((reason): reason is string => reason !== null);
     console.log(
-      `[engine] reported xG incomplete and an xG-capable source is available for ` +
-      `${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
+      `[engine] ${lookupReasons.join("; ")} for ${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
     );
   }
 

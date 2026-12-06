@@ -16,7 +16,7 @@ All hosts are HTTPS on port 443.
 |---|---|---|
 | `sportscore.com` | SportScore handler — aggregator priority #1 | no |
 | `v3.football.api-sports.io` | API-Football handler — priority #2 | `API_FOOTBALL_KEY` |
-| `raw.githubusercontent.com` | StatsBomb + GitHubDatasets handlers; tennis Sackmann season CSVs (`/api/tennis/predictions`) | no |
+| `raw.githubusercontent.com` | StatsBomb handler; tennis Sackmann season CSVs (`/api/tennis/predictions`); GitHubDatasets only if re-enabled with a valid URL | no |
 | `a.espncdn.com` | Team/league crests (UI imagery) | no |
 | `site.api.espn.com` | ESPN fixture feed — schedule and event IDs; ESPN tennis scoreboard (`/api/tennis/predictions`) | no |
 | `www.thesportsdb.com` | TheSportsDB handler | no (free tier) |

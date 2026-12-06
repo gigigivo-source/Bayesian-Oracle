@@ -58,6 +58,8 @@ export const openfootSource: SourceHandler = {
     let awayNode: unknown = body.away ?? body.awayTeam;
     let homeXg = expectedGoalsOf(homeNode);
     let awayXg = expectedGoalsOf(awayNode);
+    let homeShots = asNumber(asRecord(homeNode)?.shots ?? body.homeShots ?? body.home_shots);
+    let awayShots = asNumber(asRecord(awayNode)?.shots ?? body.awayShots ?? body.away_shots);
     if (homeXg === null) homeXg = asNumber(body.homeXg ?? body.home_xg);
     if (awayXg === null) awayXg = asNumber(body.awayXg ?? body.away_xg);
 
@@ -71,9 +73,8 @@ export const openfootSource: SourceHandler = {
         (namesMatch(homeName, match.awayTeam) && namesMatch(awayName, match.homeTeam));
       if (!aligned) return null;
       if (namesMatch(homeName, match.awayTeam)) {
-        const tmp = homeXg;
-        homeXg = awayXg;
-        awayXg = tmp;
+        [homeXg, awayXg] = [awayXg, homeXg];
+        [homeShots, awayShots] = [awayShots, homeShots];
       }
     }
 
@@ -85,8 +86,6 @@ export const openfootSource: SourceHandler = {
     if (awayXg !== null) away.xg = awayXg;
 
     // Shot quality when the payload also carries shot counts.
-    const homeShots = asNumber(asRecord(homeNode)?.shots);
-    const awayShots = asNumber(asRecord(awayNode)?.shots);
     if (homeXg !== null && homeShots !== null && homeShots > 0) {
       home.xgPerShot = Math.round((homeXg / homeShots) * 1000) / 1000;
     }

@@ -107,8 +107,9 @@ afterEach(() => {
 });
 
 describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision", () => {
-  it("uses summary xG and complete profiles without an aggregator walk", async () => {
+  it("uses summary xG and complete profiles without an aggregator walk when no missing-field source is available", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
+    vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
     const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace");
     const sum = { __homeXg: 1.7, __awayXg: 0.8, __homeXgSource: "bzzoiro-match" } as never;
 
@@ -122,6 +123,25 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
       trust: null,
       coverage: "home team profile, away team profile",
     });
+  });
+
+  it("queries an available source for canonical-only lambda fields despite complete profiles and summary xG", async () => {
+    meshProfiles.fetch.mockImplementation(async (team) => profile(team));
+    vi.spyOn(statsAggregator, "hasAvailableSourceForField")
+      .mockImplementation((field) => field === "aerialBattlesWon");
+    const trace = tracedStats(fixture(), "SportScore");
+    trace.stats!.home.aerialBattlesWon = 8;
+    trace.stats!.away.aerialBattlesWon = 6;
+    trace.fieldSources.home.aerialBattlesWon = "SportScore";
+    trace.fieldSources.away.aerialBattlesWon = "SportScore";
+    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace").mockResolvedValue(trace);
+    const sum = { __homeXg: 1.4, __awayXg: 0.9 } as never;
+
+    const result = await runEngineFromRealWithProfiles(fixture(), sum);
+
+    expect(fetchTrace).toHaveBeenCalledTimes(1);
+    expect(result.lambdas["λ Total Aerial Duels Won"]).toBe(14);
+    expect(result.deepStats?.sources).toContainEqual(expect.objectContaining({ name: "SportScore" }));
   });
 
   it("fetches available API-Football xG even when profiles cover all secondary fields", async () => {
@@ -150,8 +170,9 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
     });
   });
 
-  it("uses cached aggregator xG on the complete-profile fast path", async () => {
+  it("uses cached aggregator data on the complete-profile fast path when no missing-field source is available", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
+    vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
     const trace = tracedStats(fixture(), "API-Football");
     vi.spyOn(statsAggregator, "peekWithTrace").mockReturnValue(trace);
     const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace");
