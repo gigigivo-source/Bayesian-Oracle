@@ -354,6 +354,34 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     expect(log).toContain("[API-Football] Last 10: 4W 4D 2L");
   });
 
+  it("merges API-Football's parsed pre-match xG into canonical stats with field attribution", async () => {
+    const h = makeHarness(standardRoutes());
+    const parsedPayload = await apiFootballSource.fetch(PRE_MATCH, h.ctx);
+    expect(parsedPayload?.home.xg).toBe(2.3);
+    expect(parsedPayload?.away.xg).toBe(1.52);
+
+    // Run that normalized provider result through the real first-wins merger.
+    const handler: SourceHandler = {
+      ...apiFootballSource,
+      available: () => true,
+      fetch: async () => parsedPayload,
+    };
+    const agg = new StatsAggregator({ handlers: { "API-Football": handler } });
+    const trace = await agg.fetchWithTrace(PRE_MATCH);
+
+    expect(trace.stats?.home.xg).toBe(2.3);
+    expect(trace.stats?.away.xg).toBe(1.52);
+    expect(trace.stats?.metadata.source).toBe("API-Football");
+    expect(trace.fieldSources).toMatchObject({
+      home: { xg: "API-Football" },
+      away: { xg: "API-Football" },
+    });
+    expect(trace.attempts.find((attempt) => attempt.source === "API-Football")).toMatchObject({
+      status: "ok",
+      reason: "merged",
+    });
+  });
+
   it("caches team ids — a second fetch does not re-call /teams?search", async () => {
     const h = makeHarness(standardRoutes());
     await apiFootballSource.fetch(PRE_MATCH, h.ctx);

@@ -4,6 +4,7 @@ import { buildLambdas, type LambdaSet } from "./lambdas";
 import {
   buildRealLambdas,
   MIN_PROFILE_SAMPLES,
+  resolveRealXg,
   type RealLambdaField,
   type RealLambdaSet,
   type RealLambdaStatuses,
@@ -23,7 +24,7 @@ import {
 } from "./selector";
 import { round } from "./stats";
 import { statsAggregator, type StatsFetchResult } from "../data/aggregator";
-import type { CanonicalMatchStats } from "../data/types";
+import type { CanonicalMatchStats, MatchStatsQuery } from "../data/types";
 import type { TeamStatProfile } from "./sofascore";
 import type {
   AgentSignal,
@@ -417,15 +418,8 @@ function missingProfileFields(profiles?: RealProfiles): string[] {
   return missing;
 }
 
-/** In-flight aggregator walk, keyed per fixture (one walk, N waiters). */
-const statsInFlight = new Map<string, Promise<StatsFetchResult>>();
-
-function fetchStatsOnce(fx: FixtureLite): Promise<StatsFetchResult> {
-  const key = `${fx.leagueSlug}|${fx.id}|${fx.state ?? ""}`;
-  const existing = statsInFlight.get(key);
-  if (existing) return existing;
-
-  const query = {
+function statsQueryForFixture(fx: FixtureLite): MatchStatsQuery {
+  return {
     leagueSlug: fx.leagueSlug,
     eventId:    fx.id,
     homeTeam:   fx.home.name,
@@ -435,6 +429,17 @@ function fetchStatsOnce(fx: FixtureLite): Promise<StatsFetchResult> {
     // historical team stats instead of an empty /fixtures/statistics call.
     state:      fx.state,
   };
+}
+
+/** In-flight aggregator walk, keyed per fixture (one walk, N waiters). */
+const statsInFlight = new Map<string, Promise<StatsFetchResult>>();
+
+function fetchStatsOnce(fx: FixtureLite): Promise<StatsFetchResult> {
+  const key = `${fx.leagueSlug}|${fx.id}|${fx.state ?? ""}`;
+  const existing = statsInFlight.get(key);
+  if (existing) return existing;
+
+  const query = statsQueryForFixture(fx);
   const walk = statsAggregator
     .fetchWithTrace(query)
     .catch((): StatsFetchResult => ({
@@ -470,28 +475,47 @@ export async function runEngineFromRealWithProfiles(
     profiles = undefined;
   }
 
-  // Skip the aggregator only when both team profiles cover every per-team
-  // statistic consumed by the real lambda builder. A non-zero match count alone
-  // does not prove that a particular field was observed.
+  // Profiles cover the secondary per-team rates, but they do not contain xG.
+  // Keep the fast path only when xG is already reported/cached or no registered
+  // xG-capable source is currently available for this fixture.
   const missingProfileCoverage = missingProfileFields(profiles);
   const profilesCoverInputs = missingProfileCoverage.length === 0;
+  const statsQuery = statsQueryForFixture(fx);
+  const cachedStatsTrace = profilesCoverInputs && beforeDate === undefined
+    ? statsAggregator.peekWithTrace(statsQuery)
+    : null;
+  const cachedStats = cachedStatsTrace?.stats ?? null;
+  const existingXg = resolveRealXg(sum, cachedStats, profiles);
+  const hasResolvedXgPair = existingXg.realHomeXG !== null && existingXg.realAwayXG !== null;
+  const cachedStatsHasXg = Boolean(
+    cachedStats && (cachedStats.home.xg !== null || cachedStats.away.xg !== null),
+  );
+  const xgSourceAvailable =
+    profilesCoverInputs && beforeDate === undefined && !hasResolvedXgPair
+      ? statsAggregator.hasAvailableSourceForField("xg", statsQuery)
+      : false;
+  const needsXgLookup = xgSourceAvailable;
 
   // The aggregator has no as-of guarantee even in pre-match mode; in a
   // point-in-time run use only the cutoff-filtered mesh and model fallbacks.
-  if (profilesCoverInputs || beforeDate !== undefined) {
+  if ((profilesCoverInputs && !needsXgLookup) || beforeDate !== undefined) {
     const skipReason = beforeDate !== undefined
       ? "point-in-time mode"
-      : "team profiles cover all consumed fields";
+      : hasResolvedXgPair
+        ? "reported xG and team profiles cover the consumed fields"
+        : "team profiles cover the inputs and no xG source is available";
     console.log(
       `[engine] ${skipReason} for ${fx.home.name} vs ${fx.away.name} — skipping aggregator walk`,
     );
+    const cachedXgTrace = cachedStatsHasXg ? cachedStatsTrace : null;
+    const fastStats = cachedXgTrace?.stats ?? null;
     const fastOpts: SelectOptions = {
-      stats: null,
+      stats: fastStats,
       context:       buildRankingContext(fx, sum),
-      sourceQuality: buildSourceQuality(sum, null, profiles),
+      sourceQuality: buildSourceQuality(sum, fastStats, profiles),
       rankingMode,
     };
-    const fastResult = runEngineFromReal(fx, sum, profiles, fastOpts);
+    const fastResult = runEngineFromReal(fx, sum, profiles, fastOpts, cachedXgTrace);
     // In-play re-calibration — lock markets already decided mid-match
     if (fx.state === "in" && liveStats) {
       applyLiveLock(fx, fastResult, liveStats);
@@ -499,10 +523,17 @@ export async function runEngineFromRealWithProfiles(
     return fastResult;
   }
 
-  console.log(
-    `[engine] profile coverage missing ${missingProfileCoverage.join(", ")} for ` +
-    `${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
-  );
+  if (!profilesCoverInputs) {
+    console.log(
+      `[engine] profile coverage missing ${missingProfileCoverage.join(", ")} for ` +
+      `${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
+    );
+  } else {
+    console.log(
+      `[engine] reported xG incomplete and an xG-capable source is available for ` +
+      `${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
+    );
+  }
 
   // ── Canonical stats from the multi-source aggregator (fail-soft) ──────────
   // Grounds the 12-factor ranking in REAL per-match stats. Null when no source
