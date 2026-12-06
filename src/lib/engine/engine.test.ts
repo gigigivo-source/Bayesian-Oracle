@@ -246,4 +246,36 @@ describe("runEngineFromReal — evidence-gated market assembly", () => {
     expect(result.omittedMarketFamilies?.some((entry) => entry.family === "Interceptions")).toBe(true);
     expect(result.omittedMarketFamilies?.some((entry) => entry.marketGroup === "Successful Dribbles")).toBe(true);
   });
+
+  it("keeps goal markets for an upcoming Tier 1 match when xG and corners are missing but form goals are observed", () => {
+    const fx = fixture();
+    expect(fx.leagueSlug).toBe("eng.1");
+    expect(fx.state).toBe("pre");
+
+    const result = runEngineFromReal(fx, summaryWithForm());
+
+    expect(result.deepStats?.homeXg).toBeNull();
+    expect(result.deepStats?.awayXg).toBeNull();
+    expect(result.lambdas["λ Home Goals"]).toBeCloseTo(1.35, 10);
+    expect(result.lambdas["λ Away Goals"]).toBeCloseTo(1.3, 10);
+    expect(result.lambdaStatuses?.["λ Home Goals"].status).toBe("form-derived");
+    expect(result.lambdaStatuses?.["λ Away Goals"].status).toBe("form-derived");
+    expect(result.lambdas["λ Home Corners"]).toBeNull();
+    expect(result.lambdas["λ Away Corners"]).toBeNull();
+
+    const goalMarkets = result.markets.filter((market) => market.family === "Goals");
+    expect(goalMarkets.length).toBeGreaterThan(0);
+    for (const name of [
+      "Total Goals O/U 2.5",
+      "Both Teams To Score",
+      "Match Result: Home FC Win",
+    ]) {
+      expect(goalMarkets.some((market) => market.name === name), name).toBe(true);
+    }
+    expect(result.markets.filter((market) => market.family === "Corners")).toHaveLength(0);
+    expect(result.scoreGrid).toBeDefined();
+
+    const cornersOmission = result.omittedMarketFamilies?.find((entry) => entry.family === "Corners");
+    expect(cornersOmission?.missingLambdas).toEqual(["homeCorners", "awayCorners"]);
+  });
 });
