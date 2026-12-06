@@ -499,10 +499,17 @@ const teamIdCache = new Map<string, TeamIdCacheEntry>();
 
 /** Provider search spellings that commonly differ from ESPN fixture labels. */
 const TEAM_SEARCH_ALIASES: Record<string, readonly string[]> = {
+  athleticclub: ["Athletic Bilbao"],
+  athleticbilbao: ["Athletic Club"],
   borussiadortmund: ["Dortmund"],
   dortmund: ["Borussia Dortmund"],
+  manutd: ["Manchester United"],
+  manchesterunited: ["Man Utd"],
+  manchesterutd: ["Manchester United"],
   schalke04: ["FC Schalke 04", "Schalke"],
   fcschalke04: ["Schalke 04", "Schalke"],
+  tottenham: ["Tottenham Hotspur"],
+  tottenhamhotspur: ["Tottenham"],
 };
 
 /**

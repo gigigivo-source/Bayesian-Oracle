@@ -19,6 +19,7 @@ import type { MatchStatsQuery, SourcePayload } from "../types";
 import type { SourceContext, SourceHandler } from "./context";
 import {
   apiFootballSource,
+  apiFootballTeamSearchVariants,
   clearFixtureIdCache,
   clearTeamIdCache,
   fetchApiFootballOddsForMatch,
@@ -464,6 +465,46 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     expect(log).toContain("[API-Football] Season stats for Chelsea: 4.0 corners, 8.4 fouls, 1.5 xG");
     expect(log).toContain("[API-Football] Last 10: 6W 3D 1L");
     expect(log).toContain("[API-Football] Last 10: 4W 4D 2L");
+  });
+
+  it("returns bounded variants for common fixture/provider team-name differences", () => {
+    const aliases: Array<[string, string[]]> = [
+      ["Athletic Club", ["Athletic Club", "Athletic Bilbao"]],
+      ["Athletic Bilbao", ["Athletic Bilbao", "Athletic Club"]],
+      ["Tottenham", ["Tottenham", "Tottenham Hotspur"]],
+      ["Tottenham Hotspur", ["Tottenham Hotspur", "Tottenham"]],
+      ["Man Utd", ["Man Utd", "Manchester United"]],
+      ["Manchester United", ["Manchester United", "Man Utd"]],
+      ["Manchester Utd", ["Manchester Utd", "Manchester United"]],
+    ];
+
+    for (const [input, expected] of aliases) {
+      expect(apiFootballTeamSearchVariants(input)).toEqual(expected);
+      expect(apiFootballTeamSearchVariants(input).length).toBeLessThanOrEqual(3);
+    }
+  });
+
+  it("retries Athletic Club as Athletic Bilbao and keeps the LaLiga filter", async () => {
+    const query: MatchStatsQuery = {
+      ...PRE_MATCH,
+      leagueSlug: "esp.1",
+      homeTeam: "Athletic Club",
+      awayTeam: "Real Madrid",
+    };
+    const h = makeHarness(new Map<string, Canned>([
+      ["teams:search:Athletic Club:league:140", ok({ results: 0, response: [] })],
+      ["teams:search:Athletic Bilbao:league:140", ok(teamSearchResponse(531, "Athletic Bilbao"))],
+      ["teams:search:Real Madrid:league:140", ok(teamSearchResponse(541, "Real Madrid"))],
+    ]));
+
+    await apiFootballSource.fetch(query, h.ctx);
+
+    expect(callsWith(h, "/teams?search=")).toEqual(expect.arrayContaining([
+      "https://v3.football.api-sports.io/teams?search=Athletic%20Club&league=140",
+      "https://v3.football.api-sports.io/teams?search=Athletic%20Bilbao&league=140",
+      "https://v3.football.api-sports.io/teams?search=Real%20Madrid&league=140",
+    ]));
+    expect(h.logs.join("\n")).toContain("Resolved team Athletic Bilbao → id 531");
   });
 
   // Canned responses verify alias lookup and normalization only; they are not live API proof.
