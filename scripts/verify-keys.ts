@@ -62,21 +62,25 @@ const BASE =
 
 const AS_JSON = process.argv.includes("--json");
 
+function envValue(name: string): string {
+  if (name === "ODDS_API_KEY" || name === "THE_ODDS_API_KEY") {
+    return process.env.THE_ODDS_API_KEY?.trim() || process.env.ODDS_API_KEY?.trim() || "";
+  }
+  return (process.env[name] ?? "").trim();
+}
+
 /** True when the env var is set to something non-empty and not a placeholder. */
 function keyPresent(name: string): boolean {
-  const raw = process.env[name];
-  if (!raw) return false;
-  const v = raw.trim();
-  if (v === "") return false;
+  const value = envValue(name);
   // The .env.example placeholders would otherwise look like real keys.
-  if (/your_.*_here|^x+$|^changeme$/i.test(v)) return false;
+  if (!value || /your_.*_here|^x+$|^changeme$/i.test(value)) return false;
   return true;
 }
 
 /** "your_api_football_key_here" is present-but-invalid; report it distinctly. */
 function keyLooksPlaceholder(name: string): boolean {
-  const raw = (process.env[name] ?? "").trim();
-  return raw !== "" && /your_.*_here|^changeme$/i.test(raw);
+  const value = envValue(name);
+  return value !== "" && /your_.*_here|^changeme$/i.test(value);
 }
 
 interface FetchResult {
@@ -183,7 +187,7 @@ const KEY_NAMES = [
   "FOOTBALL_API_KEY",
   "FOOTBALL_DATA_KEY",
   "THESPORTSDB_KEY",
-  "ODDS_API_KEY",
+  "THE_ODDS_API_KEY",
   "HIGHLIGHTLY_KEY",
   "BZOOIRO_KEY",
   "OPENFOOT_API_KEY",
@@ -191,7 +195,8 @@ const KEY_NAMES = [
 
 function envSummary(): Array<{ key: string; state: string }> {
   return KEY_NAMES.map((k) => {
-    if (keyPresent(k)) return { key: k, state: `set (${(process.env[k] ?? "").trim().length} chars)` };
+    const value = envValue(k);
+    if (keyPresent(k)) return { key: k, state: `set (${value.length} chars)` };
     if (keyLooksPlaceholder(k)) return { key: k, state: "PLACEHOLDER from .env.example" };
     return { key: k, state: "not set" };
   });
@@ -324,7 +329,7 @@ async function checkAccumulator() {
     record({
       name: "/api/accumulator",
       url: `${BASE}/api/accumulator`,
-      keys: ["API_FOOTBALL_KEY", "ODDS_API_KEY"],
+      keys: ["API_FOOTBALL_KEY", "THE_ODDS_API_KEY"],
       grade: "✅",
       verdict: `Real accumulators — ${withPicks.length} slip(s) built`,
       evidence: [
@@ -338,7 +343,7 @@ async function checkAccumulator() {
   record({
     name: "/api/accumulator",
     url: `${BASE}/api/accumulator`,
-    keys: ["API_FOOTBALL_KEY", "ODDS_API_KEY"],
+    keys: ["API_FOOTBALL_KEY", "THE_ODDS_API_KEY"],
     grade: "⚠️",
     verdict: `No accumulators — ${emptyReason(r, [])}`,
     evidence: [
@@ -364,7 +369,7 @@ async function checkArbitrage() {
     record({
       name: "/api/arbitrage",
       url: `${BASE}/api/arbitrage`,
-      keys: ["ODDS_API_KEY", "API_FOOTBALL_KEY"],
+      keys: ["THE_ODDS_API_KEY", "API_FOOTBALL_KEY"],
       grade: "❌",
       verdict: "REGRESSION — synthetic arbitrage has returned. These are not real bets.",
       evidence: [`${synthetic.length} of ${arbs.length} entries are Synthetic`],
@@ -404,7 +409,7 @@ async function checkArbitrage() {
     record({
       name: "/api/arbitrage",
       url: `${BASE}/api/arbitrage`,
-      keys: ["ODDS_API_KEY", "API_FOOTBALL_KEY"],
+      keys: ["THE_ODDS_API_KEY", "API_FOOTBALL_KEY"],
       grade: "⚠️",
       verdict: "No fixture carried a complete real bookmaker 1X2 market",
       evidence: [
@@ -413,7 +418,7 @@ async function checkArbitrage() {
         typeof message === "string" ? `API says: "${message}"` : "",
       ].filter(Boolean),
       hint:
-        "Needs ODDS_API_KEY or API_FOOTBALL_KEY with 1X2 odds coverage. Arbitrage deliberately refuses to price from model data.",
+        "Needs THE_ODDS_API_KEY (or ODDS_API_KEY) or API_FOOTBALL_KEY with 1X2 odds coverage. Arbitrage deliberately refuses to price from model data.",
     });
     return;
   }
@@ -421,7 +426,7 @@ async function checkArbitrage() {
   record({
     name: "/api/arbitrage",
     url: `${BASE}/api/arbitrage`,
-    keys: ["ODDS_API_KEY", "API_FOOTBALL_KEY"],
+    keys: ["THE_ODDS_API_KEY", "API_FOOTBALL_KEY"],
     grade: arbs.length > 0 ? "✅" : "⚠️",
     verdict:
       arbs.length > 0
@@ -450,14 +455,14 @@ async function checkValueBets() {
     record({
       name: "/api/value-bets",
       url: `${BASE}/api/value-bets`,
-      keys: ["DATABASE_URL", "ODDS_API_KEY"],
+      keys: ["DATABASE_URL", "THE_ODDS_API_KEY"],
       grade: "❌",
       verdict: `Failed — ${String(err ?? `HTTP ${r.status}`)}`,
       evidence: [`HTTP ${r.status} in ${r.ms}ms`],
       hint:
         r.status === 500
           ? 'A 500 "Failed" here is usually the DATABASE_URL layer, not the odds key. Check /api/health first.'
-          : "Verify ODDS_API_KEY.",
+          : "Verify THE_ODDS_API_KEY (or ODDS_API_KEY).",
     });
     return;
   }
@@ -467,7 +472,7 @@ async function checkValueBets() {
     record({
       name: "/api/value-bets",
       url: `${BASE}/api/value-bets`,
-      keys: ["ODDS_API_KEY"],
+      keys: ["THE_ODDS_API_KEY"],
       grade: "❌",
       verdict: 'REGRESSION — "Fair Market Model" is back. Those are model prices, not a market.',
       evidence: ["synthetic provider string found in the payload"],
@@ -480,7 +485,7 @@ async function checkValueBets() {
   record({
     name: "/api/value-bets",
     url: `${BASE}/api/value-bets`,
-    keys: ["ODDS_API_KEY", "DATABASE_URL"],
+    keys: ["THE_ODDS_API_KEY", "DATABASE_URL"],
     grade: list.length > 0 ? "✅" : "⚠️",
     verdict:
       list.length > 0
@@ -491,7 +496,7 @@ async function checkValueBets() {
       `entries: ${list.length}`,
       "no synthetic provider present",
     ],
-    hint: list.length === 0 ? "Empty is the honest result without a real odds feed. Verify ODDS_API_KEY." : undefined,
+    hint: list.length === 0 ? "Empty is the honest result without a real odds feed. Verify THE_ODDS_API_KEY (or ODDS_API_KEY)." : undefined,
   });
 }
 

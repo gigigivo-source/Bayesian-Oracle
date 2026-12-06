@@ -758,13 +758,44 @@ describe("Highlightly", () => {
 // ─── GitHubDatasets: not-found log (Problem 8) ───────────────────────────────
 
 describe("GitHubDatasets", () => {
+  it("fetches the verified season-specific Contents API file for a supported historical match", async () => {
+    const body = JSON.stringify([{
+      league: "england_premier-league-2024-2025",
+      home: "manchester-united",
+      away: "fulham",
+      GH: 1,
+      GA: 0,
+      date: "2024-08-16",
+      incident: { incidents: [] },
+    }]);
+    const { calls, headers } = stubFetch([
+      { match: /api\.github\.com\/repos\/schochastics\/football-data\/contents\/data\/goals_time2\/england_premier-league-2024-2025\.json/, body },
+    ]);
+    const payload = await githubDatasetsSource.fetch({
+      ...MATCH,
+      homeTeam: "Manchester United",
+      awayTeam: "Fulham",
+      date: "2024-08-16T15:00:00Z",
+      state: "post",
+    }, makeCtx());
+
+    expect(payload?.home.goals).toBe(1);
+    expect(payload?.away.goals).toBe(0);
+    expect(payload?.home.cleanSheet).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(headers[calls[0]!].Accept).toBe("application/vnd.github.raw");
+  });
+
   it("searches by date + teams and logs clearly when the match is absent", async () => {
     const csv = "league,season,date,home,away,HG,AG\nPremier League,2024/2025,2025-08-16,Arsenal,Chelsea,1,0\n";
     stubFetch([
       { match: /matches\.csv$/, body: csv },
     ]);
     const lines: string[] = [];
-    const payload = await githubDatasetsSource.fetch(MATCH, makeCtx({}, lines));
+    const payload = await githubDatasetsSource.fetch(
+      MATCH,
+      makeCtx({ GITHUB_DATASET_URLS: "https://example.test/matches.csv" }, lines),
+    );
     expect(payload).toBeNull();
     expect(lines.some((l) => l.includes("[GitHubDatasets] Match not found for 2026-08-21 Arsenal vs Chelsea."))).toBe(true);
   });

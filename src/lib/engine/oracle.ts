@@ -3,8 +3,15 @@
 // positions / injuries / odds movement) feeding the shared selector, whose
 // factor weights redistribute dynamically around unavailable data — real data
 // only, never simulated values.
-import type { FixtureLite } from "@/lib/espn";
-import type { EngineResult, Market, DeepStatsVector, MarketExplanation } from "./types";
+import type { FixtureLite, OddsInfo } from "@/lib/espn";
+import type {
+  EngineResult,
+  Market,
+  DeepStatsVector,
+  MarketExplanation,
+  MarketOddsAttempt,
+  StatisticalSourceAttempt,
+} from "./types";
 import type { LambdaSet } from "./lambdas";
 import { calibratedWinProb, type MatchVolatility } from "./calibration";
 import {
@@ -30,8 +37,10 @@ import { probRunOfAtLeast, probRunOfEither } from "./markets";
 import { evidenceConfidence } from "./stats";
 import type { RankingMode } from "./selector";
 import { getStandings } from "../footballData";
-import { statsAggregator } from "../data/aggregator";
+import { statsAggregator, type StatsFetchResult, type StatsFieldSources } from "../data/aggregator";
 import type { CanonicalMatchStats } from "../data/types";
+import { fetchRealMatchEnrichment, type RealMarketPrice } from "../data/matchEnrichment";
+import { applyRealMarketPrices } from "./oracleOdds";
 
 /** Optional league-table context used for match-importance (title race / relegation) detection. */
 export interface TableContext {
@@ -1434,11 +1443,6 @@ function mkMarket(
   const mqs = parseFloat((10 * Math.max(clampedHr, 1 - clampedHr)).toFixed(1));
   const grade = clampedHr >= 0.88 ? "A" : clampedHr >= 0.75 ? "B" : clampedHr >= 0.60 ? "C" : "D";
   const confidence: "HIGH" | "MEDIUM" | "LOW" = clampedHr >= 0.75 ? "HIGH" : clampedHr >= 0.60 ? "MEDIUM" : "LOW";
-  const bookMargin = 1.065;
-  const bookImplied = 1 / (fairOdds * bookMargin);
-  const valueEdge = parseFloat((clampedHr - bookImplied).toFixed(4));
-  const kelly = valueEdge > 0 ? parseFloat(((clampedHr - (1 - clampedHr) / (fairOdds * bookMargin - 1))).toFixed(4)) : 0;
-
   return {
     id: `mkt_${++_mktIdx}`,
     name,
@@ -1459,8 +1463,6 @@ function mkMarket(
     reason,
     family,
     outcome,
-    valueEdge,
-    kelly,
     explanation,
   };
 }
@@ -1528,8 +1530,13 @@ function toLambdaSet(exp: {
   };
 }
 
-/** Deep-stats source list — multi-source aggregator first when enrichment ran. */
-function enrichmentSources(enrichment?: EnrichmentOutcome | null): DeepStatsVector["sources"] {
+/** Deep-stats source list — both canonical stats and market-data provenance. */
+function enrichmentSources(
+  enrichment?: EnrichmentOutcome | null,
+  marketPrices: readonly RealMarketPrice[] = [],
+  stats?: CanonicalMatchStats | null,
+  statFieldSources?: StatsFieldSources,
+): DeepStatsVector["sources"] {
   const base: DeepStatsVector["sources"] = [
     { name: "ESPN Scoreboard API", trust: 98, coverage: "Live scores, fixtures, lineups" },
     { name: "Poisson Model v3", trust: 92, coverage: "Goals, corners, cards, shots" },
@@ -1537,12 +1544,39 @@ function enrichmentSources(enrichment?: EnrichmentOutcome | null): DeepStatsVect
     { name: "League Priors DB", trust: 95, coverage: "Per-league rolling averages" },
     { name: "De-Vigged Implied Probs", trust: 90, coverage: "1X2 market consensus" },
   ];
-  if (!enrichment) return base;
+  const oddsProviders = [...new Set(marketPrices.map((price) =>
+    price.bookmaker ? `${price.source} (${price.bookmaker})` : price.source,
+  ))];
+  const oddsSource: DeepStatsVector["sources"] = marketPrices.length
+    ? [{
+        name: `Real bookmaker prices — ${oddsProviders.join(" + ")}`,
+        trust: null,
+        coverage: `${marketPrices.length} actual quote(s); per-market best prices are attached to matching picks`,
+      }]
+    : [];
+  const attributedProviders = [
+    ...Object.values(statFieldSources?.home ?? {}),
+    ...Object.values(statFieldSources?.away ?? {}),
+  ];
+  const statsProviders = [...new Set([
+    ...(stats?.metadata.sources ?? []),
+    ...attributedProviders,
+  ])];
+  const canonicalStatsSource: DeepStatsVector["sources"] = statsProviders.length
+    ? [{
+        name: `Canonical stats aggregator — ${statsProviders.join(" + ")}`,
+        trust: null,
+        coverage: `${attributedProviders.length} home/away field attribution(s); exact mappings are in fieldSources`,
+      }]
+    : [];
+  if (!enrichment) return [...oddsSource, ...canonicalStatsSource, ...base];
   const filled = DATA_FIELDS.filter((f) => enrichment.data[f] !== null);
   const contributors = [...new Set(Object.values(enrichment.fieldSources))].join(" + ");
   return [
+    ...oddsSource,
+    ...canonicalStatsSource,
     {
-      name: `Multi-source aggregator — ${contributors}`,
+      name: `Match context enrichment — ${contributors}`,
       trust: 95,
       coverage: `${filled.length}/${DATA_FIELDS.length} real fields (${filled.join(", ")})`,
     },
@@ -1550,11 +1584,20 @@ function enrichmentSources(enrichment?: EnrichmentOutcome | null): DeepStatsVect
   ];
 }
 
-/** Real coverage-based completeness score (0..100) for the enrichment data. */
-function enrichmentCompleteness(enrichment?: EnrichmentOutcome | null): number {
-  if (!enrichment) return 45;
-  const filled = DATA_FIELDS.filter((f) => enrichment.data[f] !== null).length;
-  return Math.round(45 + (filled / DATA_FIELDS.length) * 50);
+/** Real coverage-based completeness score (0..100) across both stat pipelines. */
+function enrichmentCompleteness(
+  enrichment?: EnrichmentOutcome | null,
+  stats?: CanonicalMatchStats | null,
+): number {
+  const contextCoverage = enrichment
+    ? DATA_FIELDS.filter((field) => enrichment.data[field] !== null).length / DATA_FIELDS.length
+    : 0;
+  const statSlots = stats ? Object.values(stats.home).length + Object.values(stats.away).length : 0;
+  const filledStatSlots = stats
+    ? [...Object.values(stats.home), ...Object.values(stats.away)].filter((value) => value !== null).length
+    : 0;
+  const canonicalCoverage = statSlots > 0 ? filledStatSlots / statSlots : 0;
+  return Math.round(45 + Math.max(contextCoverage, canonicalCoverage) * 50);
 }
 
 // ─── Confidence gate wiring (source provenance + policy) ─────────────────────
@@ -1611,21 +1654,54 @@ function confidenceOptionsFromEnv(): ConfidenceOptions {
  * so the selector excludes the component and redistributes its weight instead
  * of inventing a neutral stand-in.
  */
-function buildSourceQuality(enrichment?: EnrichmentOutcome | null): SourceQualityContext | undefined {
-  if (!enrichment) return undefined;
-  const contributors = [...new Set(Object.values(enrichment.fieldSources))] as string[];
-  if (!contributors.length && !enrichment.primarySource) return undefined;
-  const filled = DATA_FIELDS.filter((f) => enrichment.data[f] !== null).length;
+function buildSourceQuality(
+  enrichment?: EnrichmentOutcome | null,
+  stats?: CanonicalMatchStats | null,
+  statFieldSources?: StatsFieldSources,
+): SourceQualityContext | undefined {
+  const contextContributors = enrichment ? Object.values(enrichment.fieldSources) : [];
+  const statContributors = [
+    ...Object.values(statFieldSources?.home ?? {}),
+    ...Object.values(statFieldSources?.away ?? {}),
+  ];
+  const contributors = [...new Set([
+    ...contextContributors,
+    ...statContributors,
+    ...(stats?.metadata.sources ?? []),
+  ])] as string[];
+  const primarySource = enrichment?.primarySource ?? stats?.metadata.source ?? contributors[0];
+  if (!contributors.length && !primarySource) return undefined;
+
+  const contextCoverage = enrichment
+    ? DATA_FIELDS.filter((field) => enrichment.data[field] !== null).length / DATA_FIELDS.length
+    : 0;
+  const statSlots = stats ? Object.values(stats.home).length + Object.values(stats.away).length : 0;
+  const filledStatSlots = stats
+    ? [...Object.values(stats.home), ...Object.values(stats.away)].filter((value) => value !== null).length
+    : 0;
+  const statCoverage = statSlots > 0 ? filledStatSlots / statSlots : 0;
   return {
-    primarySource:       enrichment.primarySource,
+    primarySource: primarySource ?? "unknown",
     contributingSources: contributors,
-    fieldCoverage:       filled / DATA_FIELDS.length,
+    fieldCoverage: Math.max(contextCoverage, statCoverage),
   };
 }
 
 // ─── Main oracle ─────────────────────────────────────────────────────────────────
 export interface OracleRunOptions {
   rankingMode?: RankingMode;
+  /** Actual bookmaker quotes; absent prices must never be synthesized. */
+  marketPrices?: readonly RealMarketPrice[];
+  /** Provider attempts for the corresponding live market-price fetch. */
+  marketOddsAttempts?: readonly MarketOddsAttempt[];
+  /** Exact source attribution returned by the canonical stats aggregator. */
+  statsFieldSources?: StatsFieldSources;
+  /** Effective source order passed to the canonical stats aggregator. */
+  statsSourcePriority?: readonly string[];
+  /** Sanitized stats-provider statuses; no raw URLs or headers are exposed. */
+  statsSourceAttempts?: readonly StatisticalSourceAttempt[];
+  /** Whether the aggregator reused a cached merge rather than contacting feeds. */
+  statsSourceCacheHit?: boolean;
 }
 
 export function runOracle(
@@ -2115,9 +2191,10 @@ export function runOracle(
   const formHomeGames = enrichment?.data.formHome?.length ?? 0;
   const formAwayGames = enrichment?.data.formAway?.length ?? 0;
   const evidenceSamples = Math.max(formHomeGames, formAwayGames);
+  const realMarketPrices = fixture.state === "pre" ? runOpts?.marketPrices : undefined;
   const coverageHits = [
     formHomeGames >= 3 && formAwayGames >= 3,
-    Boolean(fixture.odds),
+    Boolean(fixture.odds) || (realMarketPrices?.length ?? 0) > 0,
     (enrichment?.data.h2h?.length ?? 0) >= 3,
     Boolean(enrichment?.data.homeFormation || enrichment?.data.awayFormation),
     stats != null,
@@ -2146,6 +2223,13 @@ export function runOracle(
       m.confidence = "LOW";
     }
   }
+
+  const pricedMarketCount = applyRealMarketPrices(
+    markets,
+    realMarketPrices,
+    hn,
+    an,
+  );
 
   // Sort by hitRate desc (full registry order — selection is independent)
   markets.sort((a, b) => b.hitRate - a.hitRate);
@@ -2194,7 +2278,7 @@ export function runOracle(
     // ── Confidence gate inputs (selector.ts, Step 8) ────────────────────────
     // Which feeds supplied the real data drives the source-priority component;
     // the policy decides what happens to a low-confidence match.
-    sourceQuality: buildSourceQuality(enrichment),
+    sourceQuality: buildSourceQuality(enrichment, stats, runOpts?.statsFieldSources),
     confidence:    confidenceOptionsFromEnv(),
     // Ranking mode A (Classic 11-factor) / B (12-Factor) / C (Hybrid) /
     // D (Consensus) — the run option wins, then RANKING_MODE, defaulting to B.
@@ -2258,7 +2342,7 @@ export function runOracle(
     marketHomeProb: Math.round(homeWin * 100),
     marketDrawProb: Math.round(draw * 100),
     marketAwayProb: Math.round(awayWin * 100),
-    sources: enrichmentSources(enrichment),
+    sources: enrichmentSources(enrichment, realMarketPrices, stats, runOpts?.statsFieldSources),
     matchContext: {
       tactics: `${fixture.home.name} playing home with expected ${expHG.toFixed(1)} xG. Projected ${Math.round(hPoss)}% possession. ${homeWin > awayWin ? "Favourites" : "Underdogs"} according to model.`,
       importance: `League fixture — ${fixture.leagueName}. Both teams incentivised for full points. Model expects ${expTotal.toFixed(1)} total goals.`,
@@ -2267,14 +2351,24 @@ export function runOracle(
     },
   };
 
+  const statsProviderNames = [...new Set([
+    ...(stats?.metadata.sources ?? []),
+    ...Object.values(runOpts?.statsFieldSources?.home ?? {}),
+    ...Object.values(runOpts?.statsFieldSources?.away ?? {}),
+  ])];
+  const dataSourceDescriptions = [
+    enrichment
+      ? `match context (${[...new Set(Object.values(enrichment.fieldSources))].join(" + ")})`
+      : null,
+    statsProviderNames.length ? `canonical stats (${statsProviderNames.join(" + ")})` : null,
+  ].filter((description): description is string => description !== null);
+
   const calibrationNotes: string[] = [
     `xG model: Poisson on ${goalsGroundedOn === "xg" ? "reported xG" : goalsGroundedOn === "form" ? "real last-5 goals averages" : "the league baseline (form insufficient — no team read)"}, μ=${expTotal.toFixed(2)}`,
     `${markets.length} markets generated across 18 families`,
     `${qualified.length} qualified (hitRate ≥ 50%), ${rejected.length} rejected`,
     `Confidence intervals: 90% Wilson on ${evidenceSamples} observed match(es)${evidenceSamples ? "" : " — no sample size available, interval not widened"}`,
-    `Data source: ${enrichment
-      ? `multi-source aggregator (${[...new Set(Object.values(enrichment.fieldSources))].join(" + ")}) + ESPN public API — real data only`
-      : "ESPN public API — real fixtures, real scores"}`,
+    `Data source: ${dataSourceDescriptions.join(" + ") || "ESPN fixture identity only"} — real data only`,
     ...(enrichment
       ? [
           `Enrichment provided: ${DATA_FIELDS.filter((f) => enrichment.data[f] !== null).join(", ") || "none"}`,
@@ -2285,6 +2379,16 @@ export function runOracle(
       ? [`λ grounded on REAL xG from aggregator: home ${realHomeXG?.toFixed(2) ?? "n/a"} / away ${realAwayXG?.toFixed(2) ?? "n/a"}`]
       : []),
     `De-vigged implied probs: H${Math.round(homeWin*100)}% D${Math.round(draw*100)}% A${Math.round(awayWin*100)}%`,
+    `Bookmaker prices: ${pricedMarketCount}/${markets.length} generated markets matched to actual provider quotes; unpriced markets have no marketOdds, valueEdge, or Kelly estimate.`,
+    ...(runOpts?.marketOddsAttempts?.length
+      ? [`Odds provider trace: ${runOpts.marketOddsAttempts.map((attempt) => `${attempt.source}=${attempt.status} (${attempt.detail})`).join(" | ")}`]
+      : []),
+    ...(runOpts?.statsSourceAttempts?.length
+      ? [`Stats provider trace: ${runOpts.statsSourceAttempts.map((attempt) => `${attempt.source}=${attempt.status} (${attempt.fields} fields${attempt.reason ? `; ${attempt.reason}` : ""})`).join(" | ")}`]
+      : []),
+    ...(runOpts?.statsSourceCacheHit
+      ? ["Stats provider trace: cached canonical merge reused; no provider calls made in this request."]
+      : []),
     `Ranked by balanced 12-factor composite (deep-analysis/data-mesh/stats/tactical/importance/pvp-form/deep-vector/zero-bias/form/conditional-λ/poisson/states-filled) with dynamic weight redistribution — unavailable factors are excluded and remaining weights rescaled to Σ=100% (no neutral stand-ins)`,
     top1[0]
       ? `Pinned Top-1: ${top1[0].name} · ${top1[0].selection}`
@@ -2377,8 +2481,8 @@ export function runOracle(
     refereeName:           "Assigned near kickoff",
     weatherForecast:       "Live conditions applied",
     keyInjuryFlags:        [],
-    dataCompletenessScore: enrichmentCompleteness(enrichment),
-    fallbackMode:          enrichmentCompleteness(enrichment) < 60,
+    dataCompletenessScore: enrichmentCompleteness(enrichment, stats),
+    fallbackMode:          enrichmentCompleteness(enrichment, stats) < 60,
   };
 
   const predictInput: import("./types").PredictInput = {
@@ -2395,6 +2499,21 @@ export function runOracle(
     deepStats,
     agents:   [],
     markets,
+    ...(runOpts?.marketOddsAttempts?.length
+      ? { marketOddsAttempts: runOpts.marketOddsAttempts.map((attempt) => ({ ...attempt })) }
+      : {}),
+    ...(runOpts?.statsFieldSources
+      ? { fieldSources: cloneStatFieldSources(runOpts.statsFieldSources) }
+      : {}),
+    ...(runOpts?.statsSourcePriority
+      ? { statsSourcePriority: [...runOpts.statsSourcePriority] }
+      : {}),
+    ...(runOpts?.statsSourceAttempts
+      ? { statsSourceAttempts: runOpts.statsSourceAttempts.map((attempt) => ({ ...attempt })) }
+      : {}),
+    ...(runOpts?.statsSourceCacheHit !== undefined
+      ? { statsSourceCacheHit: runOpts.statsSourceCacheHit }
+      : {}),
     top1,
     top3,
     top5,
@@ -2472,6 +2591,109 @@ export interface OracleStatsOptions {
   rankingMode?: RankingMode;
 }
 
+/** Run the canonical 12-source stats chain and keep its field-level trace. */
+async function fetchOracleStats(
+  fixture: FixtureLite,
+  opts?: OracleStatsOptions,
+): Promise<StatsFetchResult> {
+  const query = {
+    leagueSlug: fixture.leagueSlug,
+    eventId: fixture.id,
+    homeTeam: fixture.home.name,
+    awayTeam: fixture.away.name,
+    date: fixture.date,
+    state: fixture.state,
+  };
+  try {
+    return await statsAggregator.fetchWithTrace(
+      query,
+      opts?.statsPriority?.length ? { priority: opts.statsPriority } : undefined,
+    );
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(`[oracle][stats] canonical aggregation failed for ${fixture.home.name} vs ${fixture.away.name}: ${detail}`);
+    return {
+      stats: null,
+      cacheKey: statsAggregator.cacheKey(query),
+      attempts: [{
+        source: "Stats aggregator",
+        status: "error",
+        fields: 0,
+        detail,
+        reason: "handler-threw",
+        http: [],
+      }],
+      fieldSources: { home: {}, away: {} },
+    };
+  }
+}
+
+function oracleStatsPriority(opts?: OracleStatsOptions): string[] {
+  const registered = statsAggregator.prioritySnapshot();
+  if (!opts?.statsPriority?.length) return registered;
+  return opts.statsPriority.filter((source) => registered.includes(source));
+}
+
+function cloneStatFieldSources(fieldSources: StatsFieldSources): StatsFieldSources {
+  return { home: { ...fieldSources.home }, away: { ...fieldSources.away } };
+}
+
+function sanitizeStatAttempts(attempts: StatsFetchResult["attempts"]): StatisticalSourceAttempt[] {
+  // Provider `detail` and `http` entries can contain request URLs or exception
+  // text; expose only stable status/reason/field counts on the Oracle payload.
+  return attempts.map(({ source, status, fields, reason }) => ({
+    source,
+    status,
+    fields,
+    ...(reason ? { reason } : {}),
+  }));
+}
+
+interface OracleMarketOdds {
+  odds: OddsInfo | null;
+  marketPrices: RealMarketPrice[];
+  attempts: MarketOddsAttempt[];
+}
+
+/** Market quotes are fetched only for upcoming fixtures; failures never block ranking. */
+async function fetchOracleMarketOdds(fixture: FixtureLite): Promise<OracleMarketOdds> {
+  const kickoff = Date.parse(fixture.date);
+  if (fixture.state !== "pre" || !Number.isFinite(kickoff) || kickoff <= Date.now()) {
+    const detail = "current bookmaker prices are restricted to future pre-match fixtures";
+    return {
+      odds: null,
+      marketPrices: [],
+      attempts: ["The Odds API", "API-Football", "Bzzoiro"].map((source) => ({
+        source,
+        status: "skipped" as const,
+        detail,
+      })),
+    };
+  }
+  try {
+    const result = await fetchRealMatchEnrichment(fixture, fixture.odds ?? null, {
+      needXg: false,
+      needOdds: true,
+      includeMarketPrices: true,
+    });
+    return {
+      odds: result.odds,
+      marketPrices: result.marketPrices,
+      attempts: result.attempts
+        .filter((attempt) => attempt.field === "odds")
+        .map(({ source, status, detail }) => ({ source, status, detail })),
+    };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(`[oracle][odds] market price enrichment failed for ${fixture.home.name} vs ${fixture.away.name}: ${detail}`);
+    return {
+      odds: fixture.odds ?? null,
+      marketPrices: [],
+      attempts: [{ source: "Odds enrichment", status: "error", detail }],
+    };
+  }
+}
+
 export async function runOracleWithStandings(
   fixture: FixtureLite,
   opts?: OracleStatsOptions,
@@ -2484,6 +2706,7 @@ export async function runOracleWithStandings(
     // possible without real data, so none is produced.
     return null;
   }
+  const marketOddsPromise = fetchOracleMarketOdds(fixture);
 
   // ── Step 3: standings for match-importance (best-effort, fail-soft) ──────
   let tables: TableContext | undefined;
@@ -2500,28 +2723,24 @@ export async function runOracleWithStandings(
     // or is excluded with its weight redistributed by the selector.
   }
 
-  // ── Step 3.5: canonical match stats (multi-source aggregator, fail-soft) ─
-  // Grounds the ranking λ in real stats (Part 3). Null when no source has any
-  // stat for the match — the engine then falls back to league priors, and each
-  // stat-backed market's λ weight is halved (statConfidence = 0.5).
-  const stats = await statsAggregator
-    .fetch(
-      {
-        leagueSlug: fixture.leagueSlug,
-        eventId: fixture.id,
-        homeTeam: fixture.home.name,
-        awayTeam: fixture.away.name,
-        date: fixture.date,
-        // Pre-match fixtures have no match statistics yet — sources route to
-        // historical team stats instead of an empty /fixtures/statistics call.
-        state: fixture.state,
-      },
-      opts?.statsPriority?.length ? { priority: opts.statsPriority } : undefined,
-    )
-    .catch(() => null);
+  // ── Step 3.5: canonical match stats (full aggregator trace, fail-soft) ───
+  // Use the canonical 12-source chain and preserve the field-level attribution
+  // and provider attempts in the legacy Oracle result.
+  const statsTrace = await fetchOracleStats(fixture, opts);
+  const stats = statsTrace.stats;
 
   // ── Step 4: rank all markets and fill the Top 10 with real data only ─────
-  return runOracle(fixture, tables, enrichment, stats, { rankingMode: opts?.rankingMode });
+  const marketOdds = await marketOddsPromise;
+  const pricedFixture = { ...fixture, odds: marketOdds.odds };
+  return runOracle(pricedFixture, tables, enrichment, stats, {
+    rankingMode: opts?.rankingMode,
+    marketPrices: marketOdds.marketPrices,
+    marketOddsAttempts: marketOdds.attempts,
+    statsFieldSources: cloneStatFieldSources(statsTrace.fieldSources),
+    statsSourcePriority: oracleStatsPriority(opts),
+    statsSourceAttempts: sanitizeStatAttempts(statsTrace.attempts),
+    statsSourceCacheHit: statsTrace.stats !== null && statsTrace.attempts.length === 0,
+  });
 }
 
 /**
@@ -2542,6 +2761,7 @@ export async function runOracleAllModesWithStandings(
   // ── Step 1+2: multi-source enrichment with the unplayable guard ──────────
   const enrichment = await fetchExternalMatchData(fixture);
   if (!enrichment) return out;
+  const marketOddsPromise = fetchOracleMarketOdds(fixture);
 
   // ── Step 3: standings for match-importance (best-effort, fail-soft) ──────
   let tables: TableContext | undefined;
@@ -2558,26 +2778,23 @@ export async function runOracleAllModesWithStandings(
     // or is excluded with its weight redistributed by the selector.
   }
 
-  // ── Step 3.5: canonical match stats (multi-source aggregator, fail-soft) ─
-  const stats = await statsAggregator
-    .fetch(
-      {
-        leagueSlug: fixture.leagueSlug,
-        eventId: fixture.id,
-        homeTeam: fixture.home.name,
-        awayTeam: fixture.away.name,
-        date: fixture.date,
-        // Pre-match fixtures have no match statistics yet — sources route to
-        // historical team stats instead of an empty /fixtures/statistics call.
-        state: fixture.state,
-      },
-      opts?.statsPriority?.length ? { priority: opts.statsPriority } : undefined,
-    )
-    .catch(() => null);
+  // ── Step 3.5: canonical match stats (full aggregator trace, fail-soft) ───
+  const statsTrace = await fetchOracleStats(fixture, opts);
+  const stats = statsTrace.stats;
 
   // ── Step 4: one ranking pass per mode over the shared fetch results ──────
+  const marketOdds = await marketOddsPromise;
+  const pricedFixture = { ...fixture, odds: marketOdds.odds };
   for (const mode of ALL_RANKING_MODES) {
-    out.set(mode, runOracle(fixture, tables, enrichment, stats, { rankingMode: mode }));
+    out.set(mode, runOracle(pricedFixture, tables, enrichment, stats, {
+      rankingMode: mode,
+      marketPrices: marketOdds.marketPrices,
+      marketOddsAttempts: marketOdds.attempts,
+      statsFieldSources: cloneStatFieldSources(statsTrace.fieldSources),
+      statsSourcePriority: oracleStatsPriority(opts),
+      statsSourceAttempts: sanitizeStatAttempts(statsTrace.attempts),
+      statsSourceCacheHit: statsTrace.stats !== null && statsTrace.attempts.length === 0,
+    }));
   }
   return out;
 }

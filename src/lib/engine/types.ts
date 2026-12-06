@@ -1,3 +1,4 @@
+import type { StatsFieldSources } from "../data/aggregator";
 import type { CorrectScoreGrid } from "./markets";
 
 // ĞIGI GIVØ — Shared types
@@ -82,9 +83,11 @@ export interface Market {
   fairOddsBest:      number;   // 1 / ciUpper (best-case odds)
   fairOddsWorst:     number;   // 1 / ciLower (worst-case odds)
   fairOdds?:         number;   // 1 / hitRate (legacy point estimate)
-  marketOdds?:       number;   // bookmaker odds if available
-  valueEdge?:        number;   // oracle prob − book implied prob
-  kelly?:            number;   // fractional Kelly stake
+  marketOdds?:       number;   // actual decimal bookmaker price, when a feed serves it
+  marketOddsSource?: string;   // provider that supplied the attached price
+  marketOddsBookmaker?: string; // sportsbook name when the source reports it
+  valueEdge?:        number;   // oracle prob − raw bookmaker implied probability
+  kelly?:            number;   // fractional Kelly stake (capped at 25%)
   mqs:               number;   // market quality score 0..10
   grade:             Grade;
   confidence:        "HIGH" | "MEDIUM" | "LOW";
@@ -107,6 +110,22 @@ export interface Market {
 
 /** @alias kept for backward compatibility */
 export type MarketPick = Market;
+
+/** Odds-provider trace; skipped, missing, and failed feeds remain distinguishable. */
+export interface MarketOddsAttempt {
+  source: string;
+  status: "used" | "no-data" | "skipped" | "error";
+  detail: string;
+}
+
+/** Sanitized per-source attempt from the canonical stats aggregator. */
+export interface StatisticalSourceAttempt {
+  source: string;
+  status: "ok" | "unavailable" | "cooldown" | "empty" | "error";
+  fields: number;
+  detail?: string;
+  reason?: string;
+}
 
 /** Single top pick as surfaced to the UI / accumulator engine */
 export interface EnginePick {
@@ -283,6 +302,16 @@ export interface EngineResult {
   deepStats?:        DeepStatsVector;
   agents:            AgentSignal[];
   markets:           Market[];
+  /** Per-provider current odds status for the live Oracle path (when requested). */
+  marketOddsAttempts?: MarketOddsAttempt[];
+  /** Exact source attribution for each canonical home/away stat field. */
+  fieldSources?: StatsFieldSources;
+  /** Effective source order used by this legacy Oracle stats fetch. */
+  statsSourcePriority?: string[];
+  /** Sanitized source statuses; request URLs/headers are intentionally omitted. */
+  statsSourceAttempts?: StatisticalSourceAttempt[];
+  /** True when the aggregator reused a cached merge and made no provider calls. */
+  statsSourceCacheHit?: boolean;
   top1:              Market[];
   top3:              Market[];
   top5:              Market[];

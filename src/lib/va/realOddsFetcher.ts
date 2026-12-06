@@ -1,7 +1,7 @@
 // Value Accumulator — Real bookmaker odds (The Odds API)
 //
 // Provider: The Odds API (v4) — https://api.the-odds-api.com/v4
-//   Auth:    ?apiKey=${ODDS_API_KEY}
+//   Auth:    ?apiKey=${THE_ODDS_API_KEY} (or legacy ODDS_API_KEY)
 //   Endpoint: GET /sports/{sport_key}/odds  — ONE call returns EVERY fixture of
 //             that league (h2h + totals, all bookmakers, decimal odds).
 //             `btts` is a paid-tier market: requesting it on the free tier fails
@@ -99,8 +99,13 @@ export function sportKeyForLeague(leagueSlug: string): string | null {
 
 let warnedNoKey = false;
 
+/** Primary env name is THE_ODDS_API_KEY; ODDS_API_KEY remains a legacy alias. */
+export function getOddsApiKey(): string {
+  return (process.env.THE_ODDS_API_KEY?.trim() || process.env.ODDS_API_KEY?.trim() || "");
+}
+
 function getApiKey(): string {
-  return (process.env.ODDS_API_KEY ?? "").trim();
+  return getOddsApiKey();
 }
 
 // ─── Team-name normalisation ─────────────────────────────────────────────────
@@ -412,7 +417,7 @@ async function writeCache(
  *   response is still written to the cache on success, and failures are still
  *   never cached.
  *
- * Returns [] when: ODDS_API_KEY is unset, the league has no sport key (no
+ * Returns [] when: neither supported The Odds API key is set, the league has no sport key (no
  * request is made at all), a cache miss is followed by a failed fetch, or the
  * body is unparseable. The caller must fall back to Bzzoiro Consensus.
  */
@@ -433,7 +438,7 @@ export async function fetchLeagueRealOdds(
 ): Promise<RealBookOdds[]> {
   if (!getApiKey()) {
     if (!warnedNoKey) {
-      console.log("[VA][odds-api] ODDS_API_KEY not set — every leg uses Bzzoiro Consensus");
+      console.log("[VA][odds-api] THE_ODDS_API_KEY / ODDS_API_KEY not set — every leg uses Bzzoiro Consensus");
       warnedNoKey = true;
     }
     return [];
