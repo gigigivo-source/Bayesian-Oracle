@@ -119,7 +119,9 @@ async function bzGet<T>(path: string): Promise<T | null> {
       return null;
     }
     return (await res.json()) as T;
-  } catch {
+  } catch (error) {
+    const timedOut = error instanceof Error && error.name === "AbortError";
+    console.log(`[VA][Bzzoiro] GET ${path} → ${timedOut ? "timeout" : "network-error"}`);
     return null;
   } finally {
     clearTimeout(timeout);

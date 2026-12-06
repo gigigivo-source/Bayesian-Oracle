@@ -257,42 +257,45 @@ export const fbrefSource: SourceHandler = {
   name: "FBref",
   capabilities: FBREF_CAPABILITIES,
 
-  available: () => true,
+  // Only competitions with an FBref competition id are eligible. Upcoming
+  // fixtures can still use the league page's season-to-date corner/card rates;
+  // they are not queried as if they already had a match report.
+  available: (match) => LEAGUE_IDS[match.leagueSlug] !== undefined,
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
-    // Resolve the FBref hex match id: namespaced ids bypass the lookup.
-    const namespaced = match.eventId.match(/^fbref:([0-9a-f]+)$/i);
-    const matchId = namespaced ? namespaced[1] : await resolveFbrefMatchId(match, ctx);
-    if (!matchId) return null;
+    const payload: SourcePayload = { home: {}, away: {} };
 
-    await fbrefThrottle();
-    const pageUrl = `${BASE}/matches/${matchId}/`;
-    const page = await ctx.http(pageUrl, {
-      timeoutMs: ctx.timeoutMs,
-      text: true,
-      userAgent: BROWSER_UA,
-      headers: { Referer: REFERER },
-    });
+    if (match.state === "pre") {
+      ctx.log(`[FBref] ${match.homeTeam} vs ${match.awayTeam} is pre-match — using only season-to-date squad averages (no match report expected).`);
+    } else {
+      // Resolve the FBref hex match id: namespaced ids bypass the lookup.
+      const namespaced = match.eventId.match(/^fbref:([0-9a-f]+)$/i);
+      const matchId = namespaced ? namespaced[1] : await resolveFbrefMatchId(match, ctx);
+      if (matchId) {
+        await fbrefThrottle();
+        const pageUrl = `${BASE}/matches/${matchId}/`;
+        const page = await ctx.http(pageUrl, {
+          timeoutMs: ctx.timeoutMs,
+          text: true,
+          userAgent: BROWSER_UA,
+          headers: { Referer: REFERER },
+        });
 
-    if (page.status === "http-error" && page.httpStatus === 403) {
-      ctx.log(`[FBref] HTTP 403 fetching ${pageUrl} — fbref.com is blocking this request (datacenter WAF). Nothing fixable from headers here; skipping.`);
-      return null;
-    }
-    if (page.status !== "ok" || typeof page.data !== "string") {
-      ctx.log(`[FBref] Match page unavailable (${page.status}) — skipping.`);
-      return null;
-    }
-
-    const payload = normaliseFbrefMatchHtml(page.data, match.homeTeam, match.awayTeam);
-    const hasAny =
-      Object.values(payload.home).some((v) => v !== null) ||
-      Object.values(payload.away).some((v) => v !== null);
-    if (!hasAny) {
-      ctx.log(`[FBref] Match page ${matchId} returned no parseable Team Stats — skipping.`);
-      return null;
+        if (page.status === "http-error" && page.httpStatus === 403) {
+          ctx.log(`[FBref] HTTP 403 fetching ${pageUrl} — fbref.com is blocking this request (datacenter WAF). Nothing fixable from headers here; continuing to the season-average page.`);
+        } else if (page.status !== "ok" || typeof page.data !== "string") {
+          ctx.log(`[FBref] Match page unavailable (${page.status}) — continuing to the season-average page.`);
+        } else {
+          const matchStats = normaliseFbrefMatchHtml(page.data, match.homeTeam, match.awayTeam);
+          Object.assign(payload.home, matchStats.home);
+          Object.assign(payload.away, matchStats.away);
+        }
+      }
     }
 
-    // Season averages (best-effort) from the league stats page.
+    // Season averages are useful before kickoff and remain a fallback when an
+    // exact match report is absent. Do not discard them just because the
+    // match-specific table was empty or the fixture id could not be resolved.
     const leagueId = LEAGUE_IDS[match.leagueSlug];
     if (leagueId) {
       await fbrefThrottle();
@@ -302,14 +305,26 @@ export const fbrefSource: SourceHandler = {
         userAgent: BROWSER_UA,
         headers: { Referer: REFERER },
       });
-      if (stats.status === "ok" && typeof stats.data === "string") {
+      if (stats.status === "http-error" && stats.httpStatus === 403) {
+        ctx.log("[FBref] HTTP 403 fetching season-to-date squad averages — FBref WAF blocked the request.");
+      } else if (stats.status === "ok" && typeof stats.data === "string") {
         const homeAvg = normaliseFbrefLeagueHtml(stats.data, match.homeTeam);
         const awayAvg = normaliseFbrefLeagueHtml(stats.data, match.awayTeam);
         if (homeAvg.avgCornersPerGame != null) payload.home.avgCornersPerGame = homeAvg.avgCornersPerGame;
         if (awayAvg.avgCornersPerGame != null) payload.away.avgCornersPerGame = awayAvg.avgCornersPerGame;
         if (homeAvg.avgCardsPerGame != null) payload.home.avgCardsPerGame = homeAvg.avgCardsPerGame;
         if (awayAvg.avgCardsPerGame != null) payload.away.avgCardsPerGame = awayAvg.avgCardsPerGame;
+      } else if (stats.status !== "ok") {
+        ctx.log(`[FBref] Season-average page unavailable (${stats.status}).`);
       }
+    }
+
+    const hasAny =
+      Object.values(payload.home).some((value) => value !== null && value !== undefined) ||
+      Object.values(payload.away).some((value) => value !== null && value !== undefined);
+    if (!hasAny) {
+      ctx.log("[FBref] No parseable match or season fields for this fixture — skipping.");
+      return null;
     }
     return payload;
   },

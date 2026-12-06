@@ -29,6 +29,11 @@ vi.mock("@/lib/data/aggregator", () => ({
   statsAggregator: {
     fetch: aggregatorMocks.fetch,
     fetchWithTrace: aggregatorMocks.fetchWithTrace,
+    // The standard real engine emits reasoned xG source outcomes when a pair
+    // is missing; provide the no-network diagnostics surface in this route mock.
+    sourceReadiness: vi.fn(() => []),
+    hasAvailableSourceForField: vi.fn(() => false),
+    peekWithTrace: vi.fn(() => null),
   },
 }));
 

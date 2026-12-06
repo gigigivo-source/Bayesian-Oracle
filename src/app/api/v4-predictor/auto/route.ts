@@ -379,7 +379,10 @@ async function resolveSlateOdds(
     prices.map((price) => (price === null ? null : { home: price.home, draw: price.draw, away: price.away }));
 
   // 1. football-data.co.uk — free, keyless, and the same book as the backtest.
-  let fromCsv: (MatchOdds | null)[] = [];
+  // Start with one explicit empty slot per fixture: [] makes `.some(null)` false,
+  // and leaves `[i]` undefined, which used to suppress every configured fallback
+  // when fixtures.csv returned no priced rows.
+  let fromCsv: (MatchOdds | null)[] = fixtures.map(() => null);
   try {
     const rows = await fetchUpcomingFixtureOdds("eng.1");
     if (rows.length > 0) {
@@ -390,7 +393,7 @@ async function resolveSlateOdds(
   }
 
   // 2. The Odds API, for whatever the free source could not price.
-  let fromApi: (MatchOdds | null)[] = [];
+  let fromApi: (MatchOdds | null)[] = fixtures.map(() => null);
   if (fromCsv.some((price) => price === null)) {
     try {
       const rows = await fetchLeagueRealOdds("eng.1", earliestKickoff);
@@ -406,7 +409,7 @@ async function resolveSlateOdds(
   const stillUnpriced = names.map((_, i) => fromCsv[i] === null && fromApi[i] === null && fromEspn[i] === null);
   let bzzoiroPriced = 0;
   let fromBzzoiro: (MatchOdds | null)[] = names.map(() => null);
-  if (stillUnpriced.some(Boolean) && (process.env.BZZOIRO_KEY ?? "").trim().length > 0) {
+  if (stillUnpriced.some(Boolean) && (process.env.BZOOIRO_KEY ?? "").trim().length > 0) {
     fromBzzoiro = await Promise.all(
       fixtures.map(async (fx, i) => {
         if (!stillUnpriced[i]) return null;

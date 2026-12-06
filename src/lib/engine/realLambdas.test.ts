@@ -290,6 +290,36 @@ describe("buildRealLambdas — missing evidence remains null", () => {
     expect(result.lambdaStatuses.homeGoals.status).toBe("observed");
     expect(result.lambdaStatuses.awayGoals.source).toBe("bzzoiro-match");
   });
+
+  it("preserves Bzzoiro rolling xG lineage and its real sample counts", () => {
+    const result = buildRealLambdas(
+      fixture(),
+      summary(null, null),
+      undefined,
+      null,
+      {
+        data: { homeXG: 1.5, awayXG: 0.95 },
+        source: "bzzoiro-team-avg",
+        homeSamples: 4,
+        awaySamples: 4,
+        sourceAttempts: [{
+          source: "Bzzoiro",
+          status: "used",
+          detail: "rolling xG projection from 4 finished matches per team",
+        }],
+      },
+    );
+
+    expect(result.lam.homeGoals).toBe(1.5);
+    expect(result.lam.awayGoals).toBe(0.95);
+    expect(result.lambdaStatuses.homeGoals).toMatchObject({
+      status: "form-derived",
+      source: "bzzoiro-team-avg",
+      samples: 4,
+    });
+    expect(result.lambdaStatuses.homeGoals.reason).toContain("rolling xG");
+    expect(result.notes).toContain("xG source Bzzoiro: used — rolling xG projection from 4 finished matches per team");
+  });
 });
 
 describe("buildRealLambdas — observed secondary fields only", () => {

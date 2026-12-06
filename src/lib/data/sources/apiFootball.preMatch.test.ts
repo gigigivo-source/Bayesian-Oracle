@@ -21,6 +21,7 @@ import {
   apiFootballSource,
   clearFixtureIdCache,
   clearTeamIdCache,
+  fetchApiFootballOddsForMatch,
 } from "./apiFootball";
 
 // ─── Canned API-Football responses ───────────────────────────────────────────
@@ -239,6 +240,12 @@ function makeHarness(routes: Map<string, Canned>): Harness {
         return c ? respond(c) : { status: "ok", data: { results: 0, response: [] }, httpStatus: 200 };
       }
 
+      if (u.pathname === "/odds") {
+        const key = `odds:${q.get("fixture") ?? ""}`;
+        const c = routes.get(key);
+        return c ? respond(c) : { status: "ok", data: { results: 0, response: [] }, httpStatus: 200 };
+      }
+
       if (u.pathname === "/fixtures") {
         if (q.get("last") !== null) {
           const key = `fixtures:last10:${q.get("team") ?? ""}`;
@@ -287,6 +294,41 @@ beforeEach(() => {
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 describe("API-Football pre-match path (upcoming fixtures)", () => {
+  it("fetches 1X2 odds by the resolved API-Football fixture id and chooses best prices", async () => {
+    const h = makeHarness(new Map<string, Canned>([
+      ["fixtures:byDate", ok({
+        results: 1,
+        response: [{
+          fixture: { id: 99001 },
+          teams: { home: { name: "Arsenal" }, away: { name: "Chelsea" } },
+        }],
+      })],
+      ["odds:99001", ok({
+        response: [{
+          bookmakers: [
+            { name: "Book A", bets: [{ name: "Match Winner", values: [
+              { value: "Home", odd: "2.10" },
+              { value: "Draw", odd: "3.40" },
+              { value: "Away", odd: "3.60" },
+            ] }] },
+            { name: "Book B", bets: [{ name: "Match Winner", values: [
+              { value: "Home", odd: "2.30" },
+              { value: "Draw", odd: "3.20" },
+              { value: "Away", odd: "3.80" },
+            ] }] },
+          ],
+        }],
+      })],
+    ]));
+
+    const odds = await fetchApiFootballOddsForMatch(PRE_MATCH, h.ctx);
+
+    expect(callsWith(h, "/fixtures?date=")).toHaveLength(1);
+    expect(callsWith(h, "/odds?fixture=99001")).toHaveLength(1);
+    expect(odds).toEqual({ homeML: 130, drawML: 240, awayML: 280, provider: "API-Football" });
+    expect(h.logs.some((line) => line.includes("API-Football odds") && line.includes("Book A") && line.includes("Book B"))).toBe(true);
+  });
+
   it("builds per-match averages from /teams/statistics + last-10 form and never calls /fixtures/statistics", async () => {
     const h = makeHarness(standardRoutes());
     const payload = await apiFootballSource.fetch(PRE_MATCH, h.ctx);

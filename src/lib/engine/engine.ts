@@ -9,6 +9,7 @@ import {
   type RealLambdaSet,
   type RealLambdaStatuses,
   type RealProfiles,
+  type XgEnrichmentLike,
 } from "./realLambdas";
 import { getCachedMeshProfile } from "./dataMesh";
 import { MarketEngine, type CorrectScoreGrid, type MarketLambdaSet } from "./markets";
@@ -24,6 +25,8 @@ import {
 } from "./selector";
 import { round } from "./stats";
 import { statsAggregator, type StatsFetchResult } from "../data/aggregator";
+import { SOURCE_CAPABILITIES } from "../data/sources";
+import { fetchRealMatchEnrichment, mergeMarketOdds, missingOddsSides } from "../data/matchEnrichment";
 import type { CanonicalMatchStats, MatchStatsQuery, StatField } from "../data/types";
 import type { TeamStatProfile } from "./sofascore";
 import type {
@@ -318,12 +321,13 @@ export function runEngineFromReal(
   profiles?: RealProfiles,
   opts?:    SelectOptions,
   statsTrace?: StatsFetchResult | null,
+  xgEnrichment?: XgEnrichmentLike | null,
 ): EngineResult {
   // Carry the complete aggregator result into real-lambda provenance. When a
   // trace is supplied it is authoritative for both the stats and its source map.
   const stats = statsTrace ? statsTrace.stats : opts?.stats ?? null;
   const { lam, completeness, notes, deepStats, evidence, formInsufficient, lambdaStatuses } =
-    buildRealLambdas(fx, sum, profiles, stats, undefined, statsTrace);
+    buildRealLambdas(fx, sum, profiles, stats, xgEnrichment, statsTrace);
   const buildOpts = { ...opts, stats, lambdaStatuses };
 
   const stage = /final/i.test(fx.statusDetail ?? "")
@@ -437,6 +441,48 @@ function statsQueryForFixture(fx: FixtureLite): MatchStatsQuery {
   };
 }
 
+/** Emit one honest outcome for every registered canonical xG provider. */
+function logXgSourceTrace(fx: FixtureLite, trace: StatsFetchResult | null): void {
+  const readiness = new Map(
+    statsAggregator.sourceReadiness(statsQueryForFixture(fx)).map((row) => [row.source, row]),
+  );
+  const xgSources = Object.entries(SOURCE_CAPABILITIES)
+    .filter((entry): entry is [string, StatField[]] => Boolean(entry[1]?.includes("xg")))
+    .map(([source]) => source);
+
+  for (const source of xgSources) {
+    const fromSides = (["home", "away"] as const).filter((side) =>
+      trace?.stats?.[side].xg != null && trace.fieldSources[side].xg === source,
+    );
+    if (fromSides.length > 0) {
+      console.log(`[engine][xG source] ${source}: used for ${fromSides.join(" + ")} xG.`);
+      continue;
+    }
+
+    const attempt = trace?.attempts.find((row) => row.source === source);
+    if (attempt) {
+      const detail = attempt.status === "ok" && attempt.fields > 0
+        ? `merged ${attempt.fields} field(s) but contributed no xG in the canonical trace`
+        : `${attempt.status}${attempt.reason ? ` (${attempt.reason})` : ""}: ${attempt.detail ?? "no usable xG"}`;
+      console.log(`[engine][xG source] ${source}: ${detail}.`);
+      continue;
+    }
+
+    const state = readiness.get(source);
+    if (!state?.registered) {
+      console.log(`[engine][xG source] ${source}: skipped — no registered handler.`);
+    } else if (state.coolingDown) {
+      console.log(`[engine][xG source] ${source}: skipped — source cooldown is active.`);
+    } else if (state.requiresEnv.length > 0 && state.keyPresent === false) {
+      console.log(`[engine][xG source] ${source}: skipped — missing ${state.requiresEnv.join(" or ")}.`);
+    } else if (state.applicable === false) {
+      console.log(`[engine][xG source] ${source}: not applicable to ${fx.leagueSlug} / ${fx.state ?? "unknown"}.`);
+    } else {
+      console.log(`[engine][xG source] ${source}: not attempted — no per-source attempt is present in the canonical trace.`);
+    }
+  }
+}
+
 /** In-flight aggregator walk, keyed per fixture (one walk, N waiters). */
 const statsInFlight = new Map<string, Promise<StatsFetchResult>>();
 
@@ -481,98 +527,124 @@ export async function runEngineFromRealWithProfiles(
     profiles = undefined;
   }
 
+  const pointInTime = beforeDate !== undefined;
+  // A cutoff makes caller-supplied ESPN summaries, market quotes, xG values,
+  // scores, and live state untrusted: those objects carry no as-of timestamp.
+  // Keep only fixture identity/venue metadata and the cutoff-filtered profiles.
+  const predictionFixtureBase: FixtureLite = pointInTime
+    ? {
+        ...fx,
+        state: "pre",
+        statusDetail: "Scheduled (point-in-time)",
+        clock: undefined,
+        odds: null,
+        home: { ...fx.home, score: null, record: null, form: null },
+        away: { ...fx.away, score: null, record: null, form: null },
+      }
+    : fx;
+  const summaryForPrediction = pointInTime ? null : sum;
+
   // Profiles cover secondary rates, but not xG or every canonical-only lambda
-  // input. Keep the fast path only when reported/cached xG is resolved and no
-  // currently eligible source can fill a missing canonical-only input.
+  // input. Walk only when coverage is incomplete or an eligible source can fill
+  // a missing field; otherwise the no-network readiness snapshot below still
+  // reports why each xG provider was skipped without probing ineligible feeds.
   const missingProfileCoverage = missingProfileFields(profiles);
   const profilesCoverInputs = missingProfileCoverage.length === 0;
   const statsQuery = statsQueryForFixture(fx);
-  const cachedStatsTrace = profilesCoverInputs && beforeDate === undefined
+  const cachedStatsTrace = profilesCoverInputs && !pointInTime
     ? statsAggregator.peekWithTrace(statsQuery)
     : null;
   const cachedStats = cachedStatsTrace?.stats ?? null;
-  const existingXg = resolveRealXg(sum, cachedStats, profiles);
+  const existingXg = resolveRealXg(summaryForPrediction, cachedStats, profiles);
   const hasResolvedXgPair = existingXg.realHomeXG !== null && existingXg.realAwayXG !== null;
   const xgSourceAvailable =
-    profilesCoverInputs && beforeDate === undefined && !hasResolvedXgPair
+    profilesCoverInputs && !pointInTime && !hasResolvedXgPair
       ? statsAggregator.hasAvailableSourceForField("xg", statsQuery)
       : false;
   const missingCanonicalOnlyFields = CANONICAL_ONLY_LAMBDA_FIELDS.filter(
     (field) => cachedStats?.home[field] == null || cachedStats?.away[field] == null,
   );
   const canonicalOnlySourceAvailable =
-    profilesCoverInputs && beforeDate === undefined &&
+    profilesCoverInputs && !pointInTime &&
     missingCanonicalOnlyFields.some((field) => statsAggregator.hasAvailableSourceForField(field, statsQuery));
-  const needsSourceLookup = xgSourceAvailable || canonicalOnlySourceAvailable;
+  const shouldRunAggregator = !pointInTime && (
+    !profilesCoverInputs || xgSourceAvailable || canonicalOnlySourceAvailable
+  );
 
-  // The aggregator has no as-of guarantee even in pre-match mode; in a
-  // point-in-time run use only the cutoff-filtered mesh and model fallbacks.
-  if ((profilesCoverInputs && !needsSourceLookup) || beforeDate !== undefined) {
-    const skipReason = beforeDate !== undefined
-      ? "point-in-time mode"
-      : hasResolvedXgPair
-        ? "reported xG and profiles cover required inputs; no source can fill remaining canonical-only fields"
-        : "profiles cover required inputs and no xG or canonical-only source is available";
+  let statsTrace: StatsFetchResult | null = cachedStatsTrace;
+  if (pointInTime) {
     console.log(
-      `[engine] ${skipReason} for ${fx.home.name} vs ${fx.away.name} — skipping aggregator walk`,
+      `[engine] point-in-time mode for ${fx.home.name} vs ${fx.away.name} — ` +
+      "ignoring un-timestamped summary/live fields and skipping current canonical/market sources",
     );
-    const fastStats = cachedStatsTrace?.stats ?? null;
-    const fastOpts: SelectOptions = {
-      stats: fastStats,
-      context:       buildRankingContext(fx, sum),
-      sourceQuality: buildSourceQuality(sum, fastStats, profiles),
-      rankingMode,
-    };
-    const fastResult = runEngineFromReal(fx, sum, profiles, fastOpts, cachedStatsTrace);
-    // In-play re-calibration — lock markets already decided mid-match
-    if (fx.state === "in" && liveStats) {
-      applyLiveLock(fx, fastResult, liveStats);
+  } else if (shouldRunAggregator) {
+    if (!profilesCoverInputs) {
+      console.log(
+        `[engine] profile coverage missing ${missingProfileCoverage.join(", ")} for ` +
+        `${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
+      );
+    } else {
+      const lookupReasons = [
+        !hasResolvedXgPair
+          ? `reported xG is incomplete${xgSourceAvailable ? " and a registered xG source is eligible" : "; walking sources to record every applicable/gated outcome"}`
+          : null,
+        canonicalOnlySourceAvailable
+          ? "canonical-only lambda inputs are missing and a capable source is available"
+          : null,
+      ].filter((reason): reason is string => reason !== null);
+      console.log(
+        `[engine] ${lookupReasons.join("; ")} for ${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
+      );
     }
-    return fastResult;
-  }
 
-  if (!profilesCoverInputs) {
-    console.log(
-      `[engine] profile coverage missing ${missingProfileCoverage.join(", ")} for ` +
-      `${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
-    );
+    // The full priority walk has no first-N cutoff. Partial results keep moving
+    // through every registered source that could fill a still-null field.
+    statsTrace = await fetchStatsOnce(fx);
   } else {
-    const lookupReasons = [
-      xgSourceAvailable ? "reported xG is incomplete and an xG-capable source is available" : null,
-      canonicalOnlySourceAvailable
-        ? "canonical-only lambda inputs are missing and a capable source is available"
-        : null,
-    ].filter((reason): reason is string => reason !== null);
-    console.log(
-      `[engine] ${lookupReasons.join("; ")} for ${fx.home.name} vs ${fx.away.name} — running aggregator walk`,
-    );
+    const skipReason = hasResolvedXgPair
+      ? "reported/cached xG and profiles cover required inputs; no canonical-only source can fill a missing field"
+      : "profiles cover inputs and no canonical source lookup is required";
+    console.log(`[engine] ${skipReason} for ${fx.home.name} vs ${fx.away.name} — skipping aggregator walk`);
   }
 
-  // ── Canonical stats from the multi-source aggregator (fail-soft) ──────────
-  // Grounds the 12-factor ranking in REAL per-match stats. Null when no source
-  // has anything for the fixture — the stats-backed factors are then excluded
-  // and their weight redistributed (no simulated values).
-  //
-  // The walk itself is bounded by the aggregator's per-source 3000 ms ceiling
-  // and its parallel priority levels; the old 4 s `Promise.race` left the walk
-  // running in the background after abandoning it, so a slow fixture kept
-  // burning sockets and provider quota. Concurrent callers (the four ranking
-  // modes of one request) share a single in-flight walk instead of starting
-  // four.
-  const statsTrace = await fetchStatsOnce(fx);
-  const stats = statsTrace.stats;
+  const stats = statsTrace?.stats ?? null;
+  const xgBeforeExternal = resolveRealXg(summaryForPrediction, stats, profiles, null, statsTrace);
+  const needXg = xgBeforeExternal.realHomeXG === null || xgBeforeExternal.realAwayXG === null;
+  if (needXg && !pointInTime) logXgSourceTrace(fx, statsTrace);
+
+  const initialOdds = pointInTime
+    ? null
+    : mergeMarketOdds(summaryForPrediction?.odds ?? null, predictionFixtureBase.odds ?? null);
+  const needOdds = missingOddsSides(initialOdds).length > 0;
+  const external = await fetchRealMatchEnrichment(predictionFixtureBase, initialOdds, {
+    needXg,
+    needOdds,
+    pointInTime,
+  });
+  const finalOdds = pointInTime ? null : external.odds ?? initialOdds;
+  const predictionFx = finalOdds ? { ...predictionFixtureBase, odds: finalOdds } : predictionFixtureBase;
+  const predictionSum = summaryForPrediction
+    ? ({ ...summaryForPrediction, odds: finalOdds } as MatchSummary)
+    : null;
 
   const opts: SelectOptions = {
     stats,
-    context:       buildRankingContext(fx, sum),
-    sourceQuality: buildSourceQuality(sum, stats, profiles),
+    context:       buildRankingContext(predictionFx, predictionSum),
+    sourceQuality: buildSourceQuality(predictionSum, stats, profiles),
     rankingMode,
   };
 
-  const result = runEngineFromReal(fx, sum, profiles, opts, statsTrace);
+  const result = runEngineFromReal(
+    predictionFx,
+    predictionSum,
+    profiles,
+    opts,
+    statsTrace,
+    external.xg,
+  );
 
   // In-play re-calibration — lock markets already decided mid-match
-  if (fx.state === "in" && liveStats) {
+  if (!pointInTime && fx.state === "in" && liveStats) {
     applyLiveLock(fx, result, liveStats);
   }
   return result;

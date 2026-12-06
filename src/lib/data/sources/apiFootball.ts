@@ -64,10 +64,11 @@
 
 import type { SourceContext, SourceHandler } from "./context";
 import {
-  asArray, asNumber, asRecord, asString, fetchErrorBody, getPath,
+  asArray, asNumber, asNumberLoose, asRecord, asString, fetchErrorBody, getPath,
   namesMatch, normalizeName, pct, roundTo,
 } from "./shared";
 import { fetchWithTimeout } from "../http";
+import type { OddsInfo } from "../../espn";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField, StatKey } from "../types";
 
 /**
@@ -333,6 +334,112 @@ async function resolveFixture(
   }
   fixtureIdCache.set(ck, { at: Date.now(), hit: null, rateLimited, rejected });
   return { fixture: null, rateLimited, rejected };
+}
+
+function decimalToAmerican(decimal: number): number | null {
+  if (!Number.isFinite(decimal) || decimal <= 1) return null;
+  return decimal >= 2
+    ? Math.round((decimal - 1) * 100)
+    : Math.round(-100 / (decimal - 1));
+}
+
+/**
+ * Fetch the best available 1X2 odds from API-Football for a fixture. This is
+ * deliberately separate from the canonical stat payload: odds are market
+ * evidence, not team statistics. It reuses the same fixture-id resolver/cache
+ * as the stats handler and fails soft when the plan does not expose /odds.
+ */
+export async function fetchApiFootballOddsForMatch(
+  match: MatchStatsQuery,
+  ctx: SourceContext,
+): Promise<OddsInfo | null> {
+  const key = ctx.env("API_FOOTBALL_KEY") || ctx.env("FOOTBALL_API_KEY");
+  if (!key) {
+    ctx.log("[API-Football odds] skipped: API_FOOTBALL_KEY / FOOTBALL_API_KEY is not configured.");
+    return null;
+  }
+
+  const headers = { "x-apisports-key": key };
+  const resolved = await resolveFixture(match, ctx, headers);
+  if (!resolved.fixture) {
+    ctx.log(
+      `[API-Football odds] no fixture id resolved for ${match.homeTeam} vs ${match.awayTeam}` +
+      `${resolved.rateLimited ? " (rate-limited)" : resolved.rejected ? " (key/plan rejected)" : ""}.`,
+    );
+    return null;
+  }
+
+  const url = `${base()}/odds?fixture=${resolved.fixture.fixtureId}`;
+  const response = await ctx.http(url, { headers, timeoutMs: ctx.timeoutMs });
+  if (response.status === "http-error" && response.httpStatus === 403) {
+    await handle403(ctx, headers, url);
+    ctx.log("[API-Football odds] HTTP 403 — the key, plan, or quota does not permit this odds request.");
+    return null;
+  }
+  if (response.status === "rate-limited") {
+    ctx.reportRateLimit?.("API-Football odds 429");
+    ctx.log("[API-Football odds] HTTP 429 — backing off.");
+    return null;
+  }
+  if (response.status !== "ok") {
+    ctx.log(`[API-Football odds] request failed (${response.status}) for fixture ${resolved.fixture.fixtureId}.`);
+    return null;
+  }
+
+  const rows = asArray(getPath(response.data, "response"));
+  const first = asRecord(rows[0]);
+  const bookmakers = asArray(first?.bookmakers);
+  let bestHomeDecimal: number | null = null;
+  let bestDrawDecimal: number | null = null;
+  let bestAwayDecimal: number | null = null;
+  let bestHomeBook: string | null = null;
+  let bestDrawBook: string | null = null;
+  let bestAwayBook: string | null = null;
+
+  for (const rawBook of bookmakers) {
+    const book = asRecord(rawBook);
+    const bets = asArray(book?.bets).map(asRecord).filter((bet): bet is Record<string, unknown> => bet !== null);
+    const winner = bets.find((bet) => /match\s*winner|1x2/i.test(asString(bet.name) ?? ""));
+    if (!winner) continue;
+    const bookName = asString(book?.name) ?? "API-Football bookmaker";
+    const values = asArray(winner.values).map(asRecord).filter((value): value is Record<string, unknown> => value !== null);
+    for (const value of values) {
+      const label = (asString(value.value) ?? "").trim().toLowerCase();
+      const decimal = asNumberLoose(value.odd);
+      const american = decimal === null ? null : decimalToAmerican(decimal);
+      if (decimal === null || american === null) continue;
+      if ((label === "home" || label === "1") && (bestHomeDecimal === null || decimal > bestHomeDecimal)) {
+        bestHomeDecimal = decimal;
+        bestHomeBook = bookName;
+      } else if ((label === "draw" || label === "x") && (bestDrawDecimal === null || decimal > bestDrawDecimal)) {
+        bestDrawDecimal = decimal;
+        bestDrawBook = bookName;
+      } else if ((label === "away" || label === "2") && (bestAwayDecimal === null || decimal > bestAwayDecimal)) {
+        bestAwayDecimal = decimal;
+        bestAwayBook = bookName;
+      }
+    }
+  }
+
+  const bestBooksByOutcome = [
+    bestHomeBook ? `home=${bestHomeBook}` : null,
+    bestDrawBook ? `draw=${bestDrawBook}` : null,
+    bestAwayBook ? `away=${bestAwayBook}` : null,
+  ].filter((entry): entry is string => entry !== null);
+  if (bestHomeDecimal === null && bestDrawDecimal === null && bestAwayDecimal === null) {
+    ctx.log(`[API-Football odds] fixture ${resolved.fixture.fixtureId} returned no usable 1X2 prices.`);
+    return null;
+  }
+  ctx.log(
+    `[API-Football odds] fixture ${resolved.fixture.fixtureId} best-price books by outcome: ` +
+    `${bestBooksByOutcome.join(", ") || "available bookmakers"}.`,
+  );
+  return {
+    homeML: bestHomeDecimal === null ? null : decimalToAmerican(bestHomeDecimal),
+    drawML: bestDrawDecimal === null ? null : decimalToAmerican(bestDrawDecimal),
+    awayML: bestAwayDecimal === null ? null : decimalToAmerican(bestAwayDecimal),
+    provider: "API-Football",
+  };
 }
 
 // ─── Team id resolution (team name → API-Football team id) ───────────────────

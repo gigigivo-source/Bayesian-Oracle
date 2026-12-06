@@ -193,7 +193,7 @@ export interface OddsTriple {
  * 1. Football-Data `fixtures.csv` — free, keyless, and the exact `B365` book the
  *    backtest was measured on, so live and historical pricing stay comparable.
  * 2. The Odds API — sharper books, needs `ODDS_API_KEY`.
- * 3. Bzzoiro consensus — needs `BZZOIRO_KEY`, resolves per fixture by event id.
+ * 3. Bzzoiro consensus — needs `BZOOIRO_KEY`, resolves per fixture by event id.
  * 4. ESPN's embedded odds — present on some scoreboard payloads.
  *
  * Each provider is tried only for fixtures the higher-priority ones could not

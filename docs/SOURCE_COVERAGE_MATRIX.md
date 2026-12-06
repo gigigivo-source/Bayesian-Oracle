@@ -12,15 +12,15 @@ This quick view lists the ten core match-stat categories used in the audit. Prov
 | # | Core stat | Registered capable providers (priority order) | Main coverage caveat |
 |---:|---|---|---|
 | 1 | Goals scored | SportScore → API-Football → StatsBomb → datafc → worldcup2026 → TheSportsDB → Understat → OpenLigaDB → Highlightly | StatsBomb and Understat are completed Big-Five match feeds; worldcup2026 is World-Cup-only; OpenLigaDB is completed mapped German leagues. |
-| 2 | Expected goals (xG) | SportScore → API-Football → OpenFootAPI → StatsBomb → datafc → Understat → Highlightly | OpenFootAPI requires its key and event ID; StatsBomb/Understat are completed-match sources; keyed providers remain inert without configuration. |
-| 3 | Total shots | SportScore → API-Football → StatsBomb → datafc → TheSportsDB → Understat → Highlightly | StatsBomb/Understat are completed Big-Five sources; TheSportsDB may omit match-level stats. |
-| 4 | Shots on target | SportScore → API-Football → StatsBomb → datafc → Highlightly | StatsBomb is completed-match-only; datafc and Highlightly require endpoint/key configuration. |
-| 5 | Corners | SportScore → API-Football → StatsBomb → datafc → TheSportsDB | StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
-| 6 | Cards (yellow and red) | SportScore → API-Football → StatsBomb → datafc → TheSportsDB | Both card fields have the same declared provider set; missing cards remain null. |
-| 7 | Fouls | SportScore → API-Football → StatsBomb → datafc → TheSportsDB | StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
-| 8 | Possession | SportScore → API-Football → datafc → Highlightly | StatsBomb does not infer possession from pass share. |
-| 9 | Passes | SportScore → API-Football → StatsBomb → datafc | StatsBomb is completed-match-only; pass accuracy has a narrower provider set (API-Football and StatsBomb). |
-| 10 | Saves | SportScore → API-Football → StatsBomb → datafc → TheSportsDB | StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
+| 2 | Expected goals (xG) | SportScore → API-Football → OpenFootAPI → StatsBomb → datafc → FBref → Understat → Highlightly | OpenFootAPI requires its key and event ID; StatsBomb/Understat are completed-match sources; FBref xG is match-report-only (pre-match FBref data is limited to corner/card averages); keyed providers remain inert without configuration. |
+| 3 | Total shots | SportScore → API-Football → StatsBomb → datafc → FBref → TheSportsDB → Understat → Highlightly | StatsBomb/Understat are completed Big-Five sources; FBref needs a mapped competition and match report; TheSportsDB may omit match-level stats. |
+| 4 | Shots on target | SportScore → API-Football → StatsBomb → datafc → FBref → Highlightly | StatsBomb is completed-match-only; FBref needs a mapped competition and match report; datafc and Highlightly require endpoint/key configuration. |
+| 5 | Corners | SportScore → API-Football → StatsBomb → datafc → FBref → TheSportsDB | FBref offers season-to-date team corner averages before kickoff; StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
+| 6 | Cards (yellow and red) | SportScore → API-Football → StatsBomb → datafc → FBref → TheSportsDB | FBref offers season-to-date combined card averages before kickoff; both card fields otherwise share the declared provider set; missing cards remain null. |
+| 7 | Fouls | SportScore → API-Football → StatsBomb → datafc → FBref → TheSportsDB | FBref requires a mapped competition and match report; StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
+| 8 | Possession | SportScore → API-Football → datafc → FBref → Highlightly | FBref requires a mapped competition and match report; StatsBomb does not infer possession from pass share. |
+| 9 | Passes | SportScore → API-Football → StatsBomb → datafc → FBref | FBref requires a mapped competition and match report; StatsBomb is completed-match-only; pass accuracy has a narrower provider set (API-Football, StatsBomb, and FBref). |
+| 10 | Saves | SportScore → API-Football → StatsBomb → datafc → FBref → TheSportsDB | FBref requires a mapped competition and match report; StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
 
 ## Full registered source order and capabilities
 
@@ -34,7 +34,7 @@ The default precedence is the merge order. `priorityLevels()` may fetch sources 
 | 4 | **StatsBomb — enabled** | Completed (`post`) matches in the supported top-five domestic leagues only; open-data event archive. | `goals`, `xg`, `xgPerShot`, `shots`, `shotsOnTarget`, `shotsOffTarget`, `blockedShots`, `corners`, `goalKicks`, `throwIns`, `freeKicks`, `penalties`, `yellowCards`, `redCards`, `fouls`, `offsides`, `passes`, `passAccuracy`, `saves`, `goalsConceded`, `cleanSheet`, `dribbling`, `aerialBattlesWon`, `interceptions`, `tackles`, `clearances` |
 | 5 | **datafc — enabled** | Inert until `DATAFCC_ENDPOINT` is configured; the endpoint is a self-hosted/sidecar integration. | `goals`, `xg`, `xgPerShot`, `shots`, `shotsOnTarget`, `corners`, `yellowCards`, `redCards`, `fouls`, `possession`, `passes`, `saves`, `throwIns`, `offsides`, `dribbling`, `aerialBattlesWon`, `interceptions` |
 | 6 | **worldcup2026 — enabled** | Completed fixtures only; gated to the FIFA World Cup league slugs (`fifa.world`, `fifa.worldcup`). | `goals`, `goalsConceded`, `cleanSheet` |
-| 7 | **FBref — disabled** | Not registered; no request is made. If re-enabled, the handler has Big-Five schedule mappings plus additional competition ids. | `xg`, `xgPerShot`, `shots`, `shotsOnTarget`, `blockedShots`, `corners`, `fouls`, `possession`, `passes`, `passAccuracy`, `tackles`, `interceptions`, `clearances`, `dribbling`, `yellowCards`, `redCards`, `saves`, `offsides`, `aerialBattlesWon`, `avgCornersPerGame`, `avgCardsPerGame` |
+| 7 | **FBref — enabled** | Mapped competitions only. `pre` queries only the league page for season-to-date corner/card averages; non-pre requests may resolve a Big-Five match report, then retain any available averages if the report is missing. A report provides match-level fields; the pre-match averages do not masquerade as match observations. | `xg`, `xgPerShot`, `shots`, `shotsOnTarget`, `blockedShots`, `corners`, `fouls`, `possession`, `passes`, `passAccuracy`, `tackles`, `interceptions`, `clearances`, `dribbling`, `yellowCards`, `redCards`, `saves`, `offsides`, `aerialBattlesWon`, `avgCornersPerGame`, `avgCardsPerGame` |
 | 8 | **TheSportsDB — enabled** | Uses event stats when available. Pre-match and state-unknown requests may use recent-result goal averages; explicit `in`/`post` requests do not substitute those averages when event stats are missing. Uses the public test key when `THESPORTSDB_KEY` is unset (rate-limited). | `goals`, `goalsConceded`, `cleanSheet`, `shots`, `corners`, `yellowCards`, `redCards`, `fouls`, `saves` |
 | 9 | **Understat — enabled** | Completed (`post`) Big-Five league matches only; event xG/shot data, not a pre-match season-average source. | `goals`, `xg`, `xgPerShot`, `shots` |
 | 10 | **OpenLigaDB — enabled** | Completed (`post`) matches in the mapped German leagues (`ger.1`, `ger.2`, `ger.3`); score-only event mapping. | `goals`, `goalsConceded`, `cleanSheet` |
@@ -50,11 +50,11 @@ The default precedence is the merge order. `priorityLevels()` may fetch sources 
 - **Availability is not freshness.** A source's `available()` gate checks configuration and match scope, not whether the provider currently has a particular match. A completed fixture can pass the gate and still return no data.
 - **Fallback and provenance:** non-null fields are merged first-wins in priority order. `metadata.sources` and per-field provenance identify the sources that actually contributed; unsupported/missing fields remain null rather than being synthesized by the aggregator. A partial cache is re-walked when an eligible registered handler declares a capability that is still missing.
 
+## FBref operational note
+
+FBref is registered for its mapped competitions. Pre-match requests fetch only season-to-date corner/card averages from the league page; match-report fields such as xG, shots, and possession are not inferred from those averages. Other states attempt match resolution/report data and retain any available season averages if the report is unavailable. The handler fails soft on HTTP 403 and throttles to one request per second. A prior deployed-egress report found 403 responses despite browser-like headers; this source change does not claim that production egress has been retested.
+
 ## Disabled sources and re-enable criteria
-
-### FBref
-
-FBref remains disabled based on a prior deployed-egress report of HTTP 403 responses despite browser-like request headers. The handler contains 403-specific fail-soft handling and throttles itself to one request per second. Re-enable only after retesting the production egress path and confirming the operational cost is acceptable. The current audit verified the handler's throttle and 403 handling in code/tests; it did not independently reproduce a live production 403.
 
 ### GitHubDatasets
 

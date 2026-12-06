@@ -96,12 +96,28 @@ function finiteRate(value: unknown): number | null {
     : null;
 }
 
-/** Minimal structural view of the legacy enrichment xG (oracle.ts concept). */
+export interface XgSourceAttempt {
+  source: string;
+  status: "used" | "no-data" | "skipped" | "error";
+  detail: string;
+}
+
+/** Minimal structural view of an external xG enrichment, with explicit lineage. */
 export interface XgEnrichmentLike {
   data: {
     homeXG: number | null;
     awayXG: number | null;
   };
+  /** Shared source when both sides use one provider. */
+  source?: string | null;
+  /** Per-side source overrides when one source fills only a missing side. */
+  homeSource?: string | null;
+  awaySource?: string | null;
+  /** Exact observation count (1 for match xG) or conservative rolling-average n. */
+  homeSamples?: number;
+  awaySamples?: number;
+  /** Attempt details retained even when the provider returned no usable xG. */
+  sourceAttempts?: XgSourceAttempt[];
 }
 
 export interface ResolvedXg {
@@ -109,6 +125,8 @@ export interface ResolvedXg {
   realAwayXG: number | null;
   homeXgSource: XgSource;
   awayXgSource: XgSource;
+  homeSamples: number | null;
+  awaySamples: number | null;
   /** Aggregate compatibility value; "mixed" when sides use different sources. */
   xgSource: XgSource;
 }
@@ -152,20 +170,38 @@ export function resolveRealXg(
     const parsed = asXgSource(source);
     return parsed && parsed !== "unavailable" && parsed !== "mixed" ? parsed : "aggregator";
   };
+  const enrichmentSource = (side: "home" | "away"): XgSource => {
+    const parsed = asXgSource(
+      side === "home"
+        ? enrichment?.homeSource ?? enrichment?.source
+        : enrichment?.awaySource ?? enrichment?.source,
+    );
+    return parsed && parsed !== "unavailable" && parsed !== "mixed" ? parsed : "enrichment";
+  };
   const homeXgSource: XgSource = fromSummaryHome !== null
     ? summarySource(sumXg?.__homeXgSource ?? sumXg?.__awayXgSource)
     : fromStatsHome !== null
       ? statsSource("home")
       : fromEnrichmentHome !== null
-        ? "enrichment"
+        ? enrichmentSource("home")
         : "unavailable";
   const awayXgSource: XgSource = fromSummaryAway !== null
     ? summarySource(sumXg?.__awayXgSource ?? sumXg?.__homeXgSource)
     : fromStatsAway !== null
       ? statsSource("away")
       : fromEnrichmentAway !== null
-        ? "enrichment"
+        ? enrichmentSource("away")
         : "unavailable";
+  const homeSamples = fromSummaryHome !== null || fromStatsHome !== null
+    ? null
+    : fromEnrichmentHome !== null && Number.isFinite(enrichment?.homeSamples)
+      ? Math.max(0, Math.floor(enrichment!.homeSamples!))
+      : null;
+  const awaySamples = fromSummaryAway !== null || fromStatsAway !== null
+    ? null
+    : fromEnrichmentAway !== null && Number.isFinite(enrichment?.awaySamples)
+      ? Math.max(0, Math.floor(enrichment!.awaySamples!))
+      : null;
   const supportedSources = [
     realHomeXG !== null ? homeXgSource : null,
     realAwayXG !== null ? awayXgSource : null,
@@ -176,7 +212,7 @@ export function resolveRealXg(
       ? supportedSources[0]
       : "mixed";
 
-  return { realHomeXG, realAwayXG, homeXgSource, awayXgSource, xgSource };
+  return { realHomeXG, realAwayXG, homeXgSource, awayXgSource, homeSamples, awaySamples, xgSource };
 }
 
 function formGameCount(form: TeamForm | null | undefined): number {
@@ -424,13 +460,12 @@ export function buildRealLambdas(
   const profileSamples = homeProfileSamples > 0 && awayProfileSamples > 0
     ? Math.min(homeProfileSamples, awayProfileSamples)
     : 0;
-  const { realHomeXG, realAwayXG, homeXgSource, awayXgSource } = resolveRealXg(
-    sum,
-    stats,
-    profiles,
-    enrichment,
-    statsTrace,
-  );
+  const {
+    realHomeXG, realAwayXG, homeXgSource, awayXgSource, homeSamples, awaySamples,
+  } = resolveRealXg(sum, stats, profiles, enrichment, statsTrace);
+  for (const attempt of enrichment?.sourceAttempts ?? []) {
+    notes.push(`xG source ${attempt.source}: ${attempt.status} — ${attempt.detail}`);
+  }
 
   const fields = {} as Record<RealLambdaField, number | null>;
   const statuses = {} as RealLambdaStatuses;
@@ -443,9 +478,9 @@ export function buildRealLambdas(
     reason,
   });
 
-  // Goal λs use a directly reported xG value when present; otherwise both
-  // teams need at least MIN_FORM_GAMES valid GF/GA observations. No league
-  // average or home-venue multiplier is used as a fallback.
+  // Goal λs use per-match reported xG or a sourced rolling xG mean when
+  // available; otherwise both teams need at least MIN_FORM_GAMES valid GF/GA
+  // observations. No league-average or home-venue multiplier is used.
   const homeFormGoals = formPairValid
     ? ((homeForm.gfAvg + awayForm.gaAvg) / 2)
     : null;
@@ -460,10 +495,14 @@ export function buildRealLambdas(
     `(home=${formGameCount(homeForm)}, away=${formGameCount(awayForm)}).`;
 
   if (realHomeXG !== null) {
+    const rolling = homeXgSource === "bzzoiro-team-avg";
     setField("homeGoals", realHomeXG, {
-      status: "observed",
+      status: rolling ? "form-derived" : "observed",
       source: homeXgSource,
-      reason: `Observed home xG reported by ${homeXgSource}.`,
+      ...(homeSamples !== null ? { samples: homeSamples } : {}),
+      reason: rolling
+        ? `Projected from Bzzoiro rolling xG for/against averages${homeSamples !== null ? ` with a conservative minimum of n=${homeSamples} finished matches across contributing averages` : ""}.`
+        : `Observed home xG reported by ${homeXgSource}.`,
     });
   } else if (homeFormGoals !== null && finiteRate(homeFormGoals) !== null) {
     setField("homeGoals", homeFormGoals, {
@@ -477,10 +516,14 @@ export function buildRealLambdas(
   }
 
   if (realAwayXG !== null) {
+    const rolling = awayXgSource === "bzzoiro-team-avg";
     setField("awayGoals", realAwayXG, {
-      status: "observed",
+      status: rolling ? "form-derived" : "observed",
       source: awayXgSource,
-      reason: `Observed away xG reported by ${awayXgSource}.`,
+      ...(awaySamples !== null ? { samples: awaySamples } : {}),
+      reason: rolling
+        ? `Projected from Bzzoiro rolling xG for/against averages${awaySamples !== null ? ` with a conservative minimum of n=${awaySamples} finished matches across contributing averages` : ""}.`
+        : `Observed away xG reported by ${awayXgSource}.`,
     });
   } else if (awayFormGoals !== null && finiteRate(awayFormGoals) !== null) {
     setField("awayGoals", awayFormGoals, {
@@ -580,6 +623,10 @@ export function buildRealLambdas(
   ));
 
   const marketProbs = normalizedMarketProbs(fx, sum);
+  const marketOdds = sum?.odds ?? fx.odds ?? null;
+  const marketOddsSource = marketOdds
+    ? (marketOdds.provider?.trim() || "ESPN / fixture feed")
+    : null;
   const formInsufficient = fields.homeGoals === null || fields.awayGoals === null;
   if (formInsufficient) {
     notes.push("GOAL LAMBDAS UNAVAILABLE: reported xG or the minimum form evidence was not available for both teams; goal-dependent markets will be omitted.");
@@ -591,7 +638,8 @@ export function buildRealLambdas(
   }
   if (marketProbs) {
     notes.push(
-      `De-vigged odds: H${(marketProbs.home * 100).toFixed(0)}% D${(marketProbs.draw * 100).toFixed(0)}% A${(marketProbs.away * 100).toFixed(0)}%.`,
+      `De-vigged odds${marketOddsSource ? ` from ${marketOddsSource}` : ""}: ` +
+      `H${(marketProbs.home * 100).toFixed(0)}% D${(marketProbs.draw * 100).toFixed(0)}% A${(marketProbs.away * 100).toFixed(0)}%.`,
     );
   }
 
@@ -623,6 +671,12 @@ export function buildRealLambdas(
 
   const getStat = (side: "home" | "away", key: keyof NonNullable<typeof stats>["home"]): number | null =>
     finiteRate(stats?.[side][key]);
+  const runSources = buildRunSources(stats, profiles, statsTrace, homeForm, awayForm);
+  if (marketProbs && marketOddsSource) {
+    const existing = runSources.find((source) => source.name === marketOddsSource);
+    if (existing) existing.coverage = `${existing.coverage}, 1X2 odds`;
+    else runSources.push({ name: marketOddsSource, trust: null, coverage: "1X2 odds" });
+  }
   const deepStats: DeepStatsVector = {
     homeXg: realHomeXG,
     awayXg: realAwayXG,
@@ -643,7 +697,7 @@ export function buildRealLambdas(
     marketHomeProb: marketProbs ? Number((marketProbs.home * 100).toFixed(1)) : null,
     marketDrawProb: marketProbs ? Number((marketProbs.draw * 100).toFixed(1)) : null,
     marketAwayProb: marketProbs ? Number((marketProbs.away * 100).toFixed(1)) : null,
-    sources: buildRunSources(stats, profiles, statsTrace, homeForm, awayForm),
+    sources: runSources,
     matchContext: {
       tactics: "No tactical multiplier is applied to observed rates.",
       importance: "No match-importance multiplier is applied to observed rates.",

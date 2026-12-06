@@ -7,8 +7,13 @@ import { emptyCanonicalMatchStats } from "../data/types";
 const meshProfiles = vi.hoisted(() => ({
   fetch: vi.fn(async (_team: string, _league: string, _beforeDate?: string): Promise<unknown> => null),
 }));
+const matchEnrichment = vi.hoisted(() => ({ fetch: vi.fn() }));
 
 vi.mock("@/db", () => ({ db: {}, pool: {} }));
+vi.mock("../data/matchEnrichment", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../data/matchEnrichment")>();
+  return { ...actual, fetchRealMatchEnrichment: matchEnrichment.fetch };
+});
 vi.mock("./dataMesh", () => ({ getCachedMeshProfile: meshProfiles.fetch }));
 
 import { getCachedMeshProfile } from "./dataMesh";
@@ -100,6 +105,8 @@ function tracedStats(fx: FixtureLite, source = "SportScore"): StatsFetchResult {
 
 beforeEach(() => {
   meshProfiles.fetch.mockReset();
+  matchEnrichment.fetch.mockReset();
+  matchEnrichment.fetch.mockResolvedValue({ odds: null, xg: null, attempts: [] });
 });
 
 afterEach(() => {
@@ -231,13 +238,89 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
     });
   });
 
-  it("preserves the point-in-time no-aggregator restriction for incomplete profiles", async () => {
+  it("wires external xG and odds fallbacks into the standard real-engine path with provenance", async () => {
+    const fx = fixture();
+    meshProfiles.fetch.mockImplementation(async (team) => profile(team));
+    vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
+    vi.spyOn(statsAggregator, "peekWithTrace").mockReturnValue(null);
+    const emptyStats = emptyCanonicalMatchStats({
+      leagueSlug: fx.leagueSlug,
+      eventId: fx.id,
+      homeTeam: fx.home.name,
+      awayTeam: fx.away.name,
+      date: fx.date,
+      state: fx.state,
+    });
+    const emptyTrace: StatsFetchResult = {
+      stats: emptyStats,
+      cacheKey: `stats:${fx.leagueSlug}:${fx.id}`,
+      attempts: [],
+      fieldSources: { home: {}, away: {} },
+    };
+    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace").mockResolvedValue(emptyTrace);
+    matchEnrichment.fetch.mockResolvedValue({
+      odds: { homeML: 120, drawML: 230, awayML: 260, provider: "The Odds API" },
+      xg: {
+        data: { homeXG: 1.45, awayXG: 0.92 },
+        source: "bzzoiro-team-avg",
+        homeSamples: 4,
+        awaySamples: 5,
+        sourceAttempts: [{ source: "Bzzoiro", status: "used", detail: "rolling xG projection" }],
+      },
+      attempts: [
+        { field: "xg", source: "Bzzoiro", status: "used", detail: "rolling xG projection" },
+        { field: "odds", source: "The Odds API", status: "used", detail: "1X2 prices" },
+      ],
+    });
+
+    const result = await runEngineFromRealWithProfiles(fx, null);
+
+    expect(fetchTrace).not.toHaveBeenCalled();
+    expect(matchEnrichment.fetch).toHaveBeenCalledWith(fx, null, {
+      needXg: true,
+      needOdds: true,
+      pointInTime: false,
+    });
+    expect(result.deepStats?.homeXg).toBe(1.45);
+    expect(result.deepStats?.awayXg).toBe(0.92);
+    expect(result.lambdaStatuses?.["λ Home Goals"]).toMatchObject({
+      status: "form-derived",
+      source: "bzzoiro-team-avg",
+      samples: 4,
+    });
+    expect(result.deepStats?.sources).toContainEqual(expect.objectContaining({
+      name: "The Odds API",
+      coverage: "1X2 odds",
+    }));
+    expect(result.calibrationNotes.some((note) => note.includes("rolling xG projection"))).toBe(true);
+  });
+
+  it("excludes un-timestamped summary, odds, and live state in point-in-time runs", async () => {
     meshProfiles.fetch.mockResolvedValue(profile("historical", {
       interceptions: noDistribution,
     }));
+    const liveFixture = {
+      ...fixture(),
+      state: "in" as const,
+      statusDetail: "Half Time",
+      odds: { homeML: 110, drawML: 220, awayML: 240, provider: "Current feed" },
+      home: { ...fixture().home, score: "2", record: "W-W-W", form: "WWWWW" },
+      away: { ...fixture().away, score: "1", record: "L-L-L", form: "LLLLL" },
+    };
+    const currentSummary = {
+      odds: { homeML: 105, drawML: 215, awayML: 245, provider: "Current summary" },
+      __homeXg: 2.1,
+      __awayXg: 0.8,
+    } as never;
     const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace");
 
-    await runEngineFromRealWithProfiles(fixture(), null, null, "B", "2020-09-15T00:00:00Z");
+    const result = await runEngineFromRealWithProfiles(
+      liveFixture,
+      currentSummary,
+      { homeShots: 10, awayShots: 4 },
+      "B",
+      "2020-09-15T00:00:00Z",
+    );
 
     expect(fetchTrace).not.toHaveBeenCalled();
     expect(meshProfiles.fetch).toHaveBeenCalledWith(
@@ -245,5 +328,20 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
       "eng.1",
       "2020-09-15T00:00:00Z",
     );
+    expect(matchEnrichment.fetch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: "pre",
+        statusDetail: "Scheduled (point-in-time)",
+        odds: null,
+        home: expect.objectContaining({ score: null, record: null, form: null }),
+        away: expect.objectContaining({ score: null, record: null, form: null }),
+      }),
+      null,
+      { needXg: true, needOdds: true, pointInTime: true },
+    );
+    expect(result.deepStats?.homeXg).toBeNull();
+    expect(result.deepStats?.awayXg).toBeNull();
+    expect(result.deepStats?.marketHomeProb).toBeNull();
+    expect(result.lambdas["λ Home Goals"]).toBeNull();
   });
 });
