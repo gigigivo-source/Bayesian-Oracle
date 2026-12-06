@@ -98,6 +98,11 @@ describe("StatsAggregator fallback chain", () => {
     expect(first.stats?.home.corners).toBeNull(); // absent fields stay null
     expect(second.stats?.home.corners).toBeNull();
     expect(second.attempts).toEqual([]); // no new attempts are fabricated on a cache hit
+
+    const peeked = agg.peekWithTrace(MATCH);
+    expect(peeked?.stats?.away.goals).toBe(0);
+    expect(peeked?.attempts).toEqual([]);
+    expect(peeked?.fieldSources.home.goals).toBe("API-Football");
   });
 
   it("retains home/away field contributors across cache hits", async () => {
@@ -400,6 +405,22 @@ describe("StatsAggregator priority and readiness", () => {
     expect(readiness.map((r) => r.priority)).toEqual(readiness.map((_, i) => i + 1));
 
     delete process.env.HIGHLIGHTLY_KEY;
+  });
+
+  it("checks whether an xG-capable handler is available without fetching it", () => {
+    const fetch = vi.fn(async () => null);
+    const source: SourceHandler = {
+      name: "API-Football",
+      capabilities: ["xg"],
+      available: (match) => match.leagueSlug === "eng.1",
+      fetch,
+    };
+    const agg = new StatsAggregator({ handlers: { "API-Football": source } });
+
+    expect(agg.hasAvailableSourceForField("xg", MATCH)).toBe(true);
+    expect(agg.hasAvailableSourceForField("corners", MATCH)).toBe(false);
+    expect(agg.hasAvailableSourceForField("xg", { ...MATCH, leagueSlug: "zzz.1" })).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("evaluates the league gate for a probe match in readiness output", () => {

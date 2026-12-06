@@ -465,6 +465,35 @@ export class StatsAggregator {
     return entry && Date.now() < entry.expires ? entry.data : null;
   }
 
+  /** Read a fresh cached result together with its field-level provenance. */
+  peekWithTrace(match: MatchStatsQuery): StatsFetchResult | null {
+    const key = this.cacheKey(match);
+    const entry = this.cache.get(key);
+    if (!entry || Date.now() >= entry.expires) return null;
+    return {
+      stats: entry.data,
+      cacheKey: key,
+      attempts: [],
+      fieldSources: cloneFieldSources(entry.fieldSources),
+    };
+  }
+
+  /**
+   * Whether an active, registered source can currently supply `field` for
+   * this fixture. This checks handler capabilities, cooldowns, and the same
+   * no-network availability gate used by fetchWithTrace().
+   */
+  hasAvailableSourceForField(field: StatField, match: MatchStatsQuery): boolean {
+    return this.sourcePriority.some((source) => {
+      const handler = this.handlers[source as StatSourceName];
+      return Boolean(
+        handler?.capabilities?.includes(field) &&
+        !this.isCoolingDown(source) &&
+        this.gateAllows(handler, match, source),
+      );
+    });
+  }
+
   /** Full cache snapshot (for the debug endpoint). */
   snapshot(): Array<{ key: string; data: CanonicalMatchStats; expires: number }> {
     return [...this.cache.entries()].map(([key, entry]) => ({

@@ -72,7 +72,7 @@ function profile(
   };
 }
 
-function tracedStats(fx: FixtureLite): StatsFetchResult {
+function tracedStats(fx: FixtureLite, source = "SportScore"): StatsFetchResult {
   const stats = emptyCanonicalMatchStats({
     leagueSlug: fx.leagueSlug,
     eventId: fx.id,
@@ -82,18 +82,18 @@ function tracedStats(fx: FixtureLite): StatsFetchResult {
   });
   stats.home.xg = 1.2;
   stats.away.xg = 0.8;
-  stats.metadata.source = "SportScore";
-  stats.metadata.sources = ["SportScore"];
+  stats.metadata.source = source;
+  stats.metadata.sources = [source];
   return {
     stats,
     cacheKey: `stats:${fx.leagueSlug}:${fx.id}`,
     attempts: [
-      { source: "SportScore", status: "ok", fields: 2, reason: "merged" },
+      { source, status: "ok", fields: 2, reason: "merged" },
       { source: "TheSportsDB", status: "empty", fields: 0, reason: "empty-payload" },
     ],
     fieldSources: {
-      home: { xg: "SportScore" },
-      away: { xg: "SportScore" },
+      home: { xg: source },
+      away: { xg: source },
     },
   };
 }
@@ -107,17 +107,64 @@ afterEach(() => {
 });
 
 describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision", () => {
-  it("skips the aggregator only when each consumed profile field is observed", async () => {
+  it("uses summary xG and complete profiles without an aggregator walk", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
+    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace");
+    const sum = { __homeXg: 1.7, __awayXg: 0.8, __homeXgSource: "bzzoiro-match" } as never;
+
+    const result = await runEngineFromRealWithProfiles(fixture(), sum);
+
+    expect(fetchTrace).not.toHaveBeenCalled();
+    expect(result.deepStats?.homeXg).toBe(1.7);
+    expect(result.deepStats?.awayXg).toBe(0.8);
+    expect(result.deepStats?.sources).toContainEqual({
+      name: "ESPN Boxscore",
+      trust: null,
+      coverage: "home team profile, away team profile",
+    });
+  });
+
+  it("fetches available API-Football xG even when profiles cover all secondary fields", async () => {
+    meshProfiles.fetch.mockImplementation(async (team) => profile(team));
+    const trace = tracedStats(fixture(), "API-Football");
+    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace").mockResolvedValue(trace);
+
+    const result = await runEngineFromRealWithProfiles(fixture(), null);
+
+    expect(fetchTrace).toHaveBeenCalledTimes(1);
+    expect(fetchTrace).toHaveBeenCalledWith(expect.objectContaining({
+      leagueSlug: "eng.1",
+      eventId: "profile-coverage-1",
+      state: "pre",
+    }));
+    expect(result.deepStats?.homeXg).toBe(1.2);
+    expect(result.deepStats?.awayXg).toBe(0.8);
+    expect(result.lambdas["λ Home Goals"]).toBe(1.2);
+    expect(result.lambdas["λ Away Goals"]).toBe(0.8);
+    expect(result.lambdas["P(Red Card)"]).toBeNull();
+    expect(result.match.refereeName).toBe("Not reported by feed");
+    expect(result.deepStats?.sources).toContainEqual({
+      name: "API-Football",
+      trust: null,
+      coverage: "home.xg, away.xg",
+    });
+  });
+
+  it("uses cached aggregator xG on the complete-profile fast path", async () => {
+    meshProfiles.fetch.mockImplementation(async (team) => profile(team));
+    const trace = tracedStats(fixture(), "API-Football");
+    vi.spyOn(statsAggregator, "peekWithTrace").mockReturnValue(trace);
     const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace");
 
     const result = await runEngineFromRealWithProfiles(fixture(), null);
 
     expect(fetchTrace).not.toHaveBeenCalled();
+    expect(result.deepStats?.homeXg).toBe(1.2);
+    expect(result.deepStats?.awayXg).toBe(0.8);
     expect(result.deepStats?.sources).toContainEqual({
-      name: "ESPN Boxscore",
+      name: "API-Football",
       trust: null,
-      coverage: "home team profile, away team profile",
+      coverage: "home.xg, away.xg",
     });
   });
 
