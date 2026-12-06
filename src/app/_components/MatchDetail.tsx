@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState, useCallback } from "react";
 import type { EngineResult, Market, DeepStatsVector } from "@/lib/engine/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
 import type { BookmakerOdds } from "@/lib/engine/value";
+import { formatStat } from "@/lib/utils";
 import {
   ConfidenceBar,
   formatFixed,
@@ -120,7 +121,7 @@ function RankingFactorsToggle({ market }: { market: Market }) {
                     ) : null}
                   </span>
                   <span className="w-12 shrink-0 text-right font-mono font-bold text-slate-200">
-                    {finiteValue !== null ? `${(finiteValue * 100).toFixed(0)}%` : "Insufficient Data"}
+                    {finiteValue !== null ? `${formatStat(finiteValue * 100, 0)}%` : "Insufficient Data"}
                   </span>
                 </li>
               );
@@ -159,7 +160,7 @@ type MonteCarloPrediction = {
 
 function formatProbPct(prob: number): string {
   if (!isFiniteNumber(prob)) return "—";
-  return `${(Math.min(1, Math.max(0, prob)) * 100).toFixed(1)}%`;
+  return `${formatStat(Math.min(1, Math.max(0, prob)) * 100, 1)}%`;
 }
 
 function getVerificationSummary(result: EngineResult | null): {
@@ -884,7 +885,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h3 className="text-lg font-extrabold text-emerald-300 font-mono">
-                      POST-MATCH ORACLE VERIFICATION: {verification.hitCount}/{verification.evaluatedCount} HIT ({verification.accuracy.toFixed(0)}% ACCURACY)
+                      POST-MATCH ORACLE VERIFICATION: {verification.hitCount}/{verification.evaluatedCount} HIT ({formatStat(verification.accuracy, 0)}% ACCURACY)
                     </h3>
                     <p className="text-xs text-slate-300 mt-1 font-mono">
                       Final Score: {fixture.home.name} {fixture.home.score} - {fixture.away.score} {fixture.away.name}. Evaluated against Bayesian Top 10 Picks.
@@ -1182,7 +1183,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                       <div className="text-3xl font-extrabold font-mono text-emerald-300">
                         {verification.hitCount}/{verification.evaluatedCount}
                         <span className="text-lg ml-2 text-emerald-400">
-                          ({verification.accuracy.toFixed(0)}%)
+                          ({formatStat(verification.accuracy, 0)}%)
                         </span>
                       </div>
                     </div>
@@ -1225,7 +1226,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                           </div>
                           <div className="bg-slate-800 rounded-md p-2">
                             <div className="text-[10px] text-slate-500 font-mono uppercase">Line</div>
-                            <div className="font-mono font-bold text-white text-sm">{isFiniteNumber(line) ? line.toFixed(1) : "—"}</div>
+                            <div className="font-mono font-bold text-white text-sm">{isFiniteNumber(line) ? formatStat(line, 1, "—") : "—"}</div>
                             <div className="text-[10px] text-slate-500">Threshold</div>
                           </div>
                           <div className="bg-slate-800 rounded-md p-2">
@@ -1383,7 +1384,7 @@ function RankingDebugPanel({
           Top 1: {top1 ? pickLabel(top1) : "—"}
         </span>
         <span className="text-slate-300">
-          Score: {isFiniteNumber(top1?.compositeScore) ? top1.compositeScore.toFixed(3) : "Insufficient Data"}
+          Score: {isFiniteNumber(top1?.compositeScore) ? formatStat(top1.compositeScore, 3, "Insufficient Data") : "Insufficient Data"}
         </span>
         <span className="text-slate-400">{sourceLabel}</span>
       </div>
@@ -1464,8 +1465,10 @@ const IX_BASE =
   "cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60 active:scale-95";
 
 function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVector; homeName: string; awayName: string }) {
-  const format = (value: unknown, digits = 1, suffix = "") =>
-    isFiniteNumber(value) ? `${value.toFixed(digits)}${suffix}` : "Insufficient Data";
+  const format = (value: unknown, digits = 1, suffix = "") => {
+    const formatted = formatStat(value, digits, "Insufficient Data");
+    return formatted === "Insufficient Data" ? formatted : `${formatted}${suffix}`;
+  };
   const rows: Array<[string, string, string]> = [
     [format(stats.homeXg, 2), "Expected Goals (xG)", format(stats.awayXg, 2)],
     [
