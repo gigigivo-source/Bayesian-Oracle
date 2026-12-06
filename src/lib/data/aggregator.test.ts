@@ -595,10 +595,11 @@ describe("StatsAggregator priority and readiness", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("registers eleven sources and gates historical/scope-specific handlers", () => {
+  it("registers the full twelve-source chain and gates historical/scope-specific handlers", () => {
     expect(REGISTERED_SOURCES).toEqual([
       "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",
       "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
+      "GitHubDatasets",
     ]);
     expect(SOURCE_CAPABILITIES?.Understat).toContain("shots");
     expect(SOURCE_CAPABILITIES?.OpenLigaDB).toEqual(["goals", "goalsConceded", "cleanSheet"]);
@@ -609,6 +610,7 @@ describe("StatsAggregator priority and readiness", () => {
     const englishPost = readiness({ ...MATCH, leagueSlug: "eng.1", state: "post" });
     const germanPost = readiness({ ...MATCH, leagueSlug: "ger.1", state: "post" });
     const worldCupPost = readiness({ ...MATCH, leagueSlug: "fifa.world", state: "post" });
+    const historicalPost = readiness({ ...MATCH, date: "2024-09-01", state: "post" });
 
     expect(englishPre["StatsBomb"].registered).toBe(true);
     expect(englishPre["StatsBomb"].applicable).toBe(false);
@@ -627,8 +629,13 @@ describe("StatsAggregator priority and readiness", () => {
     expect(englishPre.FBref.applicable).toBe(true);
     expect(englishPost.FBref.registered).toBe(true);
     expect(englishPost.FBref.applicable).toBe(true);
-    // The historical CSV source remains intentionally unregistered.
-    expect(englishPost.GitHubDatasets.registered).toBe(false);
+    // GitHubDatasets is active in the 12-source registry, but this 2026 fixture
+    // is outside the published historical seasons and is skipped without I/O.
+    expect(englishPre.GitHubDatasets.registered).toBe(true);
+    expect(englishPre.GitHubDatasets.applicable).toBe(false);
+    expect(englishPost.GitHubDatasets.registered).toBe(true);
+    expect(englishPost.GitHubDatasets.applicable).toBe(false);
+    expect(historicalPost.GitHubDatasets.applicable).toBe(true);
   });
 });
 

@@ -3,7 +3,7 @@
 **Audit date:** 2026-12-05  
 **Implementation references:** `src/lib/data/sources/index.ts`, each source's `*_CAPABILITIES` declaration, and `src/lib/data/types.ts`.
 
-This matrix records what each normalizer can potentially contribute, not a promise that a field is present for every fixture. Provider payloads are sparse and may omit individual stats; a missing value remains `null` and can be filled by a later eligible source.
+This matrix records what each normalizer can potentially contribute, not a promise that a field is present for every fixture. Provider payloads are sparse and may omit individual stats; a missing value remains `null` and can be filled by a later eligible source. All 12 default-priority handlers are registered; source-specific state, league, and key gates still determine which make a request for a particular fixture.
 
 ## Top 10 core match-stat coverage
 
@@ -11,12 +11,12 @@ This quick view lists the ten core match-stat categories used in the audit. Prov
 
 | # | Core stat | Registered capable providers (priority order) | Main coverage caveat |
 |---:|---|---|---|
-| 1 | Goals scored | SportScore → API-Football → StatsBomb → datafc → worldcup2026 → TheSportsDB → Understat → OpenLigaDB → Highlightly | StatsBomb and Understat are completed Big-Five match feeds; worldcup2026 is World-Cup-only; OpenLigaDB is completed mapped German leagues. |
+| 1 | Goals scored | SportScore → API-Football → StatsBomb → datafc → worldcup2026 → TheSportsDB → Understat → OpenLigaDB → Highlightly → GitHubDatasets | StatsBomb and Understat are completed Big-Five match feeds; worldcup2026 is World-Cup-only; OpenLigaDB is completed mapped German leagues; GitHubDatasets covers published historical Big-Five seasons only. |
 | 2 | Expected goals (xG) | SportScore → API-Football → OpenFootAPI → StatsBomb → datafc → FBref → Understat → Highlightly | OpenFootAPI requires its key and event ID; StatsBomb/Understat are completed-match sources; FBref xG is match-report-only (pre-match FBref data is limited to corner/card averages); keyed providers remain inert without configuration. |
 | 3 | Total shots | SportScore → API-Football → StatsBomb → datafc → FBref → TheSportsDB → Understat → Highlightly | StatsBomb/Understat are completed Big-Five sources; FBref needs a mapped competition and match report; TheSportsDB may omit match-level stats. |
 | 4 | Shots on target | SportScore → API-Football → StatsBomb → datafc → FBref → Highlightly | StatsBomb is completed-match-only; FBref needs a mapped competition and match report; datafc and Highlightly require endpoint/key configuration. |
 | 5 | Corners | SportScore → API-Football → StatsBomb → datafc → FBref → TheSportsDB | FBref offers season-to-date team corner averages before kickoff; StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
-| 6 | Cards (yellow and red) | SportScore → API-Football → StatsBomb → datafc → FBref → TheSportsDB | FBref offers season-to-date combined card averages before kickoff; both card fields otherwise share the declared provider set; missing cards remain null. |
+| 6 | Cards (yellow and red) | SportScore → API-Football → StatsBomb → datafc → FBref → TheSportsDB → GitHubDatasets | FBref offers season-to-date combined card averages before kickoff; GitHubDatasets can supply historical card incidents in published seasons; missing cards remain null. |
 | 7 | Fouls | SportScore → API-Football → StatsBomb → datafc → FBref → TheSportsDB | FBref requires a mapped competition and match report; StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
 | 8 | Possession | SportScore → API-Football → datafc → FBref → Highlightly | FBref requires a mapped competition and match report; StatsBomb does not infer possession from pass share. |
 | 9 | Passes | SportScore → API-Football → StatsBomb → datafc → FBref | FBref requires a mapped competition and match report; StatsBomb is completed-match-only; pass accuracy has a narrower provider set (API-Football, StatsBomb, and FBref). |
@@ -24,7 +24,7 @@ This quick view lists the ten core match-stat categories used in the audit. Prov
 
 ## Full registered source order and capabilities
 
-The default precedence is the merge order. `priorityLevels()` may fetch sources concurrently when their declared capabilities do not overlap, but results are merged in precedence order and the first non-null value for each team/field wins. Disabled entries remain in the configured order for diagnostics but make no network request. The full field inventory and match-scope gates follow.
+The default precedence is the merge order. `priorityLevels()` may fetch sources concurrently when their declared capabilities do not overlap, but results are merged in precedence order and the first non-null value for each team/field wins. All 12 sources are registered; state, league, and key gates prevent unsupported requests. The full field inventory and match-scope gates follow.
 
 | Default priority | Source / registry state | Eligible match scope and mode | Potential normalized fields |
 |---:|---|---|---|
@@ -39,7 +39,7 @@ The default precedence is the merge order. `priorityLevels()` may fetch sources 
 | 9 | **Understat — enabled** | Completed (`post`) Big-Five league matches only; event xG/shot data, not a pre-match season-average source. | `goals`, `xg`, `xgPerShot`, `shots` |
 | 10 | **OpenLigaDB — enabled** | Completed (`post`) matches in the mapped German leagues (`ger.1`, `ger.2`, `ger.3`); score-only event mapping. | `goals`, `goalsConceded`, `cleanSheet` |
 | 11 | **Highlightly — enabled** | Requires `HIGHLIGHTLY_KEY`; match lookup is by event ID. | `goals`, `xg`, `xgPerShot`, `shots`, `shotsOnTarget`, `possession` |
-| 12 | **GitHubDatasets — disabled** | Not registered; no request is made. Historical/backfill CSV handler, configurable via `GITHUB_DATASET_URLS` if intentionally re-enabled. | `goals`, `shots`, `corners`, `yellowCards`, `redCards`, `goalsConceded`, `cleanSheet`, `avgCornersPerGame`, `avgCardsPerGame` |
+| 12 | **GitHubDatasets — enabled** | Completed (`post`) matches in mapped Big-Five leagues for published 2014-15 through 2024-25 seasons; current/upcoming or unsupported-season fixtures are skipped without network traffic. Uses a season-specific `schochastics/football-data` Contents API JSON file; `GITHUB_DATASET_URLS` can override with historical CSVs. | Default JSON: `goals`, `yellowCards`, `redCards`, `goalsConceded`, `cleanSheet`, `avgCardsPerGame`. Configured CSV normalizer can additionally parse shots/corners when present. |
 
 ## Audit notes
 
@@ -54,11 +54,13 @@ The default precedence is the merge order. `priorityLevels()` may fetch sources 
 
 FBref is registered for its mapped competitions. Pre-match requests fetch only season-to-date corner/card averages from the league page; match-report fields such as xG, shots, and possession are not inferred from those averages. Other states attempt match resolution/report data and retain any available season averages if the report is unavailable. The handler fails soft on HTTP 403 and throttles to one request per second. A prior deployed-egress report found 403 responses despite browser-like headers; this source change does not claim that production egress has been retested.
 
-## Disabled sources and re-enable criteria
+## Limited sources and coverage constraints
 
 ### GitHubDatasets
 
-The configured default is `https://raw.githubusercontent.com/schochastics/football-data/main/data/matches.csv`. On 2026-12-05, the repository's GitHub Contents API showed that the repository exists, its default branch is `master`, and `data/` contains dataset subdirectories rather than that `matches.csv` file. The configured default therefore points to a missing path. In addition, the handler enforces a minimum 20-second request timeout and parses large historical CSVs. Keep it disabled until a current valid dataset URL, size, and time budget have been verified.
+The previously configured `data/matches.csv` URL was a missing path. It has been replaced with a verified, season-specific GitHub Contents API URL for the `schochastics/football-data` `goals_time2` JSON files. The handler is now registered as priority 12 and is available only for completed Big-Five matches in the published 2014-15 through 2024-25 seasons. Its default normalizer reports scores, card incidents, clean sheets, and historical card averages from matches played before the target date; it does not claim shots or corners. `GITHUB_DATASET_URLS` remains available for operator-configured historical CSV data. Upcoming/current-season matches are gated before network access, and the source uses the normal per-source timeout instead of a 20-second override.
+
+The other open-data limitation remains: StatsBomb and Understat are completed-match sources, while FBref is the deep-chain source eligible to provide season-to-date averages before kickoff for mapped domestic leagues.
 
 ## Environment configuration for enabled keyed sources
 

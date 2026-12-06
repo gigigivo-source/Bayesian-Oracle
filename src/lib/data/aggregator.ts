@@ -78,8 +78,9 @@ import {
  * season-to-date corners/cards only). For completed top-five matches, the
  * StatsBomb → FBref → Understat sequence remains in this full priority walk as
  * the xG/shots fallback chain: partial payloads keep walking until those fields
- * (and every other canonical field) are filled. GitHubDatasets remains in the
- * diagnostic priority order without a handler, so it makes no network request.
+ * (and every other canonical field) are filled. GitHubDatasets is an active,
+ * season-gated historical fallback; its current/upcoming requests are skipped
+ * without network traffic.
  */
 const DEFAULT_PRIORITY: StatSourceName[] = [
   "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",

@@ -16,10 +16,11 @@ All hosts are HTTPS on port 443.
 |---|---|---|
 | `sportscore.com` | SportScore handler — aggregator priority #1 | no |
 | `v3.football.api-sports.io` | API-Football stats and 1X2-odds fallback — priority #2 | `API_FOOTBALL_KEY` or `FOOTBALL_API_KEY` |
-| `api.the-odds-api.com` | The Odds API league markets — 1X2 fallback and Value Accumulator prices | `ODDS_API_KEY` |
+| `api.the-odds-api.com` | The Odds API league markets — 1X2 and per-market quote prices | `THE_ODDS_API_KEY` (or legacy `ODDS_API_KEY`) |
 | `sports.bzzoiro.com` | Bzzoiro event xG, rolling team xG and consensus 1X2 fallback | `BZOOIRO_KEY` |
 | `openfootapi.com` | OpenFootAPI optional xG source — aggregator priority #3 | `OPENFOOT_API_KEY` |
-| `raw.githubusercontent.com` | StatsBomb handler; tennis Sackmann season CSVs (`/api/tennis/predictions`); GitHubDatasets only if re-enabled with a valid URL | no |
+| `raw.githubusercontent.com` | StatsBomb handler; tennis Sackmann season CSVs (`/api/tennis/predictions`) | no |
+| `api.github.com` | GitHubDatasets historical football-data season files via the Contents API; OpenFootball fixture fallback | no (optional `GITHUB_TOKEN` raises the API rate limit) |
 | `a.espncdn.com` | Team/league crests (UI imagery) | no |
 | `site.api.espn.com` | ESPN fixture feed — schedule and event IDs; ESPN tennis scoreboard (`/api/tennis/predictions`) | no |
 | `www.thesportsdb.com` | TheSportsDB handler | no (free tier) |

@@ -1,30 +1,102 @@
-// ĞIGI GIVØ — GitHub datasets normaliser (historical / backfill only).
+// ĞIGI GIVØ — GitHub datasets normaliser (historical / backfill fallback).
 //
-// Sources:
-//   · football-catalogs       — CSV dumps of 1M+ matches
-//   · schochastics/football-data — 1,237,935 matches across 207 leagues
+// The default source uses the public `schochastics/football-data` goals_time2
+// season files through GitHub's Contents API (no raw-host redirect). Those
+// files contain completed-match scores and card incidents; they intentionally
+// do not claim shots/corners. Operators may still provide a CSV URL through
+// GITHUB_DATASET_URLS, which uses the broader CSV normaliser below.
 //
-// Fetch logic: download the CSV (a static URL, cacheable upstream) and parse it
-// locally. Because these files are enormous, the normaliser is a pure,
-// line-bounded parser (testable without the network) and the fetch attempts the
-// configured URLs with a hard budget, failing soft.
-//
-// It maps goals and — when a dataset carries the columns — shots and corners,
-// plus season averages for corners / cards for the two involved teams.
+// The normalisers are pure and defensive. The source is season/state-gated so
+// the historical dataset is never queried as if it contained upcoming fixtures.
 
-import type { SourceHandler } from "./context";
-import { asNumberLoose, namesMatch, roundTo } from "./shared";
+import type { SourceHandler, SourceContext } from "./context";
+import { asNumberLoose, asRecord, asString, namesMatch, roundTo } from "./shared";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField } from "../types";
 
 export const GITHUB_CAPABILITIES: StatField[] = [
-  "goals", "shots", "corners", "yellowCards", "redCards", "goalsConceded",
-  "cleanSheet", "avgCornersPerGame", "avgCardsPerGame",
+  "goals", "yellowCards", "redCards", "goalsConceded", "cleanSheet", "avgCardsPerGame",
 ];
 
-const DEFAULT_URLS = [
-  // schochastics/football-data — consolidated matches.csv
-  "https://raw.githubusercontent.com/schochastics/football-data/main/data/matches.csv",
-];
+const GITHUB_CONTENTS_BASE = "https://api.github.com/repos/schochastics/football-data/contents/data/goals_time2";
+const GITHUB_CONTENTS_ACCEPT = "application/vnd.github.raw";
+const DATASET_CACHE_TTL_MS = 12 * 60 * 60_000;
+const DATASET_CACHE_LIMIT = 6;
+const MIN_DATASET_SEASON = 2014;
+const MAX_DATASET_SEASON = 2024;
+
+const datasetCache = new Map<string, { body: string; expiresAt: number }>();
+
+function cachedDataset(url: string): string | null {
+  const entry = datasetCache.get(url);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    datasetCache.delete(url);
+    return null;
+  }
+  // Refresh insertion order so the bounded cache behaves as a small LRU.
+  datasetCache.delete(url);
+  datasetCache.set(url, entry);
+  return entry.body;
+}
+
+function rememberDataset(url: string, body: string): void {
+  datasetCache.delete(url);
+  while (datasetCache.size >= DATASET_CACHE_LIMIT) {
+    const oldest = datasetCache.keys().next().value;
+    if (oldest === undefined) break;
+    datasetCache.delete(oldest);
+  }
+  datasetCache.set(url, { body, expiresAt: Date.now() + DATASET_CACHE_TTL_MS });
+}
+
+/** ESPN league slug → season-file prefix in schochastics/football-data. */
+const DATASET_LEAGUES: Record<string, string> = {
+  "eng.1": "england_premier-league",
+  "esp.1": "spanien_la-liga",
+  "ger.1": "deutschland_bundesliga",
+  "ita.1": "italien_serie-a",
+  "fra.1": "frankreich_ligue-1",
+};
+
+function footballSeasonStart(date: string): number | null {
+  const parsed = new Date(`${date.slice(0, 10)}T00:00:00Z`);
+  if (!Number.isFinite(parsed.getTime())) return null;
+  const year = parsed.getUTCFullYear();
+  return parsed.getUTCMonth() >= 6 ? year : year - 1;
+}
+
+function defaultDatasetPath(match: MatchStatsQuery): string | null {
+  const league = DATASET_LEAGUES[match.leagueSlug];
+  const seasonStart = footballSeasonStart(match.date);
+  if (!league || seasonStart === null || seasonStart < MIN_DATASET_SEASON || seasonStart > MAX_DATASET_SEASON) {
+    return null;
+  }
+  return `${league}-${seasonStart}-${seasonStart + 1}.json`;
+}
+
+function customDatasetUrls(ctx: SourceContext): string[] {
+  return ctx.env("GITHUB_DATASET_URLS")
+    .split(",")
+    .map((url) => url.trim())
+    .filter(Boolean);
+}
+
+function githubHeaders(ctx: SourceContext): Record<string, string> {
+  const token = ctx.env("GITHUB_TOKEN");
+  return {
+    Accept: GITHUB_CONTENTS_ACCEPT,
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+}
+
+function safeUrlLabel(value: string): string {
+  try {
+    const url = new URL(value);
+    return `${url.host}${url.pathname}`;
+  } catch {
+    return "configured dataset URL";
+  }
+}
 
 /** Parse a CSV document into rows of string cells (quotes handled minimally). */
 export function parseCsv(text: string, maxRows = 300_000): string[][] {
@@ -250,44 +322,188 @@ export function normaliseFootballCsv(csvText: string, match: MatchStatsQuery): S
   return hasAny ? { home, away } : { home: {}, away: {} };
 }
 
+interface DatasetIncident {
+  team?: unknown;
+  incident_type?: unknown;
+}
+
+interface DatasetMatch {
+  home?: unknown;
+  away?: unknown;
+  date?: unknown;
+  GH?: unknown;
+  GA?: unknown;
+  incident?: unknown;
+}
+
+interface CardCounts {
+  homeYellow: number;
+  awayYellow: number;
+  homeRed: number;
+  awayRed: number;
+}
+
+function cardCounts(row: DatasetMatch): CardCounts | null {
+  const incident = asRecord(row.incident);
+  const incidents = incident?.incidents;
+  if (!Array.isArray(incidents)) return null;
+
+  const counts: CardCounts = { homeYellow: 0, awayYellow: 0, homeRed: 0, awayRed: 0 };
+  for (const raw of incidents) {
+    const item = asRecord(raw) as (Record<string, unknown> & DatasetIncident) | null;
+    if (!item) continue;
+    const side = asString(item.team)?.toLowerCase();
+    if (side !== "home" && side !== "away") continue;
+    const type = asString(item.incident_type)?.toLowerCase() ?? "";
+    if (type.includes("yellow card")) counts[`${side}Yellow`]++;
+    if (type.includes("red card")) counts[`${side}Red`]++;
+  }
+  return counts;
+}
+
+/** Normalize one verified football-data goals_time2 season JSON file. */
+export function normaliseGithubFootballEvents(
+  jsonText: string,
+  match: MatchStatsQuery,
+): SourcePayload {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return { home: {}, away: {} };
+  }
+  if (!Array.isArray(parsed)) return { home: {}, away: {} };
+
+  const rows = parsed
+    .map((row) => asRecord(row) as DatasetMatch | null)
+    .filter((row): row is DatasetMatch => row !== null);
+  const matchDate = match.date.slice(0, 10);
+  const target = rows.find((row) =>
+    asString(row.date)?.slice(0, 10) === matchDate &&
+    namesMatch(row.home, match.homeTeam) &&
+    namesMatch(row.away, match.awayTeam),
+  );
+  if (!target) return { home: {}, away: {} };
+
+  const homeGoals = asNumberLoose(target.GH);
+  const awayGoals = asNumberLoose(target.GA);
+  const home: PartialTeamStats = {};
+  const away: PartialTeamStats = {};
+  if (homeGoals !== null && awayGoals !== null) {
+    home.goals = homeGoals;
+    away.goals = awayGoals;
+    home.goalsConceded = awayGoals;
+    away.goalsConceded = homeGoals;
+    home.cleanSheet = awayGoals === 0;
+    away.cleanSheet = homeGoals === 0;
+  }
+
+  const targetCards = cardCounts(target);
+  if (targetCards) {
+    home.yellowCards = targetCards.homeYellow;
+    away.yellowCards = targetCards.awayYellow;
+    home.redCards = targetCards.homeRed;
+    away.redCards = targetCards.awayRed;
+  }
+
+  // Only use matches played BEFORE the target date for the season average, so
+  // historical evaluation cannot leak later results into this match's inputs.
+  const averageCardsBefore = (teamName: string): number | null => {
+    let total = 0;
+    let games = 0;
+    for (const row of rows) {
+      const rowDate = asString(row.date)?.slice(0, 10);
+      if (!rowDate || rowDate >= matchDate) continue;
+      const isHome = namesMatch(row.home, teamName);
+      const isAway = namesMatch(row.away, teamName);
+      if (!isHome && !isAway) continue;
+      const counts = cardCounts(row);
+      if (!counts) continue;
+      total += isHome
+        ? counts.homeYellow + counts.homeRed
+        : counts.awayYellow + counts.awayRed;
+      games++;
+    }
+    return games > 0 ? roundTo(total / games, 2) : null;
+  };
+  const homeCardsAverage = averageCardsBefore(match.homeTeam);
+  const awayCardsAverage = averageCardsBefore(match.awayTeam);
+  if (homeCardsAverage !== null) home.avgCardsPerGame = homeCardsAverage;
+  if (awayCardsAverage !== null) away.avgCardsPerGame = awayCardsAverage;
+
+  const hasAny =
+    Object.values(home).some((value) => value !== null && value !== undefined) ||
+    Object.values(away).some((value) => value !== null && value !== undefined);
+  return hasAny ? { home, away } : { home: {}, away: {} };
+}
+
 export const githubDatasetsSource: SourceHandler = {
   name: "GitHubDatasets",
   capabilities: GITHUB_CAPABILITIES,
 
-  available: () => true,
+  // The public dataset is historical through 2024-25. Never query it for a
+  // current/upcoming fixture; custom CSV sources remain historical-only too.
+  available: (match, ctx) => {
+    if (match.state !== "post") return false;
+    return customDatasetUrls(ctx).length > 0 || defaultDatasetPath(match) !== null;
+  },
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
-    const urls = ctx.env("GITHUB_DATASET_URLS")
-      .split(",")
-      .map((u) => u.trim())
-      .filter(Boolean);
-    const targets = urls.length ? urls : DEFAULT_URLS;
-    let searchedAnyDataset = false;
-
-    for (const url of targets) {
-      const res = await ctx.http(url, {
-        timeoutMs: Math.max(ctx.timeoutMs, 20_000),
-        text: true,
-      });
-      if (res.status !== "ok" || typeof res.data !== "string") {
-        // Distinguish "dataset unreachable" from "dataset searched, match
-        // absent" — the former is an environment problem, the latter a
-        // coverage gap.
-        ctx.log(`[GitHubDatasets] Dataset fetch failed (${res.status}) for ${url} — skipping this dataset.`);
-        continue;
+    const urls = customDatasetUrls(ctx);
+    if (urls.length > 0) {
+      let searchedAnyDataset = false;
+      for (const url of urls) {
+        const cached = cachedDataset(url);
+        const res = cached
+          ? { status: "ok" as const, data: cached }
+          : await ctx.http(url, { timeoutMs: ctx.timeoutMs, text: true });
+        if (res.status !== "ok" || typeof res.data !== "string") {
+          ctx.log(`[GitHubDatasets] Configured CSV fetch failed (${res.status}) for ${safeUrlLabel(url)} — skipping this dataset.`);
+          continue;
+        }
+        if (!cached) rememberDataset(url, res.data);
+        searchedAnyDataset = true;
+        const payload = normaliseFootballCsv(res.data, match);
+        const hasAny =
+          Object.values(payload.home).some((value) => value !== null) ||
+          Object.values(payload.away).some((value) => value !== null);
+        if (hasAny) return payload;
       }
-      searchedAnyDataset = true;
-      // The CSV carries no ESPN ids — the match is located by its own format:
-      // date + team names inside the dataset rows.
-      const payload = normaliseFootballCsv(res.data, match);
-      const hasAny =
-        Object.values(payload.home).some((v) => v !== null) ||
-        Object.values(payload.away).some((v) => v !== null);
-      if (hasAny) return payload;
+      if (searchedAnyDataset) {
+        ctx.log(`[GitHubDatasets] Match not found for ${match.date.slice(0, 10)} ${match.homeTeam} vs ${match.awayTeam}.`);
+      }
+      return null;
     }
-    if (searchedAnyDataset) {
-      ctx.log(`[GitHubDatasets] Match not found for ${match.date.slice(0, 10)} ${match.homeTeam} vs ${match.awayTeam}.`);
+
+    const path = defaultDatasetPath(match);
+    if (!path) {
+      ctx.log(`[GitHubDatasets] No published historical season file for ${match.leagueSlug} ${match.date.slice(0, 10)} — skipping.`);
+      return null;
     }
-    return null;
+
+    const url = `${GITHUB_CONTENTS_BASE}/${path}?ref=master`;
+    const cached = cachedDataset(url);
+    const res = cached
+      ? { status: "ok" as const, data: cached }
+      : await ctx.http(url, {
+          timeoutMs: ctx.timeoutMs,
+          text: true,
+          headers: githubHeaders(ctx),
+        });
+    if (res.status !== "ok" || typeof res.data !== "string") {
+      ctx.log(`[GitHubDatasets] Season file fetch failed (${res.status}) for ${path} — skipping.`);
+      return null;
+    }
+    if (!cached) rememberDataset(url, res.data);
+
+    const payload = normaliseGithubFootballEvents(res.data, match);
+    const hasAny =
+      Object.values(payload.home).some((value) => value !== null) ||
+      Object.values(payload.away).some((value) => value !== null);
+    if (!hasAny) {
+      ctx.log(`[GitHubDatasets] Match not found in ${path} for ${match.date.slice(0, 10)} ${match.homeTeam} vs ${match.awayTeam}.`);
+      return null;
+    }
+    return payload;
   },
 };

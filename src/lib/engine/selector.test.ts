@@ -166,6 +166,18 @@ describe("selector null-lambda boundary", () => {
     expect(balanced.excludedFactors).toContain("poisson");
     expect(balanced.marginUnits).toBe(0);
   });
+
+  it("uses an attached actual quote for Classic market confidence without inventing a fixture odds block", () => {
+    const priced = market("Total Goals O/U 2.5", "goals", "Over 2.5");
+    priced.marketOdds = 2.1;
+    priced.marketOddsSource = "The Odds API";
+    priced.marketOddsBookmaker = "Pinnacle";
+
+    const classic = scoreMarketClassic(priced, baseLam(), HOME, AWAY);
+
+    expect(classic.breakdown.marketConfidence).toBe(0.8);
+    expect(classic.excludedFactors).not.toContain("marketConfidence");
+  });
 });
 
 // ─── 12-factor balanced composite ─────────────────────────────────────────────

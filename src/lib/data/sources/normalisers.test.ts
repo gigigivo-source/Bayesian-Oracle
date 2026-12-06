@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import { STATSBOMB_CAPABILITIES, normaliseStatsBombEvents } from "./statsbomb";
-import { normaliseFootballCsv } from "./githubDatasets";
+import { normaliseFootballCsv, normaliseGithubFootballEvents } from "./githubDatasets";
 import { DATAFCC_CAPABILITIES, normaliseDatafc } from "./datafc";
 import { FBREF_CAPABILITIES, normaliseFbrefMatchHtml } from "./fbref";
 
@@ -143,6 +143,69 @@ describe("GitHubDatasets CSV normaliser", () => {
     expect(home.avgCardsPerGame).toBeCloseTo(1.33, 2);
     // Arsenal corners: 5, 2 → avg 3.5.
     expect(away.avgCornersPerGame).toBeCloseTo(3.5, 2);
+  });
+});
+
+describe("GitHubDatasets football-data JSON normaliser", () => {
+  it("maps real season-file scores and card incidents without future leakage", () => {
+    const events = [
+      {
+        league: "england_premier-league-2024-2025",
+        home: "manchester-united",
+        away: "fulham",
+        GH: 1,
+        GA: 0,
+        date: "2024-08-16",
+        incident: { incidents: [
+          { team: "home", incident_type: "Yellow Card" },
+          { team: "away", incident_type: "Red Card" },
+        ] },
+      },
+      {
+        league: "england_premier-league-2024-2025",
+        home: "manchester-united",
+        away: "arsenal",
+        GH: 2,
+        GA: 1,
+        date: "2024-08-10",
+        incident: { incidents: [
+          { team: "home", incident_type: "Yellow Card" },
+          { team: "home", incident_type: "Yellow Card" },
+          { team: "away", incident_type: "Yellow Card" },
+        ] },
+      },
+      {
+        league: "england_premier-league-2024-2025",
+        home: "manchester-united",
+        away: "chelsea",
+        GH: 3,
+        GA: 0,
+        date: "2024-08-20",
+        incident: { incidents: [
+          { team: "home", incident_type: "Red Card" },
+          { team: "home", incident_type: "Red Card" },
+          { team: "home", incident_type: "Red Card" },
+        ] },
+      },
+    ];
+    const { home, away } = normaliseGithubFootballEvents(JSON.stringify(events), {
+      leagueSlug: "eng.1",
+      eventId: "historical-match",
+      homeTeam: "Manchester United",
+      awayTeam: "Fulham",
+      date: "2024-08-16T15:00:00Z",
+      state: "post",
+    });
+
+    expect(home.goals).toBe(1);
+    expect(away.goals).toBe(0);
+    expect(home.goalsConceded).toBe(0);
+    expect(home.cleanSheet).toBe(true);
+    expect(home.yellowCards).toBe(1);
+    expect(away.redCards).toBe(1);
+    // Pre-match average only sees the August 10 fixture, not the later one.
+    expect(home.avgCardsPerGame).toBe(2);
+    expect(away.avgCardsPerGame).toBeUndefined();
   });
 });
 

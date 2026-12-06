@@ -1,11 +1,10 @@
 // ĞIGI GIVØ — Stats source registry.
 //
-// Registers every source currently considered safe to try, in the same order
-// as the aggregator's priority list. League- and state-scoped handlers use
-// cheap no-network availability gates, so they are skipped outside the data
-// they can actually provide. FBref is enabled for mapped leagues, including
-// pre-match season-to-date corners/cards. GitHubDatasets remains disabled until
-// its configured large-file URL and timeout budget are verified.
+// Registers all 12 sources in the aggregator's priority list. League- and
+// state-scoped handlers use cheap no-network availability gates, so they are
+// skipped outside the data they can actually provide. FBref includes pre-match
+// season-to-date corners/cards; GitHubDatasets is an active historical fallback
+// with a verified, season-specific GitHub Contents API endpoint.
 
 import type { SourceHandler } from "./context";
 import type { StatField, StatSourceName } from "../types";
@@ -21,7 +20,7 @@ import { thesportsdbSource } from "./thesportsdb";
 import { understatSource } from "./understat";
 import { openligadbSource } from "./openligadb";
 import { highlightlySource } from "./highlightly";
-// import { githubDatasetsSource } from "./githubDatasets";
+import { githubDatasetsSource } from "./githubDatasets";
 
 /**
  * All registered source handlers, keyed by canonical name.
@@ -52,11 +51,9 @@ export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   "OpenLigaDB": openligadbSource,
   // Keyed opt-in and fail-soft; no probe without HIGHLIGHTLY_KEY.
   "Highlightly": highlightlySource,
-  // DISABLED — the configured main/data/matches.csv URL is 404; the checked
-  // master tree has no consolidated matches.csv (data is split into datasets).
-  // The handler also needs a large download and a 20s minimum timeout, beyond
-  // the normal source budget. Re-enable only with a verified URL and budget.
-  // "GitHubDatasets": githubDatasetsSource,
+  // Active historical goals/cards fallback; pre-match and unsupported seasons
+  // are gated without network traffic.
+  "GitHubDatasets": githubDatasetsSource,
 };
 
 /** Capability matrix: source name → stat fields its normaliser can fill. */

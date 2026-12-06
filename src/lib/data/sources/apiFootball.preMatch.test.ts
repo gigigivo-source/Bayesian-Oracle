@@ -22,6 +22,7 @@ import {
   clearFixtureIdCache,
   clearTeamIdCache,
   fetchApiFootballOddsForMatch,
+  fetchApiFootballOddsWithPricesForMatch,
 } from "./apiFootball";
 
 // ─── Canned API-Football responses ───────────────────────────────────────────
@@ -327,6 +328,42 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     expect(callsWith(h, "/odds?fixture=99001")).toHaveLength(1);
     expect(odds).toEqual({ homeML: 130, drawML: 240, awayML: 280, provider: "API-Football" });
     expect(h.logs.some((line) => line.includes("API-Football odds") && line.includes("Book A") && line.includes("Book B"))).toBe(true);
+  });
+
+  it("retains bookmaker identity and decimal odds for every valid 1X2 quote", async () => {
+    const h = makeHarness(new Map<string, Canned>([
+      ["fixtures:byDate", ok({
+        results: 1,
+        response: [{
+          fixture: { id: 99002 },
+          teams: { home: { name: "Arsenal" }, away: { name: "Chelsea" } },
+        }],
+      })],
+      ["odds:99002", ok({
+        response: [{
+          bookmakers: [
+            { name: "Book A", bets: [{ name: "Match Winner", values: [
+              { value: "Home", odd: "2.10" },
+              { value: "Draw", odd: "3.40" },
+            ] }] },
+            { name: "Book B", bets: [{ name: "Match Winner", values: [
+              { value: "Home", odd: "2.30" },
+              { value: "Away", odd: "3.80" },
+            ] }] },
+          ],
+        }],
+      })],
+    ]));
+
+    const result = await fetchApiFootballOddsWithPricesForMatch(PRE_MATCH, h.ctx);
+
+    expect(result.odds).toEqual({ homeML: 130, drawML: 240, awayML: 280, provider: "API-Football" });
+    expect(result.marketPrices).toEqual([
+      { bookmaker: "Book A", marketLabel: "h2h", selection: "Home", line: null, decimalOdds: 2.1 },
+      { bookmaker: "Book A", marketLabel: "h2h", selection: "Draw", line: null, decimalOdds: 3.4 },
+      { bookmaker: "Book B", marketLabel: "h2h", selection: "Home", line: null, decimalOdds: 2.3 },
+      { bookmaker: "Book B", marketLabel: "h2h", selection: "Away", line: null, decimalOdds: 3.8 },
+    ]);
   });
 
   it("builds per-match averages from /teams/statistics + last-10 form and never calls /fixtures/statistics", async () => {

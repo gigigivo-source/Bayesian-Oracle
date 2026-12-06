@@ -1737,6 +1737,12 @@ function scoreMarketConfidenceClassic(
       return { score: clamp(v, 0, 1) };
     }
   }
+  if (typeof m.marketOdds === "number" && Number.isFinite(m.marketOdds) && m.marketOdds > 1) {
+    // Oracle marketOdds is attached only after an exact real quote match on
+    // provider market, selection, and line. It is stronger evidence than the
+    // fixture-level odds-presence fallback below.
+    return { score: 0.8 };
+  }
   const odds = context?.odds ?? null;
   if (!odds) {
     return {

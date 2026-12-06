@@ -2,11 +2,12 @@ import type { FixtureLite, OddsInfo } from "../espn";
 import type { XgEnrichmentLike, XgSourceAttempt } from "../engine/realLambdas";
 import { fetchWithTimeout } from "./http";
 import type { SourceContext } from "./sources/context";
-import { fetchApiFootballOddsForMatch } from "./sources/apiFootball";
+import { fetchApiFootballOddsWithPricesForMatch } from "./sources/apiFootball";
 import type { MatchStatsQuery } from "./types";
 import {
   bestPriceFor,
   fetchLeagueRealOdds,
+  getOddsApiKey,
   sportKeyForLeague,
   teamNamesMatch,
   ttlForLeague,
@@ -34,17 +35,34 @@ export interface MatchDataAttempt {
   detail: string;
 }
 
+export interface RealMarketPrice {
+  /** Provider which actually served this quote (not a model-generated price). */
+  source: string;
+  /** Null when the incoming feed did not identify an individual sportsbook. */
+  bookmaker: string | null;
+  /** Provider market key, e.g. `h2h`, `totals`, `btts`, or a Bzzoiro slug. */
+  marketLabel: string;
+  selection: string;
+  line: number | null;
+  /** Decimal bookmaker odds as returned by the provider. */
+  decimalOdds: number;
+}
+
 export interface RealMatchEnrichment {
   /** Existing odds plus any missing outcomes filled by lower-priority feeds. */
   odds: OddsInfo | null;
   /** Bzzoiro xG evidence; null values retain the provider's attempt trace. */
   xg: XgEnrichmentLike | null;
+  /** Actual provider quotes, retained per market and bookmaker for EV/ranking. */
+  marketPrices: RealMarketPrice[];
   attempts: MatchDataAttempt[];
 }
 
 export interface RealMatchEnrichmentOptions {
   needXg: boolean;
   needOdds: boolean;
+  /** Fetch all available pre-match market rows even when fixture 1X2 odds exist. */
+  includeMarketPrices?: boolean;
   /** Current feeds must not leak into a historical point-in-time run. */
   pointInTime?: boolean;
 }
@@ -107,6 +125,93 @@ export function americanOddsFromDecimal(decimal: number): number | null {
   return decimal >= 2
     ? Math.round((decimal - 1) * 100)
     : Math.round(-100 / (decimal - 1));
+}
+
+function marketPricesFromTheOddsApi(rows: RealBookOdds[], fixture: FixtureLite): RealMarketPrice[] {
+  return rows
+    .filter((row) =>
+      teamNamesMatch(row.fixtureHome, fixture.home.name) &&
+      teamNamesMatch(row.fixtureAway, fixture.away.name) &&
+      Number.isFinite(row.odds) && row.odds > 1,
+    )
+    .map((row) => ({
+      source: "The Odds API",
+      bookmaker: row.bookmaker,
+      marketLabel: row.marketLabel,
+      selection: row.selection,
+      line: row.line,
+      decimalOdds: row.odds,
+    }));
+}
+
+function marketPricesFromBzzoiro(rows: VaBookmakerOdds[], fixture: FixtureLite): RealMarketPrice[] {
+  return rows
+    .filter((row) => Number.isFinite(row.odds) && row.odds > 1)
+    .map((row) => {
+      const market = row.marketLabel.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const outcome = (row.outcome ?? "").trim().toLowerCase();
+      const selection = row.selection.trim();
+      let normalizedSelection = selection;
+      if (/^(?:1x2|h2h|matchwinner|matchresult)$/.test(market)) {
+        if (outcome === "home" || outcome === "1" || /^home$/i.test(selection) || teamNamesMatch(selection, fixture.home.name)) {
+          normalizedSelection = "Home";
+        } else if (outcome === "draw" || outcome === "x" || /^draw$/i.test(selection)) {
+          normalizedSelection = "Draw";
+        } else if (outcome === "away" || outcome === "2" || /^away$/i.test(selection) || teamNamesMatch(selection, fixture.away.name)) {
+          normalizedSelection = "Away";
+        }
+      } else if (/^(?:btts|bothteamstoscore|bothteamsscore)$/.test(market)) {
+        if (outcome === "yes" || /^yes$/i.test(selection)) normalizedSelection = "Yes";
+        else if (outcome === "no" || /^no$/i.test(selection)) normalizedSelection = "No";
+      } else if (/^(?:doublechance|dc)$/.test(market)) {
+        const code = outcome.replace(/[^a-z0-9]/g, "");
+        if (["1x", "x2", "12"].includes(code)) normalizedSelection = code.toUpperCase();
+      } else if (/^(?:drawnobet|dnb)$/.test(market)) {
+        if (outcome === "home" || outcome === "1" || /^home$/i.test(selection) || teamNamesMatch(selection, fixture.home.name)) {
+          normalizedSelection = "Home";
+        } else if (outcome === "away" || outcome === "2" || /^away$/i.test(selection) || teamNamesMatch(selection, fixture.away.name)) {
+          normalizedSelection = "Away";
+        }
+      } else if (/over|under/i.test(selection)) {
+        normalizedSelection = /^over\b/i.test(selection) ? "Over" : /^under\b/i.test(selection) ? "Under" : selection;
+      }
+      return {
+        source: "Bzzoiro",
+        bookmaker: row.bookmaker || null,
+        marketLabel: row.marketLabel,
+        selection: normalizedSelection,
+        line: row.line,
+        decimalOdds: row.odds,
+      };
+    });
+}
+
+function decimalOddsFromAmerican(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value === 0) return null;
+  return value > 0 ? 1 + value / 100 : 1 + 100 / Math.abs(value);
+}
+
+function marketPricesFromOddsInfo(
+  odds: OddsInfo | null,
+  source: string,
+): RealMarketPrice[] {
+  if (!odds) return [];
+  const sides = [
+    ["Home", odds.homeML],
+    ["Draw", odds.drawML],
+    ["Away", odds.awayML],
+  ] as const;
+  return sides.flatMap(([selection, american]) => {
+    const decimalOdds = decimalOddsFromAmerican(american);
+    return decimalOdds === null ? [] : [{
+      source,
+      bookmaker: null,
+      marketLabel: "h2h",
+      selection,
+      line: null,
+      decimalOdds,
+    }];
+  });
 }
 
 function decimalOddsFromTheOddsApi(
@@ -401,6 +506,9 @@ export async function fetchRealMatchEnrichment(
   options: RealMatchEnrichmentOptions,
 ): Promise<RealMatchEnrichment> {
   const attempts: MatchDataAttempt[] = [];
+  const marketPrices: RealMarketPrice[] = options.includeMarketPrices
+    ? marketPricesFromOddsInfo(initialOdds, initialOdds?.provider ?? "Fixture odds (provider unspecified)")
+    : [];
   let odds = initialOdds;
   let xg: XgEnrichmentLike | null = null;
   const record = (attempt: MatchDataAttempt): void => {
@@ -413,7 +521,7 @@ export async function fetchRealMatchEnrichment(
       field: "xg", source: "Bzzoiro", status: "skipped",
       detail: "current provider data is excluded from point-in-time runs",
     });
-    if (options.needOdds) {
+    if (options.needOdds || options.includeMarketPrices) {
       for (const source of ["The Odds API", "API-Football", "Bzzoiro"]) {
         record({
           field: "odds", source, status: "skipped",
@@ -423,31 +531,33 @@ export async function fetchRealMatchEnrichment(
     }
     // Even caller-supplied quotes have no as-of timestamp here, so they cannot
     // be trusted for a historical cutoff. Point-in-time mode drops them too.
-    return { odds: null, xg: null, attempts };
+    return { odds: null, xg: null, marketPrices: [], attempts };
   }
 
-  if (options.needOdds) {
+  if (options.needOdds || options.includeMarketPrices) {
     let needed = missingOddsSides(odds);
-    if (needed.length > 0) {
+    if (needed.length > 0 || options.includeMarketPrices) {
       const sportKey = sportKeyForLeague(fixture.leagueSlug);
-      if (!process.env.ODDS_API_KEY?.trim()) {
-        record({ field: "odds", source: "The Odds API", status: "skipped", detail: "ODDS_API_KEY is not configured" });
+      if (!getOddsApiKey()) {
+        record({ field: "odds", source: "The Odds API", status: "skipped", detail: "THE_ODDS_API_KEY (or legacy ODDS_API_KEY) is not configured" });
       } else if (!sportKey) {
         record({ field: "odds", source: "The Odds API", status: "skipped", detail: `no sport key mapped for ${fixture.leagueSlug}` });
       } else {
         try {
           const rows = await fetchTheOddsLeagueRows(fixture);
+          const matchedPrices = marketPricesFromTheOddsApi(rows, fixture);
+          marketPrices.push(...matchedPrices);
           const quotes = decimalOddsFromTheOddsApi(rows, fixture, needed);
-          if (quotes) {
-            odds = mergeMarketOdds(odds, quotes);
+          if (quotes) odds = mergeMarketOdds(odds, quotes);
+          if (quotes || matchedPrices.length > 0) {
             record({
               field: "odds", source: "The Odds API", status: "used",
-              detail: `matched ${rows.length} league odds rows to ${fixture.home.name} vs ${fixture.away.name}`,
+              detail: `matched ${matchedPrices.length} actual market quote(s) from ${rows.length} league rows to ${fixture.home.name} vs ${fixture.away.name}`,
             });
           } else {
             record({
               field: "odds", source: "The Odds API", status: "no-data",
-              detail: `no usable 1X2 prices for ${fixture.home.name} vs ${fixture.away.name} in ${rows.length} returned rows`,
+              detail: `no usable market quotes for ${fixture.home.name} vs ${fixture.away.name} in ${rows.length} returned rows`,
             });
           }
         } catch (error) {
@@ -459,17 +569,24 @@ export async function fetchRealMatchEnrichment(
       }
 
       needed = missingOddsSides(odds);
-      if (needed.length > 0) {
+      // With marketPrices enabled, request the provider even when another feed
+      // already filled 1X2: its per-bookmaker quotes still matter for choosing
+      // the best actual price and preserving provenance.
+      if (needed.length > 0 || options.includeMarketPrices) {
         if (!(process.env.API_FOOTBALL_KEY ?? process.env.FOOTBALL_API_KEY ?? "").trim()) {
           record({ field: "odds", source: "API-Football", status: "skipped", detail: "API_FOOTBALL_KEY / FOOTBALL_API_KEY is not configured" });
         } else {
           try {
-            const quote = await fetchApiFootballOddsForMatch(queryForFixture(fixture), apiFootballContext());
-            if (quote) {
-              odds = mergeMarketOdds(odds, quote);
+            const response = await fetchApiFootballOddsWithPricesForMatch(queryForFixture(fixture), apiFootballContext());
+            if (response.odds) odds = mergeMarketOdds(odds, response.odds);
+            marketPrices.push(...response.marketPrices.map((price) => ({
+              source: "API-Football",
+              ...price,
+            })));
+            if (response.odds || response.marketPrices.length > 0) {
               record({
                 field: "odds", source: "API-Football", status: "used",
-                detail: `returned 1X2 odds for ${fixture.home.name} vs ${fixture.away.name}`,
+                detail: `returned ${response.marketPrices.length} actual 1X2 bookmaker quote(s) for ${fixture.home.name} vs ${fixture.away.name}`,
               });
             } else {
               record({
@@ -488,10 +605,11 @@ export async function fetchRealMatchEnrichment(
     }
   }
 
-  const needBzzoiro = options.needXg || (options.needOdds && missingOddsSides(odds).length > 0);
+  const oddsRequested = options.needOdds || options.includeMarketPrices === true;
+  const needBzzoiro = options.needXg || (oddsRequested && (missingOddsSides(odds).length > 0 || options.includeMarketPrices));
   if (needBzzoiro) {
     const needsBzzXg = options.needXg;
-    const needsBzzOdds = options.needOdds && missingOddsSides(odds).length > 0;
+    const needsBzzOdds = oddsRequested && (missingOddsSides(odds).length > 0 || options.includeMarketPrices);
     if (!isBzzoiroConfigured()) {
       if (needsBzzXg) {
         const detail = "BZOOIRO_KEY is not configured";
@@ -542,17 +660,19 @@ export async function fetchRealMatchEnrichment(
           }
           if (needsBzzOdds) {
             tasks.push(fetchOddsForEvent(resolution.eventId).then((rows) => {
+              const matchedPrices = marketPricesFromBzzoiro(rows, fixture);
+              marketPrices.push(...matchedPrices);
               const quotes = bzzoiroDecimalOdds(rows, fixture, missingOddsSides(odds));
-              if (quotes) {
-                odds = mergeMarketOdds(odds, quotes);
+              if (quotes) odds = mergeMarketOdds(odds, quotes);
+              if (quotes || matchedPrices.length > 0) {
                 record({
                   field: "odds", source: "Bzzoiro", status: "used",
-                  detail: `${rows.length} event-odds rows returned for ${fixture.home.name} vs ${fixture.away.name}`,
+                  detail: `${matchedPrices.length} actual market quote(s) from ${rows.length} event-odds rows for ${fixture.home.name} vs ${fixture.away.name}`,
                 });
               } else {
                 record({
                   field: "odds", source: "Bzzoiro", status: "no-data",
-                  detail: `no usable 1X2 price in ${rows.length} event-odds rows`,
+                  detail: `no usable market prices in ${rows.length} event-odds rows`,
                 });
               }
             }).catch((error: unknown) => {
@@ -576,5 +696,5 @@ export async function fetchRealMatchEnrichment(
     }
   }
 
-  return { odds, xg, attempts };
+  return { odds, xg, marketPrices, attempts };
 }

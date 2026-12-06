@@ -106,6 +106,7 @@ beforeEach(() => {
   dbState.cacheRows.clear();
   dbState.writes.length = 0;
   delete process.env.ODDS_API_KEY;
+  delete process.env.THE_ODDS_API_KEY;
   logs = [];
   vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
     logs.push(args.map(String).join(" "));
@@ -117,6 +118,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   delete process.env.ODDS_API_KEY;
+  delete process.env.THE_ODDS_API_KEY;
 });
 
 describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
@@ -125,6 +127,19 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
 
     await expect(fetchLeagueRealOdds("eng.1")).resolves.toEqual([]);
     expect(fetchMock).toHaveBeenCalledTimes(0);
+  });
+
+  it("accepts THE_ODDS_API_KEY while preserving ODDS_API_KEY compatibility", async () => {
+    process.env.THE_ODDS_API_KEY = "new-name-key";
+    fetchMock.mockResolvedValue(
+      jsonResponse([apiEvent("Arsenal", "Chelsea", [h2hMarket("Arsenal", "Chelsea", [2.1, 3.4, 3.2])])]),
+    );
+    const { fetchLeagueRealOdds } = await import("./realOddsFetcher");
+
+    const rows = await fetchLeagueRealOdds("eng.1", null, false, { usePersistentCache: false });
+
+    expect(rows).toHaveLength(3);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("apiKey=new-name-key");
   });
 
   it("2. returns [] for an unsupported league slug and makes ZERO HTTP calls", async () => {

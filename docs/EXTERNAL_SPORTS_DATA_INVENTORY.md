@@ -29,8 +29,9 @@ These handlers feed the priority-ordered `StatsAggregator`; fields merge first-w
 | 9 | Understat | Completed Big-Five league matches only; match-event xG and shot data, not a pre-match season-average feed. |
 | 10 | OpenLigaDB | Completed fixtures in mapped German leagues; score-focused fields. |
 | 11 | Highlightly | `HIGHLIGHTLY_KEY`; match lookup uses the event ID. |
+| 12 | GitHubDatasets | Active historical fallback through the GitHub Contents API for published Big-Five seasons (2014-15 through 2024-25); post-match only. Current/upcoming fixtures and unsupported seasons are skipped without a request. Optional `GITHUB_DATASET_URLS` can override with operator-provided historical CSVs. |
 
-GitHubDatasets remains unregistered until a valid dataset URL and an acceptable download/time budget are verified. Scope gates and the exact normalized capability list are documented in the source coverage matrix.
+The aggregator registry and priority order contain all 12 handlers. Scope gates determine which feeds are eligible for each fixture; the exact normalized capabilities are documented in the source coverage matrix.
 
 ## Separate market and xG enrichment paths
 
@@ -38,7 +39,7 @@ The standard real engine uses `src/lib/data/matchEnrichment.ts` after the canoni
 
 | Source | Role and ordering | Configuration / safeguards |
 |---|---|---|
-| The Odds API | First fallback for missing home/draw/away 1X2 outcomes; league-wide payload reused across fixtures. Existing fixture/summary quotes are preserved outcome-by-outcome. | `ODDS_API_KEY`; supported league-to-sport mapping required. The match engine bypasses the persistent VA database cache and uses a process-local in-memory cache. |
+| The Odds API | First fallback for missing home/draw/away 1X2 outcomes; league-wide payload reused across fixtures. Its actual per-bookmaker market quotes are retained for Oracle price/edge matching. | `THE_ODDS_API_KEY` (or legacy `ODDS_API_KEY`); supported league-to-sport mapping required. The match engine bypasses the persistent VA database cache and uses a process-local in-memory cache. |
 | API-Football odds | Second 1X2 fallback, only for outcomes still missing after The Odds API. Reuses API-Football fixture resolution and selects the best available decimal price per outcome before converting to American odds. | `API_FOOTBALL_KEY` or `FOOTBALL_API_KEY`; the account plan must allow the `/odds` endpoint. |
 | Bzzoiro | Final 1X2 consensus-odds fallback and optional xG enrichment. For completed fixtures it prefers event xG; otherwise it can project team xG from rolling xG-for/xG-against averages. | `BZOOIRO_KEY`; an event must resolve by date/team names. Rolling projections use only finished-match xG observations, require at least three samples for every contributing average, and retain the sample count and source label. |
 

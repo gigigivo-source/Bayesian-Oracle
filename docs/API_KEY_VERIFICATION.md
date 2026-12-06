@@ -8,6 +8,25 @@ A `200` with `[]`, `null`, or mock data is a **fail**. That is the whole point.
 
 ---
 
+## Credentials required for live legacy-Oracle proof
+
+A live proof requires configured upstream credentials and a reachable upcoming Tier-1 fixture. Put keys in the repository-root `.env.local` (recommended for local development) or `.env`. Both files are git-ignored. Never commit credentials or paste them into a PR or chat.
+
+```dotenv
+BZOOIRO_KEY=your_bzzoiro_key
+THE_ODDS_API_KEY=your_the_odds_api_key
+```
+
+`THE_ODDS_API_KEY` is the preferred The Odds API variable; `ODDS_API_KEY` remains supported as a backward-compatible alias. Configure both Bzzoiro and The Odds API for full price-source coverage; the acceptance proof needs at least one to return a real quote. `API_FOOTBALL_KEY` (or `FOOTBALL_API_KEY`) is an optional additional stats/odds source. FBref, StatsBomb, Understat, and the public GitHub historical dataset do not require API keys, but have league/state coverage limits.
+
+After configuring keys and confirming provider access, run:
+
+```bash
+npx tsx scripts/verify-legacy-oracle.ts --days 14
+```
+
+The script emits its JSON proof only when it finds a real deep-source field attribution and a matching provider quote with positive edge and Kelly in `(0, 0.25]`. Missing providers, keys, or a qualifying fixture produce a non-zero exit and a reason, never fabricated proof. A configured key alone does not guarantee a proof payload.
+
 ## 1. Start the app
 
 ```bash
@@ -61,7 +80,7 @@ Exit code is `1` if anything failed, `0` only when everything is ✅/⚠️ with
 | `DATABASE_URL` | `/api/health`, `/api/slips`, `/api/performance`, `/api/value-bets` | Neon dashboard → connection string |
 | `API_FOOTBALL_KEY` (or `FOOTBALL_API_KEY`) | `/api/live`, `/api/accumulator`, arbitrage odds | dashboard.api-football.com |
 | `FOOTBALL_DATA_KEY` | `/api/standings` | football-data.org/client/register (10 req/min free) |
-| `ODDS_API_KEY` | `/api/accumulator`, `/api/arbitrage`, `/api/value-bets` | the-odds-api.com |
+| `THE_ODDS_API_KEY` (`ODDS_API_KEY` legacy alias) | `/api/accumulator`, `/api/arbitrage`, `/api/value-bets`, legacy Oracle proof | the-odds-api.com |
 | `THESPORTSDB_KEY` | team crests in `/api/fixtures` | thesportsdb.com (falls back to public key `3`, ~30 req/min) |
 
 ## 4. Performance tuning (added after the 86s/81s report)

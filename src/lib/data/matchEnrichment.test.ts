@@ -4,6 +4,7 @@ import type { FixtureLite } from "../espn";
 const providers = vi.hoisted(() => ({
   bestPriceFor: vi.fn(),
   fetchLeagueRealOdds: vi.fn(),
+  getOddsApiKey: vi.fn(),
   sportKeyForLeague: vi.fn(),
   teamNamesMatch: vi.fn((a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase()),
   ttlForLeague: vi.fn(),
@@ -13,12 +14,13 @@ const providers = vi.hoisted(() => ({
   fetchEventDetail: vi.fn(),
   fetchMatchTeamXg: vi.fn(),
   fetchMatchXg: vi.fn(),
-  fetchApiFootballOddsForMatch: vi.fn(),
+  fetchApiFootballOddsWithPricesForMatch: vi.fn(),
 }));
 
 vi.mock("../va/realOddsFetcher", () => ({
   bestPriceFor: providers.bestPriceFor,
   fetchLeagueRealOdds: providers.fetchLeagueRealOdds,
+  getOddsApiKey: providers.getOddsApiKey,
   sportKeyForLeague: providers.sportKeyForLeague,
   teamNamesMatch: providers.teamNamesMatch,
   ttlForLeague: providers.ttlForLeague,
@@ -34,7 +36,7 @@ vi.mock("../va/xgFetcher", () => ({
   fetchMatchXg: providers.fetchMatchXg,
 }));
 vi.mock("./sources/apiFootball", () => ({
-  fetchApiFootballOddsForMatch: providers.fetchApiFootballOddsForMatch,
+  fetchApiFootballOddsWithPricesForMatch: providers.fetchApiFootballOddsWithPricesForMatch,
 }));
 
 import {
@@ -69,6 +71,9 @@ beforeEach(() => {
   __clearMatchEnrichmentCachesForTests();
   for (const provider of Object.values(providers)) provider.mockReset();
   providers.sportKeyForLeague.mockReturnValue("soccer_epl");
+  providers.getOddsApiKey.mockImplementation(() =>
+    process.env.THE_ODDS_API_KEY?.trim() || process.env.ODDS_API_KEY?.trim() || "",
+  );
   providers.ttlForLeague.mockReturnValue(24 * 60 * 60_000);
   providers.fetchLeagueRealOdds.mockResolvedValue([]);
   providers.bestPriceFor.mockReturnValue(null);
@@ -80,7 +85,7 @@ beforeEach(() => {
   providers.fetchEventDetail.mockResolvedValue(null);
   providers.fetchMatchTeamXg.mockResolvedValue({ home: null, away: null });
   providers.fetchMatchXg.mockResolvedValue(null);
-  providers.fetchApiFootballOddsForMatch.mockResolvedValue(null);
+  providers.fetchApiFootballOddsWithPricesForMatch.mockResolvedValue({ odds: null, marketPrices: [] });
 });
 
 afterEach(() => {
@@ -107,6 +112,22 @@ describe("real match source enrichment", () => {
     expect(missingOddsSides(merged)).toEqual([]);
   });
 
+  it("accepts THE_ODDS_API_KEY for live market enrichment", async () => {
+    vi.stubEnv("THE_ODDS_API_KEY", "named-key");
+    vi.stubEnv("ODDS_API_KEY", "");
+    vi.stubEnv("API_FOOTBALL_KEY", "");
+    vi.stubEnv("FOOTBALL_API_KEY", "");
+    vi.stubEnv("BZOOIRO_KEY", "");
+    providers.fetchLeagueRealOdds.mockResolvedValue([]);
+
+    const result = await fetchRealMatchEnrichment(fixture(), null, { needXg: false, needOdds: true });
+
+    expect(providers.fetchLeagueRealOdds).toHaveBeenCalledTimes(1);
+    expect(result.attempts).toContainEqual(expect.objectContaining({
+      source: "The Odds API", status: "no-data",
+    }));
+  });
+
   it("uses The Odds API first and skips lower-priority odds sources when all 1X2 outcomes resolve", async () => {
     vi.stubEnv("ODDS_API_KEY", "test-key");
     vi.stubEnv("API_FOOTBALL_KEY", "");
@@ -129,8 +150,78 @@ describe("real match source enrichment", () => {
     expect(result.attempts).toEqual([
       expect.objectContaining({ field: "odds", source: "The Odds API", status: "used" }),
     ]);
-    expect(providers.fetchApiFootballOddsForMatch).not.toHaveBeenCalled();
+    expect(providers.fetchApiFootballOddsWithPricesForMatch).not.toHaveBeenCalled();
     expect(providers.resolveBzzoiroEvent).not.toHaveBeenCalled();
+  });
+
+  it("retains per-book The Odds API quotes when a caller requests market prices", async () => {
+    vi.stubEnv("ODDS_API_KEY", "test-key");
+    vi.stubEnv("API_FOOTBALL_KEY", "");
+    vi.stubEnv("FOOTBALL_API_KEY", "");
+    vi.stubEnv("BZOOIRO_KEY", "");
+    providers.fetchLeagueRealOdds.mockResolvedValue([
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Pinnacle", marketLabel: "h2h", line: null, selection: "Home", odds: 2.35 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Pinnacle", marketLabel: "h2h", line: null, selection: "Draw", odds: 3.4 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 2.08 },
+      { fixtureHome: "Other", fixtureAway: "Teams", bookmaker: "Pinnacle", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.9 },
+    ]);
+
+    const result = await fetchRealMatchEnrichment(fixture(), null, {
+      needXg: false,
+      needOdds: true,
+      includeMarketPrices: true,
+    });
+
+    expect(result.marketPrices).toEqual([
+      { source: "The Odds API", bookmaker: "Pinnacle", marketLabel: "h2h", selection: "Home", line: null, decimalOdds: 2.35 },
+      { source: "The Odds API", bookmaker: "Pinnacle", marketLabel: "h2h", selection: "Draw", line: null, decimalOdds: 3.4 },
+      { source: "The Odds API", bookmaker: "Bet365", marketLabel: "totals", selection: "Over", line: 2.5, decimalOdds: 2.08 },
+    ]);
+    expect(result.attempts).toContainEqual(expect.objectContaining({
+      source: "The Odds API", status: "used",
+    }));
+    expect(result.attempts).toContainEqual(expect.objectContaining({
+      source: "API-Football", status: "skipped", detail: expect.stringContaining("not configured"),
+    }));
+  });
+
+  it("collects API-Football bookmaker quotes even after another source filled 1X2", async () => {
+    vi.stubEnv("ODDS_API_KEY", "test-key");
+    vi.stubEnv("API_FOOTBALL_KEY", "test-key");
+    vi.stubEnv("FOOTBALL_API_KEY", "");
+    vi.stubEnv("BZOOIRO_KEY", "");
+    providers.fetchLeagueRealOdds.mockResolvedValue([
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Pinnacle", marketLabel: "h2h", line: null, selection: "Home", odds: 2.2 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Pinnacle", marketLabel: "h2h", line: null, selection: "Draw", odds: 3.4 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Pinnacle", marketLabel: "h2h", line: null, selection: "Away", odds: 3.6 },
+    ]);
+    providers.bestPriceFor.mockImplementation((_rows, _home, _away, _market, selection: string) => {
+      if (selection === "Arsenal Win") return { odds: 2.2, bookmaker: "Pinnacle" };
+      if (selection === "Draw") return { odds: 3.4, bookmaker: "Pinnacle" };
+      if (selection === "Chelsea Win") return { odds: 3.6, bookmaker: "Pinnacle" };
+      return null;
+    });
+    providers.fetchApiFootballOddsWithPricesForMatch.mockResolvedValue({
+      odds: null,
+      marketPrices: [{
+        bookmaker: "Book A", marketLabel: "h2h", selection: "Home", line: null, decimalOdds: 2.4,
+      }],
+    });
+
+    const result = await fetchRealMatchEnrichment(fixture(), null, {
+      needXg: false,
+      needOdds: true,
+      includeMarketPrices: true,
+    });
+
+    expect(providers.fetchApiFootballOddsWithPricesForMatch).toHaveBeenCalledTimes(1);
+    expect(result.marketPrices).toContainEqual({
+      source: "API-Football", bookmaker: "Book A", marketLabel: "h2h",
+      selection: "Home", line: null, decimalOdds: 2.4,
+    });
+    expect(result.attempts).toContainEqual(expect.objectContaining({
+      source: "API-Football", status: "used",
+    }));
   });
 
   it("falls through to Bzzoiro consensus odds and sampled xG when higher-priority odds are not configured", async () => {
@@ -151,6 +242,8 @@ describe("real match source enrichment", () => {
       { bookmaker: "Consensus", marketLabel: "1x2", line: null, selection: "Arsenal", outcome: "HOME", odds: 2.2 },
       { bookmaker: "Consensus", marketLabel: "1x2", line: null, selection: "Draw", outcome: "DRAW", odds: 3.3 },
       { bookmaker: "Consensus", marketLabel: "1x2", line: null, selection: "Chelsea", outcome: "AWAY", odds: 3.6 },
+      { bookmaker: "Consensus", marketLabel: "over_under_25", line: 2.5, selection: "under", outcome: "under", odds: 1.95 },
+      { bookmaker: "Consensus", marketLabel: "total_corners", line: 9.5, selection: "over", outcome: "over", odds: 2.05 },
     ]);
 
     const result = await fetchRealMatchEnrichment(fixture(), null, { needXg: true, needOdds: true });
@@ -164,6 +257,13 @@ describe("real match source enrichment", () => {
     expect(result.odds).toEqual({
       homeML: 120, drawML: 230, awayML: 260, provider: "Bzzoiro (Consensus)",
     });
+    expect(result.marketPrices).toEqual([
+      { source: "Bzzoiro", bookmaker: "Consensus", marketLabel: "1x2", line: null, selection: "Home", decimalOdds: 2.2 },
+      { source: "Bzzoiro", bookmaker: "Consensus", marketLabel: "1x2", line: null, selection: "Draw", decimalOdds: 3.3 },
+      { source: "Bzzoiro", bookmaker: "Consensus", marketLabel: "1x2", line: null, selection: "Away", decimalOdds: 3.6 },
+      { source: "Bzzoiro", bookmaker: "Consensus", marketLabel: "over_under_25", line: 2.5, selection: "Under", decimalOdds: 1.95 },
+      { source: "Bzzoiro", bookmaker: "Consensus", marketLabel: "total_corners", line: 9.5, selection: "Over", decimalOdds: 2.05 },
+    ]);
     expect(result.attempts).toEqual(expect.arrayContaining([
       expect.objectContaining({ source: "The Odds API", status: "skipped" }),
       expect.objectContaining({ source: "API-Football", status: "skipped" }),
@@ -209,12 +309,14 @@ describe("real match source enrichment", () => {
       {
         needXg: true,
         needOdds: true,
+        includeMarketPrices: true,
         pointInTime: true,
       },
     );
 
     expect(result.odds).toBeNull();
     expect(result.xg).toBeNull();
+    expect(result.marketPrices).toEqual([]);
     expect(result.attempts).toEqual([
       expect.objectContaining({ field: "xg", source: "Bzzoiro", status: "skipped" }),
       expect.objectContaining({ field: "odds", source: "The Odds API", status: "skipped" }),
@@ -222,7 +324,7 @@ describe("real match source enrichment", () => {
       expect.objectContaining({ field: "odds", source: "Bzzoiro", status: "skipped" }),
     ]);
     expect(providers.fetchLeagueRealOdds).not.toHaveBeenCalled();
-    expect(providers.fetchApiFootballOddsForMatch).not.toHaveBeenCalled();
+    expect(providers.fetchApiFootballOddsWithPricesForMatch).not.toHaveBeenCalled();
     expect(providers.resolveBzzoiroEvent).not.toHaveBeenCalled();
   });
 
@@ -245,7 +347,7 @@ describe("real match source enrichment", () => {
       expect.objectContaining({ source: "Bzzoiro", status: "skipped" }),
     ]));
     expect(providers.fetchLeagueRealOdds).not.toHaveBeenCalled();
-    expect(providers.fetchApiFootballOddsForMatch).not.toHaveBeenCalled();
+    expect(providers.fetchApiFootballOddsWithPricesForMatch).not.toHaveBeenCalled();
     expect(providers.resolveBzzoiroEvent).not.toHaveBeenCalled();
   });
 });
