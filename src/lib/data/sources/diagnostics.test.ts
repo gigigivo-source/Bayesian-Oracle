@@ -36,8 +36,11 @@ import {
   thesportsdbSource,
   resetTheSportsDbNotice,
 } from "./thesportsdb";
-import { highlightlySource } from "./highlightly";
+import { HIGHLIGHTLY_CAPABILITIES, highlightlySource } from "./highlightly";
+import { datafcSource } from "./datafc";
 import { githubDatasetsSource } from "./githubDatasets";
+import { SPORTSCORE_CAPABILITIES, sportscoreSource } from "./sportscore";
+import { OPENFOOT_CAPABILITIES, openfootSource } from "./openfoot";
 
 const MATCH: MatchStatsQuery = {
   leagueSlug: "eng.1",
@@ -90,7 +93,14 @@ function makeCtx(env: Record<string, string> = {}, lines: string[] = [], reportR
   };
 }
 
-const ENV_KEYS = ["API_FOOTBALL_KEY", "FOOTBALL_API_KEY", "THESPORTSDB_KEY", "HIGHLIGHTLY_KEY"] as const;
+const ENV_KEYS = [
+  "API_FOOTBALL_KEY",
+  "FOOTBALL_API_KEY",
+  "OPENFOOT_API_KEY",
+  "DATAFCC_ENDPOINT",
+  "THESPORTSDB_KEY",
+  "HIGHLIGHTLY_KEY",
+] as const;
 const savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
@@ -152,7 +162,10 @@ describe("API-Football fixture resolution", () => {
       { match: /\/fixtures\/statistics\?fixture=9988877/, body: statsBody },
     ]);
     const lines: string[] = [];
-    const payload = await apiFootballSource.fetch(MATCH, makeCtx({}, lines));
+    const payload = await apiFootballSource.fetch(
+      MATCH,
+      makeCtx({ API_FOOTBALL_KEY: "test-key" }, lines),
+    );
 
     expect(payload).not.toBeNull();
     expect(payload!.home.shots).toBe(14);
@@ -176,7 +189,7 @@ describe("API-Football fixture resolution", () => {
       { match: /\/fixtures\?date=2026-08-21/, body: fixturesList },
       { match: /\/fixtures\/statistics\?fixture=9988877/, body: statsBody },
     ]);
-    const ctx = makeCtx({});
+    const ctx = makeCtx({ API_FOOTBALL_KEY: "test-key" });
     await apiFootballSource.fetch(MATCH, ctx);
     await apiFootballSource.fetch(MATCH, ctx);
 
@@ -204,7 +217,11 @@ describe("API-Football fixture resolution", () => {
     ]);
     const lines: string[] = [];
     const rateLimitCalls: string[] = [];
-    const ctx = makeCtx({}, lines, (reason) => rateLimitCalls.push(reason ?? ""));
+    const ctx = makeCtx(
+      { API_FOOTBALL_KEY: "test-key" },
+      lines,
+      (reason) => rateLimitCalls.push(reason ?? ""),
+    );
 
     const payload = await apiFootballSource.fetch(MATCH, ctx);
     expect(payload).toBeNull();
@@ -220,7 +237,7 @@ describe("API-Football fixture resolution", () => {
     const { calls: secondCalls } = stubFetch([
       { match: /\/fixtures\?/, status: 403, body: body403 },
     ]);
-    await apiFootballSource.fetch(MATCH, makeCtx({}));
+    await apiFootballSource.fetch(MATCH, makeCtx({ API_FOOTBALL_KEY: "test-key" }));
     expect(secondCalls).toHaveLength(0);
   });
 });
@@ -266,6 +283,78 @@ describe("checkApiFootballKey", () => {
     expect(report.valid).toBe(false);
     expect(report.errors.some((e) => e.includes("Invalid API key"))).toBe(true);
     expect(lines.some((l) => l.includes("key check: REJECTED"))).toBe(true);
+  });
+});
+
+// ─── OpenFootAPI: side alignment for derived xG per shot ────────────────────
+
+describe("OpenFootAPI", () => {
+  it("swaps shot counts together with xG when the provider sides are reversed", async () => {
+    stubFetch([
+      {
+        match: /\/matches\/of-1\/xg$/,
+        body: {
+          home: { name: "Chelsea", xg: 0.8, shots: 5 },
+          away: { name: "Arsenal", xg: 1.5, shots: 10 },
+        },
+      },
+    ]);
+
+    const payload = await openfootSource.fetch(
+      { ...MATCH, eventId: "of-1" },
+      makeCtx({ OPENFOOT_API_KEY: "key" }),
+    );
+
+    expect(payload?.home.xg).toBe(1.5);
+    expect(payload?.away.xg).toBe(0.8);
+    expect(payload?.home.xgPerShot).toBe(0.15);
+    expect(payload?.away.xgPerShot).toBe(0.16);
+    expect(OPENFOOT_CAPABILITIES).toContain("xgPerShot");
+  });
+});
+
+describe("optional source environment gates", () => {
+  it("fails softly and makes no request when required configuration is absent", async () => {
+    const { calls } = stubFetch([]);
+    const ctx = makeCtx({});
+    const keyedSources = [apiFootballSource, openfootSource, datafcSource, highlightlySource];
+
+    for (const source of keyedSources) {
+      expect(source.available(MATCH, ctx), `${source.name} should be unavailable without its env value`).toBe(false);
+      await expect(source.fetch(MATCH, ctx), `${source.name} should return null without its env value`).resolves.toBeNull();
+    }
+
+    expect(calls).toEqual([]);
+  });
+});
+
+// ─── SportScore: declared capability aliases ────────────────────────────────
+
+describe("SportScore", () => {
+  it("maps the provider's normalized 'Aerials Won' label to aerial duels", async () => {
+    stubFetch([
+      {
+        match: /\/api\/widget\/matches\/\?sport=football/,
+        body: { matches: [{ home: "Arsenal", away: "Chelsea", slug: "arsenal-chelsea" }] },
+      },
+      {
+        match: /\/api\/widget\/match\/\?sport=football/,
+        body: { match: {
+          home: { "Aerials Won": 8, Interceptions: 11, xG: 1.5, Shots: 10 },
+          away: { "Aerials Won": 5, Interceptions: 7, xG: 0.8, Shots: 5 },
+        } },
+      },
+    ]);
+
+    const payload = await sportscoreSource.fetch(MATCH, makeCtx());
+
+    expect(payload?.home.aerialBattlesWon).toBe(8);
+    expect(payload?.away.aerialBattlesWon).toBe(5);
+    expect(payload?.home.interceptions).toBe(11);
+    expect(payload?.away.interceptions).toBe(7);
+    expect(payload?.home.xgPerShot).toBe(0.15);
+    expect(payload?.away.xgPerShot).toBe(0.16);
+    expect(SPORTSCORE_CAPABILITIES).toContain("xgPerShot");
   });
 });
 
@@ -351,7 +440,7 @@ describe("TheSportsDB", () => {
     ]);
     const lines: string[] = [];
     const payload = await thesportsdbSource.fetch(
-      { ...MATCH, eventId: "tsdb:999" },
+      { ...MATCH, eventId: "tsdb:999", state: "pre" },
       makeCtx({}, lines),
     );
     expect(payload).not.toBeNull();
@@ -363,6 +452,68 @@ describe("TheSportsDB", () => {
     expect(payload!.away.goalsConceded).toBeCloseTo(1, 2);
     expect(lines.some((l) => l.includes("eventslast last-5"))).toBe(true);
   });
+
+  it("merges TheSportsDB pre-match averages through the aggregator with field attribution", async () => {
+    delete process.env.THESPORTSDB_KEY;
+    const { calls } = stubFetch([
+      {
+        match: /\/api\/v1\/json\/3\/lookupevent\.php\?id=999/,
+        body: { events: [{
+          idEvent: "999", strHomeTeam: "Arsenal", strAwayTeam: "Chelsea",
+          intHomeScore: null, intAwayScore: null,
+        }] },
+      },
+      { match: /searchteams\.php\?t=Arsenal/, body: { teams: [{ idTeam: "133604", strTeam: "Arsenal" }] } },
+      { match: /searchteams\.php\?t=Chelsea/, body: { teams: [{ idTeam: "133610", strTeam: "Chelsea" }] } },
+      {
+        match: /eventslast\.php\?id=133604/,
+        body: { results: [
+          { strHomeTeam: "Arsenal", strAwayTeam: "Fulham", intHomeScore: "2", intAwayScore: "0" },
+          { strHomeTeam: "Liverpool", strAwayTeam: "Arsenal", intHomeScore: "1", intAwayScore: "1" },
+        ] },
+      },
+      {
+        match: /eventslast\.php\?id=133610/,
+        body: { results: [
+          { strHomeTeam: "Chelsea", strAwayTeam: "Spurs", intHomeScore: "1", intAwayScore: "1" },
+        ] },
+      },
+    ]);
+    const agg = new StatsAggregator({ handlers: { TheSportsDB: thesportsdbSource }, log: () => {} });
+
+    const trace = await agg.fetchWithTrace({ ...MATCH, eventId: "tsdb:999", state: "pre" });
+
+    expect(trace.stats?.home.goals).toBeCloseTo(1.5, 2);
+    expect(trace.stats?.away.goals).toBeCloseTo(1, 2);
+    expect(trace.fieldSources.home.goals).toBe("TheSportsDB");
+    expect(trace.fieldSources.away.goalsConceded).toBe("TheSportsDB");
+    expect(trace.attempts.find((attempt) => attempt.source === "TheSportsDB")?.fields).toBeGreaterThan(0);
+    expect(calls.some((url) => url.includes("eventslast.php?id=133604"))).toBe(true);
+  });
+
+  it.each(["in", "post"] as const)(
+    "does not substitute last-5 averages for a %s match with no event stats",
+    async (state) => {
+      delete process.env.THESPORTSDB_KEY;
+      const { calls } = stubFetch([
+        {
+          match: /\/api\/v1\/json\/3\/lookupevent\.php\?id=999/,
+          body: { events: [{
+            idEvent: "999", strHomeTeam: "Arsenal", strAwayTeam: "Chelsea",
+            intHomeScore: null, intAwayScore: null,
+          }] },
+        },
+      ]);
+      const agg = new StatsAggregator({ handlers: { TheSportsDB: thesportsdbSource }, log: () => {} });
+
+      const trace = await agg.fetchWithTrace({ ...MATCH, eventId: "tsdb:999", state });
+
+      expect(trace.stats).toBeNull();
+      expect(trace.attempts.find((attempt) => attempt.source === "TheSportsDB")?.fields).toBe(0);
+      expect(calls).toHaveLength(1);
+      expect(calls.some((url) => url.includes("eventslast.php"))).toBe(false);
+    },
+  );
 });
 
 // ─── worldcup2026: covered-league gate (Problem 7) ───────────────────────────
@@ -557,6 +708,30 @@ describe("Highlightly", () => {
     );
     expect(payload).toBeNull();
     expect(lines.some((l) => l.includes("[Highlightly] Host unreachable — check network allowlist."))).toBe(true);
+  });
+
+  it("derives xG per total shot rather than per shot on target", async () => {
+    stubFetch([
+      {
+        match: /\/v1\/matches\/hl-2$/,
+        body: {
+          home: { xG: 1.5, shots: 10, shotsOnTarget: 4, possession: 55 },
+          away: { xG: 0.8, totalShots: 5, shotsOnTarget: 2, possession: 45 },
+        },
+      },
+    ]);
+
+    const payload = await highlightlySource.fetch(
+      { ...MATCH, eventId: "hl-2" },
+      makeCtx({ HIGHLIGHTLY_KEY: "k" }),
+    );
+
+    expect(payload?.home.xgPerShot).toBe(0.15);
+    expect(payload?.away.xgPerShot).toBe(0.16);
+    expect(payload?.home.shots).toBe(10);
+    expect(payload?.away.shots).toBe(5);
+    expect(HIGHLIGHTLY_CAPABILITIES).toContain("shots");
+    expect(HIGHLIGHTLY_CAPABILITIES).toContain("xgPerShot");
   });
 });
 

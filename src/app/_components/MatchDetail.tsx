@@ -6,6 +6,8 @@ import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
 import type { BookmakerOdds } from "@/lib/engine/value";
 import {
   ConfidenceBar,
+  formatFixed,
+  formatPercentPoints,
   formatUtcDateTime,
   formatUtcTime,
   GradeBadge,
@@ -61,6 +63,10 @@ function getActualStat(
 
 // ─── Ranking factors toggle (additive — hidden when a pick has no factors) ───
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
 function factorBarColor(v: number): string {
   if (v >= 0.85) return "bg-emerald-400";
   if (v >= 0.70) return "bg-amber-400";
@@ -91,27 +97,34 @@ function RankingFactorsToggle({ market }: { market: Market }) {
         <div className="mt-3 rounded-lg border border-slate-700 bg-[#0F1117] p-3">
           <div className="mb-2 flex items-center justify-between font-mono text-[11px] uppercase tracking-wider text-slate-400">
             <span>{Object.keys(factors).length === 11 ? '11-Factor Classic Breakdown' : '12-Factor Ranking Breakdown'}</span>
-            {composite !== undefined && (
+            {isFiniteNumber(composite) ? (
               <span className="text-amber-300 font-bold">
-                Composite: {(composite * 100).toFixed(0)}%
+                Composite: {formatPercentPoints(composite, 0)}
               </span>
-            )}
+            ) : null}
           </div>
           <ul className="space-y-1.5">
-            {entries.map(([name, value]) => (
-              <li key={name} className="flex items-center gap-2 text-xs">
-                <span className="w-44 shrink-0 truncate text-slate-300 font-mono">{name}</span>
-                <span className="flex-1 h-2 rounded-full bg-slate-800 overflow-hidden">
-                  <span
-                    className={`block h-full rounded-full ${factorBarColor(value)}`}
-                    style={{ width: `${Math.round(Math.min(1, Math.max(0, value)) * 100)}%` }}
-                  />
-                </span>
-                <span className="w-12 shrink-0 text-right font-mono font-bold text-slate-200">
-                  {(value * 100).toFixed(0)}%
-                </span>
-              </li>
-            ))}
+            {entries.map(([name, value]) => {
+              const finiteValue = isFiniteNumber(value)
+                ? Math.min(1, Math.max(0, value))
+                : null;
+              return (
+                <li key={name} className="flex items-center gap-2 text-xs">
+                  <span className="w-44 shrink-0 truncate text-slate-300 font-mono">{name}</span>
+                  <span className="flex-1 h-2 rounded-full bg-slate-800 overflow-hidden">
+                    {finiteValue !== null ? (
+                      <span
+                        className={`block h-full rounded-full ${factorBarColor(finiteValue)}`}
+                        style={{ width: `${Math.round(finiteValue * 100)}%` }}
+                      />
+                    ) : null}
+                  </span>
+                  <span className="w-12 shrink-0 text-right font-mono font-bold text-slate-200">
+                    {finiteValue !== null ? `${(finiteValue * 100).toFixed(0)}%` : "Insufficient Data"}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
           <p className="mt-2 text-[10px] text-slate-500 font-mono">
             Unavailable factors are excluded and their weight redistributed — real data only.
@@ -145,8 +158,28 @@ type MonteCarloPrediction = {
 };
 
 function formatProbPct(prob: number): string {
-  if (!Number.isFinite(prob)) return "—";
+  if (!isFiniteNumber(prob)) return "—";
   return `${(Math.min(1, Math.max(0, prob)) * 100).toFixed(1)}%`;
+}
+
+function getVerificationSummary(result: EngineResult | null): {
+  hitCount: number;
+  evaluatedCount: number;
+  accuracy: number;
+} | null {
+  const hitCount = result?.hitCount;
+  const evaluatedCount = result?.evaluatedCount;
+  if (
+    !isFiniteNumber(hitCount) ||
+    !isFiniteNumber(evaluatedCount) ||
+    !Number.isInteger(hitCount) ||
+    !Number.isInteger(evaluatedCount) ||
+    hitCount < 0 ||
+    evaluatedCount <= 0 ||
+    hitCount > evaluatedCount
+  ) return null;
+  const accuracy = (hitCount / evaluatedCount) * 100;
+  return isFiniteNumber(accuracy) ? { hitCount, evaluatedCount, accuracy } : null;
 }
 
 function winnerDisplayName(
@@ -257,20 +290,20 @@ function resolveMonteCarloPrediction(
   if (
     nested &&
     (nested.winner === "Home Win" || nested.winner === "Draw" || nested.winner === "Away Win") &&
-    typeof nested.winnerProbability === "number" &&
+    isFiniteNumber(nested.winnerProbability) &&
     typeof nested.scoreline === "string" &&
     /^\d+-\d+$/.test(nested.scoreline) &&
-    typeof nested.scorelineProbability === "number"
+    isFiniteNumber(nested.scorelineProbability)
   ) {
     return nested;
   }
 
   if (
     (result.winningTeam === "Home Win" || result.winningTeam === "Draw" || result.winningTeam === "Away Win") &&
-    typeof result.winningTeamProbability === "number" &&
+    isFiniteNumber(result.winningTeamProbability) &&
     typeof result.expectedScoreline === "string" &&
     /^\d+-\d+$/.test(result.expectedScoreline) &&
-    typeof result.expectedScorelineProbability === "number"
+    isFiniteNumber(result.expectedScorelineProbability)
   ) {
     return {
       winner: result.winningTeam,
@@ -377,8 +410,8 @@ function Top10PredictionBanner({
     criteria.available &&
       criteria.winner &&
       criteria.scoreline &&
-      criteria.winnerProbability !== null &&
-      criteria.scorelineProbability !== null,
+      isFiniteNumber(criteria.winnerProbability) &&
+      isFiniteNumber(criteria.scorelineProbability),
   );
   if (!monteCarlo && !criteriaReady) return null;
 
@@ -417,8 +450,8 @@ function Top10PredictionBanner({
         {criteria.available &&
         criteria.winner &&
         criteria.scoreline &&
-        criteria.winnerProbability !== null &&
-        criteria.scorelineProbability !== null ? (
+        isFiniteNumber(criteria.winnerProbability) &&
+        isFiniteNumber(criteria.scorelineProbability) ? (
           <PredictionCards
             winner={criteria.winner}
             winnerProbability={criteria.winnerProbability}
@@ -655,7 +688,11 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const result = activePayload?.prediction ?? null;
   const summary = cached?.summary ?? null;
   const valueBets = activePayload?.valueBets ?? [];
+  const availableValueBets = valueBets.filter((valueBet) =>
+    isFiniteNumber(valueBet?.valueEdge) && valueBet.valueEdge > 0,
+  );
   const boxscore = activePayload?.boxscore ?? null;
+  const verification = getVerificationSummary(result);
 
   const families = useMemo(() => (result ? Object.keys(result.familyCounts).sort() : []), [result]);
   const registry: Market[] = useMemo(() => {
@@ -773,7 +810,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                 { id: "sec-top-10", label: "Top 10 Picks" },
                 { id: "sec-safe-modes", label: "Safe Modes" },
                 { id: "sec-lineups", label: "Lineups & H2H" },
-                { id: "sec-registry", label: `Full Registry (${result.totalMarkets})` },
+                { id: "sec-registry", label: `Full Registry (${formatFixed(result.totalMarkets, 0)})` },
               ].map((s) => (
                 <button
                   key={s.id}
@@ -842,12 +879,12 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
         ) : result ? (
           <div className="space-y-6">
             {/* POST MATCH VERIFICATION ACCURACY BANNER */}
-            {result.evaluatedCount && result.evaluatedCount > 0 ? (
+            {verification ? (
               <div className="rounded-xl border border-emerald-500/40 bg-gradient-to-r from-emerald-950/60 via-slate-900 to-emerald-950/60 p-5 shadow-2xl">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h3 className="text-lg font-extrabold text-emerald-300 font-mono">
-                      POST-MATCH ORACLE VERIFICATION: {result.hitCount}/{result.evaluatedCount} HIT ({((result.hitCount! / result.evaluatedCount!) * 100).toFixed(0)}% ACCURACY)
+                      POST-MATCH ORACLE VERIFICATION: {verification.hitCount}/{verification.evaluatedCount} HIT ({verification.accuracy.toFixed(0)}% ACCURACY)
                     </h3>
                     <p className="text-xs text-slate-300 mt-1 font-mono">
                       Final Score: {fixture.home.name} {fixture.home.score} - {fixture.away.score} {fixture.away.name}. Evaluated against Bayesian Top 10 Picks.
@@ -855,7 +892,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                   </div>
                   <div className="rounded-lg bg-emerald-500/20 border border-emerald-500/40 px-4 py-2 font-mono text-center">
                     <div className="text-2xl font-extrabold text-emerald-300">
-                      {result.hitCount}/{result.evaluatedCount}
+                      {verification.hitCount}/{verification.evaluatedCount}
                     </div>
                     <div className="text-[10px] text-emerald-200 font-bold uppercase">SUCCESS SCORE</div>
                   </div>
@@ -925,7 +962,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               <Section
                 id="sec-top-pick"
                 title="HIGH-LIKELIHOOD TOP PICK"
-                subtitle={`Data Completeness ${result.match.dataCompletenessScore}% · ${result.qualifiedMarkets}/${result.totalMarkets} Markets Scanned`}
+                subtitle={`Data Completeness ${formatFixed(result.match.dataCompletenessScore, 0)}% · ${formatFixed(result.qualifiedMarkets, 0)}/${formatFixed(result.totalMarkets, 0)} Markets Scanned`}
               >
                 <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 p-5 shadow-inner">
                   <div className="flex flex-wrap items-center gap-3">
@@ -939,24 +976,29 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                     <ConfidenceBar value={result.top1[0].hitRate} lower={result.top1[0].ciLower} upper={result.top1[0].ciUpper} />
                   </div>
                   <div className="mt-3 text-sm text-slate-300 flex flex-wrap gap-4 font-mono">
-                    <span>Fair Odds (Worst Case): <strong className="text-amber-300">{result.top1[0].fairOddsWorst.toFixed(2)}</strong></span>
-                    <span>MQS: <strong className="text-slate-100">{result.top1[0].mqs.toFixed(1)}/10</strong></span>
-                    <span>Disagreement Index: <strong className="text-slate-100">{(result.top1[0].disagreementIndex * 100).toFixed(1)}%</strong></span>
+                    <span>Fair Odds (Worst Case): <strong className="text-amber-300">{formatFixed(result.top1[0].fairOddsWorst, 2)}</strong></span>
+                    <span>MQS: <strong className="text-slate-100">{formatFixed(result.top1[0].mqs, 1)}/10</strong></span>
+                    <span>Disagreement Index: <strong className="text-slate-100">{formatPercentPoints(result.top1[0].disagreementIndex)}</strong></span>
                   </div>
                 </div>
               </Section>
-            ) : null}
+            ) : (
+              <div role="status" className="rounded-lg border border-slate-700 bg-slate-900 p-4 text-sm text-slate-400">
+                Insufficient Data — no eligible top pick is available for this match.
+              </div>
+            )}
 
             {/* Lambda Vector */}
             <Section title="CONDITIONAL λ VALUES (EXPECTED EVENT RATES)" subtitle="Only evidence-backed rates are published; unavailable inputs stay null.">
               <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4 font-mono">
                 {Object.entries(result.lambdas).map(([k, v]) => {
                   const status = result.lambdaStatuses?.[k];
+                  const hasValue = typeof v === "number" && Number.isFinite(v);
                   return (
                     <div key={k} title={status?.reason} className="rounded-md border border-slate-700 px-3 py-2">
                       <div className="text-[11px] text-slate-400">{k}</div>
-                      <div className={`text-base font-bold ${v === null ? "text-slate-500" : "text-amber-300"}`}>
-                        {v === null ? "Unavailable" : v}
+                      <div className={`text-base font-bold ${hasValue ? "text-amber-300" : "text-slate-500"}`}>
+                        {hasValue ? v : "Insufficient Data"}
                       </div>
                       {status ? (
                         <div className={`mt-1 text-[10px] uppercase tracking-wide ${
@@ -1026,14 +1068,14 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             </Section>
 
             {/* VALUE BETS */}
-            {valueBets && valueBets.length > 0 && fixture.state === "pre" && (
+            {availableValueBets.length > 0 && fixture.state === "pre" && (
               <Section
                 id="sec-value"
                 title="VALUE BETS — Edge Over Bookmaker"
                 subtitle={`Markets where oracle probability exceeds bookmaker implied probability`}
               >
                 <div className="space-y-2">
-                  {valueBets.filter(v => v.valueEdge > 0).slice(0, 8).map((v, i) => (
+                  {availableValueBets.slice(0, 8).map((v, i) => (
                     <div key={i} className="bg-slate-800 rounded-lg p-3 border border-emerald-500/20">
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                         <div>
@@ -1043,37 +1085,37 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                           </span>
                         </div>
                         <div className="text-right">
-                          <div className="text-lg font-extrabold font-mono text-emerald-300">+{(v.valueEdge * 100).toFixed(1)}%</div>
+                          <div className="text-lg font-extrabold font-mono text-emerald-300">+{formatPercentPoints(v.valueEdge, 1)}</div>
                           <div className="text-[10px] text-slate-400">value edge</div>
                         </div>
                       </div>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
                         <div className="bg-slate-800 rounded p-2">
                           <div className="text-[10px] text-slate-400 font-mono">ORACLE</div>
-                          <div className="font-mono font-bold text-amber-300">{(v.oracleProbability * 100).toFixed(1)}%</div>
+                          <div className="font-mono font-bold text-amber-300">{formatPercentPoints(v.oracleProbability, 1)}</div>
                         </div>
                         <div className="bg-slate-800 rounded p-2">
                           <div className="text-[10px] text-slate-400 font-mono">BOOK IMPLIED</div>
-                          <div className="font-mono font-bold text-slate-300">{(v.bookImpliedProbability * 100).toFixed(1)}%</div>
+                          <div className="font-mono font-bold text-slate-300">{formatPercentPoints(v.bookImpliedProbability, 1)}</div>
                         </div>
                         <div className="bg-slate-800 rounded p-2">
                           <div className="text-[10px] text-slate-400 font-mono">BOOK ODDS</div>
-                          <div className="font-mono font-bold text-white">{v.bookDecimalOdds.toFixed(2)}</div>
+                          <div className="font-mono font-bold text-white">{formatFixed(v.bookDecimalOdds, 2)}</div>
                         </div>
                         <div className="bg-slate-800 rounded p-2">
                           <div className="text-[10px] text-slate-400 font-mono">KELLY STAKE</div>
-                          <div className="font-mono font-bold text-cyan-300">{(v.kellyStake * 100).toFixed(1)}%</div>
+                          <div className="font-mono font-bold text-cyan-300">{formatPercentPoints(v.kellyStake, 1)}</div>
                         </div>
                       </div>
                       <div className="mt-2 flex items-center justify-between text-[10px] font-mono text-slate-400">
-                        <span>Expected ROI: <strong className={v.expectedROI > 0 ? "text-emerald-300" : "text-rose-300"}>{v.expectedROI > 0 ? "+" : ""}{(v.expectedROI * 100).toFixed(1)}%</strong></span>
+                        <span>Expected ROI: <strong className={isFiniteNumber(v.expectedROI) && v.expectedROI > 0 ? "text-emerald-300" : "text-slate-300"}>{isFiniteNumber(v.expectedROI) && v.expectedROI > 0 ? "+" : ""}{formatPercentPoints(v.expectedROI, 1)}</strong></span>
                         <span>{v.provider}</span>
                       </div>
-                      {v.kellyStake > 0 && (
+                      {isFiniteNumber(v.kellyStake) && v.kellyStake > 0 && isFiniteNumber(v.bookDecimalOdds) ? (
                         <div className="mt-2 bg-emerald-500/5 border border-emerald-500/20 rounded p-2 text-xs text-emerald-300 font-mono">
-                          Bankroll $1000 → Recommended stake: <strong>${(v.kellyStake * 1000).toFixed(2)}</strong> at {v.bookDecimalOdds.toFixed(2)} odds → Potential return: <strong>${(v.kellyStake * 1000 * v.bookDecimalOdds).toFixed(2)}</strong>
+                          Bankroll $1000 → Recommended stake: <strong>${formatFixed(v.kellyStake * 1000, 2)}</strong> at {formatFixed(v.bookDecimalOdds, 2)} odds → Potential return: <strong>${formatFixed(v.kellyStake * 1000 * v.bookDecimalOdds, 2)}</strong>
                         </div>
-                      )}
+                      ) : null}
                     </div>
                   ))}
                 </div>
@@ -1127,7 +1169,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             ) : null}
 
             {/* POST-MATCH TOP 10 VERIFICATION */}
-            {(fixture.state === "post" || (fixture.home.score !== null && fixture.away.score !== null)) && result.evaluatedCount && result.evaluatedCount > 0 ? (
+            {(fixture.state === "post" || (fixture.home.score !== null && fixture.away.score !== null)) && verification ? (
               <Section
                 id="sec-verified"
                 title="POST-MATCH TOP 10 VERIFICATION"
@@ -1138,18 +1180,18 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                     <div>
                       <div className="text-sm text-slate-300 font-mono">Accuracy Score</div>
                       <div className="text-3xl font-extrabold font-mono text-emerald-300">
-                        {result.hitCount}/{result.evaluatedCount}
+                        {verification.hitCount}/{verification.evaluatedCount}
                         <span className="text-lg ml-2 text-emerald-400">
-                          ({((result.hitCount! / result.evaluatedCount!) * 100).toFixed(0)}%)
+                          ({verification.accuracy.toFixed(0)}%)
                         </span>
                       </div>
                     </div>
                     <div className={`rounded-lg px-4 py-2 text-center font-mono text-sm font-bold ${
-                      result.hitCount === result.evaluatedCount
+                      verification.hitCount === verification.evaluatedCount
                         ? "bg-emerald-500/20 border border-emerald-500/40 text-emerald-300"
                         : "bg-amber-500/20 border border-amber-500/40 text-amber-300"
                     }`}>
-                      {result.hitCount === result.evaluatedCount ? "PERFECT" : "VERIFIED"}
+                      {verification.hitCount === verification.evaluatedCount ? "PERFECT" : "VERIFIED"}
                     </div>
                   </div>
                 </div>
@@ -1179,11 +1221,11 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                           <div className="bg-slate-800 rounded-md p-2">
                             <div className="text-[10px] text-slate-500 font-mono uppercase">Predicted</div>
                             <div className="font-mono font-bold text-amber-300 text-sm">{m.selection}</div>
-                            <div className="text-[10px] text-slate-500">Hit Rate: {(m.hitRate * 100).toFixed(1)}%</div>
+                            <div className="text-[10px] text-slate-500">Hit Rate: {formatPercentPoints(m.hitRate, 1)}</div>
                           </div>
                           <div className="bg-slate-800 rounded-md p-2">
                             <div className="text-[10px] text-slate-500 font-mono uppercase">Line</div>
-                            <div className="font-mono font-bold text-white text-sm">{!isNaN(line) ? line.toFixed(1) : "—"}</div>
+                            <div className="font-mono font-bold text-white text-sm">{isFiniteNumber(line) ? line.toFixed(1) : "—"}</div>
                             <div className="text-[10px] text-slate-500">Threshold</div>
                           </div>
                           <div className="bg-slate-800 rounded-md p-2">
@@ -1232,7 +1274,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                     familyFilter === "ALL" ? CHIP_ON_AMBER : CHIP_OFF
                   }`}
                 >
-                  All ({result.totalMarkets})
+                  All ({formatFixed(result.totalMarkets, 0)})
                 </button>
                 {families.map((f) => (
                   <button
@@ -1242,7 +1284,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                       familyFilter === f ? CHIP_ON_AMBER : CHIP_OFF
                     }`}
                   >
-                    {f} ({result.familyCounts[f]})
+                    {f} ({formatFixed(result.familyCounts[f], 0)})
                   </button>
                 ))}
               </div>
@@ -1341,7 +1383,7 @@ function RankingDebugPanel({
           Top 1: {top1 ? pickLabel(top1) : "—"}
         </span>
         <span className="text-slate-300">
-          Score: {top1?.compositeScore != null ? top1.compositeScore.toFixed(3) : "—"}
+          Score: {isFiniteNumber(top1?.compositeScore) ? top1.compositeScore.toFixed(3) : "Insufficient Data"}
         </span>
         <span className="text-slate-400">{sourceLabel}</span>
       </div>
@@ -1422,8 +1464,8 @@ const IX_BASE =
   "cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60 active:scale-95";
 
 function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVector; homeName: string; awayName: string }) {
-  const format = (value: number | null, digits = 1, suffix = "") =>
-    value === null || !Number.isFinite(value) ? "Unavailable" : `${value.toFixed(digits)}${suffix}`;
+  const format = (value: unknown, digits = 1, suffix = "") =>
+    isFiniteNumber(value) ? `${value.toFixed(digits)}${suffix}` : "Insufficient Data";
   const rows: Array<[string, string, string]> = [
     [format(stats.homeXg, 2), "Expected Goals (xG)", format(stats.awayXg, 2)],
     [
@@ -1457,13 +1499,15 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
                 <td className="py-2 text-right font-bold text-amber-300">{a}</td>
               </tr>
             ))}
-            {stats.marketHomeProb !== null && stats.marketDrawProb !== null && stats.marketAwayProb !== null && (
-              <tr className="bg-amber-400/5">
-                <td className="py-2 text-left font-bold text-emerald-300">{stats.marketHomeProb}%</td>
-                <td className="py-2 px-3 text-slate-300 font-sans font-medium">De-vigged Bookmaker Implied Probs (1X2)</td>
-                <td className="py-2 text-right font-bold text-emerald-300">{stats.marketAwayProb}% (X: {stats.marketDrawProb}%)</td>
-              </tr>
-            )}
+            {isFiniteNumber(stats.marketHomeProb) &&
+              isFiniteNumber(stats.marketDrawProb) &&
+              isFiniteNumber(stats.marketAwayProb) ? (
+                <tr className="bg-amber-400/5">
+                  <td className="py-2 text-left font-bold text-emerald-300">{stats.marketHomeProb}%</td>
+                  <td className="py-2 px-3 text-slate-300 font-sans font-medium">De-vigged Bookmaker Implied Probs (1X2)</td>
+                  <td className="py-2 text-right font-bold text-emerald-300">{stats.marketAwayProb}% (X: {stats.marketDrawProb}%)</td>
+                </tr>
+              ) : null}
           </tbody>
         </table>
       </div>
@@ -1477,9 +1521,9 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
               <div key={src.name} className="rounded-md border border-slate-700 p-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-bold text-slate-200">{src.name}</span>
-                  {src.trust != null ? (
+                  {isFiniteNumber(src.trust) ? (
                     <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300 font-bold">
-                      Trust {src.trust}
+                      Trust {formatFixed(src.trust, 1)}
                     </span>
                   ) : null}
                 </div>
@@ -1509,10 +1553,10 @@ function OddsView({ odds, home, away }: { odds: FixtureLite["odds"]; home: strin
           <span className="font-bold text-slate-200">{odds.details}</span>
         </div>
       ) : null}
-      {odds.overUnder ? (
+      {isFiniteNumber(odds.overUnder) ? (
         <div className="flex justify-between">
           <span className="text-slate-400 font-sans text-xs">Total Goals (O/U)</span>
-          <span className="font-bold text-amber-300">{odds.overUnder}</span>
+          <span className="font-bold text-amber-300">{formatFixed(odds.overUnder, 1)}</span>
         </div>
       ) : null}
       <div className="grid grid-cols-3 gap-2 pt-1 text-center">
@@ -1529,7 +1573,7 @@ function MlBox({ label, ml }: { label: string; ml: number | null | undefined }) 
     <div className="rounded-md border border-slate-700 px-2 py-2">
       <div className="text-[10px] uppercase text-slate-400 font-sans">{label}</div>
       <div className="font-mono text-slate-200 font-bold">
-        {ml === null || ml === undefined ? "—" : ml > 0 ? `+${ml}` : ml}
+        {!isFiniteNumber(ml) ? "—" : ml > 0 ? `+${ml}` : ml}
       </div>
     </div>
   );
@@ -1537,7 +1581,7 @@ function MlBox({ label, ml }: { label: string; ml: number | null | undefined }) 
 
 function FormPanel({ title, form }: { title: string; form: TeamForm | null }) {
   return (
-    <Section title={`Form · ${title}`} subtitle={form ? `Last ${form.games.length} · ${form.points} pts` : "Recent matches"}>
+    <Section title={`Form · ${title}`} subtitle={form ? `Last ${form.games.length} · ${formatFixed(form.points, 0)} pts` : "Recent matches"}>
       {form && form.games.length ? (
         <div className="space-y-2">
           <div className="flex gap-1.5">
@@ -1556,7 +1600,7 @@ function FormPanel({ title, form }: { title: string; form: TeamForm | null }) {
             ))}
           </div>
           <div className="text-xs text-slate-400 font-mono">
-            GF Avg: <strong className="text-slate-200">{form.gfAvg.toFixed(2)}</strong> · GA Avg: <strong className="text-slate-200">{form.gaAvg.toFixed(2)}</strong>
+            GF Avg: <strong className="text-slate-200">{formatFixed(form.gfAvg, 2)}</strong> · GA Avg: <strong className="text-slate-200">{formatFixed(form.gaAvg, 2)}</strong>
           </div>
         </div>
       ) : (

@@ -4,9 +4,10 @@
 // it maps to the canonical TeamStats correctly. No network access here.
 
 import { describe, expect, it } from "vitest";
-import { normaliseStatsBombEvents } from "./statsbomb";
+import { STATSBOMB_CAPABILITIES, normaliseStatsBombEvents } from "./statsbomb";
 import { normaliseFootballCsv } from "./githubDatasets";
-import { normaliseDatafc } from "./datafc";
+import { DATAFCC_CAPABILITIES, normaliseDatafc } from "./datafc";
+import { FBREF_CAPABILITIES, normaliseFbrefMatchHtml } from "./fbref";
 
 describe("StatsBomb normaliser", () => {
   const home = "Manchester United";
@@ -61,19 +62,42 @@ describe("StatsBomb normaliser", () => {
     expect(a.cleanSheet).toBe(false);
   });
 
-  it("computes pass accuracy and possession from the pass counts", () => {
+  it("computes pass accuracy but does not treat pass share as observed possession", () => {
     const { home: h, away: a } = normaliseStatsBombEvents(events, home, away);
     // home: 2 passes, 1 completed → 50%; away: 1 pass completed → 100%.
     expect(h.passAccuracy).toBe(50);
     expect(a.passAccuracy).toBe(100);
-    // possession ∝ passes: home 2/3, away 1/3.
-    expect(h.possession).toBeCloseTo(66.67, 1);
-    expect(a.possession).toBeCloseTo(33.33, 1);
+    expect(h.possession).toBeUndefined();
+    expect(a.possession).toBeUndefined();
+    expect(STATSBOMB_CAPABILITIES).not.toContain("possession");
   });
 
   it("returns empty partials when no events are recognised", () => {
     const result = normaliseStatsBombEvents([{ type: { name: "Starting XI" }, team: { name: home } }], home, away);
     expect(Object.values(result.home).every((v) => v === null)).toBe(true);
+  });
+});
+
+describe("FBref normaliser", () => {
+  it("declares its normalized blocked shots and derives xG per total shot", () => {
+    const payload = normaliseFbrefMatchHtml(
+      [
+        "<tr><th>Expected Goals (xG)</th><td>1.5</td><td>0.8</td></tr>",
+        "<tr><th>Shots</th><td>10</td><td>5</td></tr>",
+        "<tr><th>Shots on Target</th><td>4</td><td>2</td></tr>",
+        "<tr><th>Blocked Shots</th><td>2</td><td>1</td></tr>",
+        "<tr><th>Successful Dribbles</th><td>6</td><td>3</td></tr>",
+      ].join(""),
+      "Arsenal",
+      "Chelsea",
+    );
+
+    expect(payload.home.xgPerShot).toBe(0.15);
+    expect(payload.away.xgPerShot).toBe(0.16);
+    expect(payload.home.blockedShots).toBe(2);
+    expect(payload.away.dribbling).toBe(3);
+    expect(FBREF_CAPABILITIES).toContain("xgPerShot");
+    expect(FBREF_CAPABILITIES).toContain("blockedShots");
   });
 });
 
@@ -139,6 +163,8 @@ describe("datafc normaliser", () => {
     expect(home.xg).toBe(1.85);
     expect(away.xg).toBe(0.72);
     expect(home.shots).toBe(14);
+    expect(home.xgPerShot).toBeCloseTo(1.85 / 14, 3);
+    expect(DATAFCC_CAPABILITIES).toContain("xgPerShot");
     expect(home.shotsOnTarget).toBe(6);
     expect(home.corners).toBe(7);
     expect(away.shotsOnTarget).toBe(3);

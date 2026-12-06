@@ -30,7 +30,7 @@ const BASE = "https://understat.com";
 const BROWSER_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
-export const UNDERSTAT_CAPABILITIES: StatKey[] = ["goals", "xg", "xgPerShot"];
+export const UNDERSTAT_CAPABILITIES: StatKey[] = ["goals", "xg", "xgPerShot", "shots"];
 
 /** ESPN slug → Understat league slug (Big 5 only). */
 const LEAGUE_SLUGS: Record<string, string> = {
@@ -141,8 +141,10 @@ export const understatSource: SourceHandler = {
   name: "Understat",
   capabilities: UNDERSTAT_CAPABILITIES,
 
-  // Big-5 top flights only — Understat has no data for any other league.
-  available: (match) => /^(eng|esp|ger|ita|fra)\.1$/.test(match.leagueSlug),
+  // Match-event xG/shot counts exist only for completed Big-5 matches. The
+  // handler does not compute pre-match season averages, so skip state "pre".
+  available: (match) =>
+    match.state === "post" && LEAGUE_SLUGS[match.leagueSlug] !== undefined,
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
     // Resolve the Understat match id. ESPN numeric ids are NOT Understat ids,

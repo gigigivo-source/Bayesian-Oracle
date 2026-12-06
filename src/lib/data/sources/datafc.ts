@@ -16,7 +16,7 @@ import { asNumber, asNumberLoose, asRecord, asString, getPath, namesMatch, round
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatKey } from "../types";
 
 export const DATAFCC_CAPABILITIES: StatKey[] = [
-  "goals", "xg", "shots", "shotsOnTarget", "corners", "yellowCards", "redCards",
+  "goals", "xg", "xgPerShot", "shots", "shotsOnTarget", "corners", "yellowCards", "redCards",
   "fouls", "possession", "passes", "saves", "throwIns", "offsides", "dribbling",
   "aerialBattlesWon", "interceptions",
 ];
@@ -91,19 +91,19 @@ export function normaliseDatafc(payload: unknown, homeName: string, awayName: st
   extractStats(homeRaw, home);
   extractStats(awayRaw, away);
 
-  // xG per shot, when both are present.
+  // datafc returns home_xg / away_xg as top-level keys in some versions.
+  const hxg = asNumber(root.home_xg);
+  const axg = asNumber(root.away_xg);
+  if (hxg !== null && home.xg == null) home.xg = hxg;
+  if (axg !== null && away.xg == null) away.xg = axg;
+
+  // xG per shot, when both are present (including top-level xG variants).
   if (home.xg != null && home.shots != null && home.shots > 0) {
     home.xgPerShot = roundTo(home.xg / home.shots, 3);
   }
   if (away.xg != null && away.shots != null && away.shots > 0) {
     away.xgPerShot = roundTo(away.xg / away.shots, 3);
   }
-
-  // datafc returns home_xg / away_xg as top-level keys in some versions.
-  const hxg = asNumber(root.home_xg);
-  const axg = asNumber(root.away_xg);
-  if (hxg !== null && home.xg == null) home.xg = hxg;
-  if (axg !== null && away.xg == null) away.xg = axg;
 
   // Verify the payload is actually for this fixture (best-effort).
   const homeTitle = asString(getPath(homeRaw, "name") ?? root.home_name);

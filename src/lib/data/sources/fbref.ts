@@ -48,8 +48,8 @@ const SCHEDULE_SLUGS: Record<string, string> = {
 };
 
 export const FBREF_CAPABILITIES: StatKey[] = [
-  "xg", "shots", "shotsOnTarget", "corners", "fouls", "possession", "passes",
-  "passAccuracy", "tackles", "interceptions", "clearances", "yellowCards",
+  "xg", "xgPerShot", "shots", "shotsOnTarget", "blockedShots", "corners", "fouls", "possession", "passes",
+  "passAccuracy", "tackles", "interceptions", "clearances", "dribbling", "yellowCards",
   "redCards", "saves", "offsides", "aerialBattlesWon", "avgCornersPerGame",
   "avgCardsPerGame",
 ];
@@ -97,6 +97,14 @@ export function normaliseFbrefMatchHtml(
     const av = asNumberLoose(m[3]);
     if (hv !== null && home[field] === undefined) home[field] = hv;
     if (av !== null && away[field] === undefined) away[field] = av;
+  }
+
+  // Shot quality is derived only from total shots, never shots on target.
+  if (home.xg != null && home.shots != null && home.shots > 0) {
+    home.xgPerShot = roundTo(home.xg / home.shots, 3);
+  }
+  if (away.xg != null && away.shots != null && away.shots > 0) {
+    away.xgPerShot = roundTo(away.xg / away.shots, 3);
   }
 
   const hasAny =

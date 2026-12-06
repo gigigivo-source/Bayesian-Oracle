@@ -3,8 +3,8 @@
 // Endpoint: https://api.highlightly.com/v1/matches/{eventId}
 // Key:      HIGHLIGHTLY_KEY via env.
 //
-// Maps xg, shots on target, possession and (when present) timeline-derived
-// counts. The response shape varies, so the normaliser extracts defensively.
+// Maps score, xG, total shots, shots on target and possession. The response
+// shape varies, so the normaliser extracts defensively.
 
 import type { SourceHandler } from "./context";
 import { asNumberLoose, asRecord, asString, getPath, roundTo } from "./shared";
@@ -13,12 +13,14 @@ import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatKey } from "
 const BASE = "https://api.highlightly.com/v1";
 
 export const HIGHLIGHTLY_CAPABILITIES: StatKey[] = [
-  "goals", "xg", "xgPerShot", "shotsOnTarget", "possession",
+  "goals", "xg", "xgPerShot", "shots", "shotsOnTarget", "possession",
 ];
 
 const FIELD_ALIASES: Record<string, StatKey> = {
   xg: "xg",
   expectedgoals: "xg",
+  shots: "shots",
+  totalshots: "shots",
   shotsontarget: "shotsOnTarget",
   possession: "possession",
   ballpossession: "possession",
@@ -95,12 +97,12 @@ export const highlightlySource: SourceHandler = {
       return null;
     }
 
-    // xG per shot when both are available.
-    if (home.xg != null && home.shotsOnTarget != null) {
-      home.xgPerShot = roundTo(home.xg / Math.max(1, home.shotsOnTarget), 3);
+    // xG per shot uses total attempts, not shots on target.
+    if (home.xg != null && home.shots != null && home.shots > 0) {
+      home.xgPerShot = roundTo(home.xg / home.shots, 3);
     }
-    if (away.xg != null && away.shotsOnTarget != null) {
-      away.xgPerShot = roundTo(away.xg / Math.max(1, away.shotsOnTarget), 3);
+    if (away.xg != null && away.shots != null && away.shots > 0) {
+      away.xgPerShot = roundTo(away.xg / away.shots, 3);
     }
 
     const hasAny =

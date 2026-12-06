@@ -2,8 +2,8 @@
 //
 // Endpoint: https://www.openligadb.de/api/getmatchdata/{shortcut}/{season}
 // Returns the full season's matches; the normaliser finds the target match by
-// team name + date and maps the final score (goals), plus cards / corners when
-// the payload happens to carry them (OpenLigaDB's coverage of those is sparse).
+// team name + date and maps the final score (goals, goals conceded, clean sheet).
+// It does not expose match events such as cards, corners, or shots here.
 
 import type { SourceHandler } from "./context";
 import { asArray, asNumber, asRecord, asString, getPath, namesMatch } from "./shared";
@@ -18,7 +18,7 @@ const SHORTCUTS: Record<string, string> = {
 };
 
 export const OPENLIGADB_CAPABILITIES: StatField[] = [
-  "goals", "goalsConceded", "cleanSheet", "yellowCards", "redCards", "corners",
+  "goals", "goalsConceded", "cleanSheet",
 ];
 
 function seasonFor(date: string): number {
@@ -31,7 +31,7 @@ export const openligadbSource: SourceHandler = {
   name: "OpenLigaDB",
   capabilities: OPENLIGADB_CAPABILITIES,
 
-  available: (match) => SHORTCUTS[match.leagueSlug] !== undefined,
+  available: (match) => match.state === "post" && SHORTCUTS[match.leagueSlug] !== undefined,
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
     const shortcut = SHORTCUTS[match.leagueSlug];
