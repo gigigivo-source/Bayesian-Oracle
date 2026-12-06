@@ -64,7 +64,7 @@ import {
  *   6. worldcup2026    — tournament-scoped supplement
  *   7. FBref           — mapped-league xG/shots match reports; pre-match averages
  *   8. TheSportsDB     — keyed tier
- *   9. Understat       — Big-5 xG/shots fallback for completed matches
+ *   9. Understat       — Big-5 pre-match team xG averages and completed match xG/shots
  *  10. OpenLigaDB      — German leagues only
  *  11. Highlightly     — keyed
  *  12. GitHubDatasets  — historical, last resort
@@ -78,9 +78,10 @@ import {
  * season-to-date corners/cards only). For completed top-five matches, the
  * StatsBomb → FBref → Understat sequence remains in this full priority walk as
  * the xG/shots fallback chain: partial payloads keep walking until those fields
- * (and every other canonical field) are filled. GitHubDatasets is an active,
- * season-gated historical fallback; its current/upcoming requests are skipped
- * without network traffic.
+ * (and every other canonical field) are filled. For upcoming Big-Five matches,
+ * Understat may add season-to-date xG/goals averages from completed rows before
+ * kickoff. GitHubDatasets is an active, season-gated historical fallback; its
+ * current/upcoming requests are skipped without network traffic.
  */
 const DEFAULT_PRIORITY: StatSourceName[] = [
   "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",

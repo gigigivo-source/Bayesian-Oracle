@@ -497,6 +497,39 @@ const TEAM_ID_NEGATIVE_TTL_MS = 24 * 60 * 60_000;
 
 const teamIdCache = new Map<string, TeamIdCacheEntry>();
 
+/** Provider search spellings that commonly differ from ESPN fixture labels. */
+const TEAM_SEARCH_ALIASES: Record<string, readonly string[]> = {
+  borussiadortmund: ["Dortmund"],
+  dortmund: ["Borussia Dortmund"],
+  schalke04: ["FC Schalke 04", "Schalke"],
+  fcschalke04: ["Schalke 04", "Schalke"],
+};
+
+/**
+ * Try the supplied club name first, then a small set of known/API-friendly
+ * variants. The league parameter stays attached to every request, and a
+ * returned candidate must still match the requested club before its ID is used.
+ */
+export function apiFootballTeamSearchVariants(teamName: string): string[] {
+  const name = teamName.trim();
+  if (!name) return [];
+  const candidates = [
+    name,
+    ...(TEAM_SEARCH_ALIASES[normalizeName(name)] ?? []),
+  ];
+  const strippedClubPrefix = name.replace(/^(?:borussia|fc|vfl|vfb|tsg)\s+/i, "").trim();
+  if (strippedClubPrefix && normalizeName(strippedClubPrefix) !== normalizeName(name)) {
+    candidates.push(strippedClubPrefix);
+  }
+  const seen = new Set<string>();
+  return candidates.filter((candidate) => {
+    const key = normalizeName(candidate);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, 3);
+}
+
 /** Clear the team-id cache (tests / manual refresh). */
 export function clearTeamIdCache(): void {
   teamIdCache.clear();
@@ -504,10 +537,11 @@ export function clearTeamIdCache(): void {
 
 /**
  * Resolve a team name to its API-Football team id via
- * GET /teams?search={name}(&league={id}). When a league id is known the
- * search is narrowed to that league, which makes the first result safe even
- * for oddly-spelled names. Hits and misses are cached per league +
- * normalised name.
+ * GET /teams?search={name}(&league={id}). If the exact wording has no usable
+ * result, retry a bounded set of known/provider-friendly aliases (e.g. Dortmund
+ * after Borussia Dortmund). Every request remains league-filtered where
+ * possible, and only a name-matching candidate is accepted. Hits and misses
+ * are cached per league + normalised name.
  */
 async function resolveTeamId(
   teamName: string,
@@ -527,37 +561,46 @@ async function resolveTeamId(
     }
   }
 
-  const params = [`search=${encodeURIComponent(teamName)}`];
-  if (leagueId != null) params.push(`league=${leagueId}`);
-  const url = `${base()}/teams?${params.join("&")}`;
-  const res = await ctx.http(url, { headers, timeoutMs: ctx.timeoutMs });
+  const searchTerms = apiFootballTeamSearchVariants(teamName);
+  let teamId: number | null = null;
+  let resolvedName = teamName;
 
-  if (res.status === "http-error" && res.httpStatus === 403) {
-    await handle403(ctx, headers, url);
-    return null;
-  }
-  if (res.status === "rate-limited") {
-    ctx.log("[API-Football] 429 on team search — backing off (cooldown armed); previously merged results stay cached");
-    ctx.reportRateLimit?.("API-Football 429 (team search)");
-    return null;
-  }
-  if (res.status !== "ok") return null;
+  for (const searchTerm of searchTerms) {
+    const params = [`search=${encodeURIComponent(searchTerm)}`];
+    if (leagueId != null) params.push(`league=${leagueId}`);
+    const url = `${base()}/teams?${params.join("&")}`;
+    const res = await ctx.http(url, { headers, timeoutMs: ctx.timeoutMs });
 
-  const candidates = asArray(getPath(res.data, "response"))
-    .map(asRecord)
-    .filter((r): r is Record<string, unknown> => r !== null);
-  const exact = candidates.find((c) => namesMatch(getPath(c, "team.name"), teamName));
-  // League-narrowed searches only return teams of that league, so the first
-  // result is an acceptable fallback. Cross-league searches must still
-  // match the requested name.
-  const hit = exact ?? (leagueId != null ? candidates[0] : null);
-  const teamId = asNumber(getPath(hit, "team.id"));
+    if (res.status === "http-error" && res.httpStatus === 403) {
+      await handle403(ctx, headers, url);
+      return null;
+    }
+    if (res.status === "rate-limited") {
+      ctx.log("[API-Football] 429 on team search — backing off (cooldown armed); previously merged results stay cached");
+      ctx.reportRateLimit?.("API-Football 429 (team search)");
+      return null;
+    }
+    if (res.status !== "ok") return null;
+
+    const candidates = asArray(getPath(res.data, "response"))
+      .map(asRecord)
+      .filter((candidate): candidate is Record<string, unknown> => candidate !== null);
+    const hit = candidates.find((candidate) => {
+      const candidateName = getPath(candidate, "team.name");
+      return asNumber(getPath(candidate, "team.id")) !== null &&
+        (namesMatch(candidateName, teamName) || namesMatch(candidateName, searchTerm));
+    });
+    if (!hit) continue;
+
+    teamId = asNumber(getPath(hit, "team.id"));
+    resolvedName = asString(getPath(hit, "team.name")) ?? teamName;
+    if (teamId !== null) break;
+  }
 
   if (teamId !== null) {
-    const resolvedName = asString(getPath(hit, "team.name")) ?? teamName;
     ctx.log(`[API-Football] Resolved team ${resolvedName} → id ${teamId}`);
   } else {
-    ctx.log(`[API-Football] Team search returned no usable id for ${teamName}`);
+    ctx.log(`[API-Football] Team search returned no usable id for ${teamName} after trying: ${searchTerms.join(" → ")}`);
   }
   teamIdCache.set(ck, { at: Date.now(), teamId });
   return teamId;

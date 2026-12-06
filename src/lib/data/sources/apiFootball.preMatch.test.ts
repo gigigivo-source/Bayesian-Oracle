@@ -75,6 +75,30 @@ function arsenalSeasonStats(season: number, games = 5) {
 }
 
 /** Chelsea season totals: 5 games played (different numbers). */
+function bundesligaSeasonStats(
+  teamId: number,
+  teamName: string,
+  season: number,
+  goals: number,
+  xg: number,
+  shots: number,
+) {
+  return {
+    results: 1,
+    response: [{
+      team: { id: teamId, name: teamName, country: "Germany" },
+      league: { id: 78, name: "Bundesliga", country: "Germany", season },
+      season,
+      statistics: [
+        { type: "Games", value: 6 },
+        { type: "Goals", value: goals },
+        { type: "Expected Goals (xG)", value: xg },
+        { type: "Total Shots", value: shots },
+      ],
+    }],
+  };
+}
+
 function chelseaSeasonStats(season: number) {
   return {
     results: 1,
@@ -171,6 +195,15 @@ const PRE_MATCH: MatchStatsQuery = {
   homeTeam: "Arsenal",
   awayTeam: "Chelsea",
   date: "2026-09-12T15:00:00Z",
+  state: "pre",
+};
+
+const DORTMUND_SCHALKE_PRE_MATCH: MatchStatsQuery = {
+  leagueSlug: "ger.1",
+  eventId: "401884711",
+  homeTeam: "Borussia Dortmund",
+  awayTeam: "Schalke 04",
+  date: "2026-12-12T14:30:00Z",
   state: "pre",
 };
 
@@ -431,6 +464,55 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     expect(log).toContain("[API-Football] Season stats for Chelsea: 4.0 corners, 8.4 fouls, 1.5 xG");
     expect(log).toContain("[API-Football] Last 10: 6W 3D 1L");
     expect(log).toContain("[API-Football] Last 10: 4W 4D 2L");
+  });
+
+  // Canned responses verify alias lookup and normalization only; they are not live API proof.
+  it("resolves Borussia Dortmund and Schalke 04 aliases for ger.1:401884711:pre", async () => {
+    const routes = new Map<string, Canned>([
+      ["teams:search:Borussia Dortmund:league:78", ok({ results: 0, response: [] })],
+      ["teams:search:Dortmund:league:78", ok(teamSearchResponse(165, "Borussia Dortmund"))],
+      ["teams:search:Schalke 04:league:78", ok({ results: 0, response: [] })],
+      ["teams:search:FC Schalke 04:league:78", ok(teamSearchResponse(1746, "FC Schalke 04"))],
+      ["teams:statistics:165:2026", ok(bundesligaSeasonStats(165, "Borussia Dortmund", 2026, 9, 11.4, 78))],
+      ["teams:statistics:1746:2026", ok(bundesligaSeasonStats(1746, "FC Schalke 04", 2026, 8, 7.2, 54))],
+    ]);
+    const h = makeHarness(routes);
+    const providerPayload = await apiFootballSource.fetch(DORTMUND_SCHALKE_PRE_MATCH, h.ctx);
+
+    expect(providerPayload).toMatchObject({
+      home: { goals: 1.5, xg: 1.9, shots: 13 },
+      away: { goals: 1.33, xg: 1.2, shots: 9 },
+    });
+    const teamSearchCalls = callsWith(h, "/teams?search=");
+    expect(teamSearchCalls).toHaveLength(4);
+    expect(teamSearchCalls).toEqual(expect.arrayContaining([
+      "https://v3.football.api-sports.io/teams?search=Borussia%20Dortmund&league=78",
+      "https://v3.football.api-sports.io/teams?search=Dortmund&league=78",
+      "https://v3.football.api-sports.io/teams?search=Schalke%2004&league=78",
+      "https://v3.football.api-sports.io/teams?search=FC%20Schalke%2004&league=78",
+    ]));
+    expect(h.logs.join("\\n")).toContain("Resolved team Borussia Dortmund → id 165");
+    expect(h.logs.join("\\n")).toContain("Resolved team FC Schalke 04 → id 1746");
+
+    // Exercise the same normalized provider payload through the canonical
+    // aggregator, keeping this regression tied to the supplied event/cache key.
+    const testHandler: SourceHandler = {
+      ...apiFootballSource,
+      available: () => true,
+      fetch: async () => providerPayload,
+    };
+    const aggregator = new StatsAggregator({ handlers: { "API-Football": testHandler } });
+    const trace = await aggregator.fetchWithTrace(DORTMUND_SCHALKE_PRE_MATCH, {
+      priority: ["API-Football"],
+      force: true,
+    });
+    expect(trace.cacheKey).toBe("stats:ger.1:401884711:pre");
+    expect(trace.stats?.home.xg).toBe(1.9);
+    expect(trace.stats?.away.shots).toBe(9);
+    expect(trace.fieldSources).toMatchObject({
+      home: { xg: "API-Football" },
+      away: { xg: "API-Football" },
+    });
   });
 
   it("merges API-Football's parsed pre-match xG into canonical stats with field attribution", async () => {
