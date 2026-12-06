@@ -31,6 +31,17 @@ All hosts are HTTPS on port 443.
 | `worldcup2026-api.vercel.app` | worldcup2026 handler | no |
 | `www.tennis-data.co.uk` | Tennis odds layer — per-tournament CSVs (HTTP, not HTTPS) | no |
 
+### FBref WAF responses
+
+The FBref handler already sends browser-like `User-Agent` and `Referer` headers
+and throttles requests to one per second. A persistent HTTP 403 can still mean
+the deployment's egress IP is blocked by FBref's WAF; changing request headers
+or adding delay cannot guarantee access through that network block. FBref treats
+403 as a source-level miss, records it in the attempt trace, and returns control
+to the unchanged aggregator priority walk, which proceeds to later eligible
+sources such as Understat. No source failure aborts the full chain, and no stats
+are synthesized to hide a WAF block.
+
 ### `api.highlightly.com` unreachable
 
 If the Highlightly handler logs

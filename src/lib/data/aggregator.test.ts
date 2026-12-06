@@ -608,6 +608,7 @@ describe("StatsAggregator priority and readiness", () => {
       Object.fromEntries(new StatsAggregator().sourceReadiness(match).map((r) => [r.source, r]));
     const englishPre = readiness({ ...MATCH, leagueSlug: "eng.1", state: "pre" });
     const englishPost = readiness({ ...MATCH, leagueSlug: "eng.1", state: "post" });
+    const germanPre = readiness({ ...MATCH, leagueSlug: "ger.1", state: "pre" });
     const germanPost = readiness({ ...MATCH, leagueSlug: "ger.1", state: "post" });
     const worldCupPost = readiness({ ...MATCH, leagueSlug: "fifa.world", state: "post" });
     const historicalPost = readiness({ ...MATCH, date: "2024-09-01", state: "post" });
@@ -615,8 +616,10 @@ describe("StatsAggregator priority and readiness", () => {
     expect(englishPre["StatsBomb"].registered).toBe(true);
     expect(englishPre["StatsBomb"].applicable).toBe(false);
     expect(englishPost["StatsBomb"].applicable).toBe(true);
-    expect(englishPre["Understat"].applicable).toBe(false);
+    expect(englishPre["Understat"].applicable).toBe(true);
     expect(englishPost["Understat"].applicable).toBe(true);
+    expect(germanPre["Understat"].applicable).toBe(true);
+    expect(germanPost["Understat"].applicable).toBe(true);
     expect(germanPost["OpenLigaDB"].applicable).toBe(true);
     expect(englishPost["OpenLigaDB"].applicable).toBe(false);
     expect(worldCupPost.worldcup2026.registered).toBe(true);

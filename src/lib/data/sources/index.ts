@@ -43,8 +43,8 @@ export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   "FBref": fbrefSource,
   // Uses the public free test key when THESPORTSDB_KEY is unset (rate-limited).
   "TheSportsDB": thesportsdbSource,
-  // Active Big-5 xG/shots fallback for completed matches only (not pre-match
-  // averages); missing/current schedule data fails softly.
+  // Active Big-Five xG source: completed fixtures use match events; upcoming
+  // fixtures use only team averages from completed season rows before kickoff.
   "Understat": understatSource,
   // German leagues only; only goals/goal-conceded/clean-sheet are currently
   // normalized. The handler's league gate prevents unrelated network probes.

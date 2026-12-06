@@ -4,10 +4,10 @@
 //   · https://understat.com/league/{League}/{season}  — season schedule
 //   · https://understat.com/match/{understatMatchId}  — match page
 //
-// Understat embeds the shot-by-shot xG timeline as `var shotsData = JSON.parse('…')`
-// and the team ids as `var teamsData = JSON.parse('…')`. This normaliser only
-// ever produces xG, shots and goals (Understat exposes no other stat) —
-// everything else stays null.
+// Match pages embed the shot-by-shot xG timeline as `shotsData`; league pages
+// embed season fixtures/results as `datesData`. Pre-match requests derive only
+// team goals/xG averages from completed rows before kickoff (never the target
+// match's shots or xG). Completed-match requests retain event xG/shots.
 //
 // ─── Match id resolution ────────────────────────────────────────────────────
 // Understat uses its OWN numeric match ids; ESPN event ids do not exist there.
@@ -21,7 +21,7 @@
 
 import type { SourceHandler } from "./context";
 import {
-  asArray, asNumber, asRecord, asString, namesMatch, normalizeName, roundTo,
+  asArray, asBoolean, asNumber, asRecord, asString, namesMatch, normalizeName, roundTo,
 } from "./shared";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatKey } from "../types";
 
@@ -137,16 +137,155 @@ export function findUnderstatMatchId(
   return null;
 }
 
+interface UnderstatLeagueFixture {
+  isResult?: unknown;
+  h?: unknown;
+  a?: unknown;
+  goals?: unknown;
+  xG?: unknown;
+  h_goals?: unknown;
+  a_goals?: unknown;
+  h_xG?: unknown;
+  a_xG?: unknown;
+  datetime?: unknown;
+  date?: unknown;
+}
+
+interface TeamSeasonAverage {
+  goals: number;
+  goalsGames: number;
+  xg: number;
+  xgGames: number;
+}
+
+function understatTimestamp(value: unknown): number | null {
+  const text = asString(value);
+  if (!text) return null;
+  // Understat's league page uses `YYYY-MM-DD HH:mm:ss` without a timezone.
+  const iso = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)
+    ? text
+    : `${text.replace(" ", "T")}Z`;
+  const timestamp = Date.parse(iso);
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
+function understatTeamName(value: unknown): string | null {
+  const team = asRecord(value);
+  return asString(team?.title) ?? asString(team?.short_title) ?? asString(value);
+}
+
+function addTeamSeasonAverage(
+  totals: TeamSeasonAverage,
+  goals: number | null,
+  xg: number | null,
+): void {
+  if (goals !== null) {
+    totals.goals += goals;
+    totals.goalsGames++;
+  }
+  if (xg !== null) {
+    totals.xg += xg;
+    totals.xgGames++;
+  }
+}
+
+/**
+ * Convert Understat's league-page `datesData` into point-in-time team rates.
+ * Only completed rows before kickoff are included; this lets Understat support
+ * upcoming Big-Five fixtures without using the target match or future results.
+ */
+export function normaliseUnderstatPreMatchHistory(
+  html: string,
+  match: MatchStatsQuery,
+): SourcePayload | null {
+  const targetKickoff = understatTimestamp(match.date);
+  if (targetKickoff === null) return null;
+  const rows = asArray(extractJsonVar(html, "datesData"))
+    .map(asRecord)
+    .filter((row): row is Record<string, unknown> => row !== null) as UnderstatLeagueFixture[];
+  if (!rows.length) return null;
+
+  const homeTotals: TeamSeasonAverage = { goals: 0, goalsGames: 0, xg: 0, xgGames: 0 };
+  const awayTotals: TeamSeasonAverage = { goals: 0, goalsGames: 0, xg: 0, xgGames: 0 };
+
+  for (const row of rows) {
+    const timestamp = understatTimestamp(row.datetime ?? row.date);
+    if (timestamp === null || timestamp >= targetKickoff) continue;
+
+    const goals = asRecord(row.goals);
+    const xg = asRecord(row.xG);
+    const homeGoals = asNumber(goals?.h ?? row.h_goals);
+    const awayGoals = asNumber(goals?.a ?? row.a_goals);
+    const homeXg = asNumber(xg?.h ?? row.h_xG);
+    const awayXg = asNumber(xg?.a ?? row.a_xG);
+    const hasCompletedScore = homeGoals !== null && awayGoals !== null;
+    const resultFlag = asBoolean(row.isResult);
+    if (resultFlag === false || (resultFlag !== true && !hasCompletedScore)) continue;
+
+    const homeName = understatTeamName(row.h);
+    const awayName = understatTeamName(row.a);
+    if (!homeName || !awayName) continue;
+
+    if (understatNamesMatch(homeName, match.homeTeam)) {
+      addTeamSeasonAverage(homeTotals, homeGoals, homeXg);
+    } else if (understatNamesMatch(awayName, match.homeTeam)) {
+      addTeamSeasonAverage(homeTotals, awayGoals, awayXg);
+    }
+    if (understatNamesMatch(homeName, match.awayTeam)) {
+      addTeamSeasonAverage(awayTotals, homeGoals, homeXg);
+    } else if (understatNamesMatch(awayName, match.awayTeam)) {
+      addTeamSeasonAverage(awayTotals, awayGoals, awayXg);
+    }
+  }
+
+  const home: PartialTeamStats = {};
+  const away: PartialTeamStats = {};
+  if (homeTotals.goalsGames > 0) home.goals = roundTo(homeTotals.goals / homeTotals.goalsGames, 2);
+  if (homeTotals.xgGames > 0) home.xg = roundTo(homeTotals.xg / homeTotals.xgGames, 2);
+  if (awayTotals.goalsGames > 0) away.goals = roundTo(awayTotals.goals / awayTotals.goalsGames, 2);
+  if (awayTotals.xgGames > 0) away.xg = roundTo(awayTotals.xg / awayTotals.xgGames, 2);
+
+  const hasAny = Object.keys(home).length > 0 || Object.keys(away).length > 0;
+  return hasAny ? { home, away } : null;
+}
+
 export const understatSource: SourceHandler = {
   name: "Understat",
   capabilities: UNDERSTAT_CAPABILITIES,
 
-  // Match-event xG/shot counts exist only for completed Big-5 matches. The
-  // handler does not compute pre-match season averages, so skip state "pre".
+  // Completed Big-Five fixtures use match-event xG/shots. Upcoming fixtures
+  // can use only season-to-date xG/goals from completed rows before kickoff.
   available: (match) =>
-    match.state === "post" && LEAGUE_SLUGS[match.leagueSlug] !== undefined,
+    (match.state === "pre" || match.state === "post") && LEAGUE_SLUGS[match.leagueSlug] !== undefined,
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
+    if (match.state === "pre") {
+      const leagueSlug = LEAGUE_SLUGS[match.leagueSlug];
+      if (!leagueSlug) {
+        ctx.log(`[Understat] League ${match.leagueSlug} not in the Big-5 map — skipping.`);
+        return null;
+      }
+      const season = seasonFor(match.date);
+      const scheduleUrl = `${BASE}/league/${leagueSlug}/${season}`;
+      const page = await ctx.http(scheduleUrl, {
+        timeoutMs: ctx.timeoutMs,
+        text: true,
+        userAgent: BROWSER_UA,
+        headers: { Referer: "https://understat.com/" },
+      });
+      if (page.status !== "ok" || typeof page.data !== "string") {
+        ctx.log(`[Understat] ${leagueSlug} ${season} season-history fetch failed (${page.status}) — skipping.`);
+        return null;
+      }
+      const payload = normaliseUnderstatPreMatchHistory(page.data, match);
+      if (!payload) {
+        ctx.log(`[Understat] No completed ${leagueSlug} season-to-date xG history before ${match.date.slice(0, 10)} — skipping.`);
+        return null;
+      }
+      ctx.log(`[Understat] Used only completed ${leagueSlug} matches before kickoff for pre-match team xG/goals averages.`);
+      return payload;
+    }
+
     // Resolve the Understat match id. ESPN numeric ids are NOT Understat ids,
     // so only a `understat:{id}` namespaced event id bypasses the schedule
     // lookup (search by date + teams).

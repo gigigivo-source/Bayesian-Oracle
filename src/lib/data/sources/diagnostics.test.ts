@@ -30,6 +30,7 @@ import {
 } from "./worldcup2026";
 import {
   findUnderstatMatchId,
+  normaliseUnderstatPreMatchHistory,
   understatSource,
 } from "./understat";
 import {
@@ -661,6 +662,28 @@ describe("Understat", () => {
     var teamsData = JSON.parse('{"h":{"title":"Arsenal"},"a":{"title":"Chelsea"}}');
     var shotsData = JSON.parse('[{"xG":0.4,"h_a":"h","result":"Goal"},{"xG":0.1,"h_a":"a","result":"No result"},{"xG":0.2,"h_a":"a","result":"No result"}]');
     </script>`;
+  const germanPreMatch: MatchStatsQuery = {
+    leagueSlug: "ger.1",
+    eventId: "401884711",
+    homeTeam: "Borussia Dortmund",
+    awayTeam: "Schalke 04",
+    date: "2026-12-12T14:30:00Z",
+    state: "pre",
+  };
+  // Deterministic provider-shaped fixture for point-in-time behavior; it is not live-provider proof.
+  const germanLeagueHtml = () => {
+    const datesData = [
+      { id: "1", isResult: true, datetime: "2026-08-15T17:30:00+02:00", h: { title: "Borussia Dortmund" }, a: { title: "Mainz 05" }, goals: { h: "2", a: "1" }, xG: { h: "1.6", a: "0.8" } },
+      { id: "2", isResult: true, datetime: "2026-09-20 17:30:00", h: { title: "Bayern Munich" }, a: { title: "Borussia Dortmund" }, goals: { h: "2", a: "1" }, xG: { h: "2.0", a: "1.2" } },
+      { id: "3", isResult: true, datetime: "2026-08-22 15:30:00", h: { title: "Eintracht Frankfurt" }, a: { title: "FC Schalke 04" }, goals: { h: "0", a: "1" }, xG: { h: "0.7", a: "1.1" } },
+      { id: "4", isResult: true, datetime: "2026-10-02 19:30:00", h: { title: "Schalke 04" }, a: { title: "Hamburg" }, goals: { h: "2", a: "0" }, xG: { h: "1.4", a: "0.5" } },
+      // Unplayed same-day, exact-kickoff, and future rows must not leak into a pre-match rate.
+      { id: "5", isResult: false, datetime: "2026-12-12 13:00:00", h: { title: "Borussia Dortmund" }, a: { title: "Schalke 04" }, goals: { h: null, a: null }, xG: { h: "8.0", a: "8.0" } },
+      { id: "6", isResult: true, datetime: "2026-12-12 14:30:00", h: { title: "Borussia Dortmund" }, a: { title: "Schalke 04" }, goals: { h: "8", a: "8" }, xG: { h: "99.0", a: "99.0" } },
+      { id: "7", isResult: true, datetime: "2026-12-13 15:30:00", h: { title: "Borussia Dortmund" }, a: { title: "Schalke 04" }, goals: { h: "8", a: "8" }, xG: { h: "9.0", a: "9.0" } },
+    ];
+    return `<script>var datesData = JSON.parse('${JSON.stringify(datesData)}');</script>`;
+  };
 
   it("resolves the match id from the season schedule by date + teams", () => {
     expect(findUnderstatMatchId(scheduleHtml, MATCH)).toBe("1234567");
@@ -703,6 +726,63 @@ describe("Understat", () => {
     const payload = await understatSource.fetch(MATCH, makeCtx({}, lines));
     expect(payload).toBeNull();
     expect(lines.some((l) => l.includes("[Understat] Match not found on schedule for 2026-08-21 Arsenal vs Chelsea"))).toBe(true);
+  });
+
+  it("uses completed season-to-date Bundesliga xG/goals for upcoming fixtures only", () => {
+    expect(understatSource.available(germanPreMatch, makeCtx())).toBe(true);
+    const html = germanLeagueHtml();
+    const payload = normaliseUnderstatPreMatchHistory(html, germanPreMatch);
+    const offsetPayload = normaliseUnderstatPreMatchHistory(html, {
+      ...germanPreMatch,
+      date: "2026-12-12T16:30:00+02:00",
+    });
+
+    expect(payload).toEqual({
+      home: { goals: 1.5, xg: 1.4 },
+      away: { goals: 1.5, xg: 1.25 },
+    });
+    expect(offsetPayload).toEqual(payload);
+    expect(payload?.home.shots).toBeUndefined();
+    expect(payload?.away.xgPerShot).toBeUndefined();
+  });
+
+  it("continues from an FBref WAF 403 to Understat and attributes pre-match xG", async () => {
+    const html = germanLeagueHtml();
+    const { calls } = stubFetch([
+      { match: /fbref\.com\/en\/comps\/20\//, status: 403, body: "Forbidden by WAF" },
+      { match: /understat\.com\/league\/Bundesliga\/2026/, body: html },
+    ]);
+    const lines: string[] = [];
+    const aggregator = new StatsAggregator({
+      handlers: { FBref: fbrefSource, Understat: understatSource },
+      sourceTimeoutMs: 4_000,
+      log: (line) => lines.push(line),
+    });
+
+    const trace = await aggregator.fetchWithTrace(germanPreMatch, {
+      priority: ["FBref", "Understat"],
+      force: true,
+    });
+
+    expect(calls.some((url) => url.includes("/comps/20/"))).toBe(true);
+    expect(calls.some((url) => url.includes("/league/Bundesliga/2026"))).toBe(true);
+    expect(calls.some((url) => url.includes("/match/"))).toBe(false);
+    expect(trace.cacheKey).toBe("stats:ger.1:401884711:pre");
+    expect(trace.stats?.home.goals).toBe(1.5);
+    expect(trace.stats?.home.xg).toBe(1.4);
+    expect(trace.stats?.away.xg).toBe(1.25);
+    expect(trace.stats?.home.shots).toBeNull();
+    expect(trace.stats?.home.xgPerShot).toBeNull();
+    expect(trace.stats?.metadata.source).toBe("Understat");
+    expect(trace.fieldSources).toMatchObject({
+      home: { xg: "Understat" },
+      away: { xg: "Understat" },
+    });
+    expect(trace.attempts.find((attempt) => attempt.source === "FBref")?.reason).toBe("http-error");
+    expect(trace.attempts.find((attempt) => attempt.source === "Understat")?.reason).toBe("merged");
+    expect(lines.some((line) => line.includes("FBref WAF blocked"))).toBe(true);
+    expect(lines.some((line) => line.includes("Used only completed Bundesliga matches before kickoff"))).toBe(true);
+    expect(lines.some((line) => line.includes("NO DATA (null)"))).toBe(false);
   });
 
   it("still rejects non-Big-5 leagues at the gate", () => {

@@ -26,7 +26,7 @@ These handlers feed the priority-ordered `StatsAggregator`; fields merge first-w
 | 6 | worldcup2026 | Completed matches in the supported FIFA World Cup slugs only. |
 | 7 | FBref | Mapped competitions only. A pre-match request uses the league page for season-to-date corner/card averages only; it does not request a nonexistent match report. Other states may resolve a Big-Five match report and retain available season averages if the report is absent. |
 | 8 | TheSportsDB | Event statistics where available; may use recent-result goal averages for pre-match or state-unknown queries. Uses its public tier when no key is configured. |
-| 9 | Understat | Completed Big-Five league matches only; match-event xG and shot data, not a pre-match season-average feed. |
+| 9 | Understat | Completed Big-Five league matches provide match-event xG/shots. Upcoming mapped Big-Five fixtures use only season-to-date xG/goals from completed Understat league-page rows strictly before kickoff; the target fixture and future results are excluded. |
 | 10 | OpenLigaDB | Completed fixtures in mapped German leagues; score-focused fields. |
 | 11 | Highlightly | `HIGHLIGHTLY_KEY`; match lookup uses the event ID. |
 | 12 | GitHubDatasets | Active historical fallback through the GitHub Contents API for published Big-Five seasons (2014-15 through 2024-25); post-match only. Current/upcoming fixtures and unsupported seasons are skipped without a request. Optional `GITHUB_DATASET_URLS` can override with operator-provided historical CSVs. |
