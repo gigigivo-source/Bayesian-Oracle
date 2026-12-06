@@ -13,6 +13,7 @@ import {
   type CardAccent,
 } from "./design";
 import { leagueTier, tierLabel, LOWEST_TIER } from "@/lib/leaguePriority";
+import { formatStat } from "@/lib/utils";
 
 // Tailwind classes per tier so the badge colour reflects competition size.
 const TIER_BADGE_CLASS: Record<number, string> = {
@@ -25,17 +26,13 @@ const TIER_BADGE_CLASS: Record<number, string> = {
 };
 
 export function formatFixed(value: unknown, digits: number): string {
-  return typeof value === "number" && Number.isFinite(value)
-    ? value.toFixed(digits)
-    : "Insufficient Data";
+  return formatStat(value, digits, "Insufficient Data");
 }
 
 export function formatPercentPoints(value: unknown, digits = 1): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "Insufficient Data";
-  const percentage = value * 100;
-  return Number.isFinite(percentage)
-    ? `${percentage.toFixed(digits)}%`
-    : "Insufficient Data";
+  const formatted = formatStat(value * 100, digits, "Insufficient Data");
+  return formatted === "Insufficient Data" ? formatted : `${formatted}%`;
 }
 
 export function pct(x: number | null | undefined): string {
@@ -271,7 +268,7 @@ export function ConfidenceBar({
   return (
     <span className={`font-mono text-xs ${hue}`}>
       {bars} {pct(finiteValue)}
-      {margin !== null ? ` ± ${margin.toFixed(1)}%` : ""}
+      {margin !== null ? ` ± ${formatStat(margin, 1, "—")}%` : ""}
     </span>
   );
 }
