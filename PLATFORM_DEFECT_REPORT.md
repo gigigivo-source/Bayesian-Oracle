@@ -27,12 +27,12 @@ None. No crashes, no 404s on any main-nav destination, no global layout failure.
 
 ## MAJOR
 
-### M1 — Home hub is empty: `/api/top` returns 20 leagues, all zero fixtures
-The home page's primary tab ("Top Matches") has **no content**. `/api/top` returns 20 featured league blocks with `fixtures=0, upcoming=0, results=0`, plus `liveCount: 0`.
+### M1 — Home hub is empty: `/api/top` returns 20 leagues, all zero fixtures (Resolved)
+The home page's primary tab had no content: `/api/top` returned 20 featured league blocks with empty `fixtures`, `upcoming`, and `results` arrays, plus `extra: []`, `live: []`, and `liveCount: 0`.
 
-Cause: `/api/top` is built entirely on `fetchScoreboard()` from `@/lib/espn`, and every call is wrapped in `.catch(() => [] as FixtureLite[])`. When ESPN is unreachable, each league silently becomes an empty array and the endpoint returns `200` with a hollow payload.
+Root cause: `/api/top` relied on ESPN `fetchScoreboard()` calls and collapsed failures into empty arrays, while the frontend correctly filtered empty league blocks. The home feed did not use the existing OpenFootball schedule fallback; the selector confidence gate was not involved.
 
-**The `.catch` is what makes this a defect rather than an outage**: a dead upstream is indistinguishable from a genuinely empty fixture list, so the app cannot tell the user "the feed is down." This is the single most visible defect in the product.
+**Resolved:** when ESPN has no upcoming fixtures, `/api/top` now loads real OpenFootball fixtures for the supported top-five leagues from the next seven days. Fixtures retain the existing Tier 1 priority sorting; no picks or fixture data are fabricated.
 
 ### M2 — Live tab is dead (`/api/live` → 502)
 `/api/live` returns **502** `{"error":"Live scoreboard is temporarily unavailable."}`. The Live tab in the main nav is therefore permanently empty. This one at least reports an error status rather than faking 200.
