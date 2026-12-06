@@ -55,6 +55,14 @@ export type XgSource =
   | "bzzoiro-team-avg"
   | "aggregator"
   | "enrichment"
+  | "SportScore"
+  | "API-Football"
+  | "OpenFootAPI"
+  | "StatsBomb"
+  | "datafc"
+  | "Understat"
+  | "Highlightly"
+  | "FBref"
   | "mixed"
   | "unavailable";
 
@@ -64,6 +72,14 @@ const XG_SOURCES: readonly XgSource[] = [
   "bzzoiro-team-avg",
   "aggregator",
   "enrichment",
+  "SportScore",
+  "API-Football",
+  "OpenFootAPI",
+  "StatsBomb",
+  "datafc",
+  "Understat",
+  "Highlightly",
+  "FBref",
   "mixed",
   "unavailable",
 ];
@@ -106,6 +122,7 @@ export function resolveRealXg(
   stats?: CanonicalMatchStats | null,
   profiles?: RealProfiles,
   enrichment?: XgEnrichmentLike | null,
+  statsTrace?: StatsFetchResult | null,
 ): ResolvedXg {
   void profiles; // A shot profile is not an xG source.
   const sumXg = (sum as unknown as
@@ -130,17 +147,22 @@ export function resolveRealXg(
     const parsed = asXgSource(source);
     return parsed && parsed !== "unavailable" && parsed !== "mixed" ? parsed : "bzzoiro";
   };
+  const statsSource = (side: "home" | "away"): XgSource => {
+    const source = statsTrace?.fieldSources[side].xg ?? stats?.metadata.source;
+    const parsed = asXgSource(source);
+    return parsed && parsed !== "unavailable" && parsed !== "mixed" ? parsed : "aggregator";
+  };
   const homeXgSource: XgSource = fromSummaryHome !== null
     ? summarySource(sumXg?.__homeXgSource ?? sumXg?.__awayXgSource)
     : fromStatsHome !== null
-      ? "aggregator"
+      ? statsSource("home")
       : fromEnrichmentHome !== null
         ? "enrichment"
         : "unavailable";
   const awayXgSource: XgSource = fromSummaryAway !== null
     ? summarySource(sumXg?.__awayXgSource ?? sumXg?.__homeXgSource)
     : fromStatsAway !== null
-      ? "aggregator"
+      ? statsSource("away")
       : fromEnrichmentAway !== null
         ? "enrichment"
         : "unavailable";
@@ -161,11 +183,17 @@ function formGameCount(form: TeamForm | null | undefined): number {
   return form && Array.isArray(form.games) ? form.games.length : 0;
 }
 
-function validForm(form: TeamForm | null): form is TeamForm {
+function validForm(form: TeamForm | null | undefined): form is TeamForm {
   return Boolean(
     form && formGameCount(form) >= MIN_FORM_GAMES &&
     finiteRate(form.gfAvg) !== null && finiteRate(form.gaAvg) !== null,
   );
+}
+
+function formSourceName(form: TeamForm | null | undefined): string {
+  return typeof form?.source === "string" && form.source.trim()
+    ? form.source.trim()
+    : "ESPN";
 }
 
 function observedDistribution(
@@ -284,6 +312,8 @@ function buildRunSources(
   stats: CanonicalMatchStats | null | undefined,
   profiles?: RealProfiles,
   trace?: StatsFetchResult | null,
+  homeForm?: TeamForm | null,
+  awayForm?: TeamForm | null,
 ): DeepStatsVector["sources"] {
   const coverageBySource = new Map<string, Set<string>>();
   const add = (source: string, field: string) => {
@@ -302,6 +332,11 @@ function buildRunSources(
         add(source, `${side}.${key}`);
       }
     }
+  }
+
+  for (const [side, form] of [["home", homeForm], ["away", awayForm]] as const) {
+    if (!validForm(form)) continue;
+    add(formSourceName(form), `${side} form`);
   }
 
   for (const side of ["home", "away"] as const) {
@@ -382,12 +417,20 @@ export function buildRealLambdas(
   const formSamples = formPairValid
     ? Math.min(formGameCount(homeForm), formGameCount(awayForm))
     : 0;
+  const homeFormSource = formSourceName(homeForm);
+  const awayFormSource = formSourceName(awayForm);
   const homeProfileSamples = profiles?.home?.samples ?? 0;
   const awayProfileSamples = profiles?.away?.samples ?? 0;
   const profileSamples = homeProfileSamples > 0 && awayProfileSamples > 0
     ? Math.min(homeProfileSamples, awayProfileSamples)
     : 0;
-  const { realHomeXG, realAwayXG, homeXgSource, awayXgSource } = resolveRealXg(sum, stats, profiles, enrichment);
+  const { realHomeXG, realAwayXG, homeXgSource, awayXgSource } = resolveRealXg(
+    sum,
+    stats,
+    profiles,
+    enrichment,
+    statsTrace,
+  );
 
   const fields = {} as Record<RealLambdaField, number | null>;
   const statuses = {} as RealLambdaStatuses;
@@ -425,9 +468,9 @@ export function buildRealLambdas(
   } else if (homeFormGoals !== null && finiteRate(homeFormGoals) !== null) {
     setField("homeGoals", homeFormGoals, {
       status: "form-derived",
-      source: "ESPN home GF + away GA form",
+      source: `${homeFormSource} home GF + ${awayFormSource} away GA form`,
       samples: formSamples,
-      reason: `Derived from observed home GF and away GA form across at least ${MIN_FORM_GAMES} games per team (home n=${formGameCount(homeForm)}, away n=${formGameCount(awayForm)}).`,
+      reason: `Derived from observed home GF (${homeFormSource}) and away GA (${awayFormSource}) form across at least ${MIN_FORM_GAMES} games per team (home n=${formGameCount(homeForm)}, away n=${formGameCount(awayForm)}).`,
     });
   } else {
     setField("homeGoals", null, unavailable(homeGoalUnavailableReason));
@@ -442,9 +485,9 @@ export function buildRealLambdas(
   } else if (awayFormGoals !== null && finiteRate(awayFormGoals) !== null) {
     setField("awayGoals", awayFormGoals, {
       status: "form-derived",
-      source: "ESPN away GF + home GA form",
+      source: `${awayFormSource} away GF + ${homeFormSource} home GA form`,
       samples: formSamples,
-      reason: `Derived from observed away GF and home GA form across at least ${MIN_FORM_GAMES} games per team (home n=${formGameCount(homeForm)}, away n=${formGameCount(awayForm)}).`,
+      reason: `Derived from observed away GF (${awayFormSource}) and home GA (${homeFormSource}) form across at least ${MIN_FORM_GAMES} games per team (home n=${formGameCount(homeForm)}, away n=${formGameCount(awayForm)}).`,
     });
   } else {
     setField("awayGoals", null, unavailable(awayGoalUnavailableReason));
@@ -600,7 +643,7 @@ export function buildRealLambdas(
     marketHomeProb: marketProbs ? Number((marketProbs.home * 100).toFixed(1)) : null,
     marketDrawProb: marketProbs ? Number((marketProbs.draw * 100).toFixed(1)) : null,
     marketAwayProb: marketProbs ? Number((marketProbs.away * 100).toFixed(1)) : null,
-    sources: buildRunSources(stats, profiles, statsTrace),
+    sources: buildRunSources(stats, profiles, statsTrace, homeForm, awayForm),
     matchContext: {
       tactics: "No tactical multiplier is applied to observed rates.",
       importance: "No match-importance multiplier is applied to observed rates.",

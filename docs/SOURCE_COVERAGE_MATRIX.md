@@ -5,9 +5,26 @@
 
 This matrix records what each normalizer can potentially contribute, not a promise that a field is present for every fixture. Provider payloads are sparse and may omit individual stats; a missing value remains `null` and can be filled by a later eligible source.
 
-## Registered source order and capabilities
+## Top 10 core match-stat coverage
 
-The default precedence is the merge order. `priorityLevels()` may fetch sources concurrently when their declared capabilities do not overlap, but results are merged in precedence order and the first non-null value for each team/field wins. Disabled entries remain in the configured order for diagnostics but make no network request.
+This quick view lists the ten core match-stat categories used in the audit. Provider names are shown in runtime precedence order and mean **declared normalizer capability**, not guaranteed availability for a particular fixture. Scope, state, and key gates still apply; the first non-null value per team/field wins.
+
+| # | Core stat | Registered capable providers (priority order) | Main coverage caveat |
+|---:|---|---|---|
+| 1 | Goals scored | SportScore → API-Football → StatsBomb → datafc → worldcup2026 → TheSportsDB → Understat → OpenLigaDB → Highlightly | StatsBomb and Understat are completed Big-Five match feeds; worldcup2026 is World-Cup-only; OpenLigaDB is completed mapped German leagues. |
+| 2 | Expected goals (xG) | SportScore → API-Football → OpenFootAPI → StatsBomb → datafc → Understat → Highlightly | OpenFootAPI requires its key and event ID; StatsBomb/Understat are completed-match sources; keyed providers remain inert without configuration. |
+| 3 | Total shots | SportScore → API-Football → StatsBomb → datafc → TheSportsDB → Understat → Highlightly | StatsBomb/Understat are completed Big-Five sources; TheSportsDB may omit match-level stats. |
+| 4 | Shots on target | SportScore → API-Football → StatsBomb → datafc → Highlightly | StatsBomb is completed-match-only; datafc and Highlightly require endpoint/key configuration. |
+| 5 | Corners | SportScore → API-Football → StatsBomb → datafc → TheSportsDB | StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
+| 6 | Cards (yellow and red) | SportScore → API-Football → StatsBomb → datafc → TheSportsDB | Both card fields have the same declared provider set; missing cards remain null. |
+| 7 | Fouls | SportScore → API-Football → StatsBomb → datafc → TheSportsDB | StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
+| 8 | Possession | SportScore → API-Football → datafc → Highlightly | StatsBomb does not infer possession from pass share. |
+| 9 | Passes | SportScore → API-Football → StatsBomb → datafc | StatsBomb is completed-match-only; pass accuracy has a narrower provider set (API-Football and StatsBomb). |
+| 10 | Saves | SportScore → API-Football → StatsBomb → datafc → TheSportsDB | StatsBomb is completed-match-only; TheSportsDB event coverage can be sparse. |
+
+## Full registered source order and capabilities
+
+The default precedence is the merge order. `priorityLevels()` may fetch sources concurrently when their declared capabilities do not overlap, but results are merged in precedence order and the first non-null value for each team/field wins. Disabled entries remain in the configured order for diagnostics but make no network request. The full field inventory and match-scope gates follow.
 
 | Default priority | Source / registry state | Eligible match scope and mode | Potential normalized fields |
 |---:|---|---|---|

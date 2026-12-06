@@ -234,6 +234,48 @@ describe("buildRealLambdas — missing evidence remains null", () => {
     expect(sufficient.deepStats.awayXg).toBeNull();
   });
 
+  it("preserves the provider of each form-derived goal-lambda input", () => {
+    const home = { ...form("h", "Home FC", 1.8, 0.9), source: "StatsBomb" };
+    const away = { ...form("a", "Away FC", 1.2, 1.5), source: "API-Football" };
+    const result = buildRealLambdas(fixture(), summary(home, away));
+
+    expect(result.lambdaStatuses.homeGoals.source).toBe("StatsBomb home GF + API-Football away GA form");
+    expect(result.lambdaStatuses.awayGoals.source).toBe("API-Football away GF + StatsBomb home GA form");
+    expect(result.deepStats.sources).toContainEqual({
+      name: "StatsBomb",
+      trust: null,
+      coverage: "home form",
+    });
+    expect(result.deepStats.sources).toContainEqual({
+      name: "API-Football",
+      trust: null,
+      coverage: "away form",
+    });
+  });
+
+  it("uses canonical xG field provenance instead of the generic aggregator label", () => {
+    const stats = canonicalStats({ xg: 2.1 }, { xg: 0.7 });
+    const trace = {
+      stats,
+      cacheKey: "statsbomb-test",
+      attempts: [],
+      fieldSources: {
+        home: { xg: "StatsBomb" },
+        away: { xg: "StatsBomb" },
+      },
+    } as never;
+    const result = buildRealLambdas(fixture(), null, undefined, stats, null, trace);
+
+    expect(result.lambdaStatuses.homeGoals.source).toBe("StatsBomb");
+    expect(result.lambdaStatuses.homeGoals.reason).toContain("Observed home xG reported by StatsBomb");
+    expect(result.lambdaStatuses.awayGoals.source).toBe("StatsBomb");
+    expect(result.deepStats.sources).toContainEqual({
+      name: "StatsBomb",
+      trust: null,
+      coverage: "home.xg, away.xg",
+    });
+  });
+
   it("uses a real xG observation directly and labels it observed", () => {
     const result = buildRealLambdas(
       fixture(),

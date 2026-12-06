@@ -24,8 +24,22 @@ const TIER_BADGE_CLASS: Record<number, string> = {
   6: "bg-slate-700/40 text-slate-400 ring-1 ring-slate-600/40",
 };
 
-export function pct(x: number): string {
-  return `${(x * 100).toFixed(1)}%`;
+export function formatFixed(value: unknown, digits: number): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toFixed(digits)
+    : "Insufficient Data";
+}
+
+export function formatPercentPoints(value: unknown, digits = 1): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "Insufficient Data";
+  const percentage = value * 100;
+  return Number.isFinite(percentage)
+    ? `${percentage.toFixed(digits)}%`
+    : "Insufficient Data";
+}
+
+export function pct(x: number | null | undefined): string {
+  return formatPercentPoints(x);
 }
 
 // ─── Deterministic, hydration-safe date helpers ───────────────────────────────
@@ -230,23 +244,33 @@ export function ConfidenceBar({
   lower?: number;
   upper?: number;
 }) {
-  const filled = Math.round(value * 20);
-  const bars = "█".repeat(filled) + "░".repeat(20 - filled);
-  const hue =
-    value > 0.9
+  const finiteValue = typeof value === "number" && Number.isFinite(value)
+    ? Math.min(1, Math.max(0, value))
+    : null;
+  const filled = finiteValue === null ? 0 : Math.round(finiteValue * 20);
+  const bars = finiteValue === null
+    ? "░".repeat(20)
+    : "█".repeat(filled) + "░".repeat(20 - filled);
+  const hue = finiteValue === null
+    ? "text-slate-400"
+    : finiteValue > 0.9
       ? "text-emerald-400"
-      : value > 0.75
-      ? "text-cyan-400"
-      : value > 0.6
-      ? "text-amber-400"
-      : "text-rose-400";
-  const margin =
-    lower !== undefined && upper !== undefined
-      ? ((upper - lower) / 2) * 100
-      : null;
+      : finiteValue > 0.75
+        ? "text-cyan-400"
+        : finiteValue > 0.6
+          ? "text-amber-400"
+          : "text-rose-400";
+  const boundsAreFinite =
+    typeof lower === "number" && Number.isFinite(lower) &&
+    typeof upper === "number" && Number.isFinite(upper) &&
+    upper >= lower;
+  const rawMargin = boundsAreFinite ? ((upper - lower) / 2) * 100 : null;
+  const margin = typeof rawMargin === "number" && Number.isFinite(rawMargin)
+    ? rawMargin
+    : null;
   return (
     <span className={`font-mono text-xs ${hue}`}>
-      {bars} {pct(value)}
+      {bars} {pct(finiteValue)}
       {margin !== null ? ` ± ${margin.toFixed(1)}%` : ""}
     </span>
   );
@@ -265,6 +289,14 @@ export function MarketTable({
    */
   renderPickFooter?: (market: Market, index: number) => ReactNode;
 }) {
+  if (markets.length === 0) {
+    return (
+      <div role="status" className="rounded-lg border border-slate-700 bg-slate-900 p-4 text-sm text-slate-400">
+        Insufficient Data — no eligible markets could be generated from the available evidence.
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-3">
       {showDeepExplanation ? (
@@ -325,16 +357,16 @@ export function MarketTable({
               <div className="mt-2.5 flex items-center justify-between text-[11px] font-mono text-slate-500 pt-2 border-t border-slate-700">
                 <span>
                   Fair Odds Worst:{" "}
-                  <strong className="text-slate-300">{m.fairOddsWorst.toFixed(2)}</strong>
+                  <strong className="text-slate-300">{formatFixed(m.fairOddsWorst, 2)}</strong>
                 </span>
                 <span>
                   MQS Score:{" "}
-                  <strong className="text-slate-300">{m.mqs.toFixed(1)}/10</strong>
+                  <strong className="text-slate-300">{formatFixed(m.mqs, 1)}/10</strong>
                 </span>
                 <span>
                   Disagreement Index:{" "}
                   <strong className="text-slate-300">
-                    {(m.disagreementIndex * 100).toFixed(1)}%
+                    {formatPercentPoints(m.disagreementIndex)}
                   </strong>
                 </span>
               </div>
@@ -396,11 +428,11 @@ export function MarketTable({
                     </div>
                   </td>
                   <td className="px-3 py-2.5 text-right font-mono text-slate-200 font-bold">
-                    {m.fairOddsWorst.toFixed(2)}
+                    {formatFixed(m.fairOddsWorst, 2)}
                     <span className="text-[10px] text-slate-500 font-normal"> (worst)</span>
                   </td>
                   <td className="px-3 py-2.5 text-right font-mono text-slate-300">
-                    {m.mqs.toFixed(1)}
+                    {formatFixed(m.mqs, 1)}
                   </td>
                   <td className="px-3 py-2.5 text-center">
                     <GradeBadge grade={m.grade} />
@@ -568,7 +600,7 @@ export function FixtureCard({
         <span className="truncate">
           {fx.venue ?? (fx.neutralSite ? "Neutral" : "Home venue")}
         </span>
-        {fx.odds?.overUnder ? (
+        {typeof fx.odds?.overUnder === "number" && Number.isFinite(fx.odds.overUnder) ? (
           <span className="text-amber-300/80 font-mono font-semibold">
             O/U {fx.odds.overUnder}
           </span>

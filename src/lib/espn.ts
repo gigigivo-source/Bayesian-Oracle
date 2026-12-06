@@ -731,6 +731,8 @@ export interface FormGame {
 export interface TeamForm {
   teamId:   string;
   teamName: string;
+  /** Provider of the match results behind these form averages. */
+  source?:  string;
   games:    FormGame[];
   gfAvg:    number;
   gaAvg:    number;
@@ -853,7 +855,7 @@ function buildForm(entry: EspnFormEntry): TeamForm | null {
   }
 
   const n = games.length || 1;
-  return { teamId, teamName: entry.team.displayName ?? "", games, gfAvg: gf / n, gaAvg: ga / n, points: pts };
+  return { teamId, teamName: entry.team.displayName ?? "", source: "ESPN", games, gfAvg: gf / n, gaAvg: ga / n, points: pts };
 }
 
 // ─── Boxscore builder ────────────────────────────────────────────────────────
