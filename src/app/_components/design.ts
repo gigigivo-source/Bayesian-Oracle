@@ -7,8 +7,8 @@
 //   · Secondary CTAs: Cyan (#06B6D4)
 //   · Backgrounds: Deep slate (#0F1117, #1E293B)
 //   · Text: White for active states, Slate-400 for inactive states
-//   · Fixture cards: translucent glass deck (backdrop-blur) so the background
-//     slideshow shows through — see TYPE 10 · GLASS FIXTURE CARDS
+//   · Fixture cards: dark tinted surfaces with subtle accent washes for contrast
+//     on the deep-slate background — see TYPE 10 · ACCENT FIXTURE CARDS
 //
 // Global interaction rules baked into every token:
 //   · cursor-pointer + select-none
@@ -110,13 +110,12 @@ export const CARD_SURFACE =
   "rounded-2xl border border-slate-700 bg-slate-800 transition-all duration-200 " +
   "hover:-translate-y-1 hover:border-t-2 hover:border-t-amber-400/70 hover:shadow-2xl hover:shadow-amber-500/10";
 
-/* ═══ TYPE 10 · GLASS FIXTURE CARDS — translucent deck over the slideshow ══ */
+/* ═══ TYPE 10 · ACCENT FIXTURE CARDS — tinted surfaces on deep slate ═══════ */
 /*
- * Fixture cards float over the BackgroundSlideshow as a coloured glass deck:
- * a dark translucent wash + backdrop-blur keeps text legible while the
- * slideshow imagery bleeds through. Each card wears one accent skin
- * (amber → teal → violet → cyan → rose → emerald, cycled by list position)
- * so long match lists get a premium visual rhythm.
+ * Fixture cards use a dark tinted surface with a subtle accent wash for
+ * readable contrast on the solid deep-slate background. Each card wears one
+ * accent skin (amber → teal → violet → cyan → rose → emerald, cycled by list
+ * position) so long match lists get a premium visual rhythm.
  */
 
 /** Accent keys for the glass card deck. */
@@ -133,12 +132,11 @@ export const CARD_ACCENT_ORDER: readonly CardAccent[] = [
 ];
 
 /**
- * Structural glass baseline shared by every fixture card: translucent dark
- * surface, backdrop-blur so the slideshow shows through, physical hover lift
- * and a lit 2px top edge (colour supplied by the accent skin).
+ * Structural baseline shared by every fixture card: tinted dark surface,
+ * physical hover lift and a lit 2px top edge (colour supplied by the accent skin).
  */
 export const CARD_GLASS =
-  `${IX} block w-full rounded-2xl border border-white/[0.08] border-t-2 backdrop-blur-xl ` +
+  `${IX} block w-full rounded-2xl border border-white/[0.08] border-t-2 ` +
   "shadow-lg shadow-black/40 hover:-translate-y-2 hover:shadow-2xl " +
   "focus:outline-none focus-visible:ring-2";
 
@@ -168,9 +166,9 @@ export const CARD_GLASS_SKIN: Record<CardAccent, string> = {
 };
 
 /**
- * Subtle dark text shadow that keeps every label legible when the glass
- * surface sits over a bright patch of the background slideshow.
- * `text-shadow` inherits, so applying it on the card root covers all children.
+ * Subtle dark text shadow that helps labels remain legible against the
+ * tinted card surfaces. `text-shadow` inherits, so applying it on the card
+ * root covers all children.
  */
 export const GLASS_TEXT_SHADOW = "[text-shadow:0_1px_4px_rgba(2,4,10,0.85)]";
 
