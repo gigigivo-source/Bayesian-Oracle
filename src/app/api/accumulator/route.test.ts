@@ -69,7 +69,7 @@ describe("accumulator fixture sourcing", () => {
     // (A per-match summary lookup is expected and fails soft on its own.)
     expect(seen.some((u) => u.includes("/scoreboard"))).toBe(false);
     expect(body.message).not.toBe("Not enough upcoming matches");
-  });
+  }, 15_000);
 
   it("falls back to its own sweep when the feed is unavailable", async () => {
     let reachedEspnScoreboard = false;

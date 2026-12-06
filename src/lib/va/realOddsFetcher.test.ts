@@ -167,6 +167,20 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
     expect(String(fetchMock.mock.calls[0][0])).toContain("/sports/soccer_epl/odds");
   });
 
+  it("allows the match engine to bypass the VA database cache", async () => {
+    process.env.ODDS_API_KEY = "test-key";
+    fetchMock.mockResolvedValue(
+      jsonResponse([apiEvent("Arsenal", "Chelsea", [h2hMarket("Arsenal", "Chelsea", [2.1, 3.4, 3.2])])]),
+    );
+    const { fetchLeagueRealOdds } = await import("./realOddsFetcher");
+
+    const rows = await fetchLeagueRealOdds("eng.1", null, false, { usePersistentCache: false });
+
+    expect(rows).toHaveLength(3);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(dbState.writes).toHaveLength(0);
+  });
+
   it("4. bestPriceFor picks the highest-odds bookmaker for the market", async () => {
     const { bestPriceFor } = await import("./realOddsFetcher");
     const options = [

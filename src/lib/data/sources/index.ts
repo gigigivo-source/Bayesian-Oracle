@@ -3,8 +3,9 @@
 // Registers every source currently considered safe to try, in the same order
 // as the aggregator's priority list. League- and state-scoped handlers use
 // cheap no-network availability gates, so they are skipped outside the data
-// they can actually provide. FBref and GitHubDatasets remain deregistered for
-// the reported/verified availability and performance issues recorded below.
+// they can actually provide. FBref is enabled for mapped leagues, including
+// pre-match season-to-date corners/cards. GitHubDatasets remains disabled until
+// its configured large-file URL and timeout budget are verified.
 
 import type { SourceHandler } from "./context";
 import type { StatField, StatSourceName } from "../types";
@@ -15,7 +16,7 @@ import { openfootSource } from "./openfoot";
 import { statsbombSource } from "./statsbomb";
 import { datafcSource } from "./datafc";
 import { worldcup2026Source } from "./worldcup2026";
-// import { fbrefSource } from "./fbref";
+import { fbrefSource } from "./fbref";
 import { thesportsdbSource } from "./thesportsdb";
 import { understatSource } from "./understat";
 import { openligadbSource } from "./openligadb";
@@ -31,21 +32,20 @@ export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   "SportScore": sportscoreSource,
   "API-Football": apiFootballSource,
   "OpenFootAPI": openfootSource,
-  // Enabled for completed top-five-league matches only. Open data is primarily
-  // historical; available() prevents speculative lookups for upcoming fixtures.
+  // Active xG/shots fallback for completed top-five-league matches. Open data
+  // is primarily historical; available() gates upcoming fixtures before fetch.
   "StatsBomb": statsbombSource,
   // Keyed/self-hosted sidecar; inert until DATAFCC_ENDPOINT is configured.
   "datafc": datafcSource,
   // Registered for completed World Cup fixtures only; gated by tournament slug.
   "worldcup2026": worldcup2026Source,
-  // DISABLED — FBref was reported to return 403 from deployed egress despite
-  // browser headers. The handler also throttles to one request/second; re-enable
-  // only after confirming the production egress path can reach the site.
-  // "FBref": fbrefSource,
+  // Active mapped-league xG/shots fallback: match reports post-match, plus one
+  // pre-match squad-average request for corners/cards.
+  "FBref": fbrefSource,
   // Uses the public free test key when THESPORTSDB_KEY is unset (rate-limited).
   "TheSportsDB": thesportsdbSource,
-  // Enabled for completed Big-5 matches only. This is match-event xG, not a
-  // pre-match season-average source; a missing/current schedule fails softly.
+  // Active Big-5 xG/shots fallback for completed matches only (not pre-match
+  // averages); missing/current schedule data fails softly.
   "Understat": understatSource,
   // German leagues only; only goals/goal-conceded/clean-sheet are currently
   // normalized. The handler's league gate prevents unrelated network probes.

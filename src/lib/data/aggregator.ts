@@ -59,12 +59,12 @@ import {
  *   1. SportScore      — no key, broadest live coverage
  *   2. API-Football    — keyed, most complete per-match stat set
  *   3. OpenFootAPI     — keyed xG fallback (optional; null without a key)
- *   4. StatsBomb       — open data, no key
+ *   4. StatsBomb       — open-data xG/shots fallback for completed top-five matches
  *   5. datafc          — optional keyed/self-hosted endpoint
  *   6. worldcup2026    — tournament-scoped supplement
- *   7. FBref           — scraped advanced stats (needs `fbref:`-namespaced ids)
+ *   7. FBref           — mapped-league xG/shots match reports; pre-match averages
  *   8. TheSportsDB     — keyed tier
- *   9. Understat       — xG, Big-5 leagues only
+ *   9. Understat       — Big-5 xG/shots fallback for completed matches
  *  10. OpenLigaDB      — German leagues only
  *  11. Highlightly     — keyed
  *  12. GitHubDatasets  — historical, last resort
@@ -74,8 +74,12 @@ import {
  * apply Understat's xG coverage is the richer signal.
  *
  * Scope-gated sources are registered but report unavailable outside their
- * league/state. FBref and GitHubDatasets remain listed for documented priority
- * and diagnostics, but have no handler and therefore make no network request.
+ * league/state. FBref is registered for mapped leagues (pre-match requests use
+ * season-to-date corners/cards only). For completed top-five matches, the
+ * StatsBomb → FBref → Understat sequence remains in this full priority walk as
+ * the xG/shots fallback chain: partial payloads keep walking until those fields
+ * (and every other canonical field) are filled. GitHubDatasets remains in the
+ * diagnostic priority order without a handler, so it makes no network request.
  */
 const DEFAULT_PRIORITY: StatSourceName[] = [
   "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",

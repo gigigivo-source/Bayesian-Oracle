@@ -416,10 +416,20 @@ async function writeCache(
  * request is made at all), a cache miss is followed by a failed fetch, or the
  * body is unparseable. The caller must fall back to Bzzoiro Consensus.
  */
+export interface FetchLeagueRealOddsOptions {
+  /**
+   * Skip the VA persistent cache when a caller (e.g. the match engine) is not
+   * configured with a database. The provider request remains quota-cached by
+   * its own caller policy; this option only controls the league_odds_cache DB.
+   */
+  usePersistentCache?: boolean;
+}
+
 export async function fetchLeagueRealOdds(
   leagueSlug: string,
   earliestKickoff?: Date | null,
   forceRefresh?: boolean,
+  options: FetchLeagueRealOddsOptions = {},
 ): Promise<RealBookOdds[]> {
   if (!getApiKey()) {
     if (!warnedNoKey) {
@@ -437,9 +447,10 @@ export async function fetchLeagueRealOdds(
 
   const ttlMs = ttlForLeague(earliestKickoff ?? null);
 
-  if (forceRefresh) {
+  const usePersistentCache = options.usePersistentCache !== false;
+  if (forceRefresh || !usePersistentCache) {
     console.log(
-      `[VA][odds-api] FORCE REFRESH ${leagueSlug}: freshOdds=true — cache read skipped` +
+      `[VA][odds-api] ${forceRefresh ? `FORCE REFRESH ${leagueSlug}: freshOdds=true` : `DB cache disabled for ${leagueSlug}`} — cache read skipped` +
         ` (ttl ${Math.round(ttlMs / 3_600_000)}h)`,
     );
   } else {
@@ -481,7 +492,7 @@ export async function fetchLeagueRealOdds(
       ` · quota remaining: ${outcome.quotaRemaining ?? "unknown"}`,
   );
 
-  await writeCache(leagueSlug, sportKey, rows, ttlMs);
+  if (usePersistentCache) await writeCache(leagueSlug, sportKey, rows, ttlMs);
   return rows;
 }
 

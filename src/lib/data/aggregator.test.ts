@@ -72,6 +72,83 @@ describe("StatsAggregator fallback chain", () => {
     expect(stats!.metadata.matchDate).toBe("2026-08-21");
   });
 
+  it("continues through more than five applicable sources to fill a still-null xG field", async () => {
+    const sourceNames: SourceHandler["name"][] = [
+      "SportScore", "API-Football", "OpenFootAPI", "StatsBomb",
+      "datafc", "worldcup2026", "FBref", "TheSportsDB",
+    ];
+    const calls: string[] = [];
+    const handlers = Object.fromEntries(sourceNames.map((name, index) => [name, {
+      name,
+      capabilities: ["xg"],
+      available: () => true,
+      fetch: async () => {
+        calls.push(name);
+        return index === 7 ? { home: { xg: 1.6 }, away: { xg: 0.9 } } : null;
+      },
+    }])) as Partial<Record<SourceHandler["name"], SourceHandler>>;
+    const agg = new StatsAggregator({ handlers, log: () => {} });
+
+    const trace = await agg.fetchWithTrace(MATCH, { priority: sourceNames, force: true });
+
+    expect(calls).toEqual(sourceNames);
+    expect(trace.attempts.map((attempt) => attempt.source)).toEqual(sourceNames);
+    expect(trace.stats?.home.xg).toBe(1.6);
+    expect(trace.stats?.away.xg).toBe(0.9);
+    expect(trace.fieldSources.home.xg).toBe("TheSportsDB");
+    expect(trace.fieldSources.away.xg).toBe("TheSportsDB");
+  });
+
+  it("walks registered StatsBomb, FBref, and Understat when xG/shots remain unresolved", async () => {
+    const strongSources: SourceHandler["name"][] = ["StatsBomb", "FBref", "Understat"];
+    const calls: string[] = [];
+    const log: string[] = [];
+    const handlers = Object.fromEntries(strongSources.map((name) => [name, {
+      name,
+      capabilities: SOURCE_CAPABILITIES[name] ?? [],
+      available: (match: MatchStatsQuery) => match.state === "post",
+      fetch: async (_match: MatchStatsQuery, ctx: Parameters<SourceHandler["fetch"]>[1]) => {
+        calls.push(name);
+        if (name === "StatsBomb") {
+          ctx.log("StatsBomb left xG/shots null");
+          return { home: { goals: 1 }, away: { goals: 0 } };
+        }
+        if (name === "FBref") {
+          ctx.log("FBref xG fallback queried while xG was unresolved");
+          return { home: { xg: 1.6 }, away: { xg: 0.9 } };
+        }
+        ctx.log("Understat shots fallback queried while shots were unresolved");
+        return { home: { shots: 14 }, away: { shots: 9 } };
+      },
+    }])) as Partial<Record<SourceHandler["name"], SourceHandler>>;
+    const agg = new StatsAggregator({ handlers, log: (message) => log.push(message) });
+    const priority = agg.prioritySnapshot();
+
+    expect(REGISTERED_SOURCES).toEqual(expect.arrayContaining(strongSources));
+    expect(priority.indexOf("StatsBomb")).toBeLessThan(priority.indexOf("FBref"));
+    expect(priority.indexOf("FBref")).toBeLessThan(priority.indexOf("Understat"));
+    for (const source of strongSources) {
+      expect(SOURCE_CAPABILITIES[source]).toContain("xg");
+      expect(SOURCE_CAPABILITIES[source]).toContain("shots");
+    }
+
+    const trace = await agg.fetchWithTrace({ ...MATCH, state: "post" }, { force: true });
+    const sourceAttempts = trace.attempts
+      .filter((attempt) => strongSources.includes(attempt.source as SourceHandler["name"]))
+      .map((attempt) => attempt.source);
+
+    expect(calls).toEqual(strongSources);
+    expect(sourceAttempts).toEqual(strongSources);
+    expect(trace.stats?.home.xg).toBe(1.6);
+    expect(trace.stats?.away.xg).toBe(0.9);
+    expect(trace.stats?.home.shots).toBe(14);
+    expect(trace.stats?.away.shots).toBe(9);
+    expect(trace.fieldSources.home.xg).toBe("FBref");
+    expect(trace.fieldSources.home.shots).toBe("Understat");
+    expect(log).toContain("[stats:FBref] FBref xG fallback queried while xG was unresolved");
+    expect(log).toContain("[stats:Understat] Understat shots fallback queried while shots were unresolved");
+  });
+
   it("returns null when no source contributes anything", async () => {
     const agg = new StatsAggregator({ handlers: { "SportScore": neverReturns, "StatsBomb": neverReturns } });
     const stats = await agg.fetch(MATCH);
@@ -518,10 +595,10 @@ describe("StatsAggregator priority and readiness", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("registers ten sources and gates historical/scope-specific handlers", () => {
+  it("registers eleven sources and gates historical/scope-specific handlers", () => {
     expect(REGISTERED_SOURCES).toEqual([
       "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",
-      "worldcup2026", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
+      "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
     ]);
     expect(SOURCE_CAPABILITIES?.Understat).toContain("shots");
     expect(SOURCE_CAPABILITIES?.OpenLigaDB).toEqual(["goals", "goalsConceded", "cleanSheet"]);
@@ -544,8 +621,13 @@ describe("StatsAggregator priority and readiness", () => {
     expect(worldCupPost.worldcup2026.applicable).toBe(true);
     expect(englishPost.worldcup2026.applicable).toBe(false);
 
-    // These two sources remain intentionally unregistered.
-    expect(englishPost.FBref.registered).toBe(false);
+    // FBref is registered for mapped leagues; pre-match fixtures use its
+    // season-to-date corners/cards only, not a nonexistent match report.
+    expect(englishPre.FBref.registered).toBe(true);
+    expect(englishPre.FBref.applicable).toBe(true);
+    expect(englishPost.FBref.registered).toBe(true);
+    expect(englishPost.FBref.applicable).toBe(true);
+    // The historical CSV source remains intentionally unregistered.
     expect(englishPost.GitHubDatasets.registered).toBe(false);
   });
 });

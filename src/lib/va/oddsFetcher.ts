@@ -116,6 +116,11 @@ function getApiKey(): string {
   return (process.env.BZOOIRO_KEY ?? "").trim();
 }
 
+/** Readiness check for shared Bzzoiro integrations; never returns the key. */
+export function isBzzoiroConfigured(): boolean {
+  return getApiKey().length > 0;
+}
+
 /** Shared GET with 8s timeout. Returns parsed JSON or null on any failure (fail soft). */
 async function bzGet<T>(path: string): Promise<T | null> {
   const key = getApiKey();
@@ -140,7 +145,9 @@ async function bzGet<T>(path: string): Promise<T | null> {
       return null;
     }
     return (await res.json()) as T;
-  } catch {
+  } catch (error) {
+    const timedOut = error instanceof Error && error.name === "AbortError";
+    console.log(`[VA][Bzzoiro] GET ${path} → ${timedOut ? "timeout" : "network-error"}`);
     return null;
   } finally {
     clearTimeout(timeout);

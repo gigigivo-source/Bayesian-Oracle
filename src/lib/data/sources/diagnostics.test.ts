@@ -626,6 +626,26 @@ describe("FBref", () => {
     await fbrefSource.fetch({ ...MATCH, eventId: "fbref:ffff0000" }, makeCtx({}));
     expect(calls.some((u) => u.includes("/schedule/"))).toBe(false);
   });
+
+  it("uses only season-to-date squad averages for an upcoming fixture", async () => {
+    const leagueHtml = `
+      <table><tbody>
+        <tr><th data-stat="team"><a>Arsenal</a></th><td data-stat="games">10</td><td data-stat="ck">50</td><td data-stat="cards_yellow">20</td><td data-stat="cards_red">0</td></tr>
+        <tr><th data-stat="team"><a>Chelsea</a></th><td data-stat="games">10</td><td data-stat="ck">40</td><td data-stat="cards_yellow">10</td><td data-stat="cards_red">2</td></tr>
+      </tbody></table>`;
+    const { calls } = stubFetch([
+      { match: /\/en\/comps\/9\/$/, body: leagueHtml },
+    ]);
+    const payload = await fbrefSource.fetch({ ...MATCH, state: "pre" }, makeCtx({}));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/\/en\/comps\/9\/$/);
+    expect(payload?.home.avgCornersPerGame).toBe(5);
+    expect(payload?.home.avgCardsPerGame).toBe(2);
+    expect(payload?.away.avgCornersPerGame).toBe(4);
+    expect(payload?.away.avgCardsPerGame).toBe(1.2);
+    expect(payload?.home.xg).toBeUndefined();
+  });
 });
 
 // ─── Understat: schedule-based id resolution (Problem 9) ─────────────────────

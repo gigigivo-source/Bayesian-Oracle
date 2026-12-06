@@ -539,6 +539,95 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
       vi.resetModules();
     }
   });
+
+  it("falls through from empty fixtures.csv to the Odds API and Bzzoiro using BZOOIRO_KEY", async () => {
+    const fixture = {
+      id: "fallback-m1",
+      leagueSlug: "eng.1",
+      matchweek: 8,
+      date: "2026-10-24T15:00:00Z",
+      state: "pre" as const,
+      home: { name: "Arsenal FC", score: null, logo: null },
+      away: { name: "Coventry City FC", score: null, logo: null },
+    };
+    const fetchEspnFixturesMock = vi.fn().mockResolvedValue({
+      fixtures: [fixture],
+      attempt: {
+        source: "espn+openfootball",
+        kind: "fixtures",
+        ok: true,
+        contributed: 1,
+        detail: "week 8",
+      },
+    });
+    const fetchUpcomingFixtureOddsMock = vi.fn().mockResolvedValue([]);
+    const fetchLeagueRealOddsMock = vi.fn().mockResolvedValue([]);
+    const priceFromBzzoiroMock = vi.fn().mockResolvedValue({ home: 2, draw: 3.4, away: 4 });
+    const originalBzooIroKey = process.env.BZOOIRO_KEY;
+    const originalTypoKey = process.env.BZZOIRO_KEY;
+    process.env.BZOOIRO_KEY = "test-key";
+    delete process.env.BZZOIRO_KEY;
+    vi.resetModules();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 404 })));
+    vi.doMock("@/lib/v4-predictor-sources", () => ({
+      fetchEspnFixtures: fetchEspnFixturesMock,
+      footballDataRowsToFixtures: vi.fn(() => []),
+      mergeFixtures: vi.fn((primary: unknown[], extra: unknown[]) => [...primary, ...extra]),
+      priceFromBzzoiro: priceFromBzzoiroMock,
+    }));
+    vi.doMock("@/lib/football-data-fixtures", () => ({
+      fetchUpcomingFixtureOdds: fetchUpcomingFixtureOddsMock,
+    }));
+    vi.doMock("@/lib/va/realOddsFetcher", () => ({
+      fetchLeagueRealOdds: fetchLeagueRealOddsMock,
+    }));
+    vi.doMock("@/lib/data/historical", () => ({
+      loadMatchesFromOpenfootball: vi.fn().mockResolvedValue({ matches: [], notes: ["mocked"] }),
+      matchesBefore: vi.fn(() => []),
+      parseHistoricalDate: vi.fn(() => null),
+      seasonCodes: vi.fn(() => ["2022-23", "2023-24", "2024-25", "2025-26", "2026-27"]),
+      seasonOf: vi.fn(() => "2026-27"),
+    }));
+    vi.doMock("@/lib/v4-predictor-server", () => ({
+      createMatchXgResolver: () => null,
+      buildFormTable: () => new Map(),
+      formResolverFrom: () => () => null,
+    }));
+    vi.doMock("@/lib/v4-predictor", async () => {
+      const actual = await vi.importActual<typeof import("@/lib/v4-predictor")>("@/lib/v4-predictor");
+      return {
+        ...actual,
+        MARKET_BLEND_CONFIG: { ...actual.MARKET_BLEND_CONFIG, enabled: true },
+      };
+    });
+
+    try {
+      const { GET } = await import("@/app/api/v4-predictor/auto/route");
+      const response = await GET(new Request("http://localhost/api/v4-predictor/auto?week=8"));
+
+      expect(response.status).toBe(200);
+      expect(fetchUpcomingFixtureOddsMock).toHaveBeenCalledTimes(2);
+      expect(fetchLeagueRealOddsMock).toHaveBeenCalledWith("eng.1", expect.any(Date));
+      expect(priceFromBzzoiroMock).toHaveBeenCalledWith({
+        date: fixture.date,
+        home: { name: "Arsenal FC" },
+        away: { name: "Coventry City FC" },
+      });
+    } finally {
+      vi.doUnmock("@/lib/v4-predictor-sources");
+      vi.doUnmock("@/lib/football-data-fixtures");
+      vi.doUnmock("@/lib/va/realOddsFetcher");
+      vi.doUnmock("@/lib/data/historical");
+      vi.doUnmock("@/lib/v4-predictor-server");
+      vi.doUnmock("@/lib/v4-predictor");
+      vi.unstubAllGlobals();
+      if (originalBzooIroKey === undefined) delete process.env.BZOOIRO_KEY;
+      else process.env.BZOOIRO_KEY = originalBzooIroKey;
+      if (originalTypoKey === undefined) delete process.env.BZZOIRO_KEY;
+      else process.env.BZZOIRO_KEY = originalTypoKey;
+      vi.resetModules();
+    }
+  });
 });
 
 /**
