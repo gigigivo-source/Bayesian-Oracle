@@ -47,10 +47,8 @@ The page has **no link, no `router.push`, no back control**. Every other sub-pag
 
 Verified: `grep` for `Link|router.|href` in `value-accumulator/page.tsx` returns only `<button>` elements.
 
-### M5 — 8 missing slideshow images (8 × 404 on the installed home screen)
-`BackgroundSlideshow` requests `/slides/slide1.jpg` … `slide8.jpg`. **`public/slides/` does not exist.** All eight 404 on every home-page load.
-
-It degrades gracefully — `onError` calls `markFailed(i)` and skips the slide — so the user sees a static background instead of the intended slideshow. Cosmetic in appearance, but it is 8 failed requests per launch and the flagship visual is simply absent.
+### M5 — Background slideshow removed
+**Resolved:** the slideshow component, image URLs, animation styles, and page callsites have been removed. The home page now renders on a solid dark background and makes no slideshow image requests.
 
 ### M6 — Theme drift: ~13 of 19 routes are `#0F1117`, not the locked `#05070d`
 The brief locks the palette to `#05070d`. Actual backgrounds:

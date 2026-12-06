@@ -16,7 +16,6 @@ import {
 } from "@/lib/homeFeedPriority";
 
 import { FixtureCard, formatUtcDate, useUtcClock, utcDateKey } from "./_components/ui";
-import { BackgroundSlideshow } from "./_components/BackgroundSlideshow";
 import { ErrorBoundary } from "./_components/ErrorBoundary";
 import { InstallBanner } from "./_components/InstallBanner";
 
@@ -270,10 +269,7 @@ export default function Home() {
   }, []);
 
   return (
-    <div className={`min-h-screen text-slate-100 ${tab !== "top" ? "bg-[#0F1117]" : ""}`}>
-      {/* Premium ambient top glow — behind header and slideshow */}
-      <div className="fixed top-0 left-0 right-0 h-[420px] z-[-1] pointer-events-none bg-gradient-to-b from-amber-400/10 via-amber-400/5 to-transparent top-ambient-glow" aria-hidden="true" />
-      {tab === "top" && <BackgroundSlideshow />}
+    <div className={`min-h-screen text-slate-100 ${tab === "top" ? "bg-[#05070d]" : "bg-[#0F1117]"}`}>
       <div className="relative z-10">
         <Header tab={tab} setTab={setTab} />
 
