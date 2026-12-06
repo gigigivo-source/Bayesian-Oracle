@@ -320,12 +320,34 @@ function cloneCanonicalStats(stats: CanonicalMatchStats): CanonicalMatchStats {
   };
 }
 
+/** One canonical field slot still missing on the given side. */
+interface UnresolvedStatSlot {
+  side: "home" | "away";
+  field: StatField;
+}
+
+/** Canonical field slots still missing on either side, in stable display order. */
+function unresolvedStatSlots(stats: CanonicalMatchStats): UnresolvedStatSlot[] {
+  const unresolved: UnresolvedStatSlot[] = [];
+  for (const side of ["home", "away"] as const) {
+    for (const field of STAT_FIELDS) {
+      if (stats[side][field] == null) unresolved.push({ side, field });
+    }
+    for (const field of BOOLEAN_FIELDS) {
+      if (stats[side][field] == null) unresolved.push({ side, field });
+    }
+  }
+  return unresolved;
+}
+
+/** Field-level view used by the cache to decide whether a re-walk can help. */
+function unresolvedStatFields(stats: CanonicalMatchStats): Set<StatField> {
+  return new Set(unresolvedStatSlots(stats).map(({ field }) => field));
+}
+
 /** Every canonical numeric and boolean field for both teams has been filled. */
 function isComplete(stats: CanonicalMatchStats): boolean {
-  for (const key of STAT_FIELDS) {
-    if (stats.home[key] == null || stats.away[key] == null) return false;
-  }
-  return stats.home.cleanSheet != null && stats.away.cleanSheet != null;
+  return unresolvedStatSlots(stats).length === 0;
 }
 
 /** Total fillable slots, both teams — the denominator for the log's `n/total`. */
@@ -515,13 +537,7 @@ export class StatsAggregator {
     match: MatchStatsQuery,
     priority: readonly string[],
   ): boolean {
-    const missing = new Set<StatField>();
-    for (const field of STAT_FIELDS) {
-      if (stats.home[field] == null || stats.away[field] == null) missing.add(field);
-    }
-    for (const field of BOOLEAN_FIELDS) {
-      if (stats.home[field] == null || stats.away[field] == null) missing.add(field);
-    }
+    const missing = unresolvedStatFields(stats);
     if (missing.size === 0) return false;
 
     return priority.some((source) => {

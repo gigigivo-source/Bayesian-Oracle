@@ -37,6 +37,7 @@ import {
   resetTheSportsDbNotice,
 } from "./thesportsdb";
 import { HIGHLIGHTLY_CAPABILITIES, highlightlySource } from "./highlightly";
+import { datafcSource } from "./datafc";
 import { githubDatasetsSource } from "./githubDatasets";
 import { SPORTSCORE_CAPABILITIES, sportscoreSource } from "./sportscore";
 import { OPENFOOT_CAPABILITIES, openfootSource } from "./openfoot";
@@ -92,7 +93,14 @@ function makeCtx(env: Record<string, string> = {}, lines: string[] = [], reportR
   };
 }
 
-const ENV_KEYS = ["API_FOOTBALL_KEY", "FOOTBALL_API_KEY", "THESPORTSDB_KEY", "HIGHLIGHTLY_KEY"] as const;
+const ENV_KEYS = [
+  "API_FOOTBALL_KEY",
+  "FOOTBALL_API_KEY",
+  "OPENFOOT_API_KEY",
+  "DATAFCC_ENDPOINT",
+  "THESPORTSDB_KEY",
+  "HIGHLIGHTLY_KEY",
+] as const;
 const savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
@@ -154,7 +162,10 @@ describe("API-Football fixture resolution", () => {
       { match: /\/fixtures\/statistics\?fixture=9988877/, body: statsBody },
     ]);
     const lines: string[] = [];
-    const payload = await apiFootballSource.fetch(MATCH, makeCtx({}, lines));
+    const payload = await apiFootballSource.fetch(
+      MATCH,
+      makeCtx({ API_FOOTBALL_KEY: "test-key" }, lines),
+    );
 
     expect(payload).not.toBeNull();
     expect(payload!.home.shots).toBe(14);
@@ -178,7 +189,7 @@ describe("API-Football fixture resolution", () => {
       { match: /\/fixtures\?date=2026-08-21/, body: fixturesList },
       { match: /\/fixtures\/statistics\?fixture=9988877/, body: statsBody },
     ]);
-    const ctx = makeCtx({});
+    const ctx = makeCtx({ API_FOOTBALL_KEY: "test-key" });
     await apiFootballSource.fetch(MATCH, ctx);
     await apiFootballSource.fetch(MATCH, ctx);
 
@@ -206,7 +217,11 @@ describe("API-Football fixture resolution", () => {
     ]);
     const lines: string[] = [];
     const rateLimitCalls: string[] = [];
-    const ctx = makeCtx({}, lines, (reason) => rateLimitCalls.push(reason ?? ""));
+    const ctx = makeCtx(
+      { API_FOOTBALL_KEY: "test-key" },
+      lines,
+      (reason) => rateLimitCalls.push(reason ?? ""),
+    );
 
     const payload = await apiFootballSource.fetch(MATCH, ctx);
     expect(payload).toBeNull();
@@ -222,7 +237,7 @@ describe("API-Football fixture resolution", () => {
     const { calls: secondCalls } = stubFetch([
       { match: /\/fixtures\?/, status: 403, body: body403 },
     ]);
-    await apiFootballSource.fetch(MATCH, makeCtx({}));
+    await apiFootballSource.fetch(MATCH, makeCtx({ API_FOOTBALL_KEY: "test-key" }));
     expect(secondCalls).toHaveLength(0);
   });
 });
@@ -295,6 +310,21 @@ describe("OpenFootAPI", () => {
     expect(payload?.home.xgPerShot).toBe(0.15);
     expect(payload?.away.xgPerShot).toBe(0.16);
     expect(OPENFOOT_CAPABILITIES).toContain("xgPerShot");
+  });
+});
+
+describe("optional source environment gates", () => {
+  it("fails softly and makes no request when required configuration is absent", async () => {
+    const { calls } = stubFetch([]);
+    const ctx = makeCtx({});
+    const keyedSources = [apiFootballSource, openfootSource, datafcSource, highlightlySource];
+
+    for (const source of keyedSources) {
+      expect(source.available(MATCH, ctx), `${source.name} should be unavailable without its env value`).toBe(false);
+      await expect(source.fetch(MATCH, ctx), `${source.name} should return null without its env value`).resolves.toBeNull();
+    }
+
+    expect(calls).toEqual([]);
   });
 });
 

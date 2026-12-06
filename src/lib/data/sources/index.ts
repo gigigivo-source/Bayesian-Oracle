@@ -52,9 +52,10 @@ export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   "OpenLigaDB": openligadbSource,
   // Keyed opt-in and fail-soft; no probe without HIGHLIGHTLY_KEY.
   "Highlightly": highlightlySource,
-  // DISABLED — the default matches.csv endpoint is 404 (repository data is
-  // organized as dataset subdirectories), and the handler requires a large CSV
-  // download with a 20s minimum timeout. Re-enable with a valid URL and budget.
+  // DISABLED — the configured main/data/matches.csv URL is 404; the checked
+  // master tree has no consolidated matches.csv (data is split into datasets).
+  // The handler also needs a large download and a 20s minimum timeout, beyond
+  // the normal source budget. Re-enable only with a verified URL and budget.
   // "GitHubDatasets": githubDatasetsSource,
 };
 
