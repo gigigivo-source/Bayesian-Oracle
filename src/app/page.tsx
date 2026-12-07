@@ -559,7 +559,7 @@ function Header({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
             </div>
           </a>
 
-          {/* Main nav — premium glass pill container */}
+          {/* Main nav — solid opaque pill container */}
           <nav className={GLASS_PILL_CONTAINER + " max-w-full flex-nowrap overflow-x-auto scrollbar-none"} aria-label="Main navigation">
             {mainTabs.map((t) => (
               <button

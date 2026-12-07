@@ -117,7 +117,7 @@ export const CARD_SURFACE =
  * a premium visual rhythm without a translucent gradient wash.
  */
 
-/** Accent keys for the glass card deck. */
+/** Accent keys for the fixture-card deck. */
 export type CardAccent = "amber" | "teal" | "violet" | "cyan" | "rose" | "emerald";
 
 /** Repeating colour cycle used when callers pass a list index. */
