@@ -1,4 +1,10 @@
 import type { TeamStats } from "../data/types";
+import {
+  isSubjectForFixture,
+  parseCanonicalMetricObservation,
+  type CanonicalMetricObservation,
+} from "../data/oracleContract";
+import { canonicalIdentityForStatsQuery } from "../data/oracleStatsService";
 
 export const PRE_MATCH_METRIC_KEYS = [
   "team_xg",
@@ -25,19 +31,31 @@ export interface HistoricalFixture {
   kickoff_at: string;
   /** The historical instant at which the Oracle is replayed. */
   prediction_at: string;
+  /** Whether the source supplied this cutoff or the loader applied a configured lead time. */
+  prediction_time_basis?: "source-reported" | "inferred-lead-time";
   home_team: string;
   away_team: string;
   neutral_site: boolean;
   /** Strictly point-in-time team data; actual results are held separately. */
   pre_match_stats?: HistoricalPreMatchStats;
+  /** Canonical archived observations (e.g. Phase 6 scraper snapshots), validated against this fixture. */
+  pre_match_observations?: CanonicalMetricObservation[];
 }
 
 export type HistoricalOddsPhase = "decision" | "closing";
+export type HistoricalOddsTimestampBasis =
+  | "source-reported"
+  | "inferred-decision-cutoff"
+  | "inferred-pre-kickoff-close";
 
 export interface HistoricalOddsQuote {
   fixture_id: string;
   phase: HistoricalOddsPhase;
   observed_at: string;
+  /** Timestamp provenance; inferred timestamps are never presented as source-reported. */
+  timestamp_basis?: HistoricalOddsTimestampBasis;
+  /** Raw odds column name when mapped from a tabular source. */
+  source_column?: string;
   market_label: string;
   selection: string;
   line: number | null;
@@ -255,12 +273,61 @@ function parseBoxScore(value: unknown, path: string): HistoricalBoxScore {
   return output;
 }
 
+function parsePreMatchObservations(
+  value: unknown,
+  path: string,
+  match: Pick<HistoricalFixture, "id" | "league_slug" | "kickoff_at" | "prediction_at" | "home_team" | "away_team">,
+): CanonicalMetricObservation[] {
+  const predictionAt = Date.parse(match.prediction_at);
+  const predictionDate = new Date(predictionAt).toISOString().slice(0, 10);
+  const identity = canonicalIdentityForStatsQuery({
+    leagueSlug: match.league_slug,
+    eventId: match.id,
+    homeTeam: match.home_team,
+    awayTeam: match.away_team,
+    date: match.kickoff_at,
+    state: "pre",
+  });
+
+  return arrayAt(value, path).map((raw, index) => {
+    const observationPath = `${path}[${index}]`;
+    const parsed = parseCanonicalMetricObservation(raw);
+    if (!parsed.success) {
+      throw new BacktestDatasetError(
+        observationPath,
+        parsed.issues[0]?.message ?? "invalid canonical observation.",
+      );
+    }
+    if (!isSubjectForFixture(parsed.data.subject, identity)) {
+      throw new BacktestDatasetError(observationPath, "subject identity does not match this fixture.");
+    }
+    if (![
+      "team_xG", "team_xGA", "goals_scored", "goals_conceded", "corner_average_per_game",
+    ].includes(parsed.data.metric)) {
+      throw new BacktestDatasetError(observationPath, "metric is not supported as a pre-match team observation.");
+    }
+    const sourceName = parsed.data.provenance.source_name;
+    const fetchMethod = parsed.data.provenance.fetch_method;
+    const recognizedSource = sourceName === "Oracle Academy" && fetchMethod === "local_dataset" ||
+      ["soccerdata", "qiuxiaoce"].includes(sourceName) && fetchMethod === "python_scraper";
+    if (!recognizedSource) {
+      throw new BacktestDatasetError(observationPath, "source provenance is not recognized for Phase 8 historical inputs.");
+    }
+    if (Date.parse(parsed.data.provenance.timestamp) > predictionAt ||
+      parsed.data.provenance.as_of_date > predictionDate) {
+      throw new BacktestDatasetError(observationPath, "observation provenance must not be later than prediction_at.");
+    }
+    return parsed.data as CanonicalMetricObservation;
+  });
+}
+
 function parseFixture(value: unknown, index: number): HistoricalFixture {
   const path = `fixtures[${index}]`;
   const input = recordAt(value, path);
   exactKeys(input, [
     "id", "league_slug", "league_name", "kickoff_at", "prediction_at",
-    "home_team", "away_team", "neutral_site", "pre_match_stats",
+    "prediction_time_basis", "home_team", "away_team", "neutral_site",
+    "pre_match_stats", "pre_match_observations",
   ], path);
 
   const kickoff = timestamp(input.kickoff_at, `${path}.kickoff_at`);
@@ -268,15 +335,15 @@ function parseFixture(value: unknown, index: number): HistoricalFixture {
   if (predictionAt.epoch_ms >= kickoff.epoch_ms) {
     throw new BacktestDatasetError(`${path}.prediction_at`, "must be strictly before kickoff.");
   }
-
-  let preMatchStats: HistoricalPreMatchStats | undefined;
-  if (input.pre_match_stats !== undefined && input.pre_match_stats !== null) {
-    preMatchStats = parsePreMatchStats(input.pre_match_stats, `${path}.pre_match_stats`);
-    if (Date.parse(preMatchStats.as_of) > predictionAt.epoch_ms) {
-      throw new BacktestDatasetError(`${path}.pre_match_stats.as_of`, "must not be later than prediction_at.");
-    }
+  if (input.prediction_time_basis !== undefined &&
+    input.prediction_time_basis !== "source-reported" &&
+    input.prediction_time_basis !== "inferred-lead-time") {
+    throw new BacktestDatasetError(`${path}.prediction_time_basis`, "unsupported prediction-time basis.");
   }
 
+  const id = requiredString(input.id, `${path}.id`);
+  const leagueSlug = requiredString(input.league_slug, `${path}.league_slug`);
+  const leagueName = requiredString(input.league_name, `${path}.league_name`);
   const homeTeam = requiredString(input.home_team, `${path}.home_team`);
   const awayTeam = requiredString(input.away_team, `${path}.away_team`);
   if (homeTeam.localeCompare(awayTeam, undefined, { sensitivity: "accent" }) === 0) {
@@ -286,16 +353,32 @@ function parseFixture(value: unknown, index: number): HistoricalFixture {
     throw new BacktestDatasetError(`${path}.neutral_site`, "expected a boolean.");
   }
 
-  return {
-    id: requiredString(input.id, `${path}.id`),
-    league_slug: requiredString(input.league_slug, `${path}.league_slug`),
-    league_name: requiredString(input.league_name, `${path}.league_name`),
+  const match = {
+    id,
+    league_slug: leagueSlug,
+    league_name: leagueName,
     kickoff_at: kickoff.value,
     prediction_at: predictionAt.value,
     home_team: homeTeam,
     away_team: awayTeam,
+  };
+  let preMatchStats: HistoricalPreMatchStats | undefined;
+  if (input.pre_match_stats !== undefined && input.pre_match_stats !== null) {
+    preMatchStats = parsePreMatchStats(input.pre_match_stats, `${path}.pre_match_stats`);
+    if (Date.parse(preMatchStats.as_of) > predictionAt.epoch_ms) {
+      throw new BacktestDatasetError(`${path}.pre_match_stats.as_of`, "must not be later than prediction_at.");
+    }
+  }
+  const preMatchObservations = input.pre_match_observations === undefined || input.pre_match_observations === null
+    ? undefined
+    : parsePreMatchObservations(input.pre_match_observations, `${path}.pre_match_observations`, match);
+
+  return {
+    ...match,
+    ...(input.prediction_time_basis ? { prediction_time_basis: input.prediction_time_basis } : {}),
     neutral_site: input.neutral_site as boolean | undefined ?? false,
     ...(preMatchStats ? { pre_match_stats: preMatchStats } : {}),
+    ...(preMatchObservations ? { pre_match_observations: preMatchObservations } : {}),
   };
 }
 
@@ -307,8 +390,8 @@ function parseOddsQuote(
   const path = `odds[${index}]`;
   const input = recordAt(value, path);
   exactKeys(input, [
-    "fixture_id", "phase", "observed_at", "market_label", "selection", "line",
-    "decimal_odds", "source", "bookmaker",
+    "fixture_id", "phase", "observed_at", "timestamp_basis", "source_column",
+    "market_label", "selection", "line", "decimal_odds", "source", "bookmaker",
   ], path);
 
   const fixtureId = requiredString(input.fixture_id, `${path}.fixture_id`);
@@ -318,6 +401,16 @@ function parseOddsQuote(
     throw new BacktestDatasetError(`${path}.phase`, "must be 'decision' or 'closing'.");
   }
   const observedAt = timestamp(input.observed_at, `${path}.observed_at`);
+  const timestampBasis = input.timestamp_basis;
+  if (timestampBasis !== undefined && timestampBasis !== "source-reported" &&
+    timestampBasis !== "inferred-decision-cutoff" && timestampBasis !== "inferred-pre-kickoff-close") {
+    throw new BacktestDatasetError(`${path}.timestamp_basis`, "unsupported odds timestamp basis.");
+  }
+  if ((timestampBasis === "inferred-decision-cutoff" && input.phase !== "decision") ||
+    (timestampBasis === "inferred-pre-kickoff-close" && input.phase !== "closing")) {
+    throw new BacktestDatasetError(`${path}.timestamp_basis`, "inferred odds timestamp basis does not match phase.");
+  }
+  const sourceColumn = optionalString(input.source_column, `${path}.source_column`);
   const predictionMs = Date.parse(fixture.prediction_at);
   const kickoffMs = Date.parse(fixture.kickoff_at);
   if (input.phase === "decision" && observedAt.epoch_ms > predictionMs) {
@@ -344,6 +437,8 @@ function parseOddsQuote(
     fixture_id: fixtureId,
     phase: input.phase,
     observed_at: observedAt.value,
+    ...(timestampBasis ? { timestamp_basis: timestampBasis } : {}),
+    ...(sourceColumn ? { source_column: sourceColumn } : {}),
     market_label: requiredString(input.market_label, `${path}.market_label`),
     selection: requiredString(input.selection, `${path}.selection`),
     line,

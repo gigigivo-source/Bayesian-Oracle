@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { canonicalIdentityForStatsQuery } from "../data/oracleStatsService";
 import {
   BacktestDatasetError,
   ingestHistoricalDataset,
@@ -107,6 +108,12 @@ describe("historical backtest ingestion", () => {
     })).toThrow(/decimal odds must be greater than 1/);
 
     expect(() => ingestHistoricalDataset({
+      fixtures: [fixture],
+      odds: [{ ...odds[0], timestamp_basis: "inferred-pre-kickoff-close" }],
+      results,
+    })).toThrow(/timestamp basis does not match phase/);
+
+    expect(() => ingestHistoricalDataset({
       fixtures: [fixture, fixture],
       odds: [],
       results: [],
@@ -117,6 +124,95 @@ describe("historical backtest ingestion", () => {
       odds: [],
       results: [{ ...results[0], fixture_id: "missing" }],
     })).toThrow(/does not reference a known fixture/);
+  });
+
+  it("validates archived canonical observations against fixture identity and prediction cutoff", () => {
+    const identity = canonicalIdentityForStatsQuery({
+      leagueSlug: fixture.league_slug,
+      eventId: fixture.id,
+      homeTeam: fixture.home_team,
+      awayTeam: fixture.away_team,
+      date: fixture.kickoff_at,
+      state: "pre",
+    });
+    const observation = {
+      metric: "team_xG",
+      value: 1.4,
+      unit: "goals",
+      measurement_basis: "season_average",
+      subject: {
+        entity_type: "team",
+        canonical_team_id: identity.canonical_home_team_id,
+        canonical_competition_id: identity.canonical_competition_id,
+        canonical_event_id: identity.canonical_event_id,
+        home_away_orientation: "home",
+      },
+      provenance: {
+        source_name: "soccerdata",
+        timestamp: "2025-01-01T17:00:00.000Z",
+        as_of_date: "2025-01-01",
+        measurement_basis: "season_average",
+        sample_size: 8,
+        fetch_method: "python_scraper",
+      },
+    };
+    const accepted = ingestHistoricalDataset({
+      fixtures: [{ ...fixture, pre_match_observations: [observation] }],
+      odds,
+      results,
+    });
+    expect(accepted.fixtures[0]?.pre_match_observations?.[0]?.value).toBe(1.4);
+
+    expect(() => ingestHistoricalDataset({
+      fixtures: [{
+        ...fixture,
+        pre_match_observations: [{
+          ...observation,
+          provenance: { ...observation.provenance, source_name: "unverified-source" },
+        }],
+      }],
+      odds,
+      results,
+    })).toThrow(/source provenance is not recognized/);
+
+    expect(() => ingestHistoricalDataset({
+      fixtures: [{
+        ...fixture,
+        pre_match_observations: [{
+          ...observation,
+          metric: "raw_corner_count",
+          unit: "corners",
+          measurement_basis: "match_observation",
+          provenance: { ...observation.provenance, measurement_basis: "match_observation" },
+        }],
+      }],
+      odds,
+      results,
+    })).toThrow(/metric is not supported as a pre-match team observation/);
+
+    expect(() => ingestHistoricalDataset({
+      fixtures: [{
+        ...fixture,
+        pre_match_observations: [{
+          ...observation,
+          provenance: { ...observation.provenance, timestamp: "2025-01-01T17:31:00.000Z" },
+        }],
+      }],
+      odds,
+      results,
+    })).toThrow(/observation provenance must not be later than prediction_at/);
+
+    expect(() => ingestHistoricalDataset({
+      fixtures: [{
+        ...fixture,
+        pre_match_observations: [{
+          ...observation,
+          subject: { ...observation.subject, canonical_event_id: "event:eng-1:other-fixture" },
+        }],
+      }],
+      odds,
+      results,
+    })).toThrow(/subject identity does not match this fixture/);
   });
 
   it("rejects malformed JSON with a path-aware dataset error", () => {

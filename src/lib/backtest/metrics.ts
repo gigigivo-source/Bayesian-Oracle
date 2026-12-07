@@ -11,7 +11,8 @@ export type SettledBacktestOutcome = "won" | "lost" | "push";
 export interface BacktestFinancialEntry {
   outcome: SettledBacktestOutcome;
   stake_units: number;
-  closing_odds: number;
+  /** Odds actually available when the bet was placed; closing odds are only for CLV. */
+  entry_odds: number;
 }
 
 export interface BacktestFinancialMetrics {
@@ -147,10 +148,10 @@ export function profitForEntry(entry: BacktestFinancialEntry): number {
   if (!Number.isFinite(entry.stake_units) || entry.stake_units <= 0) {
     throw new Error("Stake must be a positive finite number.");
   }
-  if (!Number.isFinite(entry.closing_odds) || entry.closing_odds <= 1) {
-    throw new Error("Closing odds must be finite decimal odds greater than 1.");
+  if (!Number.isFinite(entry.entry_odds) || entry.entry_odds <= 1) {
+    throw new Error("Entry odds must be finite decimal odds greater than 1.");
   }
-  if (entry.outcome === "won") return entry.stake_units * (entry.closing_odds - 1);
+  if (entry.outcome === "won") return entry.stake_units * (entry.entry_odds - 1);
   if (entry.outcome === "lost") return -entry.stake_units;
   return 0;
 }

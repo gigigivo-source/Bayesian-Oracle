@@ -211,12 +211,11 @@ function observationForSide(
   } as CanonicalMetricObservation;
 }
 
-function localHistoricalAdapter(
+function localHistoricalAdapters(
   fixture: HistoricalFixture,
   identity: ReturnType<typeof canonicalIdentityForStatsQuery>,
-): MockSourceAdapter | null {
-  if (!fixture.pre_match_stats) return null;
-  const observations = [
+): MockSourceAdapter[] {
+  const aggregateObservations = fixture.pre_match_stats ? [
     ...PRE_MATCH_OBSERVATION_MAP.flatMap(({ pre_match_key, metric, unit }) => {
       const value = fixture.pre_match_stats?.home[pre_match_key];
       return value === undefined ? [] : [observationForSide(fixture, identity, "home", metric, unit, value)];
@@ -225,22 +224,51 @@ function localHistoricalAdapter(
       const value = fixture.pre_match_stats?.away[pre_match_key];
       return value === undefined ? [] : [observationForSide(fixture, identity, "away", metric, unit, value)];
     }),
-  ];
-  if (observations.length === 0) return null;
+  ] : [];
+  const adapters: MockSourceAdapter[] = [];
+  if (aggregateObservations.length > 0) {
+    adapters.push({
+      source_name: LOCAL_HISTORICAL_SOURCE,
+      supports: ORACLE_TEAM_METRIC_FIELDS,
+      speed_tier: "fast",
+      reliability: 1,
+      credentials_available: true,
+      timeout_ms: 3_000,
+      fetch_method: "local_dataset",
+      fetch: async (request) => ({
+        kind: "observations",
+        observations: aggregateObservations.filter((observation) =>
+          request.fields.includes(observation.metric),
+        ),
+      }),
+    });
+  }
 
-  return {
-    source_name: LOCAL_HISTORICAL_SOURCE,
-    supports: ORACLE_TEAM_METRIC_FIELDS,
-    speed_tier: "fast",
-    reliability: 1,
-    credentials_available: true,
-    timeout_ms: 3_000,
-    fetch_method: "local_dataset",
-    fetch: async (request) => ({
-      kind: "observations",
-      observations: observations.filter((observation) => request.fields.includes(observation.metric)),
-    }),
-  };
+  const archivedBySource = new Map<string, CanonicalMetricObservation[]>();
+  for (const observation of fixture.pre_match_observations ?? []) {
+    const source = observation.provenance.source_name;
+    const existing = archivedBySource.get(source) ?? [];
+    existing.push(observation);
+    archivedBySource.set(source, existing);
+  }
+  for (const [sourceName, observations] of archivedBySource) {
+    const methods = new Set(observations.map((observation) => observation.provenance.fetch_method));
+    const fetchMethod = methods.size === 1 ? observations[0]?.provenance.fetch_method : undefined;
+    adapters.push({
+      source_name: sourceName,
+      supports: [...new Set(observations.map((observation) => observation.metric))],
+      speed_tier: "fast",
+      reliability: fetchMethod === "python_scraper" ? 0.68 : 1,
+      credentials_available: true,
+      timeout_ms: 3_000,
+      ...(fetchMethod ? { fetch_method: fetchMethod } : {}),
+      fetch: async (request) => ({
+        kind: "observations",
+        observations: observations.filter((observation) => request.fields.includes(observation.metric)),
+      }),
+    });
+  }
+  return adapters;
 }
 
 function oracleStatsFromLifecycle(
@@ -282,11 +310,11 @@ async function askForHistoricalData(
   const orchestrator = options.orchestrator ?? oracleOrchestrator;
   const query = statsQueryForFixture(fixture);
   const identity = canonicalIdentityForStatsQuery(query);
-  const adapter = localHistoricalAdapter(fixture, identity);
+  const adapters = localHistoricalAdapters(fixture, identity);
 
   const handle = orchestrator.ask(
     { fixture: identity, requested_fields: ORACLE_TEAM_METRIC_FIELDS },
-    adapter ? [adapter] : [],
+    adapters,
     { global_deadline_ms: options.global_deadline_ms ?? 3_000 },
   );
   return handle.completion;
@@ -477,7 +505,7 @@ export async function runBacktest(
       const financialEntry: BacktestFinancialEntry = {
         outcome,
         stake_units: stakeUnits,
-        closing_odds: closingQuote.decimal_odds,
+        entry_odds: decisionQuote.decimal_odds,
       };
       financialEntries.push(financialEntry);
       settledBets.push({

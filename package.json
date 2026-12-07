@@ -15,7 +15,8 @@
     "build:verify": "next build --webpack",
     "db:push": "drizzle-kit push --config=drizzle.config.json",
     "db:studio": "drizzle-kit studio --config=drizzle.config.json",
-    "verify:keys": "tsx scripts/verify-keys.ts"
+    "verify:keys": "tsx scripts/verify-keys.ts",
+    "backtest:historical": "tsx scripts/backtest-historical.ts"
   },
   "dependencies": {
     "@sindicuab/sofascore-api": "^0.1.7",

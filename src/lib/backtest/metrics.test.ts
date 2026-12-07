@@ -104,9 +104,9 @@ describe("backtest market and financial metrics", () => {
 
   it("calculates flat-stake PnL, ROI, yield, and mean CLV", () => {
     const metrics = summarizeFinancialMetrics([
-      { outcome: "won", stake_units: 1, closing_odds: 2 },
-      { outcome: "lost", stake_units: 1, closing_odds: 1.5 },
-      { outcome: "push", stake_units: 1, closing_odds: 3 },
+      { outcome: "won", stake_units: 1, entry_odds: 2 },
+      { outcome: "lost", stake_units: 1, entry_odds: 1.5 },
+      { outcome: "push", stake_units: 1, entry_odds: 3 },
     ], [10, 20]);
 
     expect(metrics).toEqual({
@@ -121,7 +121,7 @@ describe("backtest market and financial metrics", () => {
       average_clv_pct: 15,
       clv_samples: 2,
     });
-    expect(profitForEntry({ outcome: "won", stake_units: 2, closing_odds: 2.5 })).toBe(3);
+    expect(profitForEntry({ outcome: "won", stake_units: 2, entry_odds: 2.5 })).toBe(3);
     expect(summarizeFinancialMetrics([], []).roi_pct).toBeNull();
     expect(summarizeFinancialMetrics([], []).yield_pct).toBeNull();
     expect(summarizeFinancialMetrics([], []).average_clv_pct).toBeNull();

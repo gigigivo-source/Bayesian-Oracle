@@ -119,9 +119,9 @@ describe("historical backtest replay", () => {
         wins: 1,
         losses: 1,
         total_stake_units: 2,
-        net_profit_units: 0,
-        roi_pct: 0,
-        yield_pct: 0,
+        net_profit_units: 0.1,
+        roi_pct: 5,
+        yield_pct: 5,
         average_clv_pct: 5,
         clv_samples: 2,
       },
@@ -130,7 +130,7 @@ describe("historical backtest replay", () => {
       decision_odds: 2.1,
       closing_odds: 2,
       outcome: "won",
-      profit_units: 1,
+      profit_units: 1.1,
       clv_pct: 5,
     });
   });
