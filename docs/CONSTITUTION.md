@@ -67,6 +67,7 @@ These are operational and architectural rules. They have the same force as the s
 
 ### Process
 
+- **Read the Constitution first.** At the start of every task, read the current `docs/CONSTITUTION.md` before any other repository action. If it cannot be read, say so and pause before proceeding.
 - **Execute within scope.** Do not ask for permission to proceed with defined tasks. However, report-only/ideation tasks still mean no file or Git changes.
 - **Audit order: UI → API → logic → data → UI.** Both ends, so a data defect is never described only from the code's point of view.
 - **Push branches immediately after a coding task is complete and validated.** Do not leave code uncommitted.
