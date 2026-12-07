@@ -180,6 +180,15 @@ describe("selector null-lambda boundary", () => {
     expect(classic.breakdown.marketConfidence).toBe(0.8);
     expect(classic.excludedFactors).not.toContain("marketConfidence");
   });
+
+  it("excludes the Classic market-confidence factor for an empty odds block", () => {
+    const oddsMarket = market("Total Goals O/U 2.5", "goals", "Over 2.5");
+    const classic = scoreMarketClassic(oddsMarket, baseLam(), HOME, AWAY, undefined, {
+      context: { odds: {} } as never,
+    });
+
+    expect(classic.excludedFactors).toContain("marketConfidence");
+  });
 });
 
 // ─── 12-factor balanced composite ─────────────────────────────────────────────

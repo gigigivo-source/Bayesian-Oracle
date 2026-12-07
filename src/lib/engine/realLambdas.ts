@@ -594,11 +594,9 @@ export function buildRealLambdas(
 
     metric(`${side}Corners` as RealLambdaField, [
       { value: teamStats?.avgCornersPerGame, source: `canonical stats.${side}.avgCornersPerGame` },
-      { value: teamStats?.corners, source: `canonical stats.${side}.corners` },
     ], profile?.corners, "corners", `${prefix}corners`);
     metric(`${side}Cards` as RealLambdaField, [
       { value: teamStats?.avgCardsPerGame, source: `canonical stats.${side}.avgCardsPerGame` },
-      { value: teamStats?.yellowCards, source: `canonical stats.${side}.yellowCards` },
     ], profile?.cards, "cards", `${prefix}yellow cards`);
     metric(`${side}Sot` as RealLambdaField, [
       { value: teamStats?.shotsOnTarget, source: `canonical stats.${side}.shotsOnTarget` },
@@ -820,10 +818,10 @@ export function buildRealLambdas(
       : null));
   addProvenance("homeSotAvg", fields.homeSot, statOrProfileLineage("home", ["shotsOnTarget"], "sot"));
   addProvenance("awaySotAvg", fields.awaySot, statOrProfileLineage("away", ["shotsOnTarget"], "sot"));
-  addProvenance("homeCornersAvg", fields.homeCorners, statOrProfileLineage("home", ["avgCornersPerGame", "corners"], "corners"));
-  addProvenance("awayCornersAvg", fields.awayCorners, statOrProfileLineage("away", ["avgCornersPerGame", "corners"], "corners"));
-  addProvenance("homeCardsAvg", fields.homeCards, statOrProfileLineage("home", ["avgCardsPerGame", "yellowCards"], "cards"));
-  addProvenance("awayCardsAvg", fields.awayCards, statOrProfileLineage("away", ["avgCardsPerGame", "yellowCards"], "cards"));
+  addProvenance("homeCornersAvg", fields.homeCorners, statOrProfileLineage("home", ["avgCornersPerGame"], "corners"));
+  addProvenance("awayCornersAvg", fields.awayCorners, statOrProfileLineage("away", ["avgCornersPerGame"], "corners"));
+  addProvenance("homeCardsAvg", fields.homeCards, statOrProfileLineage("home", ["avgCardsPerGame"], "cards"));
+  addProvenance("awayCardsAvg", fields.awayCards, statOrProfileLineage("away", ["avgCardsPerGame"], "cards"));
   addProvenance("homeFoulsAvg", fields.homeFouls, statOrProfileLineage("home", ["fouls"], "fouls"));
   addProvenance("awayFoulsAvg", fields.awayFouls, statOrProfileLineage("away", ["fouls"], "fouls"));
   addProvenance("homePossessionPct", homePossessionPct, statOrProfileLineage("home", ["possession"], "possession"));

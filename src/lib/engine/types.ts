@@ -129,6 +129,14 @@ export interface StatisticalSourceAttempt {
   reason?: string;
 }
 
+/** Fields supplied by the legacy match-context source mesh. */
+export type ContextDataField =
+  | "formHome" | "formAway" | "h2h" | "homeXG" | "awayXG"
+  | "homeAvgGoalsLast5" | "awayAvgGoalsLast5"
+  | "leagueTablePositionHome" | "leagueTablePositionAway"
+  | "injuriesHome" | "injuriesAway" | "oddsMovement"
+  | "homeFormation" | "awayFormation";
+
 /** Single top pick as surfaced to the UI / accumulator engine */
 export interface EnginePick {
   name:        string;
@@ -331,6 +339,8 @@ export interface EngineResult {
   marketOddsAttempts?: MarketOddsAttempt[];
   /** Exact source attribution for each canonical home/away stat field. */
   fieldSources?: StatsFieldSources;
+  /** Exact provider attribution for legacy context fields, retaining home/away distinctions. */
+  contextFieldSources?: Partial<Record<ContextDataField, string>>;
   /** Effective source order used by this legacy Oracle stats fetch. */
   statsSourcePriority?: string[];
   /** Sanitized source statuses; request URLs/headers are intentionally omitted. */
