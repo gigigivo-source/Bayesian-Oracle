@@ -389,8 +389,17 @@ function httpSummary(calls: SourceHttpCall[]): string {
 function describeFailure(
   calls: SourceHttpCall[],
   error?: string,
+  rateLimited = false,
 ): { reason: string; detail: string } {
   if (error) return { reason: "handler-threw", detail: `handler threw: ${error}` };
+
+  const summary = httpSummary(calls);
+  if (rateLimited && !calls.some((call) => call.status === "rate-limited")) {
+    const detail = calls.length > 0
+      ? summary
+      : "local provider request window exhausted before an outbound request";
+    return { reason: "rate-limited", detail: `rate-limited (cooldown armed) — ${detail}` };
+  }
 
   if (calls.length === 0) {
     return {
@@ -402,7 +411,6 @@ function describeFailure(
   }
 
   const statuses = new Set(calls.map((c) => c.status));
-  const summary = httpSummary(calls);
 
   if (statuses.has("timeout")) {
     return { reason: "timeout", detail: `timeout after ${summary}` };
@@ -796,23 +804,30 @@ export class StatsAggregator {
   private async trySource(
     source: string,
     match: MatchStatsQuery,
-  ): Promise<{ payload: SourcePayload | null; error?: string; http: SourceHttpCall[] }> {
+  ): Promise<{
+    payload: SourcePayload | null;
+    error?: string;
+    http: SourceHttpCall[];
+    rateLimited: boolean;
+  }> {
     const handler = this.handlers[source as StatSourceName];
-    if (!handler) return { payload: null, http: [] };
-    if (this.isCoolingDown(source)) return { payload: null, http: [] };
+    if (!handler) return { payload: null, http: [], rateLimited: false };
+    if (this.isCoolingDown(source)) return { payload: null, http: [], rateLimited: false };
 
     const tracker = { rateLimited: false, calls: [] as SourceHttpCall[] };
     const ctx = this.buildContext(source, tracker);
 
     try {
-      if (!this.gateAllows(handler, match, source)) return { payload: null, http: tracker.calls };
+      if (!this.gateAllows(handler, match, source)) {
+        return { payload: null, http: tracker.calls, rateLimited: tracker.rateLimited };
+      }
       const payload = await handler.fetch(match, ctx);
       if (tracker.rateLimited) this.setCooldown(source);
-      return { payload, http: tracker.calls };
+      return { payload, http: tracker.calls, rateLimited: tracker.rateLimited };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logSink(`[stats:${source}] source threw (treated as unavailable): ${message}`);
-      return { payload: null, error: message, http: tracker.calls };
+      return { payload: null, error: message, http: tracker.calls, rateLimited: tracker.rateLimited };
     }
   }
 
@@ -938,10 +953,10 @@ export class StatsAggregator {
       // Merge in priority order (live[] preserves the level's order).
       for (let i = 0; i < live.length; i++) {
         const source = live[i];
-        const { payload, error, http } = settled[i];
+        const { payload, error, http, rateLimited } = settled[i];
 
         if (!payload) {
-          const failure = describeFailure(http, error);
+          const failure = describeFailure(http, error, rateLimited);
           attempts.push({
             source,
             status: error ? "error" : "empty",

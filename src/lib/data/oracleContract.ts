@@ -68,6 +68,8 @@ export interface MetricProvenance<B extends MeasurementBasis = MeasurementBasis>
   measurement_basis: B;
   /** Null means the source did not report a sample count; it is not inferred. */
   sample_size: number | null;
+  /** Present only when the source was invoked through the approved Python bridge. */
+  fetch_method?: "python_scraper";
 }
 
 type MetricUnitFor<M extends CanonicalMetricKey> =
@@ -157,6 +159,8 @@ const PROVENANCE_KEYS = [
   "sample_size",
 ] as const;
 
+const OPTIONAL_PROVENANCE_KEYS = ["fetch_method"] as const;
+
 const TEAM_SUBJECT_KEYS = [
   "entity_type",
   "canonical_team_id",
@@ -182,9 +186,10 @@ function exactKeyIssues(
   record: Record<string, unknown>,
   expectedKeys: readonly string[],
   path: string,
+  optionalKeys: readonly string[] = [],
 ): ContractIssue[] {
   const issues: ContractIssue[] = [];
-  const allowed = new Set(expectedKeys);
+  const allowed = new Set([...expectedKeys, ...optionalKeys]);
 
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) {
@@ -413,8 +418,22 @@ export function parseCanonicalMetricObservation<
       message: "Provenance must be an object.",
     });
   } else {
-    const sourceIssues = exactKeyIssues(input.provenance, PROVENANCE_KEYS, "provenance");
+    const sourceIssues = exactKeyIssues(
+      input.provenance,
+      PROVENANCE_KEYS,
+      "provenance",
+      OPTIONAL_PROVENANCE_KEYS,
+    );
     issues.push(...sourceIssues);
+
+    if (hasOwn(input.provenance, "fetch_method") &&
+      input.provenance.fetch_method !== "python_scraper") {
+      issues.push({
+        code: "invalid-provenance",
+        path: "provenance.fetch_method",
+        message: "fetch_method, when present, must be 'python_scraper'.",
+      });
+    }
 
     if (!isNonEmptyString(input.provenance.source_name)) {
       issues.push({
@@ -469,6 +488,9 @@ export function parseCanonicalMetricObservation<
         as_of_date: input.provenance.as_of_date as string,
         measurement_basis: input.provenance.measurement_basis as MeasurementBasis,
         sample_size: input.provenance.sample_size as number | null,
+        ...(hasOwn(input.provenance, "fetch_method")
+          ? { fetch_method: input.provenance.fetch_method as "python_scraper" }
+          : {}),
       };
     }
   }
@@ -665,22 +687,29 @@ function isAttemptComplete<M extends CanonicalMetricKey>(
   return true;
 }
 
-function observationSignature<M extends CanonicalMetricKey>(
+function observationSubjectSignature<M extends CanonicalMetricKey>(
   observation: CanonicalMetricObservationFor<M>,
 ): string {
   const subject = observation.subject;
   const playerId = subject.entity_type === "player" ? subject.canonical_player_id : null;
   return JSON.stringify([
-    observation.metric,
-    observation.value,
-    observation.unit,
-    observation.measurement_basis,
     subject.entity_type,
     subject.canonical_team_id,
     subject.canonical_competition_id,
     subject.canonical_event_id,
     subject.home_away_orientation,
     playerId,
+  ]);
+}
+
+function observationEvidenceSignature<M extends CanonicalMetricKey>(
+  observation: CanonicalMetricObservationFor<M>,
+): string {
+  return JSON.stringify([
+    observation.metric,
+    observation.value,
+    observation.unit,
+    observation.measurement_basis,
     observation.provenance.as_of_date,
   ]);
 }
@@ -752,9 +781,15 @@ export function resolveFieldLifecycle<M extends CanonicalMetricKey>(
   });
 
   if (observations.length > 0) {
-    const signatures = new Set(observations.map((observation) => observationSignature(observation)));
+    const signaturesBySubject = new Map<string, Set<string>>();
+    for (const observation of observations) {
+      const subjectSignature = observationSubjectSignature(observation);
+      const evidence = signaturesBySubject.get(subjectSignature) ?? new Set<string>();
+      evidence.add(observationEvidenceSignature(observation));
+      signaturesBySubject.set(subjectSignature, evidence);
+    }
     const nonEmptyObservations = asNonEmptyArray(observations);
-    if (signatures.size > 1) {
+    if ([...signaturesBySubject.values()].some((signatures) => signatures.size > 1)) {
       return {
         status: "conflicting",
         metric: input.metric,

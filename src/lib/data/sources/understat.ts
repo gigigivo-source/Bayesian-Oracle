@@ -315,6 +315,7 @@ export const understatSource: SourceHandler = {
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
     if (match.state === "pre") {
+      ctx.reportMeasurementBasis?.("season_average");
       const leagueSlug = UNDERSTAT_LEAGUE_SLUGS[match.leagueSlug];
       if (!leagueSlug) {
         ctx.log(`[Understat] League ${match.leagueSlug} not in the Big-5 map — skipping.`);
@@ -397,7 +398,13 @@ export const understatSource: SourceHandler = {
     // Verify the fixture (when team names are available).
     const hTitle = asString(teams?.h?.title);
     const aTitle = asString(teams?.a?.title);
-    if (hTitle && aTitle && !(understatNamesMatch(hTitle, match.homeTeam) && understatNamesMatch(aTitle, match.awayTeam))) {
+    if (!hTitle || !aTitle) {
+      ctx.reportFailure?.("provider-no-data");
+      ctx.log(`[Understat] Match page ${matchId} omitted team names — refusing to attribute its shots.`);
+      return null;
+    }
+    if (!(understatNamesMatch(hTitle, match.homeTeam) && understatNamesMatch(aTitle, match.awayTeam))) {
+      ctx.reportFailure?.("identity-mismatch");
       ctx.log(`[Understat] Match page ${matchId} is a different fixture (${hTitle} vs ${aTitle}) — skipping.`);
       return null;
     }
@@ -433,6 +440,7 @@ export const understatSource: SourceHandler = {
       ctx.log(`[Understat] Match ${matchId} page carried no shotsData — skipping.`);
       return null;
     }
+    ctx.reportMeasurementBasis?.("match_observation");
     return { home: homeOut, away: awayOut };
   },
 };

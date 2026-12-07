@@ -39,6 +39,7 @@ import {
 import {
   thesportsdbSource,
   resetTheSportsDbNotice,
+  resetTheSportsDbRateLimitForTests,
 } from "./thesportsdb";
 import { HIGHLIGHTLY_CAPABILITIES, highlightlySource } from "./highlightly";
 import { datafcSource } from "./datafc";
@@ -112,6 +113,7 @@ beforeEach(() => {
   clearFixtureIdCache();
   resetFbrefRateLimiter();
   resetTheSportsDbNotice();
+  resetTheSportsDbRateLimitForTests();
 });
 
 afterEach(() => {
@@ -450,6 +452,38 @@ describe("TheSportsDB", () => {
     expect(payload!.home.shots).toBe(14);
     expect(calls[0]).toContain("/api/v1/json/3/lookupevent.php");
     expect(lines.some((l) => l.includes("[TheSportsDB] Using free test key (rate-limited)."))).toBe(true);
+  });
+
+  it("enforces the 30-request rolling window on the shared source handler", async () => {
+    delete process.env.THESPORTSDB_KEY;
+    const { calls } = stubFetch([{
+      match: /lookupevent[.]php[?]id=/,
+      status: 404,
+      body: { events: [] },
+    }]);
+    const reportRateLimit = vi.fn();
+
+    for (let request = 0; request < 31; request += 1) {
+      await thesportsdbSource.fetch(
+        { ...MATCH, eventId: `tsdb:${123_000 + request}`, state: "post" },
+        makeCtx({}, [], reportRateLimit),
+      );
+    }
+
+    expect(calls).toHaveLength(30);
+    expect(reportRateLimit).toHaveBeenCalledTimes(1);
+    expect(calls.every((url) => url.includes("/api/v1/json/3/lookupevent.php"))).toBe(true);
+
+    const aggregator = new StatsAggregator({
+      handlers: { TheSportsDB: thesportsdbSource },
+      log: () => {},
+    });
+    const trace = await aggregator.fetchWithTrace(
+      { ...MATCH, eventId: "tsdb:123999", state: "post" },
+      { force: true },
+    );
+    expect(trace.attempts.find((attempt) => attempt.source === "TheSportsDB")?.reason)
+      .toBe("rate-limited");
   });
 
   it("falls back to searchteams + eventslast last-5 averages when the event has no scores yet (pre-match)", async () => {

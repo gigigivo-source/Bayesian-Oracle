@@ -32,6 +32,7 @@
 // the eventslast fallback contributes last-5 per-match goal averages,
 // consistent with the other sources' pre-match historical paths.
 
+import type { HttpResult } from "../http";
 import type { SourceContext, SourceHandler } from "./context";
 import { asArray, asNumber, asNumberLoose, asRecord, asString, namesMatch, roundTo } from "./shared";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField, StatKey } from "../types";
@@ -40,6 +41,10 @@ const BASE = "https://www.thesportsdb.com/api/v1/json";
 
 /** Public free test key — used when THESPORTSDB_KEY is not set. Rate-limited. */
 export const FREE_TEST_KEY = "3";
+
+const REQUEST_LIMIT_PER_MINUTE = 30;
+const REQUEST_WINDOW_MS = 60_000;
+const requestTimesByKey = new Map<string, number[]>();
 
 let freeKeyNoticeLogged = false;
 
@@ -56,6 +61,30 @@ function resolveKey(ctx: { env: (name: string) => string; log: (m: string) => vo
 /** Reset the free-key notice (tests). */
 export function resetTheSportsDbNotice(): void {
   freeKeyNoticeLogged = false;
+}
+
+/** Reset the shared per-key request window (tests). */
+export function resetTheSportsDbRateLimitForTests(): void {
+  requestTimesByKey.clear();
+}
+
+function withTheSportsDbRateLimit(ctx: SourceContext, key: string): SourceContext {
+  return {
+    ...ctx,
+    http: async (url, options) => {
+      const currentTime = ctx.now();
+      const now = Number.isFinite(currentTime) ? currentTime : Date.now();
+      const recent = (requestTimesByKey.get(key) ?? [])
+        .filter((requestedAt) => now - requestedAt < REQUEST_WINDOW_MS);
+      if (recent.length >= REQUEST_LIMIT_PER_MINUTE) {
+        requestTimesByKey.set(key, recent);
+        return { status: "rate-limited", httpStatus: 429 };
+      }
+      recent.push(now);
+      requestTimesByKey.set(key, recent);
+      return ctx.http(url, options);
+    },
+  };
 }
 
 export const THESPORTSDB_CAPABILITIES: StatField[] = [
@@ -92,6 +121,24 @@ function eventRows(data: unknown): unknown[] {
   return asArray(rec.events);
 }
 
+type RestrictedResponseReason = "rate-limited" | "access-denied";
+type StopProviderPass = (reason: RestrictedResponseReason) => void;
+
+function stopOnRestrictedResponse(
+  result: HttpResult,
+  stopProviderPass: StopProviderPass,
+): boolean {
+  if (result.status === "rate-limited") {
+    stopProviderPass("rate-limited");
+    return true;
+  }
+  if (result.status === "http-error" && result.httpStatus === 403) {
+    stopProviderPass("access-denied");
+    return true;
+  }
+  return false;
+}
+
 /**
  * Resolve a team name to its TheSportsDB id.
  * Same endpoint + params as dataMesh.ts tsdbResolve
@@ -103,11 +150,12 @@ async function resolveTeamId(
   teamName: string,
   base: string,
   ctx: SourceContext,
+  stopProviderPass: StopProviderPass,
 ): Promise<string | null> {
   const res = await ctx.http(`${base}/searchteams.php?t=${encodeURIComponent(teamName)}`, {
     timeoutMs: ctx.timeoutMs,
   });
-  if (res.status !== "ok") return null;
+  if (stopOnRestrictedResponse(res, stopProviderPass) || res.status !== "ok") return null;
   const teams = asArray(asRecord(res.data)?.teams);
   for (const t of teams) {
     const rec = asRecord(t);
@@ -115,8 +163,11 @@ async function resolveTeamId(
     const id = asString(rec?.idTeam);
     if (name && id && namesMatch(name, teamName)) return id;
   }
-  // No fuzzy hit — fall back to the first result exactly like dataMesh.ts.
-  return asString(asRecord(teams[0])?.idTeam);
+  if (teams.length > 0) {
+    ctx.reportFailure?.("identity-mismatch");
+    ctx.log(`[TheSportsDB] Search results for ${teamName} contained no verified team-name match — rejecting the fallback.`);
+  }
+  return null;
 }
 
 interface PastEvent {
@@ -136,11 +187,12 @@ async function lastEvents(
   teamId: string,
   base: string,
   ctx: SourceContext,
+  stopProviderPass: StopProviderPass,
 ): Promise<PastEvent[]> {
   const res = await ctx.http(`${base}/eventslast.php?id=${encodeURIComponent(teamId)}`, {
     timeoutMs: ctx.timeoutMs,
   });
-  if (res.status !== "ok") return [];
+  if (stopOnRestrictedResponse(res, stopProviderPass) || res.status !== "ok") return [];
   const out: PastEvent[] = [];
   for (const e of asArray(asRecord(res.data)?.results)) {
     const rec = asRecord(e);
@@ -189,6 +241,18 @@ export const thesportsdbSource: SourceHandler = {
   async fetch(match, ctx): Promise<SourcePayload | null> {
     const key = resolveKey(ctx);
     const base = `${BASE}/${key}`;
+    const sourceContext = withTheSportsDbRateLimit(ctx, key);
+    let providerPassStopped = false;
+    const stopProviderPass: StopProviderPass = (reason) => {
+      if (providerPassStopped) return;
+      providerPassStopped = true;
+      if (reason === "rate-limited") {
+        ctx.reportRateLimit?.("TheSportsDB HTTP 429; stopping this provider pass");
+      } else {
+        ctx.reportFailure?.("environment-unreachable");
+      }
+      ctx.log(`[TheSportsDB] ${reason === "rate-limited" ? "Rate limited" : "HTTP 403 access denied"} — stopping this provider pass without alternate-endpoint retries.`);
+    };
 
     let eventId: string | null = null;
     const namespaced = match.eventId.match(/^tsdb:(\d+)$/i);
@@ -199,9 +263,10 @@ export const thesportsdbSource: SourceHandler = {
     if (!eventId) {
       // Search by date + team pair.
       const day = match.date.slice(0, 10);
-      const search = await ctx.http(`${base}/eventsday.php?d=${day}&s=Soccer`, {
+      const search = await sourceContext.http(`${base}/eventsday.php?d=${day}&s=Soccer`, {
         timeoutMs: ctx.timeoutMs,
       });
+      if (stopOnRestrictedResponse(search, stopProviderPass)) return null;
       if (search.status === "ok") {
         for (const ev of eventRows(search.data)) {
           const rec = asRecord(ev);
@@ -216,17 +281,24 @@ export const thesportsdbSource: SourceHandler = {
     }
 
     if (eventId) {
-      const res = await ctx.http(`${base}/lookupevent.php?id=${encodeURIComponent(eventId)}`, {
+      const res = await sourceContext.http(`${base}/lookupevent.php?id=${encodeURIComponent(eventId)}`, {
         timeoutMs: ctx.timeoutMs,
       });
+      if (stopOnRestrictedResponse(res, stopProviderPass)) return null;
       if (res.status === "ok") {
         const ev = asRecord(eventRows(res.data)[0]);
         if (ev) {
           const homeName = asString(ev.strHomeTeam);
           const awayName = asString(ev.strAwayTeam);
-          const namesOk =
-            !homeName || !awayName || (namesMatch(homeName, match.homeTeam) && namesMatch(awayName, match.awayTeam));
-          if (namesOk) {
+          const namesOk = Boolean(
+            homeName && awayName &&
+            namesMatch(homeName, match.homeTeam) &&
+            namesMatch(awayName, match.awayTeam),
+          );
+          if (!namesOk) {
+            if (homeName || awayName) ctx.reportFailure?.("identity-mismatch");
+            ctx.log(`[TheSportsDB] Event ${eventId} did not verify as ${match.homeTeam} vs ${match.awayTeam} — refusing to use its fields.`);
+          } else {
             const hs = asNumber(ev.intHomeScore);
             const as2 = asNumber(ev.intAwayScore);
             const home: PartialTeamStats = {};
@@ -247,7 +319,10 @@ export const thesportsdbSource: SourceHandler = {
               else away[field] = value;
             }
 
-            if (hasAnyStats(home, away)) return { home, away };
+            if (hasAnyStats(home, away)) {
+              ctx.reportMeasurementBasis?.("match_observation");
+              return { home, away };
+            }
             ctx.log(`[TheSportsDB] Event ${eventId} has no usable fields yet (pre-match scores are null) — trying the eventslast fallback.`);
           }
         }
@@ -270,14 +345,14 @@ export const thesportsdbSource: SourceHandler = {
     // use successfully. Per-match AVERAGES are the correct pre-match model
     // inputs (cf. the other sources' historical paths).
     const [homeId, awayId] = await Promise.all([
-      resolveTeamId(match.homeTeam, base, ctx),
-      resolveTeamId(match.awayTeam, base, ctx),
+      resolveTeamId(match.homeTeam, base, sourceContext, stopProviderPass),
+      resolveTeamId(match.awayTeam, base, sourceContext, stopProviderPass),
     ]);
-    if (!homeId && !awayId) return null;
+    if (providerPassStopped || (!homeId && !awayId)) return null;
 
     const [homeEvents, awayEvents] = await Promise.all([
-      homeId ? lastEvents(homeId, base, ctx) : Promise.resolve([]),
-      awayId ? lastEvents(awayId, base, ctx) : Promise.resolve([]),
+      homeId ? lastEvents(homeId, base, sourceContext, stopProviderPass) : Promise.resolve([]),
+      awayId ? lastEvents(awayId, base, sourceContext, stopProviderPass) : Promise.resolve([]),
     ]);
     const homeAvg = homeId ? avgGoals(match.homeTeam, homeEvents) : null;
     const awayAvg = awayId ? avgGoals(match.awayTeam, awayEvents) : null;
@@ -298,6 +373,7 @@ export const thesportsdbSource: SourceHandler = {
         `${homeAvg ? `${homeAvg.scored}/${homeAvg.conceded}` : "n/a"} · ${match.awayTeam} ` +
         `${awayAvg ? `${awayAvg.scored}/${awayAvg.conceded}` : "n/a"} (scored/conceded per match).`,
     );
+    ctx.reportMeasurementBasis?.("rolling_average");
     return { home, away };
   },
 };

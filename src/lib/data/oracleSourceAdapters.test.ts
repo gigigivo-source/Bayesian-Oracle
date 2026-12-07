@@ -1,0 +1,695 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { HttpRequestOptions, HttpResult } from "./http";
+import {
+  type CanonicalFixtureIdentity,
+  type CanonicalMetricKey,
+  type CanonicalMetricObservation,
+  type SourceFailureReason,
+} from "./oracleContract";
+import {
+  createUniversalAskOrchestrator,
+  type MockSourceAdapter,
+  type MockSourceAdapterResponse,
+} from "./oracleOrchestrator";
+import {
+  clearFixtureIdCache,
+  clearTeamIdCache,
+} from "./sources/apiFootball";
+import { resetTheSportsDbRateLimitForTests } from "./sources/thesportsdb";
+import type { SourceContext } from "./sources/context";
+import type { MatchStatsQuery } from "./types";
+import {
+  createOracleSourceAdapters,
+  type OracleProviderSourceName,
+} from "./oracleSourceAdapters";
+import {
+  createPythonBypassAdapters,
+  createQiuxiaoceAdapter,
+  createSoccerdataAdapter,
+  type PythonScraperRunner,
+} from "./pythonScraperAdapters";
+
+const FIXTURE: CanonicalFixtureIdentity = {
+  canonical_competition_id: "league-1",
+  canonical_event_id: "event-1",
+  canonical_home_team_id: "team-arsenal",
+  canonical_away_team_id: "team-chelsea",
+};
+
+const API_MATCH: MatchStatsQuery = {
+  leagueSlug: "eng.1",
+  eventId: "apif:88001",
+  homeTeam: "Arsenal",
+  awayTeam: "Chelsea",
+  date: "2026-08-21T19:00:00Z",
+  state: "post",
+};
+
+const UNDERSTAT_MATCH: MatchStatsQuery = {
+  ...API_MATCH,
+  eventId: "understat:88002",
+};
+
+const THESPORTSDB_MATCH: MatchStatsQuery = {
+  ...API_MATCH,
+  eventId: "tsdb:88003",
+};
+
+const NOW = Date.parse("2026-08-21T20:15:00Z");
+
+type MockHttp = (url: string, options?: HttpRequestOptions) => Promise<HttpResult>;
+
+function makeContext(options: {
+  http: MockHttp;
+  apiKey?: string;
+}): { context: SourceContext; calls: Array<{ url: string; options?: HttpRequestOptions }> } {
+  const calls: Array<{ url: string; options?: HttpRequestOptions }> = [];
+  const context: SourceContext = {
+    http: async (url, requestOptions) => {
+      calls.push({ url, options: requestOptions });
+      return options.http(url, requestOptions);
+    },
+    env: (name) => name === "API_FOOTBALL_KEY" ? options.apiKey ?? "" : "",
+    timeoutMs: 3_000,
+    now: () => NOW,
+    log: vi.fn(),
+  };
+  return { context, calls };
+}
+
+function adapterFor(
+  sourceName: OracleProviderSourceName,
+  match: MatchStatsQuery,
+  context: SourceContext,
+  timeoutMs = 500,
+): MockSourceAdapter {
+  const adapter = createOracleSourceAdapters({
+    fixture: FIXTURE,
+    match,
+    context_for_source: () => context,
+    now: () => NOW,
+    timeout_ms: { [sourceName]: timeoutMs },
+  }).find((candidate) => candidate.source_name === sourceName);
+  if (!adapter) throw new Error(`Missing ${sourceName} adapter`);
+  return adapter;
+}
+
+async function ask(
+  adapter: MockSourceAdapter,
+  fields: readonly CanonicalMetricKey[],
+  deadlineMs = 1_000,
+) {
+  const orchestrator = createUniversalAskOrchestrator();
+  const handle = orchestrator.ask({ fixture: FIXTURE, requested_fields: fields }, [adapter], {
+    global_deadline_ms: deadlineMs,
+  });
+  return handle.completion;
+}
+
+function observationsFor(
+  result: Awaited<ReturnType<typeof ask>>,
+  metric: CanonicalMetricKey,
+): readonly CanonicalMetricObservation[] | undefined {
+  const state = result.fields[metric];
+  return state?.status === "observed" || state?.status === "conflicting"
+    ? state.observations
+    : undefined;
+}
+
+function failureReasons(
+  result: Awaited<ReturnType<typeof ask>>,
+  metric: CanonicalMetricKey,
+): SourceFailureReason[] {
+  return result.fields[metric]?.failures.map(({ reason }) => reason) ?? [];
+}
+
+beforeEach(() => {
+  clearFixtureIdCache();
+  clearTeamIdCache();
+  resetTheSportsDbRateLimitForTests();
+  vi.stubGlobal("fetch", vi.fn(async () => {
+    throw new Error("Live fetch is forbidden in oracle source adapter tests");
+  }));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("real provider adapters through Universal Ask", () => {
+  it("passes API-Football xG, xGA, and match corners through a fully mocked HTTP boundary", async () => {
+    const { context, calls } = makeContext({
+      apiKey: "mock-api-key",
+      http: async (url) => {
+        expect(url).toContain("/fixtures/statistics?fixture=88001");
+        return {
+          status: "ok",
+          httpStatus: 200,
+          data: {
+            response: [
+              {
+                team: { name: "Arsenal" },
+                statistics: [
+                  { type: "Expected Goals (xG)", value: "1.42" },
+                  { type: "Expected Goals Against (xGA)", value: "0.91" },
+                  { type: "Corner Kicks", value: "6" },
+                ],
+              },
+              {
+                team: { name: "Chelsea" },
+                statistics: [
+                  { type: "Expected Goals (xG)", value: "0.87" },
+                  { type: "Expected Goals Against (xGA)", value: "1.42" },
+                  { type: "Corner Kicks", value: "3" },
+                ],
+              },
+            ],
+          },
+        };
+      },
+    });
+    const adapter = adapterFor("API-Football", API_MATCH, context);
+    const result = await ask(adapter, ["team_xG", "team_xGA", "raw_corner_count"]);
+
+    expect(result.fields.team_xG?.status).toBe("observed");
+    expect(result.fields.team_xGA?.status).toBe("observed");
+    expect(result.fields.raw_corner_count?.status).toBe("observed");
+    expect(observationsFor(result, "team_xG")?.map(({ value }) => value)).toEqual([1.42, 0.87]);
+    expect(observationsFor(result, "team_xGA")?.map(({ value }) => value)).toEqual([0.91, 1.42]);
+    expect(observationsFor(result, "raw_corner_count")?.map(({ value }) => value)).toEqual([6, 3]);
+    expect(observationsFor(result, "team_xG")?.[0].provenance).toMatchObject({
+      source_name: "API-Football",
+      measurement_basis: "match_observation",
+      timestamp: "2026-08-21T20:15:00.000Z",
+    });
+    expect(observationsFor(result, "team_xG")?.[0].provenance).not.toHaveProperty("fetch_method");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toContain("/fixtures/statistics");
+    expect(calls[0].options?.timeoutMs).toBe(500);
+    expect(calls[0].options?.signal).toBeInstanceOf(AbortSignal);
+    expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it("keeps API-Football pre-match averages distinct from raw match corner counts", async () => {
+    const preMatch: MatchStatsQuery = { ...API_MATCH, state: "pre" };
+    const { context } = makeContext({
+      apiKey: "mock-api-key",
+      http: async (url) => {
+        const parsed = new URL(url);
+        const search = parsed.searchParams;
+        if (parsed.pathname === "/teams") {
+          const name = search.get("search") ?? "";
+          const id = name === "Arsenal" ? 35 : name === "Chelsea" ? 49 : 0;
+          return {
+            status: "ok",
+            httpStatus: 200,
+            data: { response: [{ team: { id, name } }] },
+          };
+        }
+        if (parsed.pathname === "/teams/statistics") {
+          const id = Number(search.get("team"));
+          const name = id === 35 ? "Arsenal" : "Chelsea";
+          const goals = id === 35 ? 10 : 8;
+          const xg = id === 35 ? 8 : 6;
+          const corners = id === 35 ? 25 : 15;
+          return {
+            status: "ok",
+            httpStatus: 200,
+            data: {
+              response: [{
+                team: { id, name },
+                season: 2026,
+                statistics: [
+                  { type: "Games", value: 5 },
+                  { type: "Goals", value: goals },
+                  { type: "Expected Goals (xG)", value: xg },
+                  { type: "Corner Kicks", value: corners },
+                ],
+              }],
+            },
+          };
+        }
+        if (parsed.pathname === "/fixtures" && search.has("last")) {
+          return { status: "ok", httpStatus: 200, data: { response: [] } };
+        }
+        return { status: "not-found", httpStatus: 404 };
+      },
+    });
+    const adapter = adapterFor("API-Football", preMatch, context);
+    const result = await ask(adapter, ["team_xG", "corner_average_per_game", "raw_corner_count"]);
+
+    expect(result.fields.team_xG?.status).toBe("observed");
+    expect(result.fields.corner_average_per_game?.status).toBe("observed");
+    expect(observationsFor(result, "team_xG")?.map(({ value }) => value)).toEqual([1.6, 1.2]);
+    expect(observationsFor(result, "corner_average_per_game")?.map(({ value }) => value)).toEqual([5, 3]);
+    expect(observationsFor(result, "corner_average_per_game")?.[0].measurement_basis).toBe("season_average");
+    expect(adapter.supports).not.toContain("raw_corner_count");
+    expect(result.fields.raw_corner_count).toMatchObject({
+      status: "exhausted",
+      n_a_reason: "no-eligible-sources",
+    });
+  });
+
+  it("passes Understat match xG and xGA through the same canonical boundary", async () => {
+    const teamsData = { h: { title: "Arsenal" }, a: { title: "Chelsea" } };
+    const shotsData = [
+      { h_a: "h", xG: 0.6, result: "Goal" },
+      { h_a: "h", xG: 0.5, result: "SavedShot" },
+      { h_a: "a", xG: 0.3, result: "MissedShots" },
+    ];
+    const html = `<script>var teamsData = JSON.parse('${JSON.stringify(teamsData)}');var shotsData = JSON.parse('${JSON.stringify(shotsData)}');</script>`;
+    const { context, calls } = makeContext({
+      http: async (url, requestOptions) => {
+        expect(url).toBe("https://understat.com/match/88002");
+        expect(requestOptions?.text).toBe(true);
+        return { status: "ok", httpStatus: 200, data: html };
+      },
+    });
+    const adapter = adapterFor("Understat", UNDERSTAT_MATCH, context);
+    const result = await ask(adapter, ["team_xG", "team_xGA", "goals_scored"]);
+
+    expect(result.fields.team_xG?.status).toBe("observed");
+    expect(result.fields.team_xGA?.status).toBe("observed");
+    expect(result.fields.goals_scored?.status).toBe("observed");
+    expect(observationsFor(result, "team_xG")?.map(({ value }) => value)).toEqual([1.1, 0.3]);
+    expect(observationsFor(result, "team_xGA")?.map(({ value }) => value)).toEqual([0.3, 1.1]);
+    expect(observationsFor(result, "goals_scored")?.map(({ value }) => value)).toEqual([1, 0]);
+    expect(observationsFor(result, "team_xG")?.[0].provenance.measurement_basis).toBe("match_observation");
+    expect(calls).toHaveLength(1);
+    expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it("labels Understat's pre-match history as a season average", async () => {
+    const history = [{
+      isResult: true,
+      datetime: "2026-08-10 15:00:00",
+      h: { title: "Arsenal" },
+      a: { title: "Chelsea" },
+      goals: { h: "2", a: "1" },
+      xG: { h: "1.4", a: "0.7" },
+    }];
+    const html = `<script>var datesData = JSON.parse('${JSON.stringify(history)}');</script>`;
+    const { context } = makeContext({
+      http: async () => ({ status: "ok", httpStatus: 200, data: html }),
+    });
+    const adapter = adapterFor("Understat", { ...UNDERSTAT_MATCH, state: "pre" }, context);
+    const result = await ask(adapter, ["team_xG", "team_xGA"]);
+
+    expect(result.fields.team_xG?.status).toBe("observed");
+    expect(observationsFor(result, "team_xG")?.map(({ value }) => value)).toEqual([1.4, 0.7]);
+    expect(observationsFor(result, "team_xGA")?.map(({ value }) => value)).toEqual([0.7, 1.4]);
+    expect(observationsFor(result, "team_xG")?.[0].measurement_basis).toBe("season_average");
+  });
+
+  it("passes TheSportsDB goals and raw corners through after verifying event identity", async () => {
+    const { context, calls } = makeContext({
+      http: async (url) => {
+        expect(url).toContain("/lookupevent.php?id=88003");
+        return {
+          status: "ok",
+          httpStatus: 200,
+          data: {
+            events: [{
+              idEvent: "88003",
+              strHomeTeam: "Arsenal",
+              strAwayTeam: "Chelsea",
+              intHomeScore: "2",
+              intAwayScore: "1",
+              intHomeCorners: "7",
+              intAwayCorners: "4",
+            }],
+          },
+        };
+      },
+    });
+    const adapter = adapterFor("TheSportsDB", THESPORTSDB_MATCH, context);
+    const result = await ask(adapter, ["goals_scored", "goals_conceded", "raw_corner_count"]);
+
+    expect(result.fields.goals_scored?.status).toBe("observed");
+    expect(result.fields.goals_conceded?.status).toBe("observed");
+    expect(result.fields.raw_corner_count?.status).toBe("observed");
+    expect(observationsFor(result, "goals_scored")?.map(({ value }) => value)).toEqual([2, 1]);
+    expect(observationsFor(result, "goals_conceded")?.map(({ value }) => value)).toEqual([1, 2]);
+    expect(observationsFor(result, "raw_corner_count")?.map(({ value }) => value)).toEqual([7, 4]);
+    expect(observationsFor(result, "raw_corner_count")?.[0].provenance.measurement_basis).toBe("match_observation");
+    expect(calls).toHaveLength(1);
+    expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it("labels TheSportsDB's approved pre-match fallback as a rolling average", async () => {
+    const { context } = makeContext({
+      http: async (url) => {
+        if (url.includes("lookupevent.php?id=88003")) {
+          return {
+            status: "ok",
+            httpStatus: 200,
+            data: { events: [{
+              idEvent: "88003",
+              strHomeTeam: "Arsenal",
+              strAwayTeam: "Chelsea",
+              intHomeScore: null,
+              intAwayScore: null,
+            }] },
+          };
+        }
+        if (url.includes("searchteams.php?t=Arsenal")) {
+          return { status: "ok", httpStatus: 200, data: { teams: [{ idTeam: "1", strTeam: "Arsenal" }] } };
+        }
+        if (url.includes("searchteams.php?t=Chelsea")) {
+          return { status: "ok", httpStatus: 200, data: { teams: [{ idTeam: "2", strTeam: "Chelsea" }] } };
+        }
+        if (url.includes("eventslast.php?id=1")) {
+          return {
+            status: "ok",
+            httpStatus: 200,
+            data: { results: [{ strHomeTeam: "Arsenal", strAwayTeam: "Fulham", intHomeScore: "2", intAwayScore: "0" }] },
+          };
+        }
+        if (url.includes("eventslast.php?id=2")) {
+          return {
+            status: "ok",
+            httpStatus: 200,
+            data: { results: [{ strHomeTeam: "Chelsea", strAwayTeam: "Spurs", intHomeScore: "1", intAwayScore: "1" }] },
+          };
+        }
+        return { status: "not-found", httpStatus: 404 };
+      },
+    });
+    const adapter = adapterFor("TheSportsDB", { ...THESPORTSDB_MATCH, state: "pre" }, context);
+    const result = await ask(adapter, ["goals_scored", "goals_conceded"]);
+
+    expect(result.fields.goals_scored?.status).toBe("observed");
+    expect(observationsFor(result, "goals_scored")?.map(({ value }) => value)).toEqual([2, 1]);
+    expect(observationsFor(result, "goals_scored")?.[0].measurement_basis).toBe("rolling_average");
+    expect(adapter.supports).not.toContain("raw_corner_count");
+  });
+
+  it.each([
+    {
+      name: "timeout",
+      source: "API-Football" as const,
+      match: API_MATCH,
+      field: "team_xG" as const,
+      apiKey: "mock-api-key",
+      result: { status: "timeout", httpStatus: null } as HttpResult,
+      expected: "timeout" as const,
+    },
+    {
+      name: "provider no data",
+      source: "TheSportsDB" as const,
+      match: THESPORTSDB_MATCH,
+      field: "goals_scored" as const,
+      apiKey: undefined,
+      result: { status: "not-found", httpStatus: 404 } as HttpResult,
+      expected: "provider-no-data" as const,
+    },
+    {
+      name: "environment unreachable",
+      source: "Understat" as const,
+      match: UNDERSTAT_MATCH,
+      field: "team_xG" as const,
+      apiKey: undefined,
+      result: { status: "network-error", httpStatus: null } as HttpResult,
+      expected: "environment-unreachable" as const,
+    },
+  ])("maps $name to an exhausted eligible-source attempt", async ({ source, match, field, result: httpResult, expected, apiKey }) => {
+    const { context, calls } = makeContext({ apiKey, http: async () => httpResult });
+    const adapter = adapterFor(source, match, context);
+    const final = await ask(adapter, [field]);
+
+    expect(final.fields[field]?.status).toBe("exhausted");
+    expect(failureReasons(final, field)).toContain(expected);
+    expect(calls).toHaveLength(1);
+    expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it("keeps a real-source timeout deferred until eligible fallback work also resolves", async () => {
+    vi.useFakeTimers();
+    const { context } = makeContext({
+      http: (_url, requestOptions) => new Promise<HttpResult>((_resolve, reject) => {
+        if (requestOptions?.signal?.aborted) {
+          reject(new Error("request aborted"));
+          return;
+        }
+        requestOptions?.signal?.addEventListener("abort", () => reject(new Error("request aborted")), {
+          once: true,
+        });
+      }),
+    });
+    const understat = adapterFor("Understat", UNDERSTAT_MATCH, context, 10);
+    const fallback: MockSourceAdapter = {
+      source_name: "PendingFallback",
+      supports: ["team_xG"],
+      speed_tier: "slow",
+      reliability: 0.5,
+      credentials_available: true,
+      timeout_ms: 15,
+      fetch: async () => new Promise<MockSourceAdapterResponse>(() => undefined),
+    };
+    const handle = createUniversalAskOrchestrator().ask({
+      fixture: FIXTURE,
+      requested_fields: ["team_xG"],
+    }, [understat, fallback], { global_deadline_ms: 5 });
+
+    await vi.advanceTimersByTimeAsync(5);
+    const initial = await handle.initial;
+    expect(initial.initial_deadline_expired).toBe(true);
+    expect(initial.fields.team_xG?.status).toBe("deferred");
+
+    await vi.advanceTimersByTimeAsync(30);
+    const completed = await handle.completion;
+    expect(completed.fields.team_xG?.status).toBe("exhausted");
+    expect(failureReasons(completed, "team_xG")).toContain("timeout");
+  });
+
+  it.each([
+    ["429", { status: "rate-limited", httpStatus: 429 } as HttpResult],
+    ["403", { status: "http-error", httpStatus: 403, body: "Access denied" } as HttpResult],
+  ])("stops TheSportsDB pre-match fallback after a classified %s", async (_status, restrictedResult) => {
+    const { context, calls } = makeContext({ http: async () => restrictedResult });
+    const adapter = adapterFor("TheSportsDB", { ...THESPORTSDB_MATCH, state: "pre" }, context);
+    const result = await ask(adapter, ["goals_scored"]);
+
+    expect(result.fields.goals_scored?.status).toBe("exhausted");
+    expect(failureReasons(result, "goals_scored")).toContain("environment-unreachable");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toContain("lookupevent.php");
+  });
+
+  it("enforces TheSportsDB's 30-request rolling window before making the 31st request", async () => {
+    const { context, calls } = makeContext({
+      http: async () => ({ status: "not-found", httpStatus: 404 }),
+    });
+    const adapter = adapterFor("TheSportsDB", THESPORTSDB_MATCH, context);
+    let lastResponse: MockSourceAdapterResponse | undefined;
+
+    for (let requestNumber = 0; requestNumber < 31; requestNumber += 1) {
+      lastResponse = await adapter.fetch({ fixture: FIXTURE, fields: ["goals_scored"] }, {
+        signal: new AbortController().signal,
+      });
+    }
+
+    expect(calls).toHaveLength(30);
+    expect(lastResponse).toEqual({ kind: "failure", reason: "environment-unreachable" });
+    expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it("rejects an Understat page with a different fixture identity", async () => {
+    const teamsData = { h: { title: "Liverpool" }, a: { title: "Chelsea" } };
+    const shotsData = [{ h_a: "h", xG: 1.2, result: "Goal" }];
+    const html = `<script>var teamsData = JSON.parse('${JSON.stringify(teamsData)}');var shotsData = JSON.parse('${JSON.stringify(shotsData)}');</script>`;
+    const { context } = makeContext({
+      http: async () => ({ status: "ok", httpStatus: 200, data: html }),
+    });
+    const result = await ask(adapterFor("Understat", UNDERSTAT_MATCH, context), ["team_xG"]);
+
+    expect(result.fields.team_xG?.status).toBe("exhausted");
+    expect(failureReasons(result, "team_xG")).toContain("identity-mismatch");
+  });
+
+  it("records a provider identity mismatch instead of accepting wrong-team stats", async () => {
+    const { context, calls } = makeContext({
+      http: async () => ({
+        status: "ok",
+        httpStatus: 200,
+        data: {
+          events: [{
+            idEvent: "88003",
+            strHomeTeam: "Liverpool",
+            strAwayTeam: "Chelsea",
+            intHomeScore: "2",
+            intAwayScore: "1",
+          }],
+        },
+      }),
+    });
+    const adapter = adapterFor("TheSportsDB", THESPORTSDB_MATCH, context);
+    const result = await ask(adapter, ["goals_scored"]);
+
+    expect(result.fields.goals_scored?.status).toBe("exhausted");
+    expect(failureReasons(result, "goals_scored")).toContain("identity-mismatch");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("classifies API-Football 403 as an eligible attempt without a diagnostic retry", async () => {
+    const { context, calls } = makeContext({
+      apiKey: "mock-api-key",
+      http: async () => ({
+        status: "http-error",
+        httpStatus: 403,
+        body: "Invalid API key",
+      }),
+    });
+    const result = await ask(adapterFor("API-Football", API_MATCH, context), ["team_xG"]);
+
+    expect(result.fields.team_xG?.status).toBe("exhausted");
+    expect(failureReasons(result, "team_xG")).toContain("environment-unreachable");
+    expect(calls).toHaveLength(1);
+    expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it("rejects an API-Football statistics payload whose teams do not match the fixture", async () => {
+    const { context } = makeContext({
+      apiKey: "mock-api-key",
+      http: async () => ({
+        status: "ok",
+        httpStatus: 200,
+        data: {
+          response: [
+            { team: { name: "Liverpool" }, statistics: [{ type: "Expected Goals (xG)", value: "1.5" }] },
+            { team: { name: "Chelsea" }, statistics: [{ type: "Expected Goals (xG)", value: "0.8" }] },
+          ],
+        },
+      }),
+    });
+    const result = await ask(adapterFor("API-Football", API_MATCH, context), ["team_xG"]);
+
+    expect(result.fields.team_xG?.status).toBe("exhausted");
+    expect(failureReasons(result, "team_xG")).toContain("identity-mismatch");
+  });
+
+  it("treats a missing API-Football credential as ineligible and makes no request", async () => {
+    const { context, calls } = makeContext({ http: vi.fn(async () => ({
+      status: "ok" as const,
+      httpStatus: 200,
+      data: { response: [] },
+    })) });
+    const adapter = adapterFor("API-Football", API_MATCH, context);
+    expect(adapter.credentials_available).toBe(false);
+
+    const result = await ask(adapter, ["team_xG"]);
+
+    expect(result.fields.team_xG?.status).toBe("exhausted");
+    expect(failureReasons(result, "team_xG")).toContain("credential-unavailable");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("does not advertise out-of-scope Understat coverage as an eligible source", () => {
+    const { context } = makeContext({ http: vi.fn(async () => ({
+      status: "ok" as const,
+      httpStatus: 200,
+      data: {},
+    })) });
+    const adapter = adapterFor("Understat", { ...UNDERSTAT_MATCH, leagueSlug: "uefa.champions" }, context);
+    expect(adapter.supports).toEqual([]);
+  });
+
+  it("binds each concrete adapter to its resolved canonical fixture", async () => {
+    const { context, calls } = makeContext({ http: vi.fn(async () => ({
+      status: "ok" as const,
+      httpStatus: 200,
+      data: { response: [] },
+    })) });
+    const adapter = adapterFor("API-Football", API_MATCH, context);
+    const result = await adapter.fetch({
+      fixture: { ...FIXTURE, canonical_event_id: "another-event" },
+      fields: ["team_xG"],
+    }, { signal: new AbortController().signal });
+
+    expect(result).toEqual({ kind: "failure", reason: "identity-mismatch" });
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("authorized Python scraper adapter skeletons", () => {
+  it.each(["soccerdata", "qiuxiaoce"] as const)(
+    "tags %s observations with the explicit Python scraper provenance",
+    async (toolName) => {
+      const runnerCalls: unknown[] = [];
+      const runner: PythonScraperRunner = async (request) => {
+        runnerCalls.push(request);
+        const { fixture, fields } = request;
+        return {
+          kind: "observations",
+          observations: fields.includes("team_xG") ? [{
+            metric: "team_xG",
+            value: 1.37,
+            unit: "goals",
+            measurement_basis: "season_average",
+            subject: {
+              entity_type: "team",
+              canonical_team_id: fixture.canonical_home_team_id,
+              canonical_competition_id: fixture.canonical_competition_id,
+              canonical_event_id: fixture.canonical_event_id,
+              home_away_orientation: "home",
+            },
+            provenance: {
+              source_name: "runner-supplied-name-is-replaced",
+              timestamp: "2026-08-21T20:15:00Z",
+              as_of_date: "2026-08-21",
+              measurement_basis: "season_average",
+              sample_size: null,
+            },
+          }] : [],
+        };
+      };
+      const adapter = toolName === "soccerdata"
+        ? createSoccerdataAdapter({ supports: ["team_xG"], runner })
+        : createQiuxiaoceAdapter({ supports: ["team_xG"], runner });
+      const result = await ask(adapter, ["team_xG"]);
+      const observations = observationsFor(result, "team_xG");
+
+      expect(result.fields.team_xG?.status).toBe("observed");
+      expect(runnerCalls).toHaveLength(1);
+      expect(runnerCalls[0]).toMatchObject({
+        fixture: FIXTURE,
+        fields: ["team_xG"],
+        signal: expect.any(AbortSignal),
+      });
+      expect(observations?.[0].provenance).toMatchObject({
+        source_name: toolName,
+        fetch_method: "python_scraper",
+        measurement_basis: "season_average",
+      });
+      expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not emit a Python observation without complete provenance to tag", async () => {
+    const adapter = createSoccerdataAdapter({
+      supports: ["team_xG"],
+      runner: async () => ({
+        kind: "observations",
+        observations: [{ metric: "team_xG", value: 1.2 }],
+      }),
+    });
+    const result = await ask(adapter, ["team_xG"]);
+
+    expect(result.fields.team_xG?.status).toBe("exhausted");
+    expect(failureReasons(result, "team_xG")).toContain("provider-no-data");
+  });
+
+  it("keeps both adapters inert until capabilities are explicitly configured", () => {
+    const adapters = createPythonBypassAdapters();
+    expect(adapters.map(({ source_name }) => source_name)).toEqual(["soccerdata", "qiuxiaoce"]);
+    expect(adapters.every(({ supports }) => supports.length === 0)).toBe(true);
+  });
+
+  it("maps an unconfigured but eligible Python runner to environment-unreachable", async () => {
+    const adapter = createSoccerdataAdapter({ supports: ["team_xG"] });
+    const result = await ask(adapter, ["team_xG"]);
+    expect(result.fields.team_xG?.status).toBe("exhausted");
+    expect(failureReasons(result, "team_xG")).toContain("environment-unreachable");
+  });
+});

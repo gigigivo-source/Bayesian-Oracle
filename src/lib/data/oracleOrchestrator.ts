@@ -1,6 +1,6 @@
 /**
- * Phase 2 Universal Ask skeleton. It coordinates injected mocked adapters only;
- * this module intentionally contains no provider clients or network requests.
+ * Universal Ask scheduler. It coordinates injected adapters; concrete provider
+ * integrations live in oracleSourceAdapters.ts and remain independently mockable.
  */
 
 import {
@@ -21,10 +21,7 @@ export const MAX_SOURCE_TIMEOUT_MS = 3_000;
 export const CIRCUIT_BREAKER_FAILURE_THRESHOLD = 2;
 
 export type SourceSpeedTier = "fast" | "standard" | "slow";
-export type MockAdapterFailureReason = Exclude<
-  EligibleSourceFailureReason,
-  "timeout"
->;
+export type MockAdapterFailureReason = SourceFailureReason;
 
 export interface MockSourceAdapterRequest {
   fixture: CanonicalFixtureIdentity;
@@ -33,7 +30,12 @@ export interface MockSourceAdapterRequest {
 }
 
 export type MockSourceAdapterResponse =
-  | { kind: "observations"; observations: readonly unknown[] }
+  | {
+      kind: "observations";
+      observations: readonly unknown[];
+      /** Optional per-field error context for partial provider responses. */
+      field_failures?: Partial<Record<CanonicalMetricKey, SourceFailureReason>>;
+    }
   | { kind: "failure"; reason: MockAdapterFailureReason };
 
 /**
@@ -164,13 +166,13 @@ export type OracleOrchestratorEvent =
       type: "field-failed";
       source_name: string;
       field: CanonicalMetricKey;
-      reason: EligibleSourceFailureReason;
+      reason: SourceFailureReason;
     }
   | {
       type: "source-failed";
       source_name: string;
       fields: readonly CanonicalMetricKey[];
-      reason: EligibleSourceFailureReason;
+      reason: SourceFailureReason;
       circuit_state: ProviderCircuitState;
     }
   | {
@@ -322,6 +324,23 @@ function addFailureAttempt(
   addAttempt(attemptsByField, field, { source_name: sourceName, outcome: "failed", reason });
 }
 
+function addAdapterFailureAttempt(
+  attemptsByField: Map<CanonicalMetricKey, SourceAttempt<CanonicalMetricKey>[]>,
+  field: CanonicalMetricKey,
+  sourceName: string,
+  reason: SourceFailureReason,
+): void {
+  if (reason === "credential-unavailable") {
+    addAttempt(attemptsByField, field, {
+      source_name: sourceName,
+      outcome: "ineligible",
+      reason,
+    });
+    return;
+  }
+  addFailureAttempt(attemptsByField, field, sourceName, reason);
+}
+
 function setFieldState<M extends CanonicalMetricKey>(
   fields: CanonicalFixtureFieldStates,
   metric: M,
@@ -357,6 +376,12 @@ function statesDiffer(first: OracleVersionedResult, second: OracleVersionedResul
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSourceFailureReason(value: unknown): value is SourceFailureReason {
+  return value === "timeout" || value === "provider-no-data" ||
+    value === "credential-unavailable" || value === "environment-unreachable" ||
+    value === "identity-mismatch";
 }
 
 function timeoutFor(source: MockSourceAdapter): number {
@@ -514,7 +539,7 @@ export function createUniversalAskOrchestrator(
 
           if (response.kind === "failure") {
             for (const field of fields) {
-              addFailureAttempt(attemptsByField, field, adapter.source_name, response.reason);
+              addAdapterFailureAttempt(attemptsByField, field, adapter.source_name, response.reason);
               safeEmit(askOptions, {
                 type: "field-failed",
                 source_name: adapter.source_name,
@@ -522,7 +547,9 @@ export function createUniversalAskOrchestrator(
                 reason: response.reason,
               });
             }
-            const circuitState = circuitBreakers.recordFailure(adapter.source_name);
+            const circuitState = response.reason === "credential-unavailable"
+              ? circuitBreakers.getState(adapter.source_name)
+              : circuitBreakers.recordFailure(adapter.source_name);
             safeEmit(askOptions, {
               type: "source-failed",
               source_name: adapter.source_name,
@@ -544,15 +571,21 @@ export function createUniversalAskOrchestrator(
           const observations = isRecord(response) && Array.isArray(response.observations)
             ? response.observations
             : [];
+          const declaredFieldFailures = isRecord(response) && isRecord(response.field_failures)
+            ? response.field_failures
+            : {};
           const validFields: CanonicalMetricKey[] = [];
-          const fieldFailureReasons = new Map<CanonicalMetricKey, EligibleSourceFailureReason>();
+          const fieldFailureReasons = new Map<CanonicalMetricKey, SourceFailureReason>();
 
           for (const field of fields) {
             const matching = observations.filter((candidate) =>
               isRecord(candidate) && candidate.metric === field,
             );
+            const declaredFailure = isSourceFailureReason(declaredFieldFailures[field])
+              ? declaredFieldFailures[field]
+              : undefined;
             if (matching.length === 0) {
-              fieldFailureReasons.set(field, "provider-no-data");
+              fieldFailureReasons.set(field, declaredFailure ?? "provider-no-data");
               continue;
             }
 
@@ -560,10 +593,9 @@ export function createUniversalAskOrchestrator(
             let identityMismatch = false;
             for (const candidate of matching) {
               const parsed = parseCanonicalMetricObservation(candidate, field);
-              if (!parsed.success || parsed.data.provenance.source_name !== adapter.source_name) {
-                continue;
-              }
-              if (!isSubjectForFixture(parsed.data.subject, request.fixture)) {
+              if (!parsed.success) continue;
+              if (parsed.data.provenance.source_name !== adapter.source_name ||
+                !isSubjectForFixture(parsed.data.subject, request.fixture)) {
                 identityMismatch = true;
                 continue;
               }
@@ -578,15 +610,16 @@ export function createUniversalAskOrchestrator(
             if (validCount > 0) {
               validFields.push(field);
               if (identityMismatch) fieldFailureReasons.set(field, "identity-mismatch");
+              else if (declaredFailure) fieldFailureReasons.set(field, declaredFailure);
             } else {
               fieldFailureReasons.set(field, identityMismatch
                 ? "identity-mismatch"
-                : "provider-no-data");
+                : declaredFailure ?? "provider-no-data");
             }
           }
 
           for (const [field, reason] of fieldFailureReasons) {
-            addFailureAttempt(attemptsByField, field, adapter.source_name, reason);
+            addAdapterFailureAttempt(attemptsByField, field, adapter.source_name, reason);
             safeEmit(askOptions, {
               type: "field-failed",
               source_name: adapter.source_name,
@@ -605,7 +638,9 @@ export function createUniversalAskOrchestrator(
           } else {
             const uniqueReasons = [...new Set(fieldFailureReasons.values())];
             const reason = uniqueReasons.length === 1 ? uniqueReasons[0] : "provider-no-data";
-            const circuitState = circuitBreakers.recordFailure(adapter.source_name);
+            const circuitState = reason === "credential-unavailable"
+              ? circuitBreakers.getState(adapter.source_name)
+              : circuitBreakers.recordFailure(adapter.source_name);
             safeEmit(askOptions, {
               type: "source-failed",
               source_name: adapter.source_name,

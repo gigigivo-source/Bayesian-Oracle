@@ -219,6 +219,33 @@ describe("canonical metric contract", () => {
     expect(parseCanonicalMetricObservation(invalidRawBasis, "raw_corner_count").success).toBe(false);
   });
 
+  it("accepts the explicit Python scraper method and rejects other provenance methods", () => {
+    const python = {
+      ...cloneTeamXG(),
+      provenance: {
+        ...(TEAM_XG_PAYLOAD.provenance as Record<string, unknown>),
+        fetch_method: "python_scraper",
+      },
+    };
+    const parsedPython = parseCanonicalMetricObservation(python, "team_xG");
+    expect(parsedPython.success).toBe(true);
+    if (parsedPython.success) {
+      expect(parsedPython.data.provenance.fetch_method).toBe("python_scraper");
+    }
+
+    const unsupportedMethod = {
+      ...python,
+      provenance: { ...python.provenance, fetch_method: "browser" },
+    };
+    const parsedUnsupported = parseCanonicalMetricObservation(unsupportedMethod, "team_xG");
+    expect(parsedUnsupported.success).toBe(false);
+    if (!parsedUnsupported.success) {
+      expect(parsedUnsupported.issues.some((issue) =>
+        issue.code === "invalid-provenance" && issue.path === "provenance.fetch_method",
+      )).toBe(true);
+    }
+  });
+
   it("requires provenance basis to agree with the value and requires all provenance keys", () => {
     const mismatched = {
       ...cloneTeamXG(),
@@ -359,6 +386,35 @@ describe("field lifecycle state machine", () => {
       metric: "team_xG",
       conflict_reason: "different_value_or_point_in_time",
     });
+  });
+
+  it("keeps home and away observations of the same metric distinct rather than conflicting", () => {
+    const home = parseTeamXG();
+    const away = parseTeamXG({
+      ...cloneTeamXG(),
+      value: 0.91,
+      subject: {
+        ...(TEAM_XG_PAYLOAD.subject as Record<string, unknown>),
+        canonical_team_id: "team-away",
+        home_away_orientation: "away",
+      },
+    });
+    const state = resolveFieldLifecycle({
+      metric: "team_xG",
+      fixture_identity: FIXTURE,
+      eligible_source_names: ["MockProvider"],
+      source_attempts: [
+        { source_name: "MockProvider", outcome: "observed", observation: home },
+        { source_name: "MockProvider", outcome: "observed", observation: away },
+      ],
+      global_deadline_expired: false,
+    });
+
+    expect(state.status).toBe("observed");
+    if (state.status === "observed") {
+      expect(state.observations).toHaveLength(2);
+      expect(state.observations.map(({ subject }) => subject.home_away_orientation)).toEqual(["home", "away"]);
+    }
   });
 
   it("converts an observation with mismatched event identity into an identity-mismatch failure", () => {

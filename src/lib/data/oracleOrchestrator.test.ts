@@ -106,6 +106,26 @@ afterEach(() => {
 });
 
 describe("Universal Ask orchestration", () => {
+  it("keeps valid observations while recording a declared partial field failure", async () => {
+    const source = mockSource({
+      source_name: "PartialBridge",
+      supports: ["team_xG", "team_xGA"],
+      fetch: async () => ({
+        kind: "observations",
+        observations: [makeObservation("team_xG", "PartialBridge")],
+        field_failures: { team_xGA: "environment-unreachable" },
+      }),
+    });
+    const result = await createUniversalAskOrchestrator().ask({
+      fixture: FIXTURE,
+      requested_fields: ["team_xG", "team_xGA"],
+    }, [source], { global_deadline_ms: 100 }).completion;
+
+    expect(statusOf(result, "team_xG")).toBe("observed");
+    expect(statusOf(result, "team_xGA")).toBe("exhausted");
+    expect(failureReasonOf(result, "team_xGA")).toContain("environment-unreachable");
+  });
+
   it("dispatches only supported fields in bounded speed/reliability waves", async () => {
     const events: OracleOrchestratorEvent[] = [];
     const calls: Array<{ source_name: string; fields: readonly string[] }> = [];
