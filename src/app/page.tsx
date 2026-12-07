@@ -273,7 +273,10 @@ export default function Home() {
       className="min-h-screen bg-[#05070d] text-slate-100"
       style={{ backgroundColor: "#05070d", backgroundImage: "none" }}
     >
-      <div className="relative z-10">
+      <div
+        className="relative z-10 min-h-screen bg-[#05070d]"
+        style={{ backgroundColor: "#05070d", backgroundImage: "none" }}
+      >
         <Header tab={tab} setTab={setTab} />
 
         {/* LEAGUE CHIPS — only on Top Matches tab */}

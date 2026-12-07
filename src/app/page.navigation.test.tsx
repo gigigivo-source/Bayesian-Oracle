@@ -154,6 +154,11 @@ describe("home feed hook order", () => {
     expect(["#05070d", "rgb(5,7,13)"]).toContain(backgroundColor);
     expect(page.style.backgroundImage).toBe("none");
 
+    const contentLayer = page.firstElementChild as HTMLElement;
+    expect(contentLayer.className).toContain("bg-[#05070d]");
+    expect(contentLayer.className).toContain("z-10");
+    expect(contentLayer.style.backgroundImage).toBe("none");
+
     const header = container.querySelector("header");
     expect(header?.className).toContain("bg-[#0a0c12]");
     expect(header?.className).not.toContain("backdrop-blur");
