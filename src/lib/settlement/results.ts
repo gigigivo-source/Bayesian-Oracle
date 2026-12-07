@@ -41,7 +41,7 @@
 
 import type { PendingAccumulator, PendingDailyPick, PendingValueBet } from "@/db/queries/settlement";
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
-import { statsAggregator } from "@/lib/data/aggregator";
+import { fetchOracleStats, peekOracleStats } from "@/lib/data/oracleStatsService";
 import { getFinishedMatches } from "@/lib/footballData";
 import { LEAGUES } from "@/lib/leagues";
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
@@ -816,7 +816,8 @@ async function fetchBoxscore(result: MatchResult, key: string): Promise<Boxscore
 
   let stats: CanonicalMatchStats | null = null;
   try {
-    stats = statsAggregator.peek(query) ?? (await statsAggregator.fetch(query).catch(() => null));
+    stats = peekOracleStats(query)?.stats ??
+      (await fetchOracleStats(query).then((result) => result.stats).catch(() => null));
   } catch {
     stats = null; // fail-soft — a broken aggregator never blocks a settlement run
   }

@@ -46,7 +46,7 @@ import {
   type AggregatedFixture,
   type CompetitionFixtures,
 } from "../../cron/daily-picks/core";
-import { statsAggregator } from "@/lib/data/aggregator";
+import { peekOracleStats } from "@/lib/data/oracleStatsService";
 import type { FixtureLite } from "@/lib/espn";
 
 export const dynamic = "force-dynamic";
@@ -70,21 +70,24 @@ const GITHUB_FIRST_PRIORITY = [
   "OpenLigaDB",
   "Highlightly",
   "Understat",
+  // Added after the original historical source order; it remains eligible but
+  // follows the GitHub-first sources because it primarily serves recent xG.
+  "OpenFootAPI",
 ];
 
 /** Read the (already cached) canonical stats for a fixture — populated by the
  *  oracle run above with the GitHub-first priority. */
 function peekStats(fx: FixtureLite) {
-  return statsAggregator.peek({
+  return peekOracleStats({
     leagueSlug: fx.leagueSlug,
     eventId: fx.id,
     homeTeam: fx.home.name,
     awayTeam: fx.away.name,
     date: fx.date,
-    // The cache key is state-aware — the peek must use the same state the
-    // oracle's fetch used or it silently misses.
+    // The cache key is state-aware — use the same GitHub-first order and state
+    // as the oracle run or the read silently misses.
     state: fx.state,
-  });
+  }, { priority: GITHUB_FIRST_PRIORITY })?.stats ?? null;
 }
 
 // ─── Date window helpers ──────────────────────────────────────────────────────

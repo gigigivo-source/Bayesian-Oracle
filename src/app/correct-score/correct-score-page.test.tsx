@@ -8,6 +8,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import CorrectScorePage from "./page";
+import { MOCK_ORACLE_FIELD_LIFECYCLE } from "../_components/__fixtures__/oracleFieldLifecycle";
 import type { CorrectScoreMatch, Scoreline } from "./components/ScoreDetailOverlay";
 
 vi.mock("next/link", () => ({
@@ -57,6 +58,7 @@ function match(id: string, homeTeam: string, awayTeam: string): CorrectScoreMatc
     h2hGoalAverage: 2.5,
     dataQuality: "Real",
     statsSources: ["SportScore"],
+    statsFieldLifecycle: MOCK_ORACLE_FIELD_LIFECYCLE,
     topScorelines: [
       scoreline("2-1", 0.162),
       scoreline("1-1", 0.131),
@@ -138,6 +140,11 @@ describe("/correct-score fixture cards", () => {
     // All ten scorelines, not just the headline pick.
     expect(dialog!.querySelectorAll("tbody tr")).toHaveLength(10);
     expect(dialog!.textContent).toContain("2-1");
+    expect(dialog!.textContent).toContain("Canonical stats source lifecycle");
+    expect(dialog!.textContent).toContain("1.45 xG");
+    expect(dialog!.textContent).toContain("Method: local_dataset");
+    expect(dialog!.textContent).toContain("N/A (All eligible sources exhausted)");
+    expect(dialog!.textContent).toContain("Pending (Time budget expired, enriching in background)");
     expect(dialog!.textContent).toContain("ELO 1720");
     expect(dialog!.textContent).toContain("+41");
     expect(dialog!.textContent).toContain("-0.055");

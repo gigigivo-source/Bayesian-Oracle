@@ -9,16 +9,24 @@
 // Query params:
 //   home / away / date   team names + ISO date — required to run a fresh fetch
 //   refresh=1            bypass the cache and force a fresh multi-source walk
-//   source=API-Football  restrict the walk to a single source (validation)
+//   source=API-Football  prioritize one source for validation (other eligible sources still run)
+//   state=pre|in|post   pass the fixture's availability state to source gates
 //   debug=1              include the per-source attempt trace + capability matrix
 //
 // A cache hit is returned instantly (fromCache: true). A cache miss without
 // home/away/date returns the capability matrix + a hint (no network).
 
 import { requireAppAuth } from "@/lib/apiAuth";
-import { statsAggregator } from "@/lib/data/aggregator";
-import { REGISTERED_SOURCES, SOURCE_CAPABILITIES, STAT_SOURCES } from "@/lib/data/aggregator";
-import type { CanonicalMatchStats } from "@/lib/data/types";
+import {
+  fetchOracleStats,
+  oracleSourceCooldownSnapshot,
+  oracleSourcePriority,
+  oracleSourceReadiness,
+  oracleStatsCacheKey,
+  peekOracleStats,
+} from "@/lib/data/oracleStatsService";
+import { REGISTERED_SOURCES, SOURCE_CAPABILITIES, STAT_SOURCES } from "@/lib/data/sources";
+import type { MatchStatsQuery } from "@/lib/data/types";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -48,18 +56,41 @@ async function handle(params: StatsRouteParams, req: Request): Promise<Response>
   const refresh = url.searchParams.get("refresh") === "1";
   const debug = url.searchParams.get("debug") === "1";
   const source = url.searchParams.get("source")?.trim() ?? "";
+  const stateParam = url.searchParams.get("state");
+  const state: MatchStatsQuery["state"] = stateParam === "pre" || stateParam === "in" || stateParam === "post"
+    ? stateParam
+    : undefined;
 
-  const cacheKey = statsAggregator.cacheKey({ leagueSlug, eventId, homeTeam: home, awayTeam: away, date: date || new Date().toISOString().slice(0, 10) });
+  const query = {
+    leagueSlug,
+    eventId,
+    homeTeam: home,
+    awayTeam: away,
+    date: date || new Date().toISOString().slice(0, 10),
+    ...(state ? { state } : {}),
+  };
+  const priority = source
+    ? [source, ...REGISTERED_SOURCES.filter((registered) => registered !== source)]
+    : undefined;
+  const cacheOptions = priority ? { priority } : {};
+  const cacheKey = oracleStatsCacheKey(query, cacheOptions);
 
-  const cached = statsAggregator.peek({ leagueSlug, eventId, homeTeam: home, awayTeam: away, date: date || "" });
+  const cached = peekOracleStats(query, cacheOptions);
   if (cached && !refresh) {
     return json({
       cacheKey,
       fromCache: true,
-      stats: cached,
-      source: cached.metadata.source,
-      fetchedAt: cached.metadata.fetchedAt,
-      ...(debug ? { capabilities: SOURCE_CAPABILITIES, cooldowns: statsAggregator.cooldownSnapshot() } : {}),
+      stats: cached.stats,
+      source: cached.stats?.metadata.source ?? null,
+      fetchedAt: cached.stats?.metadata.fetchedAt ?? new Date().toISOString(),
+      fieldSources: cached.fieldSources,
+      lifecycle: cached.lifecycle,
+      ...(debug ? {
+        capabilities: SOURCE_CAPABILITIES,
+        sourcePriority: oracleSourcePriority(priority),
+        sourceReadiness: oracleSourceReadiness(query, priority),
+        cooldowns: oracleSourceCooldownSnapshot(),
+      } : {}),
     });
   }
 
@@ -71,40 +102,38 @@ async function handle(params: StatsRouteParams, req: Request): Promise<Response>
       stats: null,
       hint: "Cache miss. Provide ?home=&away=&date= (ISO date) to trigger a fresh fetch.",
       capabilities: SOURCE_CAPABILITIES,
-      cooldowns: statsAggregator.cooldownSnapshot(),
+      sourcePriority: oracleSourcePriority(priority),
+      sourceReadiness: oracleSourceReadiness(query, priority),
+      cooldowns: oracleSourceCooldownSnapshot(),
     });
   }
 
-  // The path below reaches the network: `fetchWithTrace` walks every
-  // registered upstream (6 sources today), and `force: refresh` ignores both
-  // the cache and the TTL. That is the DoS surface — one unauthenticated GET
-  // is up to 6 provider calls, and the cooldown only arms on an explicit
-  // `rate-limited` status, so 4xx/5xx/timeout replies never throttle it.
-  //
-  // Cache hits above stay public: they are memory reads, they cost nothing,
-  // and the refresh path can be driven by the operator with APP_SECRET.
+  // The network path is authenticated. Universal Ask schedules eligible
+  // source adapters with a 3000 ms cap per provider; refresh bypasses the
+  // orchestration result cache but never bypasses provider access controls.
+  // Cache hits above stay public because they are memory reads only.
   const denied = requireAppAuth(req);
   if (denied) return denied;
 
-  const priority = source
-    ? [source, ...REGISTERED_SOURCES.filter((s) => s !== source)]
-    : undefined;
-
-  const { stats, attempts, fieldSources } = await statsAggregator.fetchWithTrace(
-    { leagueSlug, eventId, homeTeam: home, awayTeam: away, date },
-    { force: refresh, priority },
-  );
+  const result = await fetchOracleStats(query, { force: refresh, priority });
+  const { stats } = result;
 
   return json({
-    cacheKey,
-    fromCache: false,
-    stats: stats as CanonicalMatchStats | null,
+    cacheKey: result.cacheKey,
+    fromCache: result.from_cache,
+    stats,
     source: stats?.metadata.source ?? null,
     fetchedAt: stats?.metadata.fetchedAt ?? new Date().toISOString(),
-    attempts,
-    fieldSources,
+    attempts: result.attempts,
+    fieldSources: result.fieldSources,
+    lifecycle: result.lifecycle,
+    requestedFields: result.requested_fields,
+    version: result.version,
+    initialDeadlineExpired: result.initial_deadline_expired,
     capabilities: SOURCE_CAPABILITIES,
-    cooldowns: statsAggregator.cooldownSnapshot(),
+    sourcePriority: oracleSourcePriority(priority),
+    sourceReadiness: oracleSourceReadiness(query, priority),
+    cooldowns: oracleSourceCooldownSnapshot(),
   });
 }
 

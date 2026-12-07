@@ -25,8 +25,18 @@ import {
   type RankingMode,
 } from "./selector";
 import { round } from "./stats";
-import { statsAggregator, type StatsFetchResult, type StatsFieldSources } from "../data/aggregator";
+import { assessAdvancedMetricQualification } from "./qualification";
+import type { StatsFetchResult, StatsFieldSources } from "../data/aggregator";
 import { SOURCE_CAPABILITIES } from "../data/sources";
+import {
+  fetchOracleStats,
+  hasAvailableOracleSourceForField,
+  oracleSourceReadiness,
+  oracleStatsCacheKey,
+  peekOracleStats,
+  type OracleStatsFetchResult,
+} from "../data/oracleStatsService";
+import type { CanonicalFixtureFieldStates } from "../data/oracleContract";
 import { fetchRealMatchEnrichment, mergeMarketOdds, missingOddsSides } from "../data/matchEnrichment";
 import type { CanonicalMatchStats, MatchStatsQuery, StatField } from "../data/types";
 import type { TeamStatProfile } from "./sofascore";
@@ -41,6 +51,8 @@ import type {
   DeepStatsVector,
 } from "./types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
+
+type EngineStatsTrace = StatsFetchResult | OracleStatsFetchResult;
 
 const AGENTS: AgentSignal[] = [
   { name: "Statistical Agent",    weight: 0.16, description: "Poisson/NegBin/Beta on split λ from real form." },
@@ -235,6 +247,7 @@ function assemble(
   realLam?:   RealLambdaSet,
   realStatuses?: RealLambdaStatuses,
   statsFieldSources?: StatsFieldSources,
+  statsFieldLifecycle?: CanonicalFixtureFieldStates,
 ): EngineResult {
   // The corrected score grid the 1X2 + Correct Score families were priced from
   // — published only when both goal rates are available.
@@ -261,11 +274,62 @@ function assemble(
     confidenceMap[m.id] = 1 - i / Math.max(1, rankOrder.length - 1);
   });
 
-  // Pass the complete generated registry. The selector keeps its normal
-  // qualification pipeline, then ranks the whole registry as a visible fallback
-  // only if those gates would otherwise return no Top-10 picks.
+  // Normal selectors keep the market quality gates. If those gates leave no
+  // conventional Top-10 despite usable real/form evidence, the selector ranks
+  // only markets whose required lambdas carry observed or form-derived lineage
+  // and preserves their original rejection flags as Rank-Only.
   const selection = selectTopPicks(markets, lam, match.homeTeam, match.awayTeam, confidenceMap, selectionOptions);
   const { top10, top5, top3, top1 } = selection;
+  const advancedMetricQualification = assessAdvancedMetricQualification({
+    statsFieldLifecycle,
+    deepStats,
+  });
+  const primaryTop1 = top1[0];
+  const primaryTop1BettingQualified = Boolean(
+    primaryTop1 &&
+    (primaryTop1.inputEvidence?.status === "observed" || primaryTop1.inputEvidence?.status === "form-derived") &&
+    !primaryTop1.rejected &&
+    !selection.registryFallback &&
+    !selection.rankOnlyRanking &&
+    !match.fallbackMode &&
+    advancedMetricQualification.qualifies,
+  );
+  for (const pick of top10) {
+    const bettingQualified = primaryTop1BettingQualified && pick.id === primaryTop1?.id;
+    const reasons = [
+      selection.rankOnlyRanking
+        ? "Normal qualification gates returned no conventional picks; this evidence-backed list is rank-only."
+        : null,
+      selection.registryFallback
+        ? "No usable evidence remained across the registry; this is not a betting approval."
+        : null,
+      match.fallbackMode ? "The match is marked fallback/low-confidence by the real-data engine." : null,
+      pick.inputEvidence?.status !== "observed" && pick.inputEvidence?.status !== "form-derived"
+        ? "This market lacks observed or form-derived lambda lineage."
+        : null,
+      !advancedMetricQualification.qualifies
+        ? `Advanced-stat threshold not met: ${advancedMetricQualification.reason}`
+        : null,
+      pick.rejected ? `Market quality gate rejected this pick: ${pick.rejectReason ?? "insufficient confidence evidence"}.` : null,
+      pick.id !== primaryTop1?.id ? "Only the primary Top-1 can be betting-qualified." : null,
+    ].filter((reason): reason is string => reason !== null);
+    pick.qualification = {
+      status: bettingQualified ? "betting-qualified" : "rank-only",
+      reason: bettingQualified
+        ? `Primary Top-1 passed the market gate and advanced-stat threshold: ${advancedMetricQualification.reason}`
+        : reasons.join(" ") || "Rank-only display; not betting approval.",
+    };
+  }
+  const qualificationStatus = top10.length === 0
+    ? "no-data"
+    : primaryTop1BettingQualified
+      ? "betting-qualified"
+      : "rank-only";
+  const qualificationReason = qualificationStatus === "no-data"
+    ? selection.skipped ?? "No selectable market is available from the current evidence."
+    : qualificationStatus === "betting-qualified"
+      ? top10[0]?.qualification?.reason ?? "Primary Top-1 passed all qualification gates."
+      : top10[0]?.qualification?.reason ?? "Rank-only output; not betting approval.";
 
   // Chip-only families (Consecutive Goals) never occupy ranked/tiered output
   // slots either — the selector already excludes them from top1/3/5/10 and
@@ -309,17 +373,31 @@ function assemble(
     match, input, lambdas, scoreGrid, deepStats, agents: AGENTS,
     ...(displayStatuses ? { lambdaStatuses: displayStatuses } : {}),
     ...(statsFieldSources ? { fieldSources: statsFieldSources } : {}),
+    ...(statsFieldLifecycle ? { statsFieldLifecycle: structuredClone(statsFieldLifecycle) } : {}),
     omittedMarketFamilies,
     markets, top1, top3, top5, top10,
     registryFallback: selection.registryFallback ?? false,
+    rankOnlyRanking: selection.rankOnlyRanking ?? false,
+    noUsableEvidence: selection.noUsableEvidence ?? false,
+    qualification: {
+      status: qualificationStatus,
+      reason: qualificationReason,
+      advancedMetrics: advancedMetricQualification,
+    },
     safeMode, ultraSafe, rejected, familyCounts,
     totalMarkets:    markets.length,
     qualifiedMarkets: qualified.length,
     calibrationNotes: [
       ...extraNotes,
       "Market families were evaluated only when their required lambda inputs were available.",
-      ...(selection.registryFallback
-        ? ["Full-registry ranking fallback used: normal qualification gates returned no picks. Fallback entries retain their original rejection/verifiability flags and are rank-only, not betting approval."]
+      ...(selection.rankOnlyRanking
+        ? ["Rank-only evidence-backed ranking used: normal market-quality gates returned no conventional picks, so only markets with observed/form-derived lambda lineage are shown; original rejection flags are retained."]
+        : []),
+      ...(selection.noUsableEvidence
+        ? ["No usable evidence exists across the generated registry; no ranking was fabricated."]
+        : []),
+      ...(selection.registryFallback && !selection.noUsableEvidence
+        ? ["Legacy full-registry ranking fallback used; every returned entry retains its original rejection/verifiability flags and is rank-only, not betting approval."]
         : []),
     ],
     generatedAt:     new Date().toISOString(),
@@ -341,7 +419,7 @@ export function runEngineFromReal(
   sum:      MatchSummary | null,
   profiles?: RealProfiles,
   opts?:    SelectOptions,
-  statsTrace?: StatsFetchResult | null,
+  statsTrace?: EngineStatsTrace | null,
   xgEnrichment?: XgEnrichmentLike | null,
 ): EngineResult {
   // Carry the complete aggregator result into real-lambda provenance. When a
@@ -404,6 +482,7 @@ export function runEngineFromReal(
     lam,
     lambdaStatuses,
     statsTrace?.fieldSources,
+    statsTrace && "lifecycle" in statsTrace ? statsTrace.lifecycle : undefined,
   );
 }
 
@@ -464,9 +543,9 @@ function statsQueryForFixture(fx: FixtureLite): MatchStatsQuery {
 }
 
 /** Emit one honest outcome for every registered canonical xG provider. */
-function logXgSourceTrace(fx: FixtureLite, trace: StatsFetchResult | null): void {
+function logXgSourceTrace(fx: FixtureLite, trace: EngineStatsTrace | null): void {
   const readiness = new Map(
-    statsAggregator.sourceReadiness(statsQueryForFixture(fx)).map((row) => [row.source, row]),
+    oracleSourceReadiness(statsQueryForFixture(fx)).map((row) => [row.source, row]),
   );
   const xgSources = Object.entries(SOURCE_CAPABILITIES)
     .filter((entry): entry is [string, StatField[]] => Boolean(entry[1]?.includes("xg")))
@@ -505,26 +584,28 @@ function logXgSourceTrace(fx: FixtureLite, trace: StatsFetchResult | null): void
   }
 }
 
-/** In-flight aggregator walk, keyed per fixture (one walk, N waiters). */
-const statsInFlight = new Map<string, Promise<StatsFetchResult>>();
+/** In-flight orchestrated stats query, keyed per fixture (one walk, N waiters). */
+const statsInFlight = new Map<string, Promise<OracleStatsFetchResult>>();
 
-function fetchStatsOnce(fx: FixtureLite): Promise<StatsFetchResult> {
+function fetchStatsOnce(fx: FixtureLite): Promise<OracleStatsFetchResult> {
   const key = `${fx.leagueSlug}|${fx.id}|${fx.state ?? ""}`;
   const existing = statsInFlight.get(key);
   if (existing) return existing;
 
   const query = statsQueryForFixture(fx);
-  const walk = statsAggregator
-    .fetchWithTrace(query)
-    .catch((): StatsFetchResult => ({
-      stats: null,
-      cacheKey: statsAggregator.cacheKey(query),
-      attempts: [], // the failed wrapper did not observe an aggregator attempt
-      fieldSources: { home: {}, away: {} },
-    }))
-    .finally(() => {
-      statsInFlight.delete(key);
-    });
+  const walk = fetchOracleStats(query).catch((): OracleStatsFetchResult => ({
+    stats: null,
+    cacheKey: oracleStatsCacheKey(query),
+    attempts: [],
+    fieldSources: { home: {}, away: {} },
+    lifecycle: {},
+    requested_fields: [],
+    version: 2,
+    initial_deadline_expired: false,
+    from_cache: false,
+  })).finally(() => {
+    statsInFlight.delete(key);
+  });
 
   statsInFlight.set(key, walk);
   return walk;
@@ -574,26 +655,26 @@ export async function runEngineFromRealWithProfiles(
   const profilesCoverInputs = missingProfileCoverage.length === 0;
   const statsQuery = statsQueryForFixture(fx);
   const cachedStatsTrace = profilesCoverInputs && !pointInTime
-    ? statsAggregator.peekWithTrace(statsQuery)
+    ? peekOracleStats(statsQuery)
     : null;
   const cachedStats = cachedStatsTrace?.stats ?? null;
   const existingXg = resolveRealXg(summaryForPrediction, cachedStats, profiles);
   const hasResolvedXgPair = existingXg.realHomeXG !== null && existingXg.realAwayXG !== null;
   const xgSourceAvailable =
     profilesCoverInputs && !pointInTime && !hasResolvedXgPair
-      ? statsAggregator.hasAvailableSourceForField("xg", statsQuery)
+      ? hasAvailableOracleSourceForField("xg", statsQuery)
       : false;
   const missingCanonicalFields = CANONICAL_ONLY_ENGINE_FIELDS.filter(
     (field) => cachedStats?.home[field] == null || cachedStats?.away[field] == null,
   );
   const canonicalSourceAvailable =
     profilesCoverInputs && !pointInTime &&
-    missingCanonicalFields.some((field) => statsAggregator.hasAvailableSourceForField(field, statsQuery));
+    missingCanonicalFields.some((field) => hasAvailableOracleSourceForField(field, statsQuery));
   const shouldRunAggregator = !pointInTime && (
     !profilesCoverInputs || xgSourceAvailable || canonicalSourceAvailable
   );
 
-  let statsTrace: StatsFetchResult | null = cachedStatsTrace;
+  let statsTrace: OracleStatsFetchResult | null = cachedStatsTrace;
   if (pointInTime) {
     console.log(
       `[engine] point-in-time mode for ${fx.home.name} vs ${fx.away.name} — ` +
@@ -737,7 +818,7 @@ function h2hGoalsAvg(sum: MatchSummary | null): number | null {
 }
 
 /** Build the ranking context from the fixture + ESPN summary (real data only). */
-function buildRankingContext(fx: FixtureLite, sum: MatchSummary | null): RankingContext {
+export function buildRankingContext(fx: FixtureLite, sum: MatchSummary | null): RankingContext {
   return {
     homeForm: teamFormSignal(fx.home.name, sum?.homeForm ?? null),
     awayForm: teamFormSignal(fx.away.name, sum?.awayForm ?? null),
@@ -752,9 +833,9 @@ function buildRankingContext(fx: FixtureLite, sum: MatchSummary | null): Ranking
     importance: deriveImportance(fx),
     leagueSlug: fx.leagueSlug,
     odds:       sum?.odds ?? fx.odds ?? null,
-    injury:     null,   // no injury feed on this route — weight redistributed
+    injury:     sum?.injury ?? null,
     marketVolatility: null,
-    weather:    null,
+    weather:    sum?.weather ?? null,
   };
 }
 

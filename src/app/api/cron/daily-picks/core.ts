@@ -37,7 +37,7 @@ import { evaluateLeg, type MatchResult } from "@/lib/settlement/evaluate";
 import { LEAGUES, LEAGUE_MAP } from "@/lib/leagues";
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
 import { resilientJson } from "@/lib/httpClient";
-import { statsAggregator } from "@/lib/data/aggregator";
+import { fetchOracleStats } from "@/lib/data/oracleStatsService";
 import type { CanonicalMatchStats, TeamStats } from "@/lib/data/types";
 import { GET as fixturesGET } from "@/app/api/fixtures/core";
 
@@ -863,7 +863,9 @@ function statsQueryForFixture(fx: FixtureLite) {
 }
 
 async function prefetchStats(fx: FixtureLite): Promise<CanonicalMatchStats | null> {
-  return statsAggregator.fetch(statsQueryForFixture(fx)).catch(() => null);
+  return fetchOracleStats(statsQueryForFixture(fx))
+    .then((result) => result.stats)
+    .catch(() => null);
 }
 
 /**

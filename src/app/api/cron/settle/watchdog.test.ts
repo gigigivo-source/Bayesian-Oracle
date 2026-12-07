@@ -48,8 +48,19 @@ vi.mock("@/db", () => {
   return { db: new Proxy({}, { get: () => makeChain() }) };
 });
 
-vi.mock("@/lib/data/aggregator", () => ({
-  statsAggregator: { peek: vi.fn(), fetch: vi.fn(async () => null) },
+vi.mock("@/lib/data/oracleStatsService", () => ({
+  peekOracleStats: vi.fn(() => null),
+  fetchOracleStats: vi.fn(async () => ({
+    stats: null,
+    cacheKey: "test-cache-key",
+    attempts: [],
+    fieldSources: { home: {}, away: {} },
+    lifecycle: {},
+    requested_fields: [],
+    version: 2,
+    initial_deadline_expired: false,
+    from_cache: false,
+  })),
 }));
 
 vi.mock("../daily-picks/core", () => ({

@@ -8,6 +8,7 @@
 
 import type { HttpRequestOptions, HttpResult } from "../http";
 import type { MatchStatsQuery, SourcePayload, StatField, StatSourceName } from "../types";
+import type { MeasurementBasis, SourceFailureReason } from "../oracleContract";
 
 /** Execution environment handed to each source normaliser. */
 export interface SourceContext {
@@ -29,6 +30,10 @@ export interface SourceContext {
    * contexts keep working.
    */
   reportRateLimit?: (reason?: string) => void;
+  /** Structured source outcome for strict Oracle adapters (e.g. identity mismatch). */
+  reportFailure?: (reason: SourceFailureReason) => void;
+  /** Explicit basis of the returned payload; prevents averages masquerading as match stats. */
+  reportMeasurementBasis?: (basis: MeasurementBasis) => void;
 }
 
 /**

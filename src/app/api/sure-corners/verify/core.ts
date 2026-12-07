@@ -30,7 +30,7 @@ import {
   resolveSureCornerOutcome,
   type SureCornerOutcome,
 } from "@/lib/settlement/sureCornerOutcomes";
-import { statsAggregator } from "@/lib/data/aggregator";
+import { fetchOracleStats, peekOracleStats } from "@/lib/data/oracleStatsService";
 import type { CanonicalMatchStats } from "@/lib/data/types";
 import { lookupMultiSourceResult } from "../../cron/daily-picks/core";
 
@@ -74,7 +74,7 @@ async function resolveStats(result: MatchResult): Promise<CanonicalMatchStats | 
     // cache key is state-aware, so this must match the settle engine's key.
     state: "post" as const,
   };
-  return statsAggregator.peek(query) ?? statsAggregator.fetch(query);
+  return peekOracleStats(query)?.stats ?? (await fetchOracleStats(query)).stats;
 }
 
 function detailOutcomeForUpdate(outcome: SureCornerOutcome): string {

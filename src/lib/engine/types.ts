@@ -1,4 +1,5 @@
 import type { StatsFieldSources } from "../data/aggregator";
+import type { CanonicalFixtureFieldStates } from "../data/oracleContract";
 import type { CorrectScoreGrid } from "./markets";
 
 // ĞIGI GIVØ — Shared types
@@ -68,6 +69,42 @@ export interface PickExplanation {
 /** @alias for PickExplanation — kept for backward compatibility */
 export type MarketExplanation = PickExplanation;
 
+export type AdvancedMetricKey = "team_xG" | "team_xGA" | "shots_on_target";
+
+export interface AdvancedMetricEvidence {
+  metric: AdvancedMetricKey;
+  status: "observed" | "unavailable";
+  sources: string[];
+}
+
+export interface AdvancedMetricQualification {
+  required: number;
+  observedCount: number;
+  qualifies: boolean;
+  metrics: AdvancedMetricEvidence[];
+  reason: string;
+}
+
+export type PredictionQualificationStatus = "betting-qualified" | "rank-only" | "no-data";
+
+export interface PredictionQualification {
+  status: PredictionQualificationStatus;
+  reason: string;
+  advancedMetrics: AdvancedMetricQualification;
+}
+
+export interface MarketInputEvidence {
+  /** Provenance of the lambda inputs that allowed this market to be built. */
+  status: "observed" | "form-derived" | "unavailable";
+  lambdaFields: string[];
+  sources: string[];
+}
+
+export interface MarketQualification {
+  status: Exclude<PredictionQualificationStatus, "no-data">;
+  reason: string;
+}
+
 // ─── Market ───────────────────────────────────────────────────────────────────
 
 export interface Market {
@@ -94,7 +131,11 @@ export interface Market {
   disagreementIndex: number;
   rejected:          boolean;
   rejectReason?:     string;
-  /** Whether the market can be settled from the available result feed; set explicitly on registry-fallback picks. */
+  /** Real/form-derived lambda lineage for evidence-backed rank-only output. */
+  inputEvidence?:    MarketInputEvidence;
+  /** Per-pick status; rejected markets remain rejected even when rank-only. */
+  qualification?:    MarketQualification;
+  /** Whether the market can be settled from the available result feed; set on fallback/rank-only picks. */
   verifiable?:       boolean;
   niche:             boolean;
   reason?:           string;          // summary rationale
@@ -281,6 +322,8 @@ export interface DeepStatsProvenance {
   source: string;
   samples?: number;
   basis?: "reported-stat" | "team-form" | "team-average" | "profile-mean" | "market-odds";
+  /** Explicit method for fields (such as shots on target) outside canonical lifecycle. */
+  fetchMethod?: "rest_api" | "python_scraper" | "local_dataset";
 }
 
 export interface DeepStatsVector {
@@ -339,6 +382,8 @@ export interface EngineResult {
   marketOddsAttempts?: MarketOddsAttempt[];
   /** Exact source attribution for each canonical home/away stat field. */
   fieldSources?: StatsFieldSources;
+  /** Field-level observed/conflicting/exhausted/deferred states from Universal Ask. */
+  statsFieldLifecycle?: CanonicalFixtureFieldStates;
   /** Exact provider attribution for legacy context fields, retaining home/away distinctions. */
   contextFieldSources?: Partial<Record<ContextDataField, string>>;
   /** Effective source order used by this legacy Oracle stats fetch. */
@@ -351,8 +396,14 @@ export interface EngineResult {
   top3:              Market[];
   top5:              Market[];
   top10:             Market[];
-  /** True when the selector populated ranked panels from the full registry fallback. */
+  /** Legacy unrestricted registry fallback or the no-usable-evidence sentinel; neither is betting approval. */
   registryFallback?: boolean;
+  /** The selector returned an evidence-backed ranking that is explicitly rank-only. */
+  rankOnlyRanking?:  boolean;
+  /** Explicit no-data state; no registry entries were fabricated or surfaced. */
+  noUsableEvidence?: boolean;
+  /** Match/pick qualification summary returned alongside every ranking mode. */
+  qualification?:    PredictionQualification;
   safeMode:          Market[];
   ultraSafe:         Market[];
   rejected:          Market[];

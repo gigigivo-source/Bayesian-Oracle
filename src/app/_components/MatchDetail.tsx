@@ -2,10 +2,16 @@
 
 import { useEffect, useMemo, useState, useCallback } from "react";
 import type { EngineResult, Market, DeepStatsVector, DeepStatsValueKey } from "@/lib/engine/types";
+import type { CanonicalMetricKey } from "@/lib/data/oracleContract";
 import type { StatField } from "@/lib/data/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
 import type { BookmakerOdds } from "@/lib/engine/value";
 import { formatStat } from "@/lib/utils";
+import {
+  assessAdvancedMetricQualification,
+  REQUIRED_ADVANCED_METRIC_COUNT,
+} from "@/lib/engine/qualification";
+import { OracleFieldLifecyclePanel } from "./OracleFieldLifecyclePanel";
 import {
   ConfidenceBar,
   formatFixed,
@@ -74,6 +80,56 @@ function factorBarColor(v: number): string {
   if (v >= 0.70) return "bg-amber-400";
   if (v >= 0.55) return "bg-cyan-400";
   return "bg-rose-400";
+}
+
+function PickQualificationBadge({
+  qualified,
+  title,
+}: {
+  qualified: boolean;
+  title: string;
+}) {
+  return (
+    <span
+      data-testid="pick-qualification-badge"
+      data-qualification={qualified ? "betting-qualified" : "rank-only"}
+      title={title}
+      className={`inline-flex rounded-full border px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${
+        qualified
+          ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-200"
+          : "border-amber-400/40 bg-amber-400/10 text-amber-200"
+      }`}
+    >
+      {qualified ? "BETTING-QUALIFIED" : "RANK-ONLY / LOW CONFIDENCE"}
+    </span>
+  );
+}
+
+type DeepStatQualificationMetric = "xG" | "xGA" | "shots on target";
+
+interface DeepStatQualificationEvidence {
+  metric: DeepStatQualificationMetric;
+  sources: string[];
+}
+
+function deepStatQualificationEvidence(result: EnrichedEngineResult): DeepStatQualificationEvidence[] {
+  return assessAdvancedMetricQualification({
+    statsFieldLifecycle: result.statsFieldLifecycle,
+    deepStats: result.deepStats,
+  }).metrics
+    .filter(({ status }) => status === "observed")
+    .map(({ metric, sources }) => ({
+      metric: metric === "team_xG" ? "xG"
+        : metric === "team_xGA" ? "xGA"
+          : "shots on target",
+      sources,
+    }));
+}
+
+function formatDeepStatQualification(evidence: readonly DeepStatQualificationEvidence[]): string {
+  const qualifiedMetrics = evidence.map(({ metric, sources }) => `${metric} (${sources.join(", ")})`);
+  return `${evidence.length}/3 qualifying observed metrics; ${REQUIRED_ADVANCED_METRIC_COUNT} required` +
+    (qualifiedMetrics.length ? `: ${qualifiedMetrics.join("; ")}` : ". No eligible live/Python-scraper provenance was reported.");
 }
 
 function RankingFactorsToggle({ market }: { market: Market }) {
@@ -627,9 +683,9 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
    * Chip-only view for the Consecutive Goals markets: when active, the Top-10
    * section is replaced by the 3 Consecutive Goals markets (scores, hit rates
    * and explanations). These markets are scored by the engine exactly like all
-   * others but are normally excluded from top1/top3/top5/top10 — this chip is
-   * their dedicated access point. Registry fallback may promote a non-rejected
-   * entry for rank-only Top-1 while preserving its unverifiable status.
+   * others but are excluded from normal and evidence-backed Rank-Only arrays —
+   * this chip is their dedicated access point. Legacy unrestricted registry
+   * fallback may still expose one diagnostically with its flags preserved.
    */
   const [consecutiveView, setConsecutiveView] = useState(false);
 
@@ -695,9 +751,50 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const topPick = isRenderableTopPick(primaryTopPick)
     ? primaryTopPick
     : result?.top10.find(isRenderableTopPick) ?? null;
-  const rankOnlyTopPick = Boolean(
-    result && topPick && (result.registryFallback || topPick !== primaryTopPick),
+  const serverAdvancedMetrics = result?.qualification?.advancedMetrics;
+  const deepStatEvidence = result
+    ? serverAdvancedMetrics
+      ? serverAdvancedMetrics.metrics
+          .filter(({ status }) => status === "observed")
+          .map(({ metric, sources }) => ({
+            metric: metric === "team_xG" ? "xG" as const
+              : metric === "team_xGA" ? "xGA" as const
+                : "shots on target" as const,
+            sources,
+          }))
+      : deepStatQualificationEvidence(result)
+    : [];
+  const deepStatEvidenceSummary = serverAdvancedMetrics?.reason ?? formatDeepStatQualification(deepStatEvidence);
+  const deepStatThresholdMet = serverAdvancedMetrics?.qualifies ??
+    deepStatEvidence.length >= REQUIRED_ADVANCED_METRIC_COUNT;
+  // Qualification is server-enforced. Cached/legacy payloads without explicit
+  // prediction and pick statuses remain Rank-Only; the client never promotes a
+  // pick by re-evaluating evidence locally.
+  const bettingQualifiedTopPick = Boolean(
+    result && topPick && topPick === primaryTopPick &&
+    result.qualification?.status === "betting-qualified" &&
+    topPick.qualification?.status === "betting-qualified",
   );
+  const rankOnlyTopPick = Boolean(result && topPick && !bettingQualifiedTopPick);
+  const deepStatGateMessage = `Deep-stat gate: ${deepStatEvidenceSummary}.`;
+  const rankOnlyReason = topPick?.qualification?.reason ?? (result?.noUsableEvidence
+    ? `No usable evidence remains across the generated registry; no ranking was fabricated. ${deepStatGateMessage}`
+    : result?.rankOnlyRanking
+      ? `Normal market-quality gates rejected all conventional picks; this is an evidence-backed rank-only ranking. ${deepStatGateMessage}`
+      : result?.registryFallback
+        ? `Registry fallback status is visible for diagnosis only. ${deepStatGateMessage}`
+        : result?.match.fallbackMode
+          ? `The engine marked this match as fallback/low-confidence evidence. ${deepStatGateMessage}`
+          : result?.top10Criteria?.dataQuality !== "Real"
+            ? `The general stats-coverage gate is not Real. ${deepStatGateMessage}`
+            : !deepStatThresholdMet
+              ? `Deep-stat threshold not met. ${deepStatGateMessage}`
+              : topPick === primaryTopPick
+                ? `The server did not mark this primary Top-1 as betting-qualified. ${deepStatGateMessage}`
+                : `No betting-qualified primary Top-1 was supplied; this ranked market is visible for ranking only. ${deepStatGateMessage}`);
+  const qualificationTitle = bettingQualifiedTopPick
+    ? `Primary selector pick; Constitution deep-stat threshold met. ${deepStatEvidenceSummary}.`
+    : `Rank-only / low-confidence display. ${rankOnlyReason}`;
   const summary = cached?.summary ?? null;
   const valueBets = activePayload?.valueBets ?? [];
   const availableValueBets = valueBets.filter((valueBet) =>
@@ -832,8 +929,8 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                   {s.label}
                 </button>
               ))}
-              {/* Dedicated chip for Consecutive Goals markets — normally
-                  excluded from Top-10 ranking; rank-only fallback preserves status. */}
+              {/* Dedicated chip for Consecutive Goals markets — excluded from
+                  normal and evidence-backed Rank-Only Top-10 output. */}
               <button
                 onClick={() => {
                   setConsecutiveView((v) => !v);
@@ -922,10 +1019,15 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                 <DeepStatsDashboard
                   stats={result.deepStats}
                   fieldSources={result.fieldSources}
+                  statsFieldLifecycle={result.statsFieldLifecycle}
                   homeName={fixture.home.name}
                   awayName={fixture.away.name}
                 />
               </Section>
+            ) : null}
+
+            {result.statsFieldLifecycle !== undefined ? (
+              <OracleFieldLifecyclePanel fields={result.statsFieldLifecycle} />
             ) : null}
 
             {/* MATCH INTELLIGENCE CONTEXT */}
@@ -974,19 +1076,24 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             {topPick ? (
               <Section
                 id="sec-top-pick"
-                title={rankOnlyTopPick ? "RANKED MARKET — VERIFY STATUS" : "HIGH-LIKELIHOOD TOP PICK"}
+                title={rankOnlyTopPick ? "RANKED MARKET — VERIFY STATUS" : "BETTING-QUALIFIED TOP PICK"}
                 subtitle={`Data Completeness ${formatFixed(result.match.dataCompletenessScore, 0)}% · ${formatFixed(result.qualifiedMarkets, 0)}/${formatFixed(result.totalMarkets, 0)} Markets Scanned`}
               >
                 <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 p-5 shadow-inner">
-                  {rankOnlyTopPick ? (
-                    <p role="status" className="mb-3 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-xs text-amber-200">
-                      {result.registryFallback
-                        ? "Normal qualification gates returned no conventional picks. This is a registry ranking only, not a betting approval."
-                        : "No primary Top-1 was supplied; showing the first ranked registry market for visibility only."}
-                      {topPick.verifiable === false ? " The market is not verifiable from the available result feed." : ""}
-                      {topPick.rejected ? ` Rejected: ${topPick.rejectReason ?? "insufficient evidence"}.` : ""}
-                    </p>
-                  ) : null}
+                  <div className="mb-3 flex flex-wrap items-center gap-2">
+                    <PickQualificationBadge qualified={bettingQualifiedTopPick} title={qualificationTitle} />
+                    {rankOnlyTopPick ? (
+                      <p role="status" className="text-xs text-amber-200">
+                        {rankOnlyReason} Not betting approval.
+                        {topPick.verifiable === false ? " The market is not verifiable from the available result feed." : ""}
+                        {topPick.rejected ? ` Rejected: ${topPick.rejectReason ?? "insufficient evidence"}.` : ""}
+                      </p>
+                    ) : (
+                      <p role="status" className="text-xs text-emerald-200">
+                        {deepStatEvidenceSummary}
+                      </p>
+                    )}
+                  </div>
                   <div className="flex flex-wrap items-center gap-3">
                     <GradeBadge grade={topPick.grade} />
                     <span className="text-xl font-bold text-amber-200">{topPick.name}</span>
@@ -1075,7 +1182,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               title={consecutiveView ? "🎯 CONSECUTIVE GOALS MARKETS" : "TOP 10 HIGHEST HIT RATE MARKETS"}
               subtitle={
                 consecutiveView
-                  ? "3 goals in a row without opponent scoring in between — normally excluded from Top-10 rankings; rank-only fallback status remains visible"
+                  ? "3 goals in a row without opponent scoring in between — excluded from normal and evidence-backed Rank-Only arrays"
                   : "Every pick contains rationale: Why Qualified · Why Selected · Why Outcome is Possible"
               }
             >
@@ -1085,7 +1192,19 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               <MarketTable
                 markets={consecutiveView ? consecutiveMarkets : result.top10}
                 showDeepExplanation={true}
-                renderPickFooter={(m) => <RankingFactorsToggle market={m} />}
+                renderPickFooter={(m) => {
+                  const isPrimaryPick = m.id === topPick?.id;
+                  const pickIsBettingQualified = bettingQualifiedTopPick && isPrimaryPick && !consecutiveView;
+                  const badgeTitle = isPrimaryPick
+                    ? qualificationTitle
+                    : "Secondary ranked markets are rank-only; only the primary Top-1 can be Betting-Qualified.";
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <PickQualificationBadge qualified={pickIsBettingQualified} title={badgeTitle} />
+                      <RankingFactorsToggle market={m} />
+                    </div>
+                  );
+                }}
               />
             </Section>
 
@@ -1358,7 +1477,9 @@ const MODE_LABEL: Record<RankingMode, string> = {
 };
 
 function isRenderableTopPick(market: Market | undefined): market is Market {
-  return !!market && market.rejected === false &&
+  return !!market && (
+    market.rejected === false || market.qualification?.status === "rank-only"
+  ) &&
     typeof market.id === "string" && market.id.trim().length > 0 &&
     typeof market.name === "string" && market.name.trim().length > 0 &&
     typeof market.selection === "string" && market.selection.trim().length > 0;
@@ -1419,9 +1540,17 @@ function RankingDebugPanel({
         </span>
         <span className="text-slate-400">{sourceLabel}</span>
       </div>
-      {result.registryFallback ? (
+      {result.noUsableEvidence ? (
+        <p role="status" className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-200">
+          No usable evidence exists across the registry. No ranking was fabricated.
+        </p>
+      ) : result.rankOnlyRanking ? (
         <p role="status" className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">
-          Registry fallback: normal qualification gates returned no conventional picks. Top-1 is the best-ranked non-rejected registry entry when available; any unverified status is preserved. This ranking is not a betting approval.
+          Rank-only evidence pool: picks retain their original market rejection and verifiability flags. This is not betting approval.
+        </p>
+      ) : result.registryFallback ? (
+        <p role="status" className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">
+          Legacy registry fallback: use for diagnostic ranking only; original rejection and verifiability status is preserved. This is not betting approval.
         </p>
       ) : null}
 
@@ -1503,17 +1632,36 @@ const IX_BASE =
 function DeepStatsDashboard({
   stats,
   fieldSources,
+  statsFieldLifecycle,
   homeName,
   awayName,
 }: {
   stats: DeepStatsVector;
   fieldSources?: EngineResult["fieldSources"];
+  statsFieldLifecycle?: EngineResult["statsFieldLifecycle"];
   homeName: string;
   awayName: string;
 }) {
-  const format = (value: unknown, digits = 1, suffix = "") => {
-    const formatted = formatStat(value, digits, "Insufficient Data");
-    return formatted === "Insufficient Data" ? formatted : `${formatted}${suffix}`;
+  const missingValueLabel = (metric?: CanonicalMetricKey): string => {
+    const state = metric ? statsFieldLifecycle?.[metric] : undefined;
+    if (state?.status === "exhausted") return "N/A";
+    if (state?.status === "deferred" || state?.status === "unresolved") return "Pending";
+    return "Not reported";
+  };
+  const format = (
+    value: unknown,
+    metric?: CanonicalMetricKey,
+    digits = 1,
+    suffix = "",
+  ): string => {
+    if (value === null || value === undefined) return missingValueLabel(metric);
+    const numericValue = typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() !== ""
+        ? Number(value)
+        : Number.NaN;
+    if (!Number.isFinite(numericValue)) return "Insufficient Data";
+    return `${numericValue.toFixed(digits)}${suffix}`;
   };
   const sourceText = (
     side: "home" | "away",
@@ -1535,23 +1683,23 @@ function DeepStatsDashboard({
     awaySource: string;
   }> = [
     {
-      home: format(stats.homeXg, 2),
+      home: format(stats.homeXg, "team_xG", 2),
       label: "Expected Goals (xG)",
-      away: format(stats.awayXg, 2),
+      away: format(stats.awayXg, "team_xG", 2),
       homeSource: sourceText("home", "homeXg", ["xg"]),
       awaySource: sourceText("away", "awayXg", ["xg"]),
     },
     {
-      home: format(stats.homeXga, 2),
+      home: format(stats.homeXga, "team_xGA", 2),
       label: "Expected Goals Against (xGA)",
-      away: format(stats.awayXga, 2),
+      away: format(stats.awayXga, "team_xGA", 2),
       homeSource: sourceText("home", "homeXga", ["xga"]),
       awaySource: sourceText("away", "awayXga", ["xga"]),
     },
     {
-      home: `${format(stats.homeGfAvg, 2)} / ${format(stats.homeGaAvg, 2)}`,
+      home: `${format(stats.homeGfAvg, "goals_scored", 2)} / ${format(stats.homeGaAvg, "goals_conceded", 2)}`,
       label: "Goals Scored / Conceded per 90",
-      away: `${format(stats.awayGfAvg, 2)} / ${format(stats.awayGaAvg, 2)}`,
+      away: `${format(stats.awayGfAvg, "goals_scored", 2)} / ${format(stats.awayGaAvg, "goals_conceded", 2)}`,
       homeSource: `GF: ${sourceText("home", "homeGfAvg")} · GA: ${sourceText("home", "homeGaAvg")}`,
       awaySource: `GF: ${sourceText("away", "awayGfAvg")} · GA: ${sourceText("away", "awayGaAvg")}`,
     },
@@ -1561,7 +1709,7 @@ function DeepStatsDashboard({
       awaySource: sourceText("away", "awaySotAvg", ["shotsOnTarget"]),
     },
     {
-      home: format(stats.homeCornersAvg), label: "Corners per match", away: format(stats.awayCornersAvg),
+      home: format(stats.homeCornersAvg, "corner_average_per_game"), label: "Corners per match", away: format(stats.awayCornersAvg, "corner_average_per_game"),
       homeSource: sourceText("home", "homeCornersAvg", ["avgCornersPerGame"]),
       awaySource: sourceText("away", "awayCornersAvg", ["avgCornersPerGame"]),
     },
@@ -1576,7 +1724,7 @@ function DeepStatsDashboard({
       awaySource: sourceText("away", "awayFoulsAvg", ["fouls"]),
     },
     {
-      home: format(stats.homePossessionPct, 0, "%"), label: "Possession Share Baseline", away: format(stats.awayPossessionPct, 0, "%"),
+      home: format(stats.homePossessionPct, undefined, 0, "%"), label: "Possession Share Baseline", away: format(stats.awayPossessionPct, undefined, 0, "%"),
       homeSource: sourceText("home", "homePossessionPct", ["possession"]),
       awaySource: sourceText("away", "awayPossessionPct", ["possession"]),
     },

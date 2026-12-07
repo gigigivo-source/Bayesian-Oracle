@@ -15,7 +15,7 @@
 // F13 Goalkeeper       —  8 lines (CS ×2, Team Saves ×3×2)
 // F14 Consecutive Goals—  3 lines (Chip-only markets — Team A/B/Either "No",
 //                        scored by every engine factor, excluded from normal
-//                        rankings; fallback may promote one for rank-only Top-1)
+//                        and evidence-backed Rank-Only rankings; accessible via chip)
 // TOTAL: 284 (one race-to-corners per-match adds 1 = 285)
 
 import {
@@ -35,6 +35,7 @@ import type {
   LambdaStatusDetail,
   LockedMatchObject,
   Market,
+  MarketInputEvidence,
   Grade,
   OmittedMarketFamily,
   PickExplanation,
@@ -336,6 +337,8 @@ export class MarketEngine {
   private readonly lambdaValues: MarketLambdaSet;
   private readonly lambdaStatuses?: Partial<Record<MarketLambdaField, LambdaStatusDetail>>;
   private readonly omitted: OmittedMarketFamily[] = [];
+  /** Required lambda fields for the market family currently being built. */
+  private activeEvidenceFields: readonly MarketLambdaField[] = [];
   /** Real matches behind the inputs (never a completeness-derived guess). */
   private readonly samples: number;
   /** Fraction of the model's real input slots that were actually filled. */
@@ -370,6 +373,31 @@ export class MarketEngine {
     });
   }
 
+  private currentInputEvidence(): MarketInputEvidence | undefined {
+    if (!this.lambdaStatuses || this.activeEvidenceFields.length === 0) return undefined;
+    const statuses = this.activeEvidenceFields
+      .map((field) => ({ field, detail: this.lambdaStatuses?.[field] }))
+      .filter((entry): entry is { field: MarketLambdaField; detail: LambdaStatusDetail } =>
+        entry.detail !== undefined,
+      );
+    const usable = statuses.filter(({ detail }) =>
+      (detail.status === "observed" || detail.status === "form-derived") &&
+      typeof detail.source === "string" && detail.source.trim().length > 0,
+    );
+    const allRequiredInputsUsable =
+      statuses.length === this.activeEvidenceFields.length &&
+      usable.length === this.activeEvidenceFields.length;
+    return {
+      status: !allRequiredInputsUsable
+        ? "unavailable"
+        : usable.some(({ detail }) => detail.status === "observed")
+          ? "observed"
+          : "form-derived",
+      lambdaFields: [...this.activeEvidenceFields],
+      sources: [...new Set(usable.map(({ detail }) => detail.source!.trim()))],
+    };
+  }
+
   private withLambdas(
     family: string,
     marketGroup: string | undefined,
@@ -378,7 +406,13 @@ export class MarketEngine {
   ): boolean {
     const missingLambdas = required.filter((field) => !this.hasLambdas(field));
     if (missingLambdas.length === 0) {
-      build();
+      const previousEvidenceFields = this.activeEvidenceFields;
+      this.activeEvidenceFields = required;
+      try {
+        build();
+      } finally {
+        this.activeEvidenceFields = previousEvidenceFields;
+      }
       return true;
     }
 
@@ -459,6 +493,7 @@ export class MarketEngine {
       whyOutcomePossible:  `Mathematical distribution yields ${(hit * 100).toFixed(1)}% probability based on historical base rates & team form.`,
     };
 
+    const inputEvidence = this.currentInputEvidence();
     const market: Market = {
       id, name, family, selection,
       hitRate:           round(hit),
@@ -472,6 +507,7 @@ export class MarketEngine {
       confidence:        hit >= 0.75 ? "HIGH" : hit >= 0.60 ? "MEDIUM" : "LOW",
       disagreementIndex: round(di),
       rejected, rejectReason,
+      ...(inputEvidence ? { inputEvidence } : {}),
       niche:             false,
       reason:            explanation.whySelectedForMatch,
       explanation,
@@ -774,11 +810,10 @@ export class MarketEngine {
   // Probability = exact run-length model over the Poisson-weighted goal
   // sequence (see probRunOfAtLeast / probRunOfEither above). The markets are
   // scored by every engine factor exactly like all other markets (they flow
-  // through the same 12-factor composite), but normal ranking excludes the
-  // "Consecutive Goals" family from ranked output arrays. When a rank-only
-  // registry fallback is necessary, a valid non-rejected entry may be promoted
-  // for Top-1 with its unverifiable status preserved; the dedicated 🎯 chip
-  // remains the usual access point.
+  // through the same 12-factor composite), but normal and evidence-backed
+  // Rank-Only pools exclude the "Consecutive Goals" family. A legacy
+  // unrestricted registry fallback can still expose these for diagnosis; the
+  // dedicated 🎯 chip remains the normal access point.
   private buildConsecutiveGoals() {
     const F    = "Consecutive Goals";
     const lamH = this.lam.homeGoals;

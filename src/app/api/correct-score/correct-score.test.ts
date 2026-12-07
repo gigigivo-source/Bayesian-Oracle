@@ -30,14 +30,22 @@ vi.mock("@/lib/espn", async () => {
   return { ...actual, fetchSummary: vi.fn().mockResolvedValue(null) };
 });
 
-vi.mock("@/lib/data/aggregator", () => ({
-  statsAggregator: {
-    fetch: vi.fn().mockResolvedValue(null),
-    peek: vi.fn().mockReturnValue(null),
-    sourceReadiness: vi.fn().mockReturnValue([]),
-    prioritySnapshot: vi.fn().mockReturnValue([]),
-    cooldownSnapshot: vi.fn().mockReturnValue({}),
-  },
+const oracleStatsMocks = vi.hoisted(() => ({
+  fetch: vi.fn(async (_query?: unknown, _options?: unknown) => ({
+    stats: null,
+    cacheKey: "test-cache-key",
+    attempts: [],
+    fieldSources: { home: {}, away: {} },
+    lifecycle: {},
+    requested_fields: [],
+    version: 2,
+    initial_deadline_expired: false,
+    from_cache: false,
+  })),
+}));
+
+vi.mock("@/lib/data/oracleStatsService", () => ({
+  fetchOracleStats: oracleStatsMocks.fetch,
 }));
 
 vi.mock("@/lib/data/historical", async () => {
@@ -270,6 +278,7 @@ describe("filterPremierLeagueSquad", () => {
 describe("GET /api/correct-score", () => {
   beforeEach(() => {
     vi.mocked(loadHistoricalMatches).mockResolvedValue(EMPTY_DATASET);
+    oracleStatsMocks.fetch.mockClear();
     vi.unstubAllGlobals();
   });
 
@@ -336,6 +345,11 @@ describe("GET /api/correct-score", () => {
       expect(match.topScorelines[0].score).toMatch(/^\d+-\d+$/);
       expect(match.topScorelines[0].probability).toBeGreaterThan(0);
     }
+    expect(oracleStatsMocks.fetch).toHaveBeenCalledTimes(2);
+    expect(oracleStatsMocks.fetch).toHaveBeenCalledWith(
+      expect.objectContaining({ eventId: "pl-1", state: "pre" }),
+      { force: true },
+    );
   });
 
   it("filters the feed to a requested match week and reports the selection", async () => {

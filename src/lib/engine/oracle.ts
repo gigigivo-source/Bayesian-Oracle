@@ -41,9 +41,17 @@ import { probRunOfAtLeast, probRunOfEither } from "./markets";
 import { evidenceConfidence } from "./stats";
 import type { RankingMode } from "./selector";
 import { getStandings } from "../footballData";
-import { statsAggregator, type StatsFetchResult, type StatsFieldSources } from "../data/aggregator";
+import type { StatsFetchResult, StatsFieldSources } from "../data/aggregator";
+import { fetchOracleStats as fetchOrchestratedStats, oracleSourcePriority, type OracleStatsFetchResult } from "../data/oracleStatsService";
+import type { CanonicalFixtureFieldStates } from "../data/oracleContract";
 import type { CanonicalMatchStats, StatKey } from "../data/types";
-import { fetchRealMatchEnrichment, type RealMarketPrice } from "../data/matchEnrichment";
+import {
+  americanOddsFromDecimal,
+  fetchRealMatchEnrichment,
+  mergeMarketOdds,
+  type RealMarketPrice,
+} from "../data/matchEnrichment";
+import { fetchMarketWingOdds, type MarketWingQuote, type MarketWingResult } from "../data/marketWing";
 import { applyRealMarketPrices } from "./oracleOdds";
 
 /** Optional league-table context used for match-importance (title race / relegation) detection. */
@@ -63,6 +71,8 @@ export interface TableContext {
 export type OracleResult = EngineResult & {
   confidence?:    MatchConfidence;
   lowConfidence?: boolean;
+  /** Raw normalized odds movement and betting splits from the Market Wing feeds. */
+  marketWing?:    MarketWingResult;
 };
 
 // ─── League statistical priors ────────────────────────────────────────────────
@@ -180,14 +190,113 @@ function oddsMovementToContext(
  *  ESPN scoreboard fields (real data fetched by the caller) are the last
  *  resort; anything still missing stays null so the selector redistributes
  *  that factor's weight. */
-function buildRankingContext(fx: FixtureLite, enrichment?: EnrichmentOutcome | null): RankingContext {
+function marketWingOutcome(value: string, fixture: FixtureLite): string | null {
+  const compact = value.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (["home", "1", "homewin"].includes(compact) || sameTeamName(value, fixture.home.name)) return "home";
+  if (["draw", "x", "tie"].includes(compact)) return "draw";
+  if (["away", "2", "awaywin"].includes(compact) || sameTeamName(value, fixture.away.name)) return "away";
+  if (compact.startsWith("over") || compact === "o") return "over";
+  if (compact.startsWith("under") || compact === "u") return "under";
+  if (["yes", "true"].includes(compact)) return "yes";
+  if (["no", "false"].includes(compact)) return "no";
+  return compact || null;
+}
+
+function sameTeamName(first: string, second: string): boolean {
+  const normalize = (value: string) => value.toLowerCase().normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\b(fc|cf|afc|sc|club|the)\b/g, " ")
+    .replace(/[^a-z0-9]/g, "");
+  const a = normalize(first);
+  const b = normalize(second);
+  return a.length > 2 && (a === b || a.includes(b) || b.includes(a));
+}
+
+function engineMarketWingTarget(
+  market: Market,
+  fixture: FixtureLite,
+): { marketLabel: string; selection: string; line: number | null } | null {
+  const text = market.name.toLowerCase();
+  const selection = marketWingOutcome(market.selection, fixture);
+  if (!selection) return null;
+  if (/match result|match winner|moneyline|1x2/.test(text)) {
+    return { marketLabel: "h2h", selection, line: null };
+  }
+  if (/both teams to score|\bbtts\b/.test(text)) {
+    return { marketLabel: "btts", selection, line: null };
+  }
+  const lineText = market.name.match(/o\/u\s+(-?\d+(?:\.\d+)?)/i)?.[1];
+  const line = lineText === undefined ? null : Number(lineText);
+  if (/total goals/.test(text)) return { marketLabel: "totals", selection, line };
+  if (/total corners/.test(text)) return { marketLabel: "corners", selection, line };
+  if (/double chance/.test(text)) return { marketLabel: "double_chance", selection, line: null };
+  if (/draw no bet/.test(text)) return { marketLabel: "draw_no_bet", selection, line: null };
+  return null;
+}
+
+function marketWingMovementIsRecent(quote: MarketWingQuote, nowMs: number): boolean {
+  const updatedAt = quote.updatedAt ? Date.parse(quote.updatedAt) : Number.NaN;
+  if (!Number.isFinite(updatedAt) || updatedAt > nowMs + 60_000 || nowMs - updatedAt > 6 * 60 * 60_000) {
+    return false;
+  }
+  if (quote.movementWindowHours !== null) {
+    return quote.movementWindowHours > 0 && quote.movementWindowHours <= 6;
+  }
+  const openingAt = quote.openingAt ? Date.parse(quote.openingAt) : Number.NaN;
+  return Number.isFinite(openingAt) && openingAt <= updatedAt && updatedAt - openingAt <= 6 * 60 * 60_000;
+}
+
+export function marketWingVolatilityForMarkets(
+  marketWing: MarketWingResult | undefined,
+  markets: readonly Market[],
+  fixture: FixtureLite,
+  nowMs = Date.now(),
+): MarketVolatilityContext | null {
+  if (!marketWing) return null;
+  const recent = marketWing.quotes.filter((quote) =>
+    quote.oddsDropPct !== null && Number.isFinite(quote.oddsDropPct) &&
+    marketWingMovementIsRecent(quote, nowMs),
+  );
+  if (recent.length === 0) return null;
+
+  const moveMap: Record<string, number> = {};
+  for (const market of markets) {
+    const target = engineMarketWingTarget(market, fixture);
+    if (!target) continue;
+    const quote = recent.find((candidate) => {
+      if (candidate.marketLabel !== target.marketLabel) return false;
+      if (marketWingOutcome(candidate.selection, fixture) !== target.selection) return false;
+      if (target.line === null) return candidate.line === null;
+      return candidate.line !== null && Math.abs(candidate.line - target.line) < 0.001;
+    });
+    if (!quote || quote.oddsDropPct === null) continue;
+    moveMap[market.id] = Math.abs(quote.oddsDropPct);
+    moveMap[market.name] = Math.abs(quote.oddsDropPct);
+  }
+
+  const maxMovePct = Math.max(...recent.map((quote) => Math.abs(quote.oddsDropPct ?? 0)));
+  return {
+    dataAvailable: true,
+    stable: maxMovePct <= 5,
+    maxMovePctLast6h: maxMovePct,
+    marketMovePctLast6h: moveMap,
+  };
+}
+
+function buildRankingContext(
+  fx: FixtureLite,
+  enrichment?: EnrichmentOutcome | null,
+  marketWing?: MarketWingResult,
+  markets: readonly Market[] = [],
+): RankingContext {
   const ext = enrichment?.data ?? null;
   const homeForm = formSignalFromString(fx.home.name, ext?.formHome?.join("") ?? fx.home.form);
   const awayForm = formSignalFromString(fx.away.name, ext?.formAway?.join("") ?? fx.away.form);
   const h2h = ext?.h2h ?? null;
   const homeInjuries = injuriesToContext(ext?.injuriesHome);
   const awayInjuries = injuriesToContext(ext?.injuriesAway);
-  const volatility = oddsMovementToContext(ext?.oddsMovement);
+  const volatility = marketWingVolatilityForMarkets(marketWing, markets, fx) ??
+    oddsMovementToContext(ext?.oddsMovement);
   return {
     homeForm,
     awayForm,
@@ -1764,8 +1873,12 @@ export interface OracleRunOptions {
   marketPrices?: readonly RealMarketPrice[];
   /** Provider attempts for the corresponding live market-price fetch. */
   marketOddsAttempts?: readonly MarketOddsAttempt[];
-  /** Exact source attribution returned by the canonical stats aggregator. */
+  /** Normalized real quotes/splits; six-hour movement enters A/B/C/D ranking context when dated. */
+  marketWing?: MarketWingResult;
+  /** Exact source attribution returned by canonical stats orchestration. */
   statsFieldSources?: StatsFieldSources;
+  /** Canonical per-field lifecycle resolved by Universal Ask. */
+  statsFieldLifecycle?: CanonicalFixtureFieldStates;
   /** Exact provider attribution for form, xG, H2H, and other legacy context fields. */
   contextFieldSources?: Partial<Record<ContextDataField, string>>;
   /** Effective source order passed to the canonical stats aggregator. */
@@ -2242,9 +2355,10 @@ export function runOracle(
   // Uses the same exact run-length model as the MarketEngine registry (each
   // goal belongs to the home side with share λH/(λH+λA), Poisson-weighted
   // total). These markets are scored by the selector exactly like every other
-  // market, but normal rankings exclude the "Consecutive Goals" family. A
-  // rank-only registry fallback may promote one non-rejected entry to Top-1,
-  // with verifiability retained; the dedicated UI chip remains their usual view.
+  // market, but normal and evidence-backed Rank-Only rankings exclude the
+  // "Consecutive Goals" family. A legacy unrestricted registry fallback may
+  // expose one diagnostically with verifiability retained; the dedicated UI
+  // chip remains their usual view.
   const consecTotal   = Math.max(0.01, expHG + expAG);
   const consecShare   = clampNum(expHG / consecTotal, 0.02, 0.98);
   const consecPHome   = probRunOfAtLeast(consecShare, consecTotal, 3);
@@ -2369,7 +2483,7 @@ export function runOracle(
     awayTable: tables?.away ??
       (enrichment?.data.leagueTablePositionAway != null
         ? { position: enrichment.data.leagueTablePositionAway } : undefined),
-    context:   buildRankingContext(fixture, enrichment),
+    context:   buildRankingContext(fixture, enrichment, runOpts?.marketWing, markets),
     // ── Canonical stats (Part 3) — grounds every stat-backed λ in real data
     //    and applies the per-market stat-confidence weight multiplier.
     stats:     stats ?? null,
@@ -2739,8 +2853,14 @@ export function runOracle(
     ...(runOpts?.marketOddsAttempts?.length
       ? { marketOddsAttempts: runOpts.marketOddsAttempts.map((attempt) => ({ ...attempt })) }
       : {}),
+    ...(runOpts?.marketWing
+      ? { marketWing: structuredClone(runOpts.marketWing) }
+      : {}),
     ...(runOpts?.statsFieldSources
       ? { fieldSources: cloneStatFieldSources(runOpts.statsFieldSources) }
+      : {}),
+    ...(runOpts?.statsFieldLifecycle
+      ? { statsFieldLifecycle: structuredClone(runOpts.statsFieldLifecycle) }
       : {}),
     ...(Object.keys(contextFieldSources).length
       ? { contextFieldSources: { ...contextFieldSources } }
@@ -2833,11 +2953,11 @@ export interface OracleStatsOptions {
   rankingMode?: RankingMode;
 }
 
-/** Run the canonical 12-source stats chain and keep its field-level trace. */
+/** Run the Universal Ask provider adapters and keep lifecycle + source trace. */
 async function fetchOracleStats(
   fixture: FixtureLite,
   opts?: OracleStatsOptions,
-): Promise<StatsFetchResult> {
+): Promise<OracleStatsFetchResult> {
   const query = {
     leagueSlug: fixture.leagueSlug,
     eventId: fixture.id,
@@ -2847,33 +2967,35 @@ async function fetchOracleStats(
     state: fixture.state,
   };
   try {
-    return await statsAggregator.fetchWithTrace(
-      query,
-      opts?.statsPriority?.length ? { priority: opts.statsPriority } : undefined,
-    );
+    return await fetchOrchestratedStats(query, {
+      ...(opts?.statsPriority?.length ? { priority: opts.statsPriority } : {}),
+    });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    console.error(`[oracle][stats] canonical aggregation failed for ${fixture.home.name} vs ${fixture.away.name}: ${detail}`);
+    console.error(`[oracle][stats] Universal Ask failed for ${fixture.home.name} vs ${fixture.away.name}: ${detail}`);
     return {
       stats: null,
-      cacheKey: statsAggregator.cacheKey(query),
+      cacheKey: `stats:${query.leagueSlug}:${query.eventId}${query.state ? `:${query.state}` : ""}`,
       attempts: [{
-        source: "Stats aggregator",
+        source: "Oracle orchestrator",
         status: "error",
         fields: 0,
         detail,
-        reason: "handler-threw",
+        reason: "orchestrator-failed",
         http: [],
       }],
       fieldSources: { home: {}, away: {} },
+      lifecycle: {},
+      requested_fields: [],
+      version: 2,
+      initial_deadline_expired: false,
+      from_cache: false,
     };
   }
 }
 
 function oracleStatsPriority(opts?: OracleStatsOptions): string[] {
-  const registered = statsAggregator.prioritySnapshot();
-  if (!opts?.statsPriority?.length) return registered;
-  return opts.statsPriority.filter((source) => registered.includes(source));
+  return oracleSourcePriority(opts?.statsPriority);
 }
 
 function cloneStatFieldSources(fieldSources: StatsFieldSources): StatsFieldSources {
@@ -2895,43 +3017,110 @@ interface OracleMarketOdds {
   odds: OddsInfo | null;
   marketPrices: RealMarketPrice[];
   attempts: MarketOddsAttempt[];
+  marketWing: MarketWingResult;
+}
+
+function marketWingPrices(quotes: readonly MarketWingQuote[]): RealMarketPrice[] {
+  return quotes.flatMap((quote) => quote.currentDecimal !== null && quote.currentDecimal > 1
+    ? [{
+        source: quote.source,
+        bookmaker: quote.bookmaker,
+        marketLabel: quote.marketLabel,
+        selection: quote.selection,
+        line: quote.line,
+        decimalOdds: quote.currentDecimal,
+      }]
+    : []);
+}
+
+function marketWingOneXTwo(quotes: readonly MarketWingQuote[]): OddsInfo | null {
+  const sides = new Map<string, { odds: number; source: string }>();
+  for (const quote of quotes) {
+    if (quote.marketLabel !== "h2h" || quote.line !== null || quote.currentDecimal === null) continue;
+    const side = quote.selection.toLowerCase();
+    if (!["home", "draw", "away"].includes(side)) continue;
+    const key = side === "home" ? "homeML" : side === "draw" ? "drawML" : "awayML";
+    const existing = sides.get(key);
+    if (!existing || quote.currentDecimal > existing.odds) {
+      sides.set(key, { odds: quote.currentDecimal, source: quote.source });
+    }
+  }
+  if (sides.size === 0) return null;
+  const providers = [...new Set([...sides.values()].map(({ source }) => source))];
+  return {
+    homeML: americanOddsFromDecimal(sides.get("homeML")?.odds ?? Number.NaN),
+    drawML: americanOddsFromDecimal(sides.get("drawML")?.odds ?? Number.NaN),
+    awayML: americanOddsFromDecimal(sides.get("awayML")?.odds ?? Number.NaN),
+    provider: providers.join(" + "),
+  };
+}
+
+function marketWingAttempts(result: MarketWingResult): MarketOddsAttempt[] {
+  return result.attempts.map(({ source, status, detail }) => ({
+    source,
+    status,
+    detail,
+  }));
 }
 
 /** Market quotes are fetched only for upcoming fixtures; failures never block ranking. */
 async function fetchOracleMarketOdds(fixture: FixtureLite): Promise<OracleMarketOdds> {
+  const marketWingPromise = fetchMarketWingOdds(fixture);
   const kickoff = Date.parse(fixture.date);
   if (fixture.state !== "pre" || !Number.isFinite(kickoff) || kickoff <= Date.now()) {
     const detail = "current bookmaker prices are restricted to future pre-match fixtures";
+    const marketWing = await marketWingPromise;
     return {
-      odds: null,
+      odds: fixture.odds ?? null,
       marketPrices: [],
-      attempts: ["The Odds API", "API-Football", "Bzzoiro"].map((source) => ({
-        source,
-        status: "skipped" as const,
-        detail,
-      })),
+      attempts: [
+        ...["The Odds API", "API-Football", "Bzzoiro"].map((source) => ({
+          source,
+          status: "skipped" as const,
+          detail,
+        })),
+        ...marketWingAttempts(marketWing),
+      ],
+      marketWing,
     };
   }
   try {
-    const result = await fetchRealMatchEnrichment(fixture, fixture.odds ?? null, {
-      needXg: false,
-      needOdds: true,
-      includeMarketPrices: true,
-    });
+    const [result, marketWing] = await Promise.all([
+      fetchRealMatchEnrichment(fixture, fixture.odds ?? null, {
+        needXg: false,
+        needOdds: true,
+        includeMarketPrices: true,
+      }),
+      marketWingPromise,
+    ]);
+    const marketWingOdds = marketWingOneXTwo(marketWing.quotes);
+    const odds = marketWingOdds ? mergeMarketOdds(result.odds, marketWingOdds) : result.odds;
     return {
-      odds: result.odds,
-      marketPrices: result.marketPrices,
-      attempts: result.attempts
-        .filter((attempt) => attempt.field === "odds")
-        .map(({ source, status, detail }) => ({ source, status, detail })),
+      odds,
+      marketPrices: [...result.marketPrices, ...marketWingPrices(marketWing.quotes)],
+      attempts: [
+        ...result.attempts
+          .filter((attempt) => attempt.field === "odds")
+          .map(({ source, status, detail }) => ({ source, status, detail })),
+        ...marketWingAttempts(marketWing),
+      ],
+      marketWing,
     };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     console.error(`[oracle][odds] market price enrichment failed for ${fixture.home.name} vs ${fixture.away.name}: ${detail}`);
+    const marketWing = await marketWingPromise;
+    const marketWingOdds = marketWingOneXTwo(marketWing.quotes);
     return {
-      odds: fixture.odds ?? null,
-      marketPrices: [],
-      attempts: [{ source: "Odds enrichment", status: "error", detail }],
+      odds: marketWingOdds
+        ? mergeMarketOdds(fixture.odds ?? null, marketWingOdds)
+        : fixture.odds ?? null,
+      marketPrices: marketWingPrices(marketWing.quotes),
+      attempts: [
+        { source: "Odds enrichment", status: "error", detail: "market price enrichment failed" },
+        ...marketWingAttempts(marketWing),
+      ],
+      marketWing,
     };
   }
 }
@@ -2952,7 +3141,7 @@ function hasUsableContextData(enrichment: EnrichmentOutcome | null): boolean {
 
 interface OracleSourceBundle {
   enrichment: EnrichmentOutcome | null;
-  statsTrace: StatsFetchResult;
+  statsTrace: OracleStatsFetchResult;
   marketOdds: OracleMarketOdds;
 }
 
@@ -3012,10 +3201,12 @@ export async function runOracleWithStandings(
     rankingMode: opts?.rankingMode,
     marketPrices: marketOdds.marketPrices,
     marketOddsAttempts: marketOdds.attempts,
+    marketWing: marketOdds.marketWing,
     statsFieldSources: cloneStatFieldSources(statsTrace.fieldSources),
+    statsFieldLifecycle: statsTrace.lifecycle,
     statsSourcePriority: oracleStatsPriority(opts),
     statsSourceAttempts: sanitizeStatAttempts(statsTrace.attempts),
-    statsSourceCacheHit: statsTrace.stats !== null && statsTrace.attempts.length === 0,
+    statsSourceCacheHit: statsTrace.from_cache && statsTrace.stats !== null,
   });
 }
 
@@ -3062,10 +3253,12 @@ export async function runOracleAllModesWithStandings(
       rankingMode: mode,
       marketPrices: marketOdds.marketPrices,
       marketOddsAttempts: marketOdds.attempts,
+      marketWing: marketOdds.marketWing,
       statsFieldSources: cloneStatFieldSources(statsTrace.fieldSources),
+      statsFieldLifecycle: statsTrace.lifecycle,
       statsSourcePriority: oracleStatsPriority(opts),
       statsSourceAttempts: sanitizeStatAttempts(statsTrace.attempts),
-      statsSourceCacheHit: statsTrace.stats !== null && statsTrace.attempts.length === 0,
+      statsSourceCacheHit: statsTrace.from_cache && statsTrace.stats !== null,
     }));
   }
   return out;

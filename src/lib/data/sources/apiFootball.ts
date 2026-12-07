@@ -53,8 +53,8 @@
 //
 // ─── 403 handling ───────────────────────────────────────────────────────────
 // API-Football answers 403 for ALL of: invalid/expired key, plan restriction
-// and daily/hourly quota exhaustion. On 403 this handler fetches the exact
-// response body once and logs it, classifying it as key / plan / rate limit.
+// and daily/hourly quota exhaustion. The fail-soft HTTP result retains the
+// first response body; this handler classifies it without issuing a second call.
 // Rate-limited keys arm the aggregator cooldown (back off) while previously
 // merged results are served from cache (aggressive caching).
 //
@@ -215,12 +215,12 @@ const RATE_LIMIT_BODY_RE = /limit|rate ?limit|daily|requests? (?:per|limit)|too 
  * endpoint would 403 the same way, so callers skip the rest of their calls
  * for this pass without arming a rate-limit cooldown.
  */
-async function handle403(
+function handle403(
   ctx: SourceContext,
-  headers: Record<string, string>,
   url: string,
-): Promise<boolean> {
-  const body = await fetchErrorBody(url, headers, 8_000);
+  body: string | undefined,
+): boolean {
+  ctx.reportFailure?.("environment-unreachable");
   ctx.log(`[API-Football] 403 from ${url} — response body: ${body ?? "<empty body; host answered but no payload>"}`);
   if (!body) return false;
   if (/invalid api key|api key not (?:found|valid)|no (?:such|valid) key/i.test(body)) {
@@ -290,7 +290,7 @@ async function resolveFixture(
       if (!saw403) {
         saw403 = true;
         // true = rate-limit quota, false = invalid key / plan / unknown
-        if (await handle403(ctx, headers, url)) rateLimited = true;
+        if (handle403(ctx, url, res.body)) rateLimited = true;
         else rejected = true;
       } // further 403s repeat the same body — no new information
       continue;
@@ -389,7 +389,7 @@ export async function fetchApiFootballOddsWithPricesForMatch(
   const url = `${base()}/odds?fixture=${resolved.fixture.fixtureId}`;
   const response = await ctx.http(url, { headers, timeoutMs: ctx.timeoutMs });
   if (response.status === "http-error" && response.httpStatus === 403) {
-    await handle403(ctx, headers, url);
+    handle403(ctx, url, response.body);
     ctx.log("[API-Football odds] HTTP 403 — the key, plan, or quota does not permit this odds request.");
     return { odds: null, marketPrices: [] };
   }
@@ -585,7 +585,7 @@ async function resolveTeamId(
     const res = await ctx.http(url, { headers, timeoutMs: ctx.timeoutMs });
 
     if (res.status === "http-error" && res.httpStatus === 403) {
-      await handle403(ctx, headers, url);
+      handle403(ctx, url, res.body);
       return null;
     }
     if (res.status === "rate-limited") {
@@ -800,7 +800,7 @@ async function fetchLast10Form(
   const res = await ctx.http(url, { headers, timeoutMs: ctx.timeoutMs });
 
   if (res.status === "http-error" && res.httpStatus === 403) {
-    await handle403(ctx, headers, url);
+    handle403(ctx, url, res.body);
     return null;
   }
   if (res.status === "rate-limited") {
@@ -871,7 +871,7 @@ async function fetchPreMatchTeamStats(
     const url = `${base()}/teams/statistics?${params.join("&")}`;
     const res = await ctx.http(url, { headers, timeoutMs: ctx.timeoutMs });
     if (res.status === "http-error" && res.httpStatus === 403) {
-      await handle403(ctx, headers, url);
+      handle403(ctx, url, res.body);
       return null;
     }
     if (res.status === "rate-limited") {
@@ -880,6 +880,16 @@ async function fetchPreMatchTeamStats(
       return null;
     }
     if (res.status !== "ok") continue; // 404/5xx for that season → previous one
+    const seasonRow = asRecord(asArray(getPath(res.data, "response"))[0]);
+    const responseTeam = asRecord(seasonRow?.team);
+    const responseTeamId = asNumber(responseTeam?.id);
+    const responseTeamName = asString(responseTeam?.name);
+    if ((responseTeamId !== null && responseTeamId !== teamId) ||
+      (responseTeamName && !teamNamesMatch(responseTeamName, teamName))) {
+      ctx.reportFailure?.("identity-mismatch");
+      ctx.log(`[API-Football] Season stats identity ${responseTeamName ?? responseTeamId} does not match ${teamName} (${teamId}) — rejecting.`);
+      return null;
+    }
     totals = parseTeamSeasonTotals(res.data);
     if (totals !== null) break;
     ctx.log(`[API-Football] No season statistics with games played for ${teamName} (season ${s}) — trying previous season`);
@@ -1029,7 +1039,7 @@ export const apiFootballSource: SourceHandler = {
   async fetch(match, ctx): Promise<SourcePayload | null> {
     const key = ctx.env("API_FOOTBALL_KEY") || ctx.env("FOOTBALL_API_KEY");
     if (!key) {
-      // available() normally gates this path inside StatsAggregator, but keep
+      // available() normally gates this path in the Oracle adapter, but keep
       // direct handler calls fail-soft too: never send an unauthenticated
       // request just because a caller bypassed the registry pre-flight.
       ctx.log("[API-Football] No API_FOOTBALL_KEY or FOOTBALL_API_KEY configured — skipping.");
@@ -1041,11 +1051,15 @@ export const apiFootballSource: SourceHandler = {
     // not been played yet, so build the model from historical team stats
     // (/teams?search → /teams/statistics → /fixtures?team=&last=10).
     if (match.state === "pre") {
+      ctx.reportMeasurementBasis?.("season_average");
       return fetchPreMatchPayload(match, ctx, headers);
     }
 
     const { payload, rateLimited, rejected } = await fetchMatchStats(match, ctx, headers);
-    if (payload) return payload;
+    if (payload) {
+      ctx.reportMeasurementBasis?.("match_observation");
+      return payload;
+    }
 
     // The key is unusable for this pass (quota 403/429, invalid key, plan
     // restriction) — the historical endpoints would fail the same way, so
@@ -1065,6 +1079,7 @@ export const apiFootballSource: SourceHandler = {
     // stats — settlement wants the actual result.
     if (match.state !== "post") {
       ctx.log("[API-Football] No match statistics for this fixture — falling back to pre-match historical team stats");
+      ctx.reportMeasurementBasis?.("season_average");
       return fetchPreMatchPayload(match, ctx, headers);
     }
     return null;
@@ -1119,7 +1134,7 @@ async function fetchMatchStats(
     const statsUrl = `${base()}/fixtures/statistics?fixture=${fixtureId}`;
     const statsRes = await ctx.http(statsUrl, { headers, timeoutMs: ctx.timeoutMs });
     if (statsRes.status === "http-error" && statsRes.httpStatus === 403) {
-      if (await handle403(ctx, headers, statsUrl)) {
+      if (handle403(ctx, statsUrl, statsRes.body)) {
         return { payload: null, rateLimited: true, rejected: false };
       }
       return { payload: null, rateLimited: false, rejected: true };
@@ -1189,8 +1204,21 @@ async function fetchMatchStats(
       return t ? teamNamesMatch(t, awayName) : false;
     });
 
-    const home = parseTeam(entries[homeIdx >= 0 ? homeIdx : 0]);
-    const away = parseTeam(entries[awayIdx >= 0 ? awayIdx : 1]);
+    if (homeIdx < 0 || awayIdx < 0) {
+      const identifiedTeams = entries
+        .map((entry) => asString(getPath(asRecord(entry), "team.name")))
+        .filter((name): name is string => name !== null);
+      if (identifiedTeams.length > 0) {
+        ctx.reportFailure?.("identity-mismatch");
+        ctx.log(`[API-Football] Statistics teams ${identifiedTeams.join(" / ")} do not match ${homeName} vs ${awayName} — rejecting the fixture payload.`);
+      } else {
+        ctx.log("[API-Football] Statistics omitted team identities — refusing to guess home/away attribution.");
+      }
+      return none;
+    }
+
+    const home = parseTeam(entries[homeIdx]);
+    const away = parseTeam(entries[awayIdx]);
 
     // Goals + goals-conceded come from the fixture score (reliable).
     if (goals) {

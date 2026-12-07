@@ -145,6 +145,27 @@ describe("home feed hook order", () => {
       json: async () => ({ featured: [], extra: [], live: [], liveCount: 0 }),
     } as Response);
 
+  it("pins the home page and content stacking layer to solid #05070d", async () => {
+    const { container, root } = await renderHome(emptyTop);
+    const page = container.firstElementChild as HTMLElement;
+    const pageColor = page.style.backgroundColor.replaceAll(" ", "").toLowerCase();
+
+    expect(page.className).toContain("bg-[#05070d]");
+    expect(["#05070d", "rgb(5,7,13)"]).toContain(pageColor);
+    expect(page.style.backgroundImage).toBe("none");
+
+    const contentLayer = page.firstElementChild as HTMLElement;
+    const contentColor = contentLayer.style.backgroundColor.replaceAll(" ", "").toLowerCase();
+    expect(contentLayer.className).toContain("bg-[#05070d]");
+    expect(contentLayer.className).toContain("z-10");
+    expect(["#05070d", "rgb(5,7,13)"]).toContain(contentColor);
+    expect(contentLayer.style.backgroundImage).toBe("none");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it("renders an empty top feed without a hook-order crash", async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     const { container, root } = await renderHome(emptyTop);

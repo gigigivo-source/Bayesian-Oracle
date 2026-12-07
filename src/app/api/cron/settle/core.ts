@@ -50,7 +50,7 @@ import {
   statsToBoxscore,
 } from "../daily-picks/core";
 import { GET as fixturesGET } from "@/app/api/fixtures/core";
-import { statsAggregator } from "@/lib/data/aggregator";
+import { fetchOracleStats, peekOracleStats } from "@/lib/data/oracleStatsService";
 import {
   fetchSettlementResults,
   getSettlementBoxscore,
@@ -1200,8 +1200,8 @@ export async function settleFeaturePicks(force = false): Promise<FeatureSettlePa
         };
         statsCache.set(
           statsKey,
-          statsAggregator.peek(query) ??
-            (await statsAggregator.fetch(query).catch(() => null)),
+          peekOracleStats(query)?.stats ??
+            (await fetchOracleStats(query).then((result) => result.stats).catch(() => null)),
         );
       }
       const stats = statsCache.get(statsKey) ?? null;

@@ -1,0 +1,76 @@
+{
+  "records": [
+    {
+      "competition_slug": "eng.1",
+      "available_at": "2026-08-01T18:00:00.000Z",
+      "home_team": "Arsenal",
+      "away_team": "Liverpool",
+      "home": { "goals": 2, "xg": 1.4, "corners": 6 },
+      "away": { "goals": 0, "xg": 0.3, "corners": 3 }
+    },
+    {
+      "competition_slug": "eng.1",
+      "available_at": "2026-08-15T18:00:00.000Z",
+      "home_team": "Brighton",
+      "away_team": "Arsenal",
+      "home": { "goals": 1, "xg": 1.2, "corners": 4 },
+      "away": { "goals": 1, "xg": 1.0, "corners": 5 }
+    },
+    {
+      "competition_slug": "eng.1",
+      "available_at": "2026-08-21T18:59:59.000Z",
+      "home_team": "Arsenal",
+      "away_team": "Tottenham",
+      "home": { "goals": 3, "xg": 2.1, "corners": 8 },
+      "away": { "goals": 1, "xg": 0.8, "corners": 4 }
+    },
+    {
+      "competition_slug": "eng.1",
+      "available_at": "2026-08-21T19:00:00.000Z",
+      "home_team": "Arsenal",
+      "away_team": "KickoffBoundary",
+      "home": { "goals": 99, "xg": 99, "corners": 99 },
+      "away": { "goals": 0, "xg": 0, "corners": 0 }
+    },
+    {
+      "competition_slug": "eng.1",
+      "available_at": "2026-08-21T20:00:00.000Z",
+      "home_team": "Arsenal",
+      "away_team": "FutureResult",
+      "home": { "goals": 88, "xg": 88, "corners": 88 },
+      "away": { "goals": 0, "xg": 0, "corners": 0 }
+    },
+    {
+      "competition_slug": "eng.1",
+      "available_at": "2026-08-21",
+      "home_team": "Arsenal",
+      "away_team": "DateOnlyBoundary",
+      "home": { "goals": 77, "xg": 77, "corners": 77 },
+      "away": { "goals": 0, "xg": 0, "corners": 0 }
+    },
+    {
+      "competition_slug": "eng.2",
+      "available_at": "2026-08-18T18:00:00.000Z",
+      "home_team": "Arsenal",
+      "away_team": "OtherCompetition",
+      "home": { "goals": 66, "xg": 66, "corners": 66 },
+      "away": { "goals": 0, "xg": 0, "corners": 0 }
+    },
+    {
+      "competition_slug": "eng.1",
+      "available_at": "2026-08-10T18:00:00.000Z",
+      "home_team": "Manchester City",
+      "away_team": "Chelsea",
+      "home": { "goals": 2, "xg": 1.9, "corners": 7 },
+      "away": { "goals": 1, "xg": 0.8, "corners": 4 }
+    },
+    {
+      "competition_slug": "eng.1",
+      "available_at": "2026-08-18T18:00:00.000Z",
+      "home_team": "Brentford",
+      "away_team": "Chelsea",
+      "home": { "goals": 2, "xg": 2.1, "corners": 9 },
+      "away": { "goals": 2, "xg": 1.5, "corners": 4 }
+    }
+  ]
+}

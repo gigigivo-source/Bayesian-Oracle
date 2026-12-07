@@ -718,7 +718,14 @@ export function buildRealLambdas(
     for (const field of canonicalFields) {
       if (getStat(side, field) === null) continue;
       const source = statFieldSource(statsTrace, side, field);
-      return source ? { source, basis: "reported-stat" } : null;
+      const fetchMethod = statsTrace?.fieldFetchMethods?.[side]?.[
+        field as keyof StatsFetchResult["fieldSources"]["home"]
+      ];
+      return source ? {
+        source,
+        basis: "reported-stat",
+        ...(fetchMethod ? { fetchMethod } : {}),
+      } : null;
     }
     const distribution = profiles?.[side]?.[profileField];
     const observed = observedDistribution(distribution);

@@ -1,13 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MeshProfile } from "./dataMesh";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
-import type { StatsFetchResult } from "../data/aggregator";
+import type { OracleStatsFetchResult } from "../data/oracleStatsService";
 import { emptyCanonicalMatchStats } from "../data/types";
 
 const meshProfiles = vi.hoisted(() => ({
   fetch: vi.fn(async (_team: string, _league: string, _beforeDate?: string): Promise<unknown> => null),
 }));
 const matchEnrichment = vi.hoisted(() => ({ fetch: vi.fn() }));
+const oracleMocks = vi.hoisted(() => ({
+  hasAvailableOracleSourceForField: vi.fn((_field: string, _match?: unknown) => false),
+  fetch: vi.fn(),
+  peek: vi.fn((_query?: unknown) => null as OracleStatsFetchResult | null),
+  sourceReadiness: vi.fn(() => []),
+  cacheKey: vi.fn(() => "test-cache-key"),
+  prioritySnapshot: vi.fn(() => []),
+}));
 
 vi.mock("@/db", () => ({ db: {}, pool: {} }));
 vi.mock("../data/matchEnrichment", async (importOriginal) => {
@@ -15,9 +23,17 @@ vi.mock("../data/matchEnrichment", async (importOriginal) => {
   return { ...actual, fetchRealMatchEnrichment: matchEnrichment.fetch };
 });
 vi.mock("./dataMesh", () => ({ getCachedMeshProfile: meshProfiles.fetch }));
+vi.mock("../data/oracleStatsService", () => ({
+  fetchOracleStats: oracleMocks.fetch,
+  peekOracleStats: oracleMocks.peek,
+  hasAvailableOracleSourceForField: oracleMocks.hasAvailableOracleSourceForField,
+  oracleSourceReadiness: oracleMocks.sourceReadiness,
+  oracleStatsCacheKey: oracleMocks.cacheKey,
+  oracleSourcePriority: oracleMocks.prioritySnapshot,
+  oracleSourceCooldownSnapshot: vi.fn(() => ({})),
+}));
 
 import { getCachedMeshProfile } from "./dataMesh";
-import { statsAggregator } from "../data/aggregator";
 import { buildSourceQuality, runEngineFromRealWithProfiles } from "./engine";
 
 const fixture = (): FixtureLite => {
@@ -82,7 +98,7 @@ function profile(
   };
 }
 
-function tracedStats(fx: FixtureLite, source = "SportScore"): StatsFetchResult {
+function tracedStats(fx: FixtureLite, source = "SportScore"): OracleStatsFetchResult {
   const stats = emptyCanonicalMatchStats({
     leagueSlug: fx.leagueSlug,
     eventId: fx.id,
@@ -105,6 +121,11 @@ function tracedStats(fx: FixtureLite, source = "SportScore"): StatsFetchResult {
       home: { xg: source },
       away: { xg: source },
     },
+    lifecycle: {},
+    requested_fields: [],
+    version: 2,
+    initial_deadline_expired: false,
+    from_cache: false,
   };
 }
 
@@ -112,17 +133,23 @@ beforeEach(() => {
   meshProfiles.fetch.mockReset();
   matchEnrichment.fetch.mockReset();
   matchEnrichment.fetch.mockResolvedValue({ odds: null, xg: null, attempts: [] });
+  oracleMocks.hasAvailableOracleSourceForField.mockReset().mockReturnValue(false);
+  oracleMocks.fetch.mockReset();
+  oracleMocks.peek.mockReset().mockReturnValue(null);
+  oracleMocks.sourceReadiness.mockReset().mockReturnValue([]);
+  oracleMocks.cacheKey.mockReset().mockReturnValue("test-cache-key");
+  oracleMocks.prioritySnapshot.mockReset().mockReturnValue([]);
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision", () => {
-  it("uses summary xG and complete profiles without an aggregator walk when no missing-field source is available", async () => {
+describe("runEngineFromRealWithProfiles — coverage-aware Oracle stats decision", () => {
+  it("uses summary xG and complete profiles without an Oracle stats fetch when no missing-field source is available", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
-    vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
-    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace");
+    oracleMocks.hasAvailableOracleSourceForField.mockReturnValue(false);
+    const fetchTrace = oracleMocks.fetch;
     const sum = {
       __homeXg: 1.7,
       __awayXg: 0.8,
@@ -149,10 +176,10 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
 
   it("does not borrow one side's xG source or the dominant stats source for an unattributed field", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
-    vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
+    oracleMocks.hasAvailableOracleSourceForField.mockReturnValue(false);
     const trace = tracedStats(fixture(), "SportScore");
     delete trace.fieldSources.away.xg;
-    vi.spyOn(statsAggregator, "peekWithTrace").mockReturnValue(trace);
+    oracleMocks.peek.mockReturnValue(trace);
 
     const result = await runEngineFromRealWithProfiles(fixture(), null);
 
@@ -165,7 +192,7 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
       ...profile(team),
       fieldProviders: {},
     }));
-    vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
+    oracleMocks.hasAvailableOracleSourceForField.mockReturnValue(false);
 
     const result = await runEngineFromRealWithProfiles(fixture(), null);
 
@@ -175,14 +202,13 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
 
   it("queries an available source for canonical-only lambda fields despite complete profiles and summary xG", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
-    vi.spyOn(statsAggregator, "hasAvailableSourceForField")
-      .mockImplementation((field) => field === "aerialBattlesWon");
+    oracleMocks.hasAvailableOracleSourceForField.mockImplementation((field) => field === "aerialBattlesWon");
     const trace = tracedStats(fixture(), "SportScore");
     trace.stats!.home.aerialBattlesWon = 8;
     trace.stats!.away.aerialBattlesWon = 6;
     trace.fieldSources.home.aerialBattlesWon = "SportScore";
     trace.fieldSources.away.aerialBattlesWon = "SportScore";
-    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace").mockResolvedValue(trace);
+    const fetchTrace = oracleMocks.fetch.mockResolvedValue(trace);
     const sum = { __homeXg: 1.4, __awayXg: 0.9 } as never;
 
     const result = await runEngineFromRealWithProfiles(fixture(), sum);
@@ -194,15 +220,14 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
 
   it("fetches an available xGA provider for deep stats even when profiles and summary xG are complete", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
-    vi.spyOn(statsAggregator, "hasAvailableSourceForField")
-      .mockImplementation((field) => field === "xga");
-    vi.spyOn(statsAggregator, "peekWithTrace").mockReturnValue(null);
+    oracleMocks.hasAvailableOracleSourceForField.mockImplementation((field) => field === "xga");
+    oracleMocks.peek.mockReturnValue(null);
     const trace = tracedStats(fixture(), "Understat");
     trace.stats!.home.xga = 1.45;
     trace.stats!.away.xga = 0.82;
     trace.fieldSources.home.xga = "Understat";
     trace.fieldSources.away.xga = "Understat";
-    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace").mockResolvedValue(trace);
+    const fetchTrace = oracleMocks.fetch.mockResolvedValue(trace);
 
     const result = await runEngineFromRealWithProfiles(fixture(), {
       __homeXg: 1.7,
@@ -226,8 +251,9 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
 
   it("fetches available API-Football xG even when profiles cover all secondary fields", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
+    oracleMocks.hasAvailableOracleSourceForField.mockImplementation((field) => field === "xg");
     const trace = tracedStats(fixture(), "API-Football");
-    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace").mockResolvedValue(trace);
+    const fetchTrace = oracleMocks.fetch.mockResolvedValue(trace);
 
     const result = await runEngineFromRealWithProfiles(fixture(), null);
 
@@ -260,12 +286,12 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
     });
   });
 
-  it("uses cached aggregator data on the complete-profile fast path when no missing-field source is available", async () => {
+  it("uses cached Oracle stats on the complete-profile fast path when no missing-field source is available", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
-    vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
+    oracleMocks.hasAvailableOracleSourceForField.mockReturnValue(false);
     const trace = tracedStats(fixture(), "API-Football");
-    vi.spyOn(statsAggregator, "peekWithTrace").mockReturnValue(trace);
-    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace");
+    oracleMocks.peek.mockReturnValue(trace);
+    const fetchTrace = oracleMocks.fetch;
 
     const result = await runEngineFromRealWithProfiles(fixture(), null);
 
@@ -279,12 +305,12 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
     });
   });
 
-  it("runs the aggregator when a sampled profile has missing fields and carries only actual contributors", async () => {
+  it("fetches Oracle stats when a sampled profile has missing fields and carries only actual contributors", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team, {
       ...(team === "Home FC" ? { interceptions: noDistribution } : {}),
     }));
     const trace = tracedStats(fixture());
-    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace").mockResolvedValue(trace);
+    const fetchTrace = oracleMocks.fetch.mockResolvedValue(trace);
 
     const result = await runEngineFromRealWithProfiles(fixture(), null);
 
@@ -308,7 +334,8 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
     }));
     const cachedTrace = tracedStats(fixture());
     cachedTrace.attempts = [];
-    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace").mockResolvedValue(cachedTrace);
+    cachedTrace.from_cache = true;
+    const fetchTrace = oracleMocks.fetch.mockResolvedValue(cachedTrace);
 
     const result = await runEngineFromRealWithProfiles(fixture(), null);
 
@@ -324,8 +351,8 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
   it("wires external xG and odds fallbacks into the standard real-engine path with provenance", async () => {
     const fx = fixture();
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
-    vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
-    vi.spyOn(statsAggregator, "peekWithTrace").mockReturnValue(null);
+    oracleMocks.hasAvailableOracleSourceForField.mockReturnValue(false);
+    oracleMocks.peek.mockReturnValue(null);
     const emptyStats = emptyCanonicalMatchStats({
       leagueSlug: fx.leagueSlug,
       eventId: fx.id,
@@ -334,13 +361,18 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
       date: fx.date,
       state: fx.state,
     });
-    const emptyTrace: StatsFetchResult = {
+    const emptyTrace: OracleStatsFetchResult = {
       stats: emptyStats,
       cacheKey: `stats:${fx.leagueSlug}:${fx.id}`,
       attempts: [],
       fieldSources: { home: {}, away: {} },
+      lifecycle: {},
+      requested_fields: [],
+      version: 2,
+      initial_deadline_expired: false,
+      from_cache: false,
     };
-    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace").mockResolvedValue(emptyTrace);
+    const fetchTrace = oracleMocks.fetch.mockResolvedValue(emptyTrace);
     matchEnrichment.fetch.mockResolvedValue({
       odds: { homeML: 120, drawML: 230, awayML: 260, provider: "The Odds API" },
       xg: {
@@ -395,7 +427,7 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
       __homeXg: 2.1,
       __awayXg: 0.8,
     } as never;
-    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace");
+    const fetchTrace = oracleMocks.fetch;
 
     const result = await runEngineFromRealWithProfiles(
       liveFixture,

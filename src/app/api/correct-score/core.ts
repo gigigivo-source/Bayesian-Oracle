@@ -25,7 +25,8 @@
 // available, and uses the observed league anchor only when no team signal is
 // available at all.
 
-import { statsAggregator } from "@/lib/data/aggregator";
+import { fetchOracleStats } from "@/lib/data/oracleStatsService";
+import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
 import type { CanonicalMatchStats } from "@/lib/data/types";
 import { fetchSummary, type FixtureLite, type MatchSummary, type TeamForm } from "@/lib/espn";
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
@@ -172,6 +173,8 @@ export interface CorrectScoreMatch {
   h2hGoalAverage: number | null;
   dataQuality: DataQuality;
   statsSources: string[];
+  /** Canonical source lifecycle passed through for consumers; rendering is unchanged. */
+  statsFieldLifecycle?: CanonicalFixtureFieldStates;
   topScorelines: CorrectScoreline[];
   // ── Monte Carlo market probabilities (win–draw–win) ────────────────────────
   /** Simulated probability the home side wins, 0–1. */
@@ -783,6 +786,7 @@ export function buildCorrectScorePrediction(
   supercomputer: SupercomputerInputs | null = null,
   context: CorrectScoreContext | null = null,
   matchweek: number | null = null,
+  statsFieldLifecycle?: CanonicalFixtureFieldStates,
 ): CorrectScoreMatch {
   const model = supercomputer?.model ?? null;
   const simulations = supercomputer?.simulations ?? DEFAULT_SIMULATIONS;
@@ -828,6 +832,7 @@ export function buildCorrectScorePrediction(
     h2hGoalAverage: inputs.h2hGoalAverage === null ? null : round(inputs.h2hGoalAverage, 2),
     dataQuality: inputs.dataQuality,
     statsSources: inputs.sources,
+    ...(statsFieldLifecycle ? { statsFieldLifecycle } : {}),
     topScorelines,
     homeWinProbability: round(simulation.markets.homeWin, 4),
     drawProbability: round(simulation.markets.draw, 4),
@@ -1260,7 +1265,7 @@ function feedResponse(
 async function fetchCanonicalStats(
   fixture: FixtureLite,
   force: boolean,
-): Promise<CanonicalMatchStats | null> {
+): Promise<{ stats: CanonicalMatchStats | null; lifecycle: CanonicalFixtureFieldStates }> {
   const query = {
     leagueSlug: fixture.leagueSlug,
     eventId: fixture.id,
@@ -1271,11 +1276,12 @@ async function fetchCanonicalStats(
     // historical team stats (season averages) for the prediction.
     state: fixture.state,
   };
-  return withTimeout(
-    statsAggregator.fetch(query, { force }).catch(() => null),
+  const result = await withTimeout(
+    fetchOracleStats(query, { force }).catch(() => null),
     STATS_TIMEOUT_MS,
     null,
   );
+  return { stats: result?.stats ?? null, lifecycle: result?.lifecycle ?? {} };
 }
 
 function formAverage(summary: MatchSummary | null, side: "home" | "away"): number | null {
@@ -1484,6 +1490,7 @@ function buildMatchContext(
 interface CollectedFixtureData {
   inputs: CorrectScoreModelInputs;
   context: CorrectScoreContext | null;
+  statsFieldLifecycle: CanonicalFixtureFieldStates;
 }
 
 async function collectInputs(
@@ -1491,10 +1498,11 @@ async function collectInputs(
   standings: Map<string, StandingAverages>,
   force: boolean,
 ): Promise<CollectedFixtureData> {
-  const [canonical, summary] = await Promise.all([
+  const [canonicalResult, summary] = await Promise.all([
     fetchCanonicalStats(fixture, force),
     withTimeout(fetchSummary(fixture.leagueSlug, fixture.id).catch(() => null), SUMMARY_TIMEOUT_MS, null),
   ]);
+  const canonical = canonicalResult.stats;
   const homeStanding = findStanding(standings, fixture.home.name);
   const awayStanding = findStanding(standings, fixture.away.name);
   const home: CorrectScoreTeamInputs = {
@@ -1533,6 +1541,7 @@ async function collectInputs(
         dataQuality: "Synthetic",
       },
       context,
+      statsFieldLifecycle: canonicalResult.lifecycle,
     };
   }
 
@@ -1545,6 +1554,7 @@ async function collectInputs(
       dataQuality: quality,
     },
     context,
+    statsFieldLifecycle: canonicalResult.lifecycle,
   };
 }
 
@@ -1591,7 +1601,7 @@ export async function GET(request: Request): Promise<Response> {
       );
       const standings = new Map(standingEntries);
       allMatches = await mapWithConcurrency(fixtures, CONCURRENCY, async (fixture) => {
-        const { inputs, context } = await collectInputs(
+        const { inputs, context, statsFieldLifecycle } = await collectInputs(
           fixture,
           standings.get(fixture.leagueSlug) ?? new Map(),
           force,
@@ -1603,6 +1613,7 @@ export async function GET(request: Request): Promise<Response> {
           { model, simulations, method },
           context,
           matchweeks.get(fixture.id) ?? null,
+          statsFieldLifecycle,
         );
       });
       diagnostics = feed.diagnostics;

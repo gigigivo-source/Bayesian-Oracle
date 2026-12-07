@@ -1,4 +1,5 @@
-import { statsAggregator } from "@/lib/data/aggregator";
+import { fetchOracleStats } from "@/lib/data/oracleStatsService";
+import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
 import {
   assessMarketConfidence,
   toConfidenceBreakdown,
@@ -151,6 +152,8 @@ export interface SureCornerMatch {
   /** True means real pre-match data, never that in-play corner counts existed. */
   realStats: true;
   statsSource: string;
+  /** Field lifecycle from the source orchestration that grounded this match. */
+  statsFieldLifecycle?: CanonicalFixtureFieldStates;
   dataAvailability: Confidence;
   weightedFieldsAvailable: { home: number; away: number; total: number };
   predictedCorners: {
@@ -1694,48 +1697,37 @@ function syntheticBaselineStats(fx: FixtureLite): CanonicalMatchStats {
   return baseline;
 }
 
-/**
- * Fetch the merged CanonicalMatchStats for a fixture from the multi-source
- * stats aggregator. The aggregator walks its full priority-ordered source
- * chain (SportScore → API-Football → StatsBomb → FBref → TheSportsDB →
- * Understat → OpenLigaDB → Highlightly, plus the other registered sources),
- * applies its own timeout per source, logs and skips any source that fails
- * (timeout, 404, 500, rate limit), and first-wins merges partial payloads
- * from every contributing source. For an upcoming match, a null result is
- * represented by an explicit synthetic baseline rather than a rejection.
- */
-async function fetchPrematchStats(fx: FixtureLite, force: boolean): Promise<CanonicalMatchStats> {
+/** Fetch canonical stats and lifecycle from the production Universal Ask path. */
+async function fetchPrematchStats(
+  fx: FixtureLite,
+  force: boolean,
+): Promise<{ stats: CanonicalMatchStats; lifecycle: CanonicalFixtureFieldStates }> {
+  const query = {
+    leagueSlug: fx.leagueSlug,
+    eventId: fx.id,
+    homeTeam: fx.home.name,
+    awayTeam: fx.away.name,
+    date: fx.date,
+    state: fx.state,
+  };
   try {
-    const stats = await statsAggregator.fetch(
-      {
-        leagueSlug: fx.leagueSlug,
-        eventId: fx.id,
-        homeTeam: fx.home.name,
-        awayTeam: fx.away.name,
-        date: fx.date,
-        // Upcoming match: per-match stats do not exist yet — the API-Football
-        // source routes to historical team stats (season corner averages).
-        state: fx.state,
-      },
-      { force },
-    );
-    if (!stats) return syntheticBaselineStats(fx);
+    const result = await fetchOracleStats(query, { force });
+    const stats = result.stats;
+    if (!stats) return { stats: syntheticBaselineStats(fx), lifecycle: result.lifecycle };
 
-    // Every baseline is tagged with its origin — "(real)" for team-specific
-    // corner data, "(league avg)" when the team rode the league-average fallback.
     const leaguePerTeam = leagueAverageFor(stats, fx).value / 2;
     const format = (baseline: CornerBaseline) =>
       baseline.value === null ? "n/a" : baseline.value.toFixed(1) + (baseline.label ? ` (${baseline.label})` : "");
     console.info(
-      `[SureCorners] ${formatMatch(fx)}: stats from ${stats.metadata.source || "multi-source merge"} ` +
+      `[SureCorners] ${formatMatch(fx)}: stats from ${stats.metadata.source || "Universal Ask"} ` +
       `(avgCorners: home ${format(cornerBaselineForLog(stats, "home", leaguePerTeam))}, away ${format(cornerBaselineForLog(stats, "away", leaguePerTeam))})`,
     );
-    return stats;
+    return { stats, lifecycle: result.lifecycle };
   } catch (error) {
     console.warn(
-      `[SureCorners] ${formatMatch(fx)}: stats aggregator failed (${error instanceof Error ? error.message : String(error)}); using synthetic baseline`,
+      `[SureCorners] ${formatMatch(fx)}: Universal Ask failed (${error instanceof Error ? error.message : String(error)}); using synthetic baseline`,
     );
-    return syntheticBaselineStats(fx);
+    return { stats: syntheticBaselineStats(fx), lifecycle: {} };
   }
 }
 
@@ -1932,11 +1924,11 @@ export async function GET(req: Request): Promise<Response> {
       .sort((left, right) => new Date(left.date).getTime() - new Date(right.date).getTime());
 
     const evaluated = await mapWithConcurrency(fixtures, 8, async (fx) => {
-      // Every fixture goes through the full multi-source stats aggregator
-      // first. The aggregator tries all configured sources in priority order
-      // (with its own per-source timeout and fail-soft fallback/merging) and
-      // returns null only when no source contributed a single field.
-      const stats = await fetchPrematchStats(fx, isRefresh);
+      // Every fixture goes through Universal Ask first. Its provider adapters
+      // return canonical lifecycle states plus the existing normalized fields;
+      // only a genuinely empty stats result uses the explicit league baseline.
+      const statsBundle = await fetchPrematchStats(fx, isRefresh);
+      const { stats } = statsBundle;
 
       // Supplement the merged canonical stats with the ESPN summary and the
       // mesh profiles; the weighted corner expectation formula then consumes
@@ -1966,7 +1958,13 @@ export async function GET(req: Request): Promise<Response> {
         } else {
           console.info(`[SureCorners] ${formatMatch(fx)}: hit rate gate disabled — match accepted`);
         }
-        return evaluation.match;
+        const enrichedMatch: SureCornerMatch | null = evaluation.match
+          ? {
+              ...evaluation.match,
+              statsFieldLifecycle: prediction.statsFieldLifecycle ?? statsBundle.lifecycle,
+            }
+          : null;
+        return enrichedMatch;
       } catch (error) {
         reject(
           fx,

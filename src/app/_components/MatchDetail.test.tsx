@@ -3,7 +3,9 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineResult, Market } from "@/lib/engine/types";
+import { assessAdvancedMetricQualification } from "@/lib/engine/qualification";
 import type { FixtureLite } from "@/lib/espn";
+import { MOCK_ORACLE_FIELD_LIFECYCLE } from "./__fixtures__/oracleFieldLifecycle";
 import { MatchDetail } from "./MatchDetail";
 
 const fixture: FixtureLite = {
@@ -78,6 +80,7 @@ const prediction = {
   lambdaStatuses: { "λ Home Goals": { status: "insufficient_data", reason: "No xG or form evidence." } },
   omittedMarketFamilies: [],
   deepStats: null,
+  statsFieldLifecycle: MOCK_ORACLE_FIELD_LIFECYCLE,
   agents: [],
   markets: [missingDataPick],
   top1: [],
@@ -106,6 +109,40 @@ const partialValueBet = {
   clvDirection: null,
   provider: "test feed",
 };
+
+function observedLifecycleField(
+  metric: "team_xG" | "team_xGA",
+  sourceName: string,
+  fetchMethod?: "python_scraper" | "local_dataset",
+) {
+  return {
+    status: "observed",
+    metric,
+    observations: [{
+      metric,
+      value: 1.25,
+      unit: "goals",
+      measurement_basis: "rolling_average",
+      subject: {
+        entity_type: "team",
+        canonical_team_id: "team:eng-1:home",
+        canonical_competition_id: "competition:eng-1",
+        canonical_event_id: "event:eng-1:mock",
+        home_away_orientation: "home",
+      },
+      provenance: {
+        source_name: sourceName,
+        timestamp: "2026-12-05T12:00:00.000Z",
+        as_of_date: "2026-12-04",
+        measurement_basis: "rolling_average",
+        sample_size: 5,
+        ...(fetchMethod ? { fetch_method: fetchMethod } : {}),
+      },
+    }],
+    failures: [],
+    pending_source_names: [],
+  };
+}
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -153,10 +190,17 @@ describe("MatchDetail null-safe rendering", () => {
 
     const text = container?.textContent ?? "";
     expect(text).toContain("RANKED MARKET — VERIFY STATUS");
-    expect(text).toContain("Normal qualification gates returned no conventional picks.");
+    expect(text).toContain("Registry fallback status is visible for diagnosis only.");
     expect(text).toContain("Total Goals Over 2.5");
     expect(text).toContain("Over 2.5");
     expect(text).toContain("Insufficient Data");
+    expect(text).toContain("Canonical stats source lifecycle");
+    expect(text).toContain("1.45 xG");
+    expect(text).toContain("1.60 xGA");
+    expect(text).toContain("N/A (All eligible sources exhausted)");
+    expect(text).toContain("Pending (Time budget expired, enriching in background)");
+    expect(text).toContain("RANK-ONLY / LOW CONFIDENCE");
+    expect(text).toContain("0/3 qualifying observed metrics; 2 required. No eligible live/Python-scraper provenance was reported.");
     expect(text).not.toContain("NaN");
     expect(text).not.toContain("Top 1: —");
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
@@ -171,6 +215,230 @@ describe("MatchDetail null-safe rendering", () => {
     expect(container?.textContent).toContain("Insufficient Data");
     expect(container?.textContent).not.toContain("Top 1: —");
     expect(container?.textContent).not.toContain("NaN");
+  });
+
+  it("qualifies only the primary Top-1 when two of three advanced metrics are observed from eligible sources", async () => {
+    const lifecycle = {
+      ...MOCK_ORACLE_FIELD_LIFECYCLE,
+      team_xG: observedLifecycleField("team_xG", "API-Football"),
+      team_xGA: observedLifecycleField("team_xGA", "OpenFootAPI", "python_scraper"),
+    } as unknown as EngineResult["statsFieldLifecycle"];
+    const primaryPick = {
+      ...missingDataPick,
+      inputEvidence: { status: "observed", lambdaFields: ["homeGoals"], sources: ["API-Football"] },
+      qualification: { status: "betting-qualified", reason: "Server-qualified primary Top-1." },
+    } as unknown as Market;
+    const secondaryPick = {
+      ...missingDataPick,
+      id: "secondary-goals-pick",
+      name: "Home FC Goals Over 0.5",
+      qualification: { status: "rank-only", reason: "Only the primary Top-1 can be betting-qualified." },
+    } as Market;
+    const advancedMetrics = assessAdvancedMetricQualification({ statsFieldLifecycle: lifecycle });
+    const qualifiedPrediction = {
+      ...prediction,
+      match: { ...prediction.match, fallbackMode: false, dataCompletenessScore: 92 },
+      top1: [primaryPick],
+      top10: [primaryPick, secondaryPick],
+      registryFallback: false,
+      rankOnlyRanking: false,
+      statsFieldLifecycle: lifecycle,
+      qualification: {
+        status: "betting-qualified",
+        reason: "Server-qualified primary Top-1.",
+        advancedMetrics,
+      },
+      top10Criteria: {
+        winner: null,
+        winnerProbability: null,
+        scoreline: null,
+        scorelineProbability: null,
+        dataQuality: "Real",
+        available: false,
+        reason: "No outcome market was supplied in this fixture response.",
+      },
+    } as unknown as EngineResult;
+    const payload = { prediction: qualifiedPrediction, boxscore: null, valueBets: [] };
+    rankingsCache().set(fixture.id, {
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings: { A: payload, B: payload, C: payload, D: payload },
+      timestamp: Date.now(),
+    });
+
+    await act(async () => {
+      root?.render(createElement(MatchDetail, { fixture, onClose: vi.fn() }));
+    });
+
+    const primaryBadge = container?.querySelector<HTMLElement>("#sec-top-pick [data-testid='pick-qualification-badge']");
+    const rankedBadges = Array.from(container?.querySelectorAll<HTMLElement>("#sec-top-10 [data-testid='pick-qualification-badge']") ?? []);
+    expect(primaryBadge?.dataset.qualification).toBe("betting-qualified");
+    expect(rankedBadges.map((badge) => badge.dataset.qualification)).toEqual(["betting-qualified", "rank-only"]);
+    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required: team_xG (API-Football [live]); team_xGA (OpenFootAPI [python_scraper])");
+    expect(container?.textContent).toContain("BETTING-QUALIFIED");
+    expect(container?.textContent).toContain("RANK-ONLY / LOW CONFIDENCE");
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
+  it("does not promote a locally evidence-backed pick without explicit server qualification", async () => {
+    const lifecycle = {
+      ...MOCK_ORACLE_FIELD_LIFECYCLE,
+      team_xG: observedLifecycleField("team_xG", "API-Football"),
+      team_xGA: observedLifecycleField("team_xGA", "OpenFootAPI", "python_scraper"),
+    } as unknown as EngineResult["statsFieldLifecycle"];
+    const unqualifiedPick = {
+      ...missingDataPick,
+      inputEvidence: { status: "observed", lambdaFields: ["homeGoals"], sources: ["API-Football"] },
+    } as unknown as Market;
+    const payload = {
+      prediction: {
+        ...prediction,
+        match: { ...prediction.match, fallbackMode: false, dataCompletenessScore: 92 },
+        top1: [unqualifiedPick],
+        top10: [unqualifiedPick],
+        registryFallback: false,
+        rankOnlyRanking: false,
+        statsFieldLifecycle: lifecycle,
+        top10Criteria: { dataQuality: "Real" },
+      } as unknown as EngineResult,
+      boxscore: null,
+      valueBets: [],
+    };
+    rankingsCache().set(fixture.id, {
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings: { A: payload, B: payload, C: payload, D: payload },
+      timestamp: Date.now(),
+    });
+
+    await act(async () => {
+      root?.render(createElement(MatchDetail, { fixture, onClose: vi.fn() }));
+    });
+
+    const badge = container?.querySelector<HTMLElement>("#sec-top-pick [data-testid='pick-qualification-badge']");
+    expect(badge?.dataset.qualification).toBe("rank-only");
+    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required");
+  });
+
+  it("keeps a Real-quality Top-1 rank-only when only one eligible metric is observed", async () => {
+    const lifecycle = {
+      ...MOCK_ORACLE_FIELD_LIFECYCLE,
+      team_xG: observedLifecycleField("team_xG", "API-Football"),
+      team_xGA: observedLifecycleField("team_xGA", "Oracle Academy", "local_dataset"),
+    } as unknown as EngineResult["statsFieldLifecycle"];
+    const localShotBaseline = {
+      homeSotAvg: 4.2,
+      awaySotAvg: 3.1,
+      provenance: {
+        homeSotAvg: { source: "Oracle Academy", samples: 3, basis: "profile-mean" },
+      },
+      sources: [],
+    } as unknown as EngineResult["deepStats"];
+    const rankOnlyPrediction = {
+      ...prediction,
+      match: { ...prediction.match, fallbackMode: false, dataCompletenessScore: 92 },
+      top1: [missingDataPick],
+      top10: [missingDataPick],
+      registryFallback: false,
+      statsFieldLifecycle: lifecycle,
+      deepStats: localShotBaseline,
+      top10Criteria: {
+        winner: null,
+        winnerProbability: null,
+        scoreline: null,
+        scorelineProbability: null,
+        dataQuality: "Real",
+        available: false,
+        reason: null,
+      },
+    } as unknown as EngineResult;
+    const payload = { prediction: rankOnlyPrediction, boxscore: null, valueBets: [] };
+    rankingsCache().set(fixture.id, {
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings: { A: payload, B: payload, C: payload, D: payload },
+      timestamp: Date.now(),
+    });
+
+    await act(async () => {
+      root?.render(createElement(MatchDetail, { fixture, onClose: vi.fn() }));
+    });
+
+    const badge = container?.querySelector<HTMLElement>("#sec-top-pick [data-testid='pick-qualification-badge']");
+    expect(badge?.dataset.qualification).toBe("rank-only");
+    expect(container?.textContent).toContain("1/3 qualifying observed metrics; 2 required: xG (API-Football [live])");
+    expect(container?.textContent).toContain("Deep-stat threshold not met");
+  });
+
+  it("accepts directly reported shots-on-target as the third advanced metric", async () => {
+    const lifecycle = {
+      ...MOCK_ORACLE_FIELD_LIFECYCLE,
+      team_xG: observedLifecycleField("team_xG", "API-Football"),
+    } as unknown as EngineResult["statsFieldLifecycle"];
+    const reportedShotStats = {
+      homeSotAvg: 4.2,
+      awaySotAvg: 3.1,
+      provenance: {
+        homeSotAvg: { source: "API-Football", samples: 5, basis: "reported-stat" },
+      },
+      sources: [],
+    } as unknown as EngineResult["deepStats"];
+    const primaryPick = {
+      ...missingDataPick,
+      inputEvidence: { status: "observed", lambdaFields: ["homeGoals"], sources: ["API-Football"] },
+      qualification: { status: "betting-qualified", reason: "Server-qualified primary Top-1." },
+    } as unknown as Market;
+    const advancedMetrics = assessAdvancedMetricQualification({
+      statsFieldLifecycle: lifecycle,
+      deepStats: reportedShotStats,
+    });
+    const qualifiedPrediction = {
+      ...prediction,
+      match: { ...prediction.match, fallbackMode: false, dataCompletenessScore: 92 },
+      top1: [primaryPick],
+      top10: [primaryPick],
+      registryFallback: false,
+      rankOnlyRanking: false,
+      statsFieldLifecycle: lifecycle,
+      deepStats: reportedShotStats,
+      qualification: {
+        status: "betting-qualified",
+        reason: "Server-qualified primary Top-1.",
+        advancedMetrics,
+      },
+      top10Criteria: {
+        winner: null,
+        winnerProbability: null,
+        scoreline: null,
+        scorelineProbability: null,
+        dataQuality: "Real",
+        available: false,
+        reason: null,
+      },
+    } as unknown as EngineResult;
+    const payload = { prediction: qualifiedPrediction, boxscore: null, valueBets: [] };
+    rankingsCache().set(fixture.id, {
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings: { A: payload, B: payload, C: payload, D: payload },
+      timestamp: Date.now(),
+    });
+
+    await act(async () => {
+      root?.render(createElement(MatchDetail, { fixture, onClose: vi.fn() }));
+    });
+
+    const badge = container?.querySelector<HTMLElement>("#sec-top-pick [data-testid='pick-qualification-badge']");
+    expect(badge?.dataset.qualification).toBe("betting-qualified");
+    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required: team_xG (API-Football [live]); shots_on_target (API-Football [live reported-stat])");
   });
 
   it("does not display a rejected registry market as Top-1", async () => {
@@ -202,5 +470,104 @@ describe("MatchDetail null-safe rendering", () => {
     expect(text).toContain("Insufficient Data — no eligible top pick is available for this match.");
     expect(text).not.toContain("RANKED MARKET — VERIFY STATUS");
     expect(text).not.toContain("Top 1: —");
+  });
+
+  it("renders lifecycle states instead of formatting null deep stats", async () => {
+    const lifecycle = {
+      ...MOCK_ORACLE_FIELD_LIFECYCLE,
+      team_xG: {
+        status: "exhausted",
+        metric: "team_xG",
+        n_a_reason: "all-eligible-sources-exhausted",
+        failures: [],
+      },
+      team_xGA: {
+        status: "deferred",
+        metric: "team_xGA",
+        reason: "global-deadline-expired",
+        pending_source_names: ["Understat"],
+        failures: [],
+      },
+      goals_scored: {
+        status: "deferred",
+        metric: "goals_scored",
+        reason: "global-deadline-expired",
+        pending_source_names: ["StatsBomb"],
+        failures: [],
+      },
+      goals_conceded: {
+        status: "exhausted",
+        metric: "goals_conceded",
+        n_a_reason: "all-eligible-sources-exhausted",
+        failures: [],
+      },
+      corner_average_per_game: {
+        status: "exhausted",
+        metric: "corner_average_per_game",
+        n_a_reason: "all-eligible-sources-exhausted",
+        failures: [],
+      },
+    } as unknown as EngineResult["statsFieldLifecycle"];
+    const nullDeepStats = {
+      homeXg: null,
+      awayXg: null,
+      homeXga: null,
+      awayXga: null,
+      homeGfAvg: null,
+      homeGaAvg: null,
+      awayGfAvg: null,
+      awayGaAvg: null,
+      homeSotAvg: null,
+      awaySotAvg: null,
+      homeCornersAvg: null,
+      awayCornersAvg: null,
+      homeCardsAvg: null,
+      awayCardsAvg: null,
+      homeFoulsAvg: null,
+      awayFoulsAvg: null,
+      homePossessionPct: null,
+      awayPossessionPct: null,
+      marketHomeProb: null,
+      marketDrawProb: null,
+      marketAwayProb: null,
+      sources: [],
+    } as NonNullable<EngineResult["deepStats"]>;
+    const predictionWithNullStats = {
+      ...prediction,
+      deepStats: nullDeepStats,
+      statsFieldLifecycle: lifecycle,
+    } as EngineResult;
+    const payload = { prediction: predictionWithNullStats, boxscore: null, valueBets: [] };
+    rankingsCache().set(fixture.id, {
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings: { A: payload, B: payload, C: payload, D: payload },
+      timestamp: Date.now(),
+    });
+
+    await act(async () => {
+      root?.render(createElement(MatchDetail, { fixture, onClose: vi.fn() }));
+    });
+
+    const dashboard = container?.querySelector<HTMLElement>("#sec-deep-stats");
+    const rowValues = (label: string): [string | undefined, string | undefined] => {
+      const row = Array.from(dashboard?.querySelectorAll<HTMLTableRowElement>("tbody tr") ?? [])
+        .find((candidate) => candidate.children.item(1)?.textContent?.trim() === label);
+      return [
+        row?.children.item(0)?.querySelector("div")?.textContent?.trim(),
+        row?.children.item(2)?.querySelector("div")?.textContent?.trim(),
+      ];
+    };
+
+    expect(rowValues("Expected Goals (xG)")).toEqual(["N/A", "N/A"]);
+    expect(rowValues("Expected Goals Against (xGA)")).toEqual(["Pending", "Pending"]);
+    expect(rowValues("Goals Scored / Conceded per 90")).toEqual([
+      "Pending / N/A",
+      "Pending / N/A",
+    ]);
+    expect(rowValues("SOT per match")).toEqual(["Not reported", "Not reported"]);
+    expect(rowValues("Corners per match")).toEqual(["N/A", "N/A"]);
   });
 });

@@ -25,8 +25,32 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/espn", () => ({ fetchScoreboard: mocks.fetchScoreboard }));
-vi.mock("@/lib/data/aggregator", () => ({
-  statsAggregator: { peek: mocks.peek, fetch: mocks.fetchStats },
+vi.mock("@/lib/data/oracleStatsService", () => ({
+  peekOracleStats: vi.fn((query: unknown) => {
+    const stats = mocks.peek(query);
+    return stats == null ? null : {
+      stats,
+      cacheKey: "test-cache-key",
+      attempts: [],
+      fieldSources: { home: {}, away: {} },
+      lifecycle: {},
+      requested_fields: [],
+      version: 2,
+      initial_deadline_expired: false,
+      from_cache: true,
+    };
+  }),
+  fetchOracleStats: vi.fn(async (query: unknown, options?: unknown) => ({
+    stats: await mocks.fetchStats(query),
+    cacheKey: "test-cache-key",
+    attempts: [],
+    fieldSources: { home: {}, away: {} },
+    lifecycle: {},
+    requested_fields: [],
+    version: 2,
+    initial_deadline_expired: false,
+    from_cache: false,
+  })),
 }));
 vi.mock("@/lib/httpClient", () => ({ resilientJson: mocks.json }));
 

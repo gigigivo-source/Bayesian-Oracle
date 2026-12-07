@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import type { FixtureLite } from "../espn";
 import type { RealMarketPrice } from "../data/matchEnrichment";
+import type { MarketWingResult } from "../data/marketWing";
+import type { Market } from "./types";
 
-vi.mock("../data/aggregator", () => ({ statsAggregator: {} }));
 vi.mock("../footballData", () => ({ getStandings: vi.fn() }));
 vi.mock("../data/matchEnrichment", () => ({ fetchRealMatchEnrichment: vi.fn() }));
 
-import { runOracle } from "./oracle";
+import { marketWingVolatilityForMarkets, runOracle } from "./oracle";
 
 function fixture(): FixtureLite {
   const team = (side: "home" | "away", name: string) => ({
@@ -98,5 +99,62 @@ describe("legacy Oracle market odds integration", () => {
     }));
     expect(result.calibrationNotes).toContainEqual(expect.stringContaining("Bookmaker prices: 1/"));
     expect(result.calibrationNotes).toContainEqual(expect.stringContaining("Stats provider trace: FBref=ok"));
+  });
+
+  it("feeds recent Market Wing prices and movement into Hybrid C ranking context", () => {
+    const now = Date.now();
+    const openingAt = new Date(now - 2 * 60 * 60_000).toISOString();
+    const updatedAt = new Date(now - 15 * 60_000).toISOString();
+    const oddsDropPct = (2.2 - 1.83) / 2.2 * 100;
+    const bettingSplit = { ticketsPct: 64, moneyPct: 74, moneyTicketDeltaPct: 10 };
+    const marketWing: MarketWingResult = {
+      quotes: [{
+        source: "Oddsmagnet",
+        bookmaker: "MockBook",
+        marketLabel: "totals",
+        selection: "Under",
+        line: 4.5,
+        openingOdds: 2.2,
+        currentOdds: 1.83,
+        oddsFormat: "decimal",
+        openingDecimal: 2.2,
+        currentDecimal: 1.83,
+        oddsDropPct,
+        impliedProbabilityDeltaPct: (1 / 1.83 - 1 / 2.2) * 100,
+        direction: "shortening",
+        movementWindowHours: 2,
+        openingAt,
+        updatedAt,
+        bettingSplit,
+      }],
+      bettingSplits: [{ source: "Oddsmagnet", marketLabel: "totals", selection: "Under", split: bettingSplit }],
+      attempts: [{ source: "Oddsmagnet", status: "used", detail: "mock feed returned one quote" }],
+    };
+    const result = runOracle(fixture(), undefined, null, null, {
+      rankingMode: "C",
+      marketWing,
+      marketPrices: [{
+        source: "Oddsmagnet",
+        bookmaker: "MockBook",
+        marketLabel: "totals",
+        selection: "Under",
+        line: 4.5,
+        decimalOdds: 1.83,
+      }],
+    });
+    const under45 = result.markets.find((market) => market.name === "Total Goals O/U 4.5");
+
+    expect(result.marketWing?.bettingSplits[0]?.split).toEqual(bettingSplit);
+    expect(under45?.selection).toBe("Under 4.5");
+    expect(under45?.marketOdds).toBe(1.83);
+    expect(under45?.marketOddsSource).toBe("Oddsmagnet");
+    const volatility = marketWingVolatilityForMarkets(
+      marketWing,
+      under45 ? [under45 as Market] : [],
+      fixture(),
+      now,
+    );
+    expect(volatility?.dataAvailable).toBe(true);
+    expect(volatility?.marketMovePctLast6h?.[under45?.id ?? ""]).toBeCloseTo(oddsDropPct, 2);
   });
 });

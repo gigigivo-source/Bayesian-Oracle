@@ -1,7 +1,12 @@
-// ĞIGI GIVØ — Multi-source Data Stats Aggregator.
+// ĞIGI GIVØ — Legacy multi-source stats aggregation compatibility layer.
 //
-// Fetches canonical match statistics from a priority-ordered chain of external
-// sources, merging every source's partial result into one CanonicalMatchStats.
+// Production requests now enter through oracleStatsService (Universal Ask →
+// source adapters → field lifecycle). This first-wins aggregator is retained
+// only for compatibility/regression tests and is deprecated for new callers.
+// Its former responsibilities are documented below for historical context.
+//
+// Legacy behavior: fetch canonical match statistics from a priority-ordered
+// chain of external sources, merging every source's partial result into one CanonicalMatchStats.
 // The design goals, in order of importance:
 //
 //   1. NO MOCK DATA — a stat not provided by any source stays `null`.
@@ -173,6 +178,14 @@ export interface StatsFieldSources {
   away: Partial<Record<StatField, string>>;
 }
 
+/** Retrieval method retained for fields outside the canonical metric lifecycle. */
+export type StatsFieldFetchMethod = "rest_api" | "python_scraper" | "local_dataset";
+
+export interface StatsFieldFetchMethods {
+  home: Partial<Record<StatField, StatsFieldFetchMethod>>;
+  away: Partial<Record<StatField, StatsFieldFetchMethod>>;
+}
+
 export interface StatsFetchResult {
   stats: CanonicalMatchStats | null;
   cacheKey: string;
@@ -180,6 +193,8 @@ export interface StatsFetchResult {
   attempts: SourceAttempt[];
   /** Exact source attribution for each non-null home/away stat field. */
   fieldSources: StatsFieldSources;
+  /** Optional retrieval method for each field; legacy providers may omit it. */
+  fieldFetchMethods?: StatsFieldFetchMethods;
 }
 
 // ─── Diagnostics (per-source health + last-walk failure trace) ───────────────
@@ -389,8 +404,17 @@ function httpSummary(calls: SourceHttpCall[]): string {
 function describeFailure(
   calls: SourceHttpCall[],
   error?: string,
+  rateLimited = false,
 ): { reason: string; detail: string } {
   if (error) return { reason: "handler-threw", detail: `handler threw: ${error}` };
+
+  const summary = httpSummary(calls);
+  if (rateLimited && !calls.some((call) => call.status === "rate-limited")) {
+    const detail = calls.length > 0
+      ? summary
+      : "local provider request window exhausted before an outbound request";
+    return { reason: "rate-limited", detail: `rate-limited (cooldown armed) — ${detail}` };
+  }
 
   if (calls.length === 0) {
     return {
@@ -402,7 +426,6 @@ function describeFailure(
   }
 
   const statuses = new Set(calls.map((c) => c.status));
-  const summary = httpSummary(calls);
 
   if (statuses.has("timeout")) {
     return { reason: "timeout", detail: `timeout after ${summary}` };
@@ -439,6 +462,7 @@ function describeFailure(
 
 // ─── Aggregator ───────────────────────────────────────────────────────────────
 
+/** @deprecated Production code must use oracleStatsService; retained for regression tests. */
 export class StatsAggregator {
   private sourcePriority: string[] = [...DEFAULT_PRIORITY];
   private cooldowns: Map<string, number> = new Map();
@@ -497,13 +521,13 @@ export class StatsAggregator {
     return `stats:${match.leagueSlug}:${match.eventId}${match.state ? `:${match.state}` : ""}`;
   }
 
-  /** Read a fresh cached result without fetching (used by the settlement engine). */
+  /** @deprecated Use peekOracleStats from oracleStatsService. */
   peek(match: MatchStatsQuery): CanonicalMatchStats | null {
     const entry = this.cache.get(this.cacheKey(match));
     return entry && Date.now() < entry.expires ? entry.data : null;
   }
 
-  /** Read a fresh cached result together with its field-level provenance. */
+  /** @deprecated Use peekOracleStats from oracleStatsService. */
   peekWithTrace(match: MatchStatsQuery): StatsFetchResult | null {
     const key = this.cacheKey(match);
     const entry = this.cache.get(key);
@@ -796,23 +820,30 @@ export class StatsAggregator {
   private async trySource(
     source: string,
     match: MatchStatsQuery,
-  ): Promise<{ payload: SourcePayload | null; error?: string; http: SourceHttpCall[] }> {
+  ): Promise<{
+    payload: SourcePayload | null;
+    error?: string;
+    http: SourceHttpCall[];
+    rateLimited: boolean;
+  }> {
     const handler = this.handlers[source as StatSourceName];
-    if (!handler) return { payload: null, http: [] };
-    if (this.isCoolingDown(source)) return { payload: null, http: [] };
+    if (!handler) return { payload: null, http: [], rateLimited: false };
+    if (this.isCoolingDown(source)) return { payload: null, http: [], rateLimited: false };
 
     const tracker = { rateLimited: false, calls: [] as SourceHttpCall[] };
     const ctx = this.buildContext(source, tracker);
 
     try {
-      if (!this.gateAllows(handler, match, source)) return { payload: null, http: tracker.calls };
+      if (!this.gateAllows(handler, match, source)) {
+        return { payload: null, http: tracker.calls, rateLimited: tracker.rateLimited };
+      }
       const payload = await handler.fetch(match, ctx);
       if (tracker.rateLimited) this.setCooldown(source);
-      return { payload, http: tracker.calls };
+      return { payload, http: tracker.calls, rateLimited: tracker.rateLimited };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logSink(`[stats:${source}] source threw (treated as unavailable): ${message}`);
-      return { payload: null, error: message, http: tracker.calls };
+      return { payload: null, error: message, http: tracker.calls, rateLimited: tracker.rateLimited };
     }
   }
 
@@ -820,11 +851,12 @@ export class StatsAggregator {
    * Fetch canonical stats for a match from the priority-ordered source chain.
    * Returns null ONLY when no source contributed a single field.
    */
+  /** @deprecated Use fetchOracleStats from oracleStatsService. */
   async fetch(match: MatchStatsQuery, opts: StatsFetchOptions = {}): Promise<CanonicalMatchStats | null> {
     return (await this.fetchWithTrace(match, opts)).stats;
   }
 
-  /** Like fetch(), but also returns the per-source attempt trace + field sources. */
+  /** @deprecated Use fetchOracleStats from oracleStatsService. */
   async fetchWithTrace(match: MatchStatsQuery, opts: StatsFetchOptions = {}): Promise<StatsFetchResult> {
     const key = this.cacheKey(match);
     const priority = opts.priority?.length
@@ -938,10 +970,10 @@ export class StatsAggregator {
       // Merge in priority order (live[] preserves the level's order).
       for (let i = 0; i < live.length; i++) {
         const source = live[i];
-        const { payload, error, http } = settled[i];
+        const { payload, error, http, rateLimited } = settled[i];
 
         if (!payload) {
-          const failure = describeFailure(http, error);
+          const failure = describeFailure(http, error, rateLimited);
           attempts.push({
             source,
             status: error ? "error" : "empty",
@@ -1107,8 +1139,9 @@ export class StatsAggregator {
   }
 }
 
-// ─── Shared singleton (cross-route cache — cron fills it, settlement reads it) ─
+// ─── Legacy singleton (test/compatibility only; not used by production paths) ─
 
+/** @deprecated Test/compatibility singleton; production data paths use oracleStatsService. */
 export const statsAggregator = new StatsAggregator();
 
 // Re-export the capability matrix for the debug endpoint + PR docs.
