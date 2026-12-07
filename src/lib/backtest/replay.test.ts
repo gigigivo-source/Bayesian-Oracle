@@ -1,0 +1,190 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ORACLE_TEAM_METRIC_FIELDS,
+  oracleOrchestrator,
+  resetOracleStatsServiceForTests,
+} from "../data/oracleStatsService";
+import { createMockedBacktestDataset, syntheticDemoPredictionAdapter } from "./sample";
+import { runBacktest, type BacktestPredictionAdapter } from "./replay";
+
+function smallDataset(includeSecondResult = true) {
+  const fixtures = [0, 1].map((index) => {
+    const base = Date.UTC(2025, 0, index + 1, 18, 0, 0);
+    const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
+    return {
+      id: `replay-${index + 1}`,
+      league_slug: "eng.1",
+      league_name: "Premier League",
+      kickoff_at: at(0),
+      prediction_at: at(-30),
+      home_team: "Arsenal",
+      away_team: "Chelsea",
+      neutral_site: false,
+      pre_match_stats: {
+        as_of: at(-120),
+        sample_size: 8,
+        home: { team_xg: 1.6, team_xga: 1, goals_scored: 1.5, corners_per_game: 5.2 },
+        away: { team_xg: 1.1, team_xga: 1.4, goals_scored: 1, corners_per_game: 4.6 },
+      },
+    };
+  });
+  const odds = fixtures.flatMap((fixture) => [
+    {
+      fixture_id: fixture.id,
+      phase: "decision",
+      observed_at: new Date(Date.parse(fixture.prediction_at) - 5 * 60_000).toISOString(),
+      market_label: "h2h",
+      selection: "Home",
+      line: null,
+      decimal_odds: 2.1,
+      source: "local-test-feed",
+      bookmaker: "Local Test Book",
+    },
+    {
+      fixture_id: fixture.id,
+      phase: "closing",
+      observed_at: new Date(Date.parse(fixture.kickoff_at) - 30_000).toISOString(),
+      market_label: "h2h",
+      selection: "Home",
+      line: null,
+      decimal_odds: 2,
+      source: "local-test-feed",
+      bookmaker: "Local Test Book",
+    },
+  ]);
+  const results = [
+    { fixture_id: fixtures[0]?.id, home_score: 2, away_score: 1 },
+    ...(includeSecondResult ? [{ fixture_id: fixtures[1]?.id, home_score: 0, away_score: 1 }] : []),
+  ];
+  return { fixtures, odds, results };
+}
+
+const syntheticHomeWinPrediction: BacktestPredictionAdapter = ({ fixture }) => ({
+  qualification: { status: "betting-qualified", reason: "test qualification" },
+  top10: [{
+    id: `pick-${fixture.id}`,
+    name: "Match Result (1X2)",
+    family: "Match Result",
+    selection: `${fixture.home_team} Win`,
+    rejected: false,
+    qualification: { status: "betting-qualified", reason: "test pick" },
+  }],
+});
+
+beforeEach(() => {
+  resetOracleStatsServiceForTests();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  resetOracleStatsServiceForTests();
+});
+
+describe("historical backtest replay", () => {
+  it("calls the existing orchestrator once per fixture and withholds closing odds/results from prediction", async () => {
+    const askSpy = vi.spyOn(oracleOrchestrator, "ask");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const contexts: Parameters<typeof syntheticHomeWinPrediction>[0][] = [];
+    const predictionAdapter: BacktestPredictionAdapter = (context) => {
+      contexts.push(context);
+      return syntheticHomeWinPrediction(context);
+    };
+
+    const report = await runBacktest(smallDataset(), {
+      prediction_adapter: predictionAdapter,
+    });
+
+    expect(askSpy).toHaveBeenCalledTimes(2);
+    expect(askSpy.mock.calls[0]?.[0].requested_fields).toEqual(ORACLE_TEAM_METRIC_FIELDS);
+    expect(askSpy.mock.calls[0]?.[0].fixture.canonical_event_id).toContain("replay-1");
+    expect(contexts).toHaveLength(2);
+    expect(contexts.every((context) =>
+      context.decision_market_prices.every((quote) => quote.phase === "decision") &&
+      !("result" in context) &&
+      !("closing_odds" in context),
+    )).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    expect(report).toMatchObject({
+      fixture_count: 2,
+      oracle_requests: 2,
+      fixtures_with_qualified_picks: 2,
+      qualified_picks: 2,
+      unsettled_qualified_picks: 0,
+      prediction_mode: "injected-demo-or-test",
+      financials: {
+        settled_bets: 2,
+        wins: 1,
+        losses: 1,
+        total_stake_units: 2,
+        net_profit_units: 0,
+        roi_pct: 0,
+        yield_pct: 0,
+        average_clv_pct: 5,
+        clv_samples: 2,
+      },
+    });
+    expect(report.bets[0]).toMatchObject({
+      decision_odds: 2.1,
+      closing_odds: 2,
+      outcome: "won",
+      profit_units: 1,
+      clv_pct: 5,
+    });
+  });
+
+  it("does not settle a pick unless both the Oracle result and pick are Betting-Qualified", async () => {
+    const rankOnlyAdapter: BacktestPredictionAdapter = () => ({
+      qualification: { status: "rank-only" },
+      top10: [{
+        id: "not-qualified",
+        name: "Match Result (1X2)",
+        family: "Match Result",
+        selection: "Arsenal Win",
+        qualification: { status: "betting-qualified" },
+      }],
+    });
+    const report = await runBacktest({
+      fixtures: [smallDataset().fixtures[0]],
+      odds: smallDataset().odds.filter((quote) => quote.fixture_id === "replay-1"),
+      results: [smallDataset().results[0]],
+    }, { prediction_adapter: rankOnlyAdapter });
+
+    expect(report.qualified_picks).toBe(0);
+    expect(report.bets).toHaveLength(0);
+    expect(report.financials.roi_pct).toBeNull();
+  });
+
+  it("tracks comparable CLV but leaves a qualified pick unsettled when the actual result is missing", async () => {
+    const report = await runBacktest({
+      fixtures: [smallDataset(false).fixtures[0]],
+      odds: smallDataset(false).odds.filter((quote) => quote.fixture_id === "replay-1"),
+      results: [],
+    }, { prediction_adapter: syntheticHomeWinPrediction });
+
+    expect(report.qualified_picks).toBe(1);
+    expect(report.unsettled).toEqual([expect.objectContaining({ reason: "missing-result" })]);
+    expect(report.financials.settled_bets).toBe(0);
+    expect(report.financials.average_clv_pct).toBe(5);
+    expect(report.financials.roi_pct).toBeNull();
+  });
+
+  it("keeps local historical provenance rank-only on the real Oracle path without live requests", async () => {
+    const askSpy = vi.spyOn(oracleOrchestrator, "ask");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const report = await runBacktest(createMockedBacktestDataset(1));
+
+    expect(askSpy).toHaveBeenCalledTimes(1);
+    expect(askSpy.mock.calls[0]?.[1].map((adapter) => adapter.source_name))
+      .toEqual(["Backtest historical data"]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(report.prediction_mode).toBe("oracle");
+    expect(report.oracle_requests).toBe(1);
+    expect(report.qualified_picks).toBe(0);
+    expect(report.financials.settled_bets).toBe(0);
+    expect(report.financials.roi_pct).toBeNull();
+  });
+});
