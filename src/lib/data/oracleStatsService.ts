@@ -22,6 +22,7 @@ import {
 import {
   createUniversalAskOrchestrator,
   MAX_SOURCE_TIMEOUT_MS,
+  type MockSourceAdapter,
   type OracleVersionedResult,
   type OracleOrchestratorEvent,
 } from "./oracleOrchestrator";
@@ -41,6 +42,7 @@ import {
   type OracleProviderSourceName,
   type OracleSourcePayloadEvent,
 } from "./oracleSourceAdapters";
+import { createOracleAcademyAdapter, ORACLE_ACADEMY_SOURCE } from "./oracleAcademy";
 import { SOURCE_HANDLERS, REGISTERED_SOURCES } from "./sources";
 import { fetchWithTimeout, type HttpResult } from "./http";
 import type { SourceContext } from "./sources/context";
@@ -215,7 +217,10 @@ export function oracleStatsCacheKey(
   options: Pick<OracleStatsFetchOptions, "priority"> = {},
 ): string {
   const state = match.state ? `:${match.state}` : "";
-  const base = `stats:${match.leagueSlug}:${match.eventId}${state}`;
+  const identity = canonicalIdentityForStatsQuery(match);
+  const asOfDate = encodeURIComponent(match.date);
+  const base = `stats:${match.leagueSlug}:${match.eventId}${state}:asof:${asOfDate}:` +
+    `${identity.canonical_home_team_id}:${identity.canonical_away_team_id}`;
   const priority = resolvedPriority(options.priority);
   const defaultOrder = REGISTERED_SOURCES.join(",");
   return priority.join(",") === defaultOrder
@@ -386,14 +391,15 @@ function mergeLegacyPayloads(
     }
   }
 
-  const priorityIndex = new Map(priority.map((source, index) => [source, index]));
+  const sourceOrder = [...priority, ORACLE_ACADEMY_SOURCE];
+  const priorityIndex = new Map<string, number>(sourceOrder.map((source, index) => [source, index]));
   for (const [metric, field] of Object.entries(METRIC_TO_STAT_FIELD) as Array<[CanonicalMetricKey, StatKey]>) {
     const state = lifecycle[metric] as FieldLifecycleState<CanonicalMetricKey> | undefined;
     if (!state || (state.status !== "observed" && state.status !== "conflicting")) continue;
 
     const observations = [...state.observations].sort((first, second) =>
-      (priorityIndex.get(first.provenance.source_name as StatSourceName) ?? Number.MAX_SAFE_INTEGER) -
-      (priorityIndex.get(second.provenance.source_name as StatSourceName) ?? Number.MAX_SAFE_INTEGER),
+      (priorityIndex.get(first.provenance.source_name) ?? Number.MAX_SAFE_INTEGER) -
+      (priorityIndex.get(second.provenance.source_name) ?? Number.MAX_SAFE_INTEGER),
     );
     for (const observation of observations) {
       const side = observationSide(observation, identity);
@@ -410,7 +416,7 @@ function mergeLegacyPayloads(
     return { stats: null, fieldSources, selectedSourceFields };
   }
 
-  const sources = priority.filter((source) => (selectedSourceFields.get(source) ?? 0) > 0);
+  const sources = sourceOrder.filter((source) => (selectedSourceFields.get(source) ?? 0) > 0);
   const primarySource = sources.reduce<string | null>((best, source) => {
     if (!best) return source;
     return (selectedSourceFields.get(source) ?? 0) > (selectedSourceFields.get(best) ?? 0)
@@ -451,6 +457,7 @@ function reasonShort(reason: string): string {
     case "not-applicable": return "not covered";
     case "timeout": return "timeout";
     case "provider-no-data": return "no data";
+    case "no-historical-baseline": return "no historical baseline";
     case "identity-mismatch": return "identity mismatch";
     case "environment-unreachable": return "network error";
     default: return reason;
@@ -460,12 +467,15 @@ function reasonShort(reason: string): string {
 function legacyAttemptReason(
   event: SourceEventTrace | undefined,
   runtime: SourceRuntimeTrace,
+  sourceName?: string,
 ): string | undefined {
   if (event?.skipped === "credential-unavailable") return "key-missing";
   if (event?.skipped === "circuit-open") return "cooldown";
   const reason = event?.failureReasons[event.failureReasons.length - 1] ?? runtime.explicitFailure;
   if (reason === "timeout") return "timeout";
-  if (reason === "provider-no-data") return "empty-payload";
+  if (reason === "provider-no-data") {
+    return sourceName === ORACLE_ACADEMY_SOURCE ? "no-historical-baseline" : "empty-payload";
+  }
   if (reason === "identity-mismatch") return "identity-mismatch";
   if (reason === "environment-unreachable") return runtime.rateLimited ? "rate-limited" : "network-error";
   return undefined;
@@ -488,11 +498,11 @@ function statusForAttempt(
 }
 
 function buildAttempts(
-  priority: readonly StatSourceName[],
-  adapters: ReturnType<typeof createOracleSourceAdapters>,
+  priority: readonly string[],
+  adapters: readonly MockSourceAdapter[],
   events: readonly OracleOrchestratorEvent[],
   runtimeBySource: ReadonlyMap<string, SourceRuntimeTrace>,
-  payloads: ReadonlyMap<StatSourceName, OracleSourcePayloadEvent>,
+  payloads: ReadonlyMap<string, OracleSourcePayloadEvent>,
   selectedSourceFields: ReadonlyMap<string, number>,
 ): LegacyStatsAttempt[] {
   const eventBySource = sourceEventState(events);
@@ -503,8 +513,8 @@ function buildAttempts(
     const runtime = runtimeBySource.get(source) ?? { http: [], rateLimited: false };
     const hasPayload = payloadFieldCount(payloads.get(source)?.payload) > 0;
     const applicable = Boolean(adapter?.supports.length);
-    const reason = legacyAttemptReason(event, runtime) ?? (applicable && !hasPayload && !event?.succeeded
-      ? "empty-payload"
+    const reason = legacyAttemptReason(event, runtime, source) ?? (applicable && !hasPayload && !event?.succeeded
+      ? source === ORACLE_ACADEMY_SOURCE ? "no-historical-baseline" : "empty-payload"
       : !applicable ? "not-applicable" : undefined);
     const fields = selectedSourceFields.get(source) ?? 0;
     const status = statusForAttempt(event, hasPayload, applicable, reason);
@@ -519,7 +529,9 @@ function buildAttempts(
             ? `contributed ${fields} field(s) after canonical validation and priority merge`
             : hasPayload
               ? "provider returned normalized fields, but none won the compatibility merge"
-              : reason ? `${reasonShort(failures[failures.length - 1] ?? runtime.explicitFailure ?? "provider-no-data")}`
+              : reason ? source === ORACLE_ACADEMY_SOURCE
+                ? reasonShort(reason)
+                : reasonShort(failures[failures.length - 1] ?? runtime.explicitFailure ?? "provider-no-data")
                 : "no usable canonical metric was returned";
     return {
       source,
@@ -695,6 +707,13 @@ export function oracleStatsDiagnostics(): AggregatorDiagnostics {
 }
 
 export function hasAvailableOracleSourceForField(field: StatField, match: MatchStatsQuery): boolean {
+  // The Academy's production loader reads completed scores from the local
+  // database only; do not claim goal baselines when that repository is absent.
+  if ((field === "goals" || field === "goalsConceded") &&
+    (process.env.DATABASE_URL ?? "").trim().length > 0) {
+    return true;
+  }
+
   return REGISTERED_SOURCES.some((source) => {
     const handler = SOURCE_HANDLERS[source];
     if (!handler || !handler.capabilities.includes(field)) return false;
@@ -759,7 +778,7 @@ async function runOracleStatsAsk(
     return runtime;
   };
 
-  const adapters = createOracleSourceAdapters({
+  const providerAdapters = createOracleSourceAdapters({
     fixture: identity,
     match,
     priority,
@@ -767,6 +786,8 @@ async function runOracleStatsAsk(
     context_for_source: (source) => createSourceContext(source, runtimeFor(source)),
     on_payload: (event) => payloads.set(event.source_name, event),
   });
+  const academyAdapter = createOracleAcademyAdapter({ match });
+  const adapters: MockSourceAdapter[] = [...providerAdapters, academyAdapter];
 
   let versioned: OracleVersionedResult;
   try {
@@ -809,8 +830,13 @@ async function runOracleStatsAsk(
   }
 
   const merged = mergeLegacyPayloads(match, identity, payloads, versioned.fields, priority);
+  const academyWasConsidered = events.some((event) =>
+    (event.type === "source-started" || event.type === "source-skipped") &&
+    event.source_name === ORACLE_ACADEMY_SOURCE,
+  );
+  const attemptOrder = academyWasConsidered ? [...priority, ORACLE_ACADEMY_SOURCE] : priority;
   const attempts = buildAttempts(
-    priority,
+    attemptOrder,
     adapters,
     events,
     runtimeBySource,

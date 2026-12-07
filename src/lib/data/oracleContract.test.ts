@@ -182,6 +182,20 @@ describe("canonical metric contract", () => {
       rollingAverage,
       "corner_average_per_game",
     ).success).toBe(true);
+    const academyAverage = {
+      ...average,
+      measurement_basis: "historical_average",
+      provenance: {
+        ...(average.provenance as Record<string, unknown>),
+        measurement_basis: "historical_average",
+        sample_size: 3,
+        fetch_method: "local_dataset",
+      },
+    };
+    expect(parseCanonicalMetricObservation(
+      academyAverage,
+      "corner_average_per_game",
+    ).success).toBe(true);
 
     const invalidAverageBasis = {
       ...average,

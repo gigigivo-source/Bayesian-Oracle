@@ -22,6 +22,7 @@ export const MEASUREMENT_BASES = [
   "match_observation",
   "season_average",
   "rolling_average",
+  "historical_average",
 ] as const;
 
 export type MeasurementBasis = (typeof MEASUREMENT_BASES)[number];
@@ -68,8 +69,8 @@ export interface MetricProvenance<B extends MeasurementBasis = MeasurementBasis>
   measurement_basis: B;
   /** Null means the source did not report a sample count; it is not inferred. */
   sample_size: number | null;
-  /** Present only when the source was invoked through the approved Python bridge. */
-  fetch_method?: "python_scraper";
+  /** Execution path for non-standard retrieval methods, when relevant. */
+  fetch_method?: "python_scraper" | "local_dataset";
 }
 
 type MetricUnitFor<M extends CanonicalMetricKey> =
@@ -78,7 +79,7 @@ type MetricUnitFor<M extends CanonicalMetricKey> =
       : "goals";
 
 type MeasurementBasisFor<M extends CanonicalMetricKey> =
-  M extends "corner_average_per_game" ? "season_average" | "rolling_average"
+  M extends "corner_average_per_game" ? "season_average" | "rolling_average" | "historical_average"
     : M extends "raw_corner_count" ? "match_observation"
       : MeasurementBasis;
 
@@ -243,7 +244,7 @@ function isBasisAllowed(
   basis: MeasurementBasis,
 ): boolean {
   if (metric === "corner_average_per_game") {
-    return basis === "season_average" || basis === "rolling_average";
+    return basis === "season_average" || basis === "rolling_average" || basis === "historical_average";
   }
   if (metric === "raw_corner_count") return basis === "match_observation";
   return true;
@@ -427,11 +428,12 @@ export function parseCanonicalMetricObservation<
     issues.push(...sourceIssues);
 
     if (hasOwn(input.provenance, "fetch_method") &&
-      input.provenance.fetch_method !== "python_scraper") {
+      input.provenance.fetch_method !== "python_scraper" &&
+      input.provenance.fetch_method !== "local_dataset") {
       issues.push({
         code: "invalid-provenance",
         path: "provenance.fetch_method",
-        message: "fetch_method, when present, must be 'python_scraper'.",
+        message: "fetch_method, when present, must be 'python_scraper' or 'local_dataset'.",
       });
     }
 
@@ -489,7 +491,7 @@ export function parseCanonicalMetricObservation<
         measurement_basis: input.provenance.measurement_basis as MeasurementBasis,
         sample_size: input.provenance.sample_size as number | null,
         ...(hasOwn(input.provenance, "fetch_method")
-          ? { fetch_method: input.provenance.fetch_method as "python_scraper" }
+          ? { fetch_method: input.provenance.fetch_method as "python_scraper" | "local_dataset" }
           : {}),
       };
     }

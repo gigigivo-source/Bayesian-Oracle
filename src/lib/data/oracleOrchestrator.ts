@@ -10,6 +10,7 @@ import {
   type CanonicalFixtureFieldStates,
   type CanonicalFixtureIdentity,
   type CanonicalMetricKey,
+  type CanonicalMetricSubject,
   type FieldLifecycleState,
   type FieldLifecycleStatus,
   type SourceAttempt,
@@ -51,6 +52,8 @@ export interface MockSourceAdapter {
   reliability: number;
   credentials_available: boolean;
   timeout_ms?: number;
+  /** Run only after ordinary source waves, and only for fields without evidence. */
+  fallback_only?: boolean;
   fetch: (
     request: MockSourceAdapterRequest,
     context: { signal: AbortSignal },
@@ -160,6 +163,8 @@ export type OracleOrchestratorEvent =
       type: "wave-started";
       wave_number: number;
       sources: readonly { source_name: string; fields: readonly CanonicalMetricKey[] }[];
+      /** True for the conditional local/history fallback wave. */
+      fallback?: boolean;
     }
   | {
       type: "source-started";
@@ -393,6 +398,36 @@ function timeoutFor(source: MockSourceAdapter): number {
   return Math.min(source.timeout_ms ?? MAX_SOURCE_TIMEOUT_MS, MAX_SOURCE_TIMEOUT_MS);
 }
 
+function sameCanonicalSubject(
+  first: CanonicalMetricSubject,
+  second: CanonicalMetricSubject,
+): boolean {
+  if (first.entity_type !== second.entity_type ||
+    first.canonical_team_id !== second.canonical_team_id ||
+    first.canonical_competition_id !== second.canonical_competition_id ||
+    first.canonical_event_id !== second.canonical_event_id ||
+    first.home_away_orientation !== second.home_away_orientation) {
+    return false;
+  }
+  if (first.entity_type === "player" || second.entity_type === "player") {
+    return first.entity_type === "player" && second.entity_type === "player" &&
+      first.canonical_player_id === second.canonical_player_id;
+  }
+  return true;
+}
+
+function subjectMatchesFixtureSide(
+  subject: CanonicalMetricSubject,
+  fixture: CanonicalFixtureIdentity,
+  side: "home" | "away",
+): boolean {
+  const teamId = side === "home"
+    ? fixture.canonical_home_team_id
+    : fixture.canonical_away_team_id;
+  return subject.canonical_team_id === teamId &&
+    (subject.home_away_orientation === side || subject.home_away_orientation === "neutral");
+}
+
 /** Create an orchestrator whose provider circuit state persists across asks. */
 export function createUniversalAskOrchestrator(
   options: UniversalAskOrchestratorOptions = {},
@@ -421,8 +456,16 @@ export function createUniversalAskOrchestrator(
         }))
         .filter(({ fields }) => fields.length > 0);
       const scheduledSources: ScheduledSource[] = [];
+      const fallbackSources: ScheduledSource[] = [];
 
       for (const { adapter, fields } of relevantSources) {
+        if (adapter.fallback_only) {
+          // Eligibility and invocation are deferred until ordinary waves finish:
+          // fallback evidence is requested only for fields still lacking data.
+          fallbackSources.push({ adapter, fields });
+          continue;
+        }
+
         if (!adapter.credentials_available) {
           for (const field of fields) {
             addAttempt(attemptsByField, field, {
@@ -552,7 +595,7 @@ export function createUniversalAskOrchestrator(
                 reason: response.reason,
               });
             }
-            const circuitState = response.reason === "credential-unavailable"
+            const circuitState = response.reason === "credential-unavailable" || adapter.fallback_only
               ? circuitBreakers.getState(adapter.source_name)
               : circuitBreakers.recordFailure(adapter.source_name);
             safeEmit(askOptions, {
@@ -604,6 +647,15 @@ export function createUniversalAskOrchestrator(
                 identityMismatch = true;
                 continue;
               }
+              if (adapter.fallback_only &&
+                (attemptsByField.get(field) ?? []).some((attempt) =>
+                  attempt.outcome === "observed" &&
+                  sameCanonicalSubject(attempt.observation.subject, parsed.data.subject),
+                )) {
+                // Keep the live value for an already-observed team side while
+                // allowing Academy to fill only the missing counterpart.
+                continue;
+              }
               addAttempt(attemptsByField, field, {
                 source_name: adapter.source_name,
                 outcome: "observed",
@@ -643,7 +695,7 @@ export function createUniversalAskOrchestrator(
           } else {
             const uniqueReasons = [...new Set(fieldFailureReasons.values())];
             const reason = uniqueReasons.length === 1 ? uniqueReasons[0] : "provider-no-data";
-            const circuitState = reason === "credential-unavailable"
+            const circuitState = reason === "credential-unavailable" || adapter.fallback_only
               ? circuitBreakers.getState(adapter.source_name)
               : circuitBreakers.recordFailure(adapter.source_name);
             safeEmit(askOptions, {
@@ -675,7 +727,9 @@ export function createUniversalAskOrchestrator(
               reason,
             });
           }
-          const circuitState = circuitBreakers.recordFailure(adapter.source_name);
+          const circuitState = adapter.fallback_only
+            ? circuitBreakers.getState(adapter.source_name)
+            : circuitBreakers.recordFailure(adapter.source_name);
           safeEmit(askOptions, {
             type: "source-failed",
             source_name: adapter.source_name,
@@ -696,7 +750,11 @@ export function createUniversalAskOrchestrator(
         }
       };
 
-      const runWave = async (wave: SourceWave, waveNumber: number): Promise<void> => {
+      const runWave = async (
+        wave: SourceWave,
+        waveNumber: number,
+        fallback = false,
+      ): Promise<void> => {
         safeEmit(askOptions, {
           type: "wave-started",
           wave_number: waveNumber,
@@ -704,8 +762,64 @@ export function createUniversalAskOrchestrator(
             source_name: adapter.source_name,
             fields,
           })),
+          ...(fallback ? { fallback: true } : {}),
         });
         await Promise.all(wave.sources.map((scheduled) => runSource(scheduled, waveNumber)));
+      };
+
+      const runFallback = async (
+        candidate: ScheduledSource,
+        waveNumber: number,
+      ): Promise<void> => {
+        const fields = candidate.fields.filter((field) => {
+          const observed = (attemptsByField.get(field) ?? [])
+            .filter((attempt) => attempt.outcome === "observed")
+            .map((attempt) => attempt.observation.subject);
+          const homeObserved = observed.some((subject) =>
+            subjectMatchesFixtureSide(subject, request.fixture, "home"),
+          );
+          const awayObserved = observed.some((subject) =>
+            subjectMatchesFixtureSide(subject, request.fixture, "away"),
+          );
+          return !homeObserved || !awayObserved;
+        });
+        if (fields.length === 0) return;
+
+        const { adapter } = candidate;
+        if (!adapter.credentials_available) {
+          for (const field of fields) {
+            addAttempt(attemptsByField, field, {
+              source_name: adapter.source_name,
+              outcome: "ineligible",
+              reason: "credential-unavailable",
+            });
+          }
+          safeEmit(askOptions, {
+            type: "source-skipped",
+            source_name: adapter.source_name,
+            fields,
+            reason: "credential-unavailable",
+          });
+          return;
+        }
+
+        const circuit = circuitBreakers.getState(adapter.source_name);
+        if (circuit.status === "open") {
+          safeEmit(askOptions, {
+            type: "source-skipped",
+            source_name: adapter.source_name,
+            fields,
+            reason: "circuit-open",
+            cooldown_until_ms: circuit.cooldown_until_ms,
+          });
+          return;
+        }
+
+        for (const field of fields) {
+          const eligible = eligibleByField.get(field);
+          if (eligible && !eligible.includes(adapter.source_name)) eligible.push(adapter.source_name);
+        }
+        await runWave({ sources: [{ adapter, fields }] }, waveNumber, true);
       };
 
       const execute = async (): Promise<void> => {
@@ -739,6 +853,9 @@ export function createUniversalAskOrchestrator(
         await firstWavePromise;
         for (let index = 1; index < waves.length; index += 1) {
           await runWave(waves[index], index + 1);
+        }
+        for (let index = 0; index < fallbackSources.length; index += 1) {
+          await runFallback(fallbackSources[index], waves.length + index + 1);
         }
 
         const finalState = buildSnapshot(2, deadlineExpired);

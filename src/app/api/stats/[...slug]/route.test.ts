@@ -96,7 +96,10 @@ describe("GET /api/stats/{leagueSlug}/{eventId} — Universal Ask integration", 
     };
 
     expect(first.status).toBe(200);
-    expect(firstBody.cacheKey).toBe("stats:eng.1:apif:88001:post");
+    expect(firstBody.cacheKey).toBe(
+      "stats:eng.1:apif:88001:post:asof:2026-08-21T19%3A00%3A00Z:" +
+        "team:eng-1:arsenal:team:eng-1:chelsea",
+    );
     expect(firstBody.fromCache).toBe(false);
     expect(firstBody.stats.home).toMatchObject({ xg: 1.42, xga: 0.91, goals: 2, corners: 6 });
     expect(firstBody.stats.away.xg).toBe(0.87);
@@ -140,7 +143,8 @@ describe("GET /api/stats/{leagueSlug}/{eventId} — Universal Ask integration", 
 
     expect(response.status).toBe(200);
     expect(body.cacheKey).toBe(
-      "stats:eng.1:apif:88001:post:priority:" +
+      "stats:eng.1:apif:88001:post:asof:2026-08-21T19%3A00%3A00Z:" +
+        "team:eng-1:arsenal:team:eng-1:chelsea:priority:" +
         "Understat,SportScore,API-Football,OpenFootAPI,StatsBomb,datafc,worldcup2026," +
         "FBref,TheSportsDB,OpenLigaDB,Highlightly,GitHubDatasets",
     );

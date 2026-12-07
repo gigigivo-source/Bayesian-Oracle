@@ -4,6 +4,7 @@ import type { PartialTeamStats } from "./types";
 
 const harness = vi.hoisted(() => ({
   calls: [] as string[],
+  failAll: false,
   payloads: {
     SportScore: {
       home: {
@@ -28,6 +29,14 @@ const harness = vi.hoisted(() => ({
   } as Record<string, { home: PartialTeamStats; away: PartialTeamStats }>,
 }));
 
+const historyMocks = vi.hoisted(() => ({
+  loadHistoricalMatches: vi.fn(),
+}));
+
+vi.mock("./historical", () => ({
+  loadHistoricalMatches: historyMocks.loadHistoricalMatches,
+}));
+
 vi.mock("./sources", () => {
   const makeHandler = (sourceName: "SportScore" | "Understat"): SourceHandler => ({
     name: sourceName,
@@ -39,7 +48,7 @@ vi.mock("./sources", () => {
     fetch: async (_match, context: SourceContext) => {
       harness.calls.push(sourceName);
       const response = await context.http(`https://mock-provider.invalid/${sourceName}`);
-      if (response.status !== "ok") return null;
+      if (response.status !== "ok" || harness.failAll) return null;
       const payload = harness.payloads[sourceName];
       return {
         home: { ...payload.home },
@@ -79,6 +88,8 @@ const QUERY: MatchStatsQuery = {
 beforeEach(() => {
   resetOracleStatsServiceForTests();
   harness.calls.length = 0;
+  harness.failAll = false;
+  historyMocks.loadHistoricalMatches.mockReset().mockResolvedValue({ matches: [] });
   vi.stubGlobal("fetch", vi.fn(async () => new Response("{\"ok\":true}", { status: 200 })));
 });
 
@@ -98,6 +109,10 @@ describe("oracleStatsService production compatibility path", () => {
       canonical_home_team_id: "team:eng-1:arsenal",
       canonical_away_team_id: "team:eng-1:chelsea",
     });
+    expect(oracleStatsCacheKey({ ...QUERY, date: "2026-08-22T19:00:00.000Z" }))
+      .not.toBe(oracleStatsCacheKey(QUERY));
+    expect(oracleStatsCacheKey({ ...QUERY, homeTeam: "Manchester City" }))
+      .not.toBe(oracleStatsCacheKey(QUERY));
 
     const result = await fetchOracleStats(QUERY, { global_deadline_ms: 500 });
 
@@ -129,11 +144,15 @@ describe("oracleStatsService production compatibility path", () => {
     });
     expect(result.lifecycle.raw_corner_count).toMatchObject({
       status: "exhausted",
-      n_a_reason: "no-eligible-sources",
+      n_a_reason: "provider-no-data",
     });
-    expect(result.attempts.map(({ source }) => source)).toEqual(["SportScore", "Understat"]);
+    expect(result.attempts.map(({ source }) => source)).toEqual([
+      "SportScore", "Understat", "Oracle Academy",
+    ]);
     expect(result.attempts.find(({ source }) => source === "SportScore")?.fields).toBeGreaterThan(0);
     expect(result.attempts.find(({ source }) => source === "Understat")?.fields).toBe(0);
+    expect(result.attempts.find(({ source }) => source === "Oracle Academy")?.reason)
+      .toBe("no-historical-baseline");
     expect(harness.calls.sort()).toEqual(["SportScore", "Understat"]);
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
   });
@@ -160,5 +179,72 @@ describe("oracleStatsService production compatibility path", () => {
 
     if (cached?.stats) cached.stats.home.xg = 999;
     expect(peekOracleStats(QUERY, { priority: ["Understat"] })?.stats?.home.xg).toBe(1.8);
+  });
+
+  it("falls back to database-backed Academy goals after live sources fail", async () => {
+    harness.failAll = true;
+    historyMocks.loadHistoricalMatches.mockResolvedValue({
+      matches: [
+        {
+          id: "eng.1|arsenal|liverpool|2026-08-01",
+          homeTeam: "Arsenal",
+          awayTeam: "Liverpool",
+          leagueSlug: "eng.1",
+          matchDate: "2026-08-01T00:00:00.000Z",
+          homeGoals: 2,
+          awayGoals: 0,
+          competitionName: "Premier League",
+          source: "database",
+        },
+        {
+          id: "eng.1|brighton|arsenal|2026-08-15",
+          homeTeam: "Brighton",
+          awayTeam: "Arsenal",
+          leagueSlug: "eng.1",
+          matchDate: "2026-08-15T00:00:00.000Z",
+          homeGoals: 1,
+          awayGoals: 1,
+          competitionName: "Premier League",
+          source: "database",
+        },
+        {
+          id: "eng.1|manchester-city|chelsea|2026-08-10",
+          homeTeam: "Manchester City",
+          awayTeam: "Chelsea",
+          leagueSlug: "eng.1",
+          matchDate: "2026-08-10T00:00:00.000Z",
+          homeGoals: 2,
+          awayGoals: 1,
+          competitionName: "Premier League",
+          source: "database",
+        },
+      ],
+    });
+
+    const result = await fetchOracleStats(QUERY, { force: true, global_deadline_ms: 500 });
+
+    expect(result.stats?.home.goals).toBe(1.5);
+    expect(result.stats?.home.goalsConceded).toBe(0.5);
+    expect(result.stats?.away.goals).toBe(1);
+    expect(result.stats?.away.goalsConceded).toBe(2);
+    expect(result.stats?.metadata.sources).toEqual(["Oracle Academy"]);
+    expect(result.fieldSources).toMatchObject({
+      home: { goals: "Oracle Academy", goalsConceded: "Oracle Academy" },
+      away: { goals: "Oracle Academy", goalsConceded: "Oracle Academy" },
+    });
+    expect(result.lifecycle.goals_scored).toMatchObject({ status: "observed", metric: "goals_scored" });
+    expect(result.lifecycle.goals_conceded).toMatchObject({ status: "observed", metric: "goals_conceded" });
+    expect(result.lifecycle.team_xG).toMatchObject({ status: "exhausted", metric: "team_xG" });
+    expect(result.attempts.at(-1)).toMatchObject({
+      source: "Oracle Academy",
+      status: "ok",
+      fields: 4,
+    });
+    expect(historyMocks.loadHistoricalMatches).toHaveBeenCalledWith(expect.objectContaining({
+      layers: ["database"],
+      leagueSlug: "eng.1",
+    }));
+    // The only fetch calls above are the stubbed live-provider HTTP boundary.
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
   });
 });
