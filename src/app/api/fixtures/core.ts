@@ -62,6 +62,7 @@ interface PreMatchTeamStats {
   avgCornersLast5: number | null;
   avgCornersConcededLast5: number | null;
   xg: number | null;
+  xga: number | null;
   xgPerShot: number | null;
   shots: number | null;
   shotsOnTarget: number | null;
@@ -1343,6 +1344,7 @@ function emptyTeam(form: string | null): PreMatchTeamStats {
     avgCornersLast5: null,
     avgCornersConcededLast5: null,
     xg: null,
+    xga: null,
     xgPerShot: null,
     shots: null,
     shotsOnTarget: null,
@@ -1380,6 +1382,7 @@ function teamFromCanonical(
     ...emptyTeam(form),
     avgCornersPerGame: team?.avgCornersPerGame ?? null,
     xg: team?.xg ?? null,
+    xga: team?.xga ?? null,
     xgPerShot: team?.xgPerShot ?? null,
     shots: team?.shots ?? null,
     shotsOnTarget: team?.shotsOnTarget ?? null,

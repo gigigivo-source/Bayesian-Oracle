@@ -84,7 +84,7 @@ function base(): string {
  * (`avgCornersPerGame`, `avgCardsPerGame`) come from the pre-match
  * `/teams/statistics` path. */
 export const API_FOOTBALL_CAPABILITIES: StatField[] = [
-  "goals", "xg", "xgPerShot", "shots", "shotsOnTarget", "shotsOffTarget",
+  "goals", "xg", "xga", "xgPerShot", "shots", "shotsOnTarget", "shotsOffTarget",
   "blockedShots", "corners", "goalKicks", "throwIns", "freeKicks", "penalties",
   "yellowCards", "redCards", "fouls", "offsides", "possession", "passes",
   "passAccuracy", "saves", "goalsConceded", "cleanSheet", "dribbling",
@@ -108,6 +108,9 @@ const TYPE_MAP: Record<string, StatKey> = {
   expectedgoals: "xg",
   // The live API's exact label is "Expected Goals (xG)" → "expectedgoalsxg".
   expectedgoalsxg: "xg",
+  expectedgoalsagainstxga: "xga",
+  expectedgoalsagainst: "xga",
+  xga: "xga",
   xg: "xg",
   shotsongoal: "shotsOnTarget",
   shotsoffgoal: "shotsOffTarget",
@@ -590,6 +593,7 @@ async function resolveTeamId(
       ctx.reportRateLimit?.("API-Football 429 (team search)");
       return null;
     }
+    if (res.status === "not-found" || res.status === "empty") continue;
     if (res.status !== "ok") return null;
 
     const candidates = asArray(getPath(res.data, "response"))
@@ -640,6 +644,9 @@ interface TeamSeasonTotals {
 const SEASON_TYPE_MAP: Record<string, StatKey> = {
   expectedgoalsxg: "xg",
   expectedgoals: "xg",
+  expectedgoalsagainstxga: "xga",
+  expectedgoalsagainst: "xga",
+  xga: "xga",
   xg: "xg",
   totalshots: "shots",
   shotsongoal: "shotsOnTarget",
@@ -737,6 +744,7 @@ function seasonTotalsToPerMatch(totals: TeamSeasonTotals): PartialTeamStats {
     goals: per(totals.goalsFor),
     goalsConceded: per(totals.goalsAgainst),
     xg: per(totals.totals.xg),
+    xga: per(totals.totals.xga),
     shots: per(totals.totals.shots),
     shotsOnTarget: per(totals.totals.shotsOnTarget),
     shotsOffTarget: per(totals.totals.shotsOffTarget),

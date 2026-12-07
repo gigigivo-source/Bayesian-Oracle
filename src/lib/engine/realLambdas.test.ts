@@ -74,6 +74,7 @@ function summary(homeForm: TeamForm | null, awayForm: TeamForm | null, extra: Re
 const NULL_TEAM_STATS: TeamStats = {
   goals: null,
   xg: null,
+  xga: null,
   xgPerShot: null,
   shots: null,
   shotsOnTarget: null,
@@ -273,6 +274,35 @@ describe("buildRealLambdas — missing evidence remains null", () => {
       name: "StatsBomb",
       trust: null,
       coverage: "home.xg, away.xg",
+    });
+  });
+
+  it("keeps expected goals against separate from goals conceded in engine stats and provenance", () => {
+    const stats = canonicalStats(
+      { goalsConceded: 0.4, xga: 1.6 },
+      { goalsConceded: 1.8, xga: 0.7 },
+    );
+    const trace = {
+      stats,
+      cacheKey: "xga-provenance-test",
+      attempts: [],
+      fieldSources: {
+        home: { goalsConceded: "API-Football", xga: "Understat" },
+        away: { goalsConceded: "API-Football", xga: "Understat" },
+      },
+    } as never;
+
+    const result = buildRealLambdas(fixture(), null, undefined, stats, null, trace);
+
+    expect(result.deepStats.homeXga).toBe(1.6);
+    expect(result.deepStats.awayXga).toBe(0.7);
+    expect(result.deepStats.homeGaAvg).toBe(0.4);
+    expect(result.deepStats.awayGaAvg).toBe(1.8);
+    expect(result.deepStats.provenance).toMatchObject({
+      homeXga: { source: "Understat", basis: "reported-stat" },
+      awayXga: { source: "Understat", basis: "reported-stat" },
+      homeGaAvg: { source: "API-Football", basis: "reported-stat" },
+      awayGaAvg: { source: "API-Football", basis: "reported-stat" },
     });
   });
 

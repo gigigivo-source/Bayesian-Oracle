@@ -94,6 +94,7 @@ describe("FBref normaliser", () => {
     const payload = normaliseFbrefMatchHtml(
       [
         "<tr><th>Expected Goals (xG)</th><td>1.5</td><td>0.8</td></tr>",
+        "<tr><th>Expected Goals Against (xGA)</th><td>1.1</td><td>2.3</td></tr>",
         "<tr><th>Shots</th><td>10</td><td>5</td></tr>",
         "<tr><th>Shots on Target</th><td>4</td><td>2</td></tr>",
         "<tr><th>Blocked Shots</th><td>2</td><td>1</td></tr>",
@@ -105,9 +106,12 @@ describe("FBref normaliser", () => {
 
     expect(payload.home.xgPerShot).toBe(0.15);
     expect(payload.away.xgPerShot).toBe(0.16);
+    expect(payload.home.xga).toBe(1.1);
+    expect(payload.away.xga).toBe(2.3);
     expect(payload.home.blockedShots).toBe(2);
     expect(payload.away.dribbling).toBe(3);
     expect(FBREF_CAPABILITIES).toContain("xgPerShot");
+    expect(FBREF_CAPABILITIES).toContain("xga");
     expect(FBREF_CAPABILITIES).toContain("blockedShots");
   });
 });

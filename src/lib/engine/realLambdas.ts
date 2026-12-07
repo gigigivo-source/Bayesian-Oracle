@@ -777,6 +777,13 @@ export function buildRealLambdas(
   const homeGaAvg = homeFormValid ? finiteRate(homeForm.gaAvg) : getStat("home", "goalsConceded");
   const awayGfAvg = awayFormValid ? finiteRate(awayForm.gfAvg) : getStat("away", "goals");
   const awayGaAvg = awayFormValid ? finiteRate(awayForm.gaAvg) : getStat("away", "goalsConceded");
+  const homeXga = getStat("home", "xga");
+  const awayXga = getStat("away", "xga");
+  const xgaLineage = (side: "home" | "away"): DeepStatsProvenance | null => {
+    if (getStat(side, "xga") === null) return null;
+    const source = statFieldSource(statsTrace, side, "xga");
+    return source ? { source, basis: "reported-stat" } : null;
+  };
   const homePossessionPct = observedContextValue(stats?.home.possession, profiles?.home?.possession);
   const awayPossessionPct = observedContextValue(stats?.away.possession, profiles?.away?.possession);
   const provenance: Partial<Record<DeepStatsValueKey, DeepStatsProvenance>> = {};
@@ -789,6 +796,8 @@ export function buildRealLambdas(
   };
   addProvenance("homeXg", realHomeXG, xgLineage("home"));
   addProvenance("awayXg", realAwayXG, xgLineage("away"));
+  addProvenance("homeXga", homeXga, xgaLineage("home"));
+  addProvenance("awayXga", awayXga, xgaLineage("away"));
   addProvenance("homeGfAvg", homeGfAvg, homeFormValid
     ? { source: homeFormSource, samples: formGameCount(homeForm), basis: "team-form" }
     : (getStat("home", "goals") !== null && statFieldSource(statsTrace, "home", "goals")
@@ -823,6 +832,8 @@ export function buildRealLambdas(
   const deepStats: DeepStatsVector = {
     homeXg: realHomeXG,
     awayXg: realAwayXG,
+    homeXga,
+    awayXga,
     homeGfAvg,
     homeGaAvg,
     awayGfAvg,

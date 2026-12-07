@@ -260,6 +260,7 @@ export interface OmittedMarketFamily {
 
 export type DeepStatsValueKey =
   | "homeXg" | "awayXg"
+  | "homeXga" | "awayXga"
   | "homeGfAvg" | "homeGaAvg" | "awayGfAvg" | "awayGaAvg"
   | "homeSotAvg" | "awaySotAvg"
   | "homeCornersAvg" | "awayCornersAvg"
@@ -281,6 +282,8 @@ export interface DeepStatsVector {
   marketOddsSource?: string | null;
   homeXg:             number | null;
   awayXg:             number | null;
+  homeXga:            number | null;
+  awayXga:            number | null;
   matchContext?:      MatchContextInsight;
   homeGfAvg:          number | null;
   homeGaAvg:          number | null;

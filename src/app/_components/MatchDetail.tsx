@@ -1542,6 +1542,13 @@ function DeepStatsDashboard({
       awaySource: sourceText("away", "awayXg", ["xg"]),
     },
     {
+      home: format(stats.homeXga, 2),
+      label: "Expected Goals Against (xGA)",
+      away: format(stats.awayXga, 2),
+      homeSource: sourceText("home", "homeXga", ["xga"]),
+      awaySource: sourceText("away", "awayXga", ["xga"]),
+    },
+    {
       home: `${format(stats.homeGfAvg, 2)} / ${format(stats.homeGaAvg, 2)}`,
       label: "Goals Scored / Conceded per 90",
       away: `${format(stats.awayGfAvg, 2)} / ${format(stats.awayGaAvg, 2)}`,

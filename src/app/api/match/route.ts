@@ -571,6 +571,7 @@ function deepStatsFieldValue(
   const values = side === "home"
     ? {
         xg: stats.homeXg,
+        xga: stats.homeXga,
         goals: stats.homeGfAvg,
         goalsConceded: stats.homeGaAvg,
         shotsOnTarget: stats.homeSotAvg,
@@ -581,6 +582,7 @@ function deepStatsFieldValue(
       }
     : {
         xg: stats.awayXg,
+        xga: stats.awayXga,
         goals: stats.awayGfAvg,
         goalsConceded: stats.awayGaAvg,
         shotsOnTarget: stats.awaySotAvg,

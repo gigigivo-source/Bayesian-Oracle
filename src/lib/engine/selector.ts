@@ -980,7 +980,7 @@ const TOTAL_CANONICAL_FIELDS = STAT_FIELDS.length * 2 + 2;
 
 /** Advanced-metric fields driving the deep-statistical factors. */
 const DEEP_VECTOR_FIELDS: StatKey[] = [
-  "xg", "xgPerShot", "shots", "shotsOnTarget", "corners",
+  "xg", "xga", "xgPerShot", "shots", "shotsOnTarget", "corners",
   "yellowCards", "possession", "passes", "saves",
 ];
 

@@ -2324,6 +2324,8 @@ export function runOracle(
   const deepStats: DeepStatsVector = {
     homeXg: expHG,
     awayXg: expAG,
+    homeXga: stats?.home.xga ?? null,
+    awayXga: stats?.away.xga ?? null,
     homeGfAvg: expHG,
     homeGaAvg: expAG * 0.9,
     awayGfAvg: expAG,

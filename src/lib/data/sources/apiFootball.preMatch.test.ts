@@ -115,6 +115,7 @@ function chelseaSeasonStats(season: number) {
           { type: "Goals", value: 8 },
           { type: "Goals - Conceded", value: 7 },
           { type: "Expected Goals (xG)", value: 7.6 },
+          { type: "Expected Goals Against (xGA)", value: 4.5 },
           { type: "Total Shots", value: 50 },
           { type: "Shots On Goal", value: 18 },
           { type: "Shots Off Goal", value: 26 },
@@ -154,6 +155,29 @@ function teamSearchResponse(teamId: number, teamName: string) {
         country: "England",
       },
     ],
+  };
+}
+
+function deepSeasonStats(
+  teamId: number,
+  teamName: string,
+  leagueId: number,
+  season: number,
+  values: { xg: number; xga: number; shots: number; corners: number },
+) {
+  return {
+    response: [{
+      team: { id: teamId, name: teamName },
+      league: { id: leagueId, season },
+      season,
+      statistics: [
+        { type: "Games", value: 5 },
+        { type: "Expected Goals (xG)", value: values.xg },
+        { type: "Expected Goals Against (xGA)", value: values.xga },
+        { type: "Total Shots", value: values.shots },
+        { type: "Corner Kicks", value: values.corners },
+      ],
+    }],
   };
 }
 
@@ -431,6 +455,7 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     expect(home.goals).toBe(2.4);
     expect(home.goalsConceded).toBe(0.8);
     expect(home.xg).toBe(2.3);
+    expect(home.xga).toBe(0.78);
     expect(home.shots).toBe(12.4);
     expect(home.shotsOnTarget).toBe(4.8);
     expect(home.shotsOffTarget).toBe(6);
@@ -453,6 +478,7 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     expect(away.corners).toBe(4);
     expect(away.fouls).toBe(8.4);
     expect(away.xg).toBe(1.52);
+    expect(away.xga).toBe(0.9);
     expect(away.possession).toBe(54.9);
     expect(away.avgCardsPerGame).toBe(1.4); // (6Y + 1R) / 5
 
@@ -498,16 +524,48 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
       ["teams:search:Athletic Club:league:140:season:2026", ok({ results: 0, response: [] })],
       ["teams:search:Athletic Bilbao:league:140:season:2026", ok(teamSearchResponse(531, "Athletic Bilbao"))],
       ["teams:search:Real Madrid:league:140:season:2026", ok(teamSearchResponse(541, "Real Madrid"))],
+      ["teams:statistics:531:2026", ok(deepSeasonStats(531, "Athletic Bilbao", 140, 2026, { xg: 9, xga: 6, shots: 55, corners: 22 }))],
+      ["teams:statistics:541:2026", ok(deepSeasonStats(541, "Real Madrid", 140, 2026, { xg: 11, xga: 4, shots: 70, corners: 30 }))],
     ]));
 
-    await apiFootballSource.fetch(query, h.ctx);
+    const payload = await apiFootballSource.fetch(query, h.ctx);
 
+    expect(payload).toMatchObject({
+      home: { xg: 1.8, xga: 1.2, shots: 11, corners: 4.4 },
+      away: { xg: 2.2, xga: 0.8, shots: 14, corners: 6 },
+    });
     expect(callsWith(h, "/teams?search=")).toEqual(expect.arrayContaining([
       "https://v3.football.api-sports.io/teams?search=Athletic%20Club&league=140&season=2026",
       "https://v3.football.api-sports.io/teams?search=Athletic%20Bilbao&league=140&season=2026",
       "https://v3.football.api-sports.io/teams?search=Real%20Madrid&league=140&season=2026",
     ]));
     expect(h.logs.join("\n")).toContain("Resolved team Athletic Bilbao → id 531");
+  });
+
+  it("resolves Tottenham to Tottenham Hotspur and fetches the deep season fields", async () => {
+    const query: MatchStatsQuery = {
+      ...PRE_MATCH,
+      homeTeam: "Tottenham",
+      awayTeam: "Arsenal",
+    };
+    const h = makeHarness(new Map<string, Canned>([
+      ["teams:search:Tottenham:league:39:season:2026", ok({ results: 0, response: [] })],
+      ["teams:search:Tottenham Hotspur:league:39:season:2026", ok(teamSearchResponse(47, "Tottenham Hotspur"))],
+      ["teams:search:Arsenal:league:39:season:2026", ok(teamSearchResponse(35, "Arsenal"))],
+      ["teams:statistics:47:2026", ok(deepSeasonStats(47, "Tottenham Hotspur", 39, 2026, { xg: 8.5, xga: 7.5, shots: 45, corners: 25 }))],
+      ["teams:statistics:35:2026", ok(deepSeasonStats(35, "Arsenal", 39, 2026, { xg: 11.5, xga: 3.9, shots: 62, corners: 27 }))],
+    ]));
+
+    const payload = await apiFootballSource.fetch(query, h.ctx);
+
+    expect(payload).toMatchObject({
+      home: { xg: 1.7, xga: 1.5, shots: 9, corners: 5 },
+      away: { xg: 2.3, xga: 0.78, shots: 12.4, corners: 5.4 },
+    });
+    expect(callsWith(h, "/teams?search=")).toEqual(expect.arrayContaining([
+      "https://v3.football.api-sports.io/teams?search=Tottenham&league=39&season=2026",
+      "https://v3.football.api-sports.io/teams?search=Tottenham%20Hotspur&league=39&season=2026",
+    ]));
   });
 
   // Canned responses verify alias lookup and normalization only; they are not live API proof.

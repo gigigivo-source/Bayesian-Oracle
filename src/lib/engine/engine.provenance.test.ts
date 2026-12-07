@@ -192,6 +192,38 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
     expect(result.deepStats?.sources).toContainEqual(expect.objectContaining({ name: "SportScore" }));
   });
 
+  it("fetches an available xGA provider for deep stats even when profiles and summary xG are complete", async () => {
+    meshProfiles.fetch.mockImplementation(async (team) => profile(team));
+    vi.spyOn(statsAggregator, "hasAvailableSourceForField")
+      .mockImplementation((field) => field === "xga");
+    vi.spyOn(statsAggregator, "peekWithTrace").mockReturnValue(null);
+    const trace = tracedStats(fixture(), "Understat");
+    trace.stats!.home.xga = 1.45;
+    trace.stats!.away.xga = 0.82;
+    trace.fieldSources.home.xga = "Understat";
+    trace.fieldSources.away.xga = "Understat";
+    const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace").mockResolvedValue(trace);
+
+    const result = await runEngineFromRealWithProfiles(fixture(), {
+      __homeXg: 1.7,
+      __awayXg: 0.9,
+      __homeXgSource: "bzzoiro-match",
+      __awayXgSource: "bzzoiro-match",
+    } as never);
+
+    expect(fetchTrace).toHaveBeenCalledTimes(1);
+    expect(result.deepStats?.homeXga).toBe(1.45);
+    expect(result.deepStats?.awayXga).toBe(0.82);
+    expect(result.deepStats?.provenance).toMatchObject({
+      homeXga: { source: "Understat", basis: "reported-stat" },
+      awayXga: { source: "Understat", basis: "reported-stat" },
+    });
+    expect(result.fieldSources).toMatchObject({
+      home: { xga: "Understat" },
+      away: { xga: "Understat" },
+    });
+  });
+
   it("fetches available API-Football xG even when profiles cover all secondary fields", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
     const trace = tracedStats(fixture(), "API-Football");

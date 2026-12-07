@@ -285,7 +285,7 @@ describe("StatsAggregator fallback chain", () => {
 
   it("keeps walking when per-match fields are full but historical averages are missing", async () => {
     const completeMatchStats: Record<string, number> = {
-      goals: 1, xg: 1, xgPerShot: 0.1, shots: 10, shotsOnTarget: 4, shotsOffTarget: 5,
+      goals: 1, xg: 1, xga: 0.9, xgPerShot: 0.1, shots: 10, shotsOnTarget: 4, shotsOffTarget: 5,
       blockedShots: 1, corners: 6, goalKicks: 8, throwIns: 20, freeKicks: 12, penalties: 0,
       yellowCards: 2, redCards: 0, fouls: 10, offsides: 2, possession: 50, passes: 400,
       passAccuracy: 80, saves: 3, goalsConceded: 1, dribbling: 8, aerialBattlesWon: 12,
@@ -323,7 +323,7 @@ describe("StatsAggregator fallback chain", () => {
 
   it("stops early only after every canonical field is filled", async () => {
     const complete: Record<string, number> = {
-      goals: 1, xg: 1, xgPerShot: 0.1, shots: 10, shotsOnTarget: 4, shotsOffTarget: 5,
+      goals: 1, xg: 1, xga: 0.9, xgPerShot: 0.1, shots: 10, shotsOnTarget: 4, shotsOffTarget: 5,
       blockedShots: 1, corners: 6, goalKicks: 8, throwIns: 20, freeKicks: 12, penalties: 0,
       yellowCards: 2, redCards: 0, fouls: 10, offsides: 2, possession: 50, passes: 400,
       passAccuracy: 80, saves: 3, goalsConceded: 1, dribbling: 8, aerialBattlesWon: 12,

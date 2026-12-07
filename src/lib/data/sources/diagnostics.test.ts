@@ -7,6 +7,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchWithTimeout } from "../http";
+import type { HttpResult } from "../http";
 import { StatsAggregator } from "../aggregator";
 import type { SourceContext, SourceHandler } from "./context";
 import type { MatchStatsQuery } from "../types";
@@ -31,6 +32,8 @@ import {
 import {
   findUnderstatMatchId,
   normaliseUnderstatPreMatchHistory,
+  UNDERSTAT_LEAGUE_SLUGS,
+  understatSeasonFor,
   understatSource,
 } from "./understat";
 import {
@@ -142,6 +145,7 @@ describe("API-Football fixture resolution", () => {
         statistics: [
           { type: "Total Shots", value: "14" },
           { type: "Expected Goals (xG)", value: "1.4" },
+          { type: "Expected Goals Against (xGA)", value: "2.5" },
           { type: "Ball Possession %", value: "55%" },
         ],
       },
@@ -150,6 +154,7 @@ describe("API-Football fixture resolution", () => {
         statistics: [
           { type: "Total Shots", value: "9" },
           { type: "Expected Goals (xG)", value: "0.9" },
+          { type: "Expected Goals Against (xGA)", value: "0.4" },
           { type: "Ball Possession %", value: "45%" },
         ],
       },
@@ -171,6 +176,8 @@ describe("API-Football fixture resolution", () => {
     expect(payload).not.toBeNull();
     expect(payload!.home.shots).toBe(14);
     expect(payload!.home.xg).toBe(1.4);
+    expect(payload!.home.xga).toBe(2.5);
+    expect(payload!.away.xga).toBe(0.4);
     expect(payload!.home.possession).toBe(55);
     expect(payload!.away.goals).toBe(2);
     expect(payload!.home.goals).toBe(1);
@@ -651,11 +658,53 @@ describe("FBref", () => {
     expect(payload).not.toBeNull();
     expect(payload!.home.possession).toBe(55);
     expect(payload!.home.xg).toBe(1.5);
+    expect(payload!.home.xga).toBe(0.8);
+    expect(payload!.away.xga).toBe(1.5);
+    expect(calls).toHaveLength(3);
     expect(calls[0]).toContain("/comps/9/schedule/2026/Premier-League-Schedule-and-Results");
     expect(calls[1]).toContain("/en/matches/abc12345/");
-    expect(headers[calls[1]].Referer).toBe("https://fbref.com/");
-    expect(headers[calls[1]]["User-Agent"]).toContain("Mozilla/5.0");
+    expect(calls[2]).toContain("/comps/9/");
+    for (const url of calls) {
+      expect(headers[url]["User-Agent"]).toContain("Mozilla/5.0");
+      expect(headers[url].Referer).toBe("https://fbref.com/");
+    }
     expect(lines.some((l) => l.includes("[FBref] Resolved match id abc12345"))).toBe(true);
+  });
+
+  it("serializes concurrent requests with at least one second between starts", async () => {
+    vi.useFakeTimers();
+    try {
+      const starts: number[] = [];
+      let releaseFirst!: (result: HttpResult) => void;
+      const ctx: SourceContext = {
+        ...makeCtx(),
+        http: async () => {
+          starts.push(Date.now());
+          if (starts.length === 1) {
+            return new Promise<HttpResult>((resolve) => { releaseFirst = resolve; });
+          }
+          return { status: "ok", data: "<table></table>", httpStatus: 200 };
+        },
+      };
+
+      const first = fbrefSource.fetch({ ...MATCH, state: "pre" }, ctx);
+      const second = fbrefSource.fetch({ ...MATCH, state: "pre" }, ctx);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(starts).toHaveLength(1);
+
+      releaseFirst({ status: "ok", data: "<table></table>", httpStatus: 200 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(starts).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(starts).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await Promise.all([first, second]);
+
+      expect(starts).toHaveLength(2);
+      expect(starts[1] - starts[0]).toBe(1_000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("logs clearly and moves on when FBref 403s the schedule lookup", async () => {
@@ -751,6 +800,14 @@ describe("Understat", () => {
     ).toBe("7654321");
   });
 
+  it("matches Understat's league-local fixture day across a UTC date boundary", () => {
+    const localDaySchedule = `<table><tr><td>22.08.26</td><td><a href="/match/2233445">Arsenal</a> - <a href="/match/2233445">Chelsea</a></td><td>0 - 0</td></tr></table>`;
+    expect(findUnderstatMatchId(localDaySchedule, {
+      ...MATCH,
+      date: "2026-08-21T23:30:00-03:00",
+    })).toBe("2233445");
+  });
+
   it("fetches xG for the resolved match", async () => {
     const { calls } = stubFetch([
       { match: /\/league\/EPL\/2026/, body: scheduleHtml },
@@ -787,12 +844,68 @@ describe("Understat", () => {
     });
 
     expect(payload).toEqual({
-      home: { goals: 1.5, xg: 1.4 },
-      away: { goals: 1.5, xg: 1.25 },
+      home: { goals: 1.5, xg: 1.4, xga: 1.4 },
+      away: { goals: 1.5, xg: 1.25, xga: 0.6 },
     });
     expect(offsetPayload).toEqual(payload);
     expect(payload?.home.shots).toBeUndefined();
     expect(payload?.away.xgPerShot).toBeUndefined();
+  });
+
+  it("uses the official top-five league slugs and loads xG/xGA from the upcoming fixture's season history", async () => {
+    const history = [
+      { isResult: true, datetime: "2026-08-01 15:00:00", h: { title: "Arsenal" }, a: { title: "Liverpool" }, goals: { h: "2", a: "1" }, xG: { h: "1.5", a: "0.7" } },
+      { isResult: true, datetime: "2026-08-10 15:00:00", h: { title: "Liverpool" }, a: { title: "Chelsea" }, goals: { h: "1", a: "3" }, xG: { h: "1.2", a: "1.8" } },
+      { isResult: false, datetime: "2026-08-21 19:00:00", h: { title: "Arsenal" }, a: { title: "Chelsea" }, goals: { h: null, a: null }, xG: { h: "9.0", a: "9.0" } },
+    ];
+    const html = `<script>var datesData = JSON.parse('${JSON.stringify(history)}');</script>`;
+
+    expect(UNDERSTAT_LEAGUE_SLUGS).toEqual({
+      "eng.1": "EPL",
+      "esp.1": "La_liga",
+      "ger.1": "Bundesliga",
+      "ita.1": "Serie_A",
+      "fra.1": "Ligue_1",
+    });
+    expect(understatSeasonFor("2026-07-31T23:00:00Z")).toBe(2025);
+    expect(understatSeasonFor("2026-08-01T00:00:00Z")).toBe(2026);
+
+    for (const [leagueSlug, providerSlug] of Object.entries(UNDERSTAT_LEAGUE_SLUGS)) {
+      const { calls } = stubFetch([
+        { match: new RegExp(`/league/${providerSlug}/2026$`), body: html },
+      ]);
+      const payload = await understatSource.fetch({ ...MATCH, leagueSlug, state: "pre" }, makeCtx());
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toContain(`/league/${providerSlug}/2026`);
+      expect(payload).toEqual({
+        home: { goals: 2, xg: 1.5, xga: 0.7 },
+        away: { goals: 3, xg: 1.8, xga: 1.2 },
+      });
+    }
+  });
+
+  it("uses the previous Understat season page for July fixtures", async () => {
+    const history = [
+      { isResult: true, datetime: "2026-05-15 15:00:00", h: { title: "Arsenal" }, a: { title: "Chelsea" }, goals: { h: "1", a: "0" }, xG: { h: "1.1", a: "0.5" } },
+    ];
+    const html = `<script>var datesData = JSON.parse('${JSON.stringify(history)}');</script>`;
+    const { calls } = stubFetch([
+      { match: /\/league\/EPL\/2025$/, body: html },
+    ]);
+
+    const payload = await understatSource.fetch({
+      ...MATCH,
+      date: "2026-07-31T19:00:00Z",
+      state: "pre",
+    }, makeCtx());
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain("/league/EPL/2025");
+    expect(payload).toEqual({
+      home: { goals: 1, xg: 1.1, xga: 0.5 },
+      away: { goals: 0, xg: 0.5, xga: 1.1 },
+    });
   });
 
   it("continues from an FBref WAF 403 to Understat and attributes pre-match xG", async () => {
@@ -820,12 +933,14 @@ describe("Understat", () => {
     expect(trace.stats?.home.goals).toBe(1.5);
     expect(trace.stats?.home.xg).toBe(1.4);
     expect(trace.stats?.away.xg).toBe(1.25);
+    expect(trace.stats?.home.xga).toBe(1.4);
+    expect(trace.stats?.away.xga).toBe(0.6);
     expect(trace.stats?.home.shots).toBeNull();
     expect(trace.stats?.home.xgPerShot).toBeNull();
     expect(trace.stats?.metadata.source).toBe("Understat");
     expect(trace.fieldSources).toMatchObject({
-      home: { xg: "Understat" },
-      away: { xg: "Understat" },
+      home: { xg: "Understat", xga: "Understat" },
+      away: { xg: "Understat", xga: "Understat" },
     });
     expect(trace.attempts.find((attempt) => attempt.source === "FBref")?.reason).toBe("http-error");
     expect(trace.attempts.find((attempt) => attempt.source === "Understat")?.reason).toBe("merged");
