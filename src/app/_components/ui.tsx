@@ -505,7 +505,7 @@ export function FixtureCard({
         ((accentIndex % CARD_ACCENT_ORDER.length) + CARD_ACCENT_ORDER.length) %
           CARD_ACCENT_ORDER.length
       ];
-  const cardSurface = `${CARD_GLASS} ${CARD_GLASS_SKIN[accent]}`;
+  const glass = `${CARD_GLASS} ${CARD_GLASS_SKIN[accent]}`;
   const isFinished = fx.state === "post";
   const stateColor = isLive
     ? "text-rose-400"
@@ -529,7 +529,7 @@ export function FixtureCard({
   return (
     <button
       onClick={() => onSelect(fx)}
-      className={`group p-3 text-left ${cardSurface} ${GLASS_TEXT_SHADOW}`}
+      className={`group p-3 text-left ${glass} ${GLASS_TEXT_SHADOW}`}
     >
       <div className="mb-2 flex items-center justify-between text-[11px]">
         <span

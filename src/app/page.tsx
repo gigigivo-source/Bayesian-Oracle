@@ -27,7 +27,7 @@ const MatchDetail = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#05070d]">
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm">
         <div className="font-mono text-sm text-amber-300 animate-pulse">Loading match…</div>
       </div>
     ),
@@ -281,7 +281,7 @@ export default function Home() {
 
         {/* LEAGUE CHIPS — only on Top Matches tab */}
         {tab === "top" && (
-          <div className="sticky top-[76px] z-30 bg-[#05070d] border-b border-white/[0.05] py-3 px-4 overflow-x-auto scrollbar-none shadow-[0_4px_30px_-10px_rgba(0,0,0,0.8)]">
+          <div className="sticky top-[76px] z-30 bg-gradient-to-b from-[#05070d]/90 via-[#0a0c12]/95 to-[#05070d]/90 backdrop-blur-xl border-b border-white/[0.05] py-3 px-4 overflow-x-auto scrollbar-none shadow-[0_4px_30px_-10px_rgba(0,0,0,0.8)]">
             <div className="mx-auto flex max-w-7xl items-center gap-2">
               {/* All filter */}
               <button
@@ -306,7 +306,7 @@ export default function Home() {
                 Today
               </button>
               {/* Elegant separator */}
-              <div className="h-5 w-px bg-white/10 mx-0.5 shrink-0" />
+              <div className="h-5 w-px bg-gradient-to-b from-transparent via-white/10 to-transparent mx-0.5 shrink-0" />
               {/* League pills */}
               {TOP_LEAGUE_PILLS.map((lg) => (
                 <button
@@ -515,7 +515,7 @@ function Header({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
 
   return (
     <>
-      <header className="sticky top-0 z-40 bg-[#0a0c12] border-b border-white/[0.06] shadow-[0_12px_40px_-12px_rgba(245,158,11,0.12)]">
+      <header className="sticky top-0 z-40 backdrop-blur-2xl bg-[#0a0c12]/70 border-b border-white/[0.06] shadow-[0_12px_40px_-12px_rgba(245,158,11,0.12)]">
         {/* Premium top glow line */}
         <div className={GOLD_GLOW_LINE} />
 
@@ -562,7 +562,7 @@ function Header({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
             </div>
           </a>
 
-          {/* Main nav — solid opaque pill container */}
+          {/* Main nav — premium glass pill container */}
           <nav className={GLASS_PILL_CONTAINER + " max-w-full flex-nowrap overflow-x-auto scrollbar-none"} aria-label="Main navigation">
             {mainTabs.map((t) => (
               <button
@@ -578,7 +578,7 @@ function Header({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
         </div>
       </header>
 
-      {/* Menu button — solid pill */}
+      {/* Menu button — refined glass pill */}
       <div className="fixed top-3.5 right-3.5 z-50">
         <button
           onClick={() => setMenuOpen((o) => !o)}
