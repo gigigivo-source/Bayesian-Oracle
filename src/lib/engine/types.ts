@@ -322,6 +322,8 @@ export interface DeepStatsProvenance {
   source: string;
   samples?: number;
   basis?: "reported-stat" | "team-form" | "team-average" | "profile-mean" | "market-odds";
+  /** Explicit method for fields (such as shots on target) outside canonical lifecycle. */
+  fetchMethod?: "rest_api" | "python_scraper" | "local_dataset";
 }
 
 export interface DeepStatsVector {

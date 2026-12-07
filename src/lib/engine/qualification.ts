@@ -83,8 +83,15 @@ function reportedShotSources(deepStats: DeepStatsVector | null | undefined): str
     const value = values[key];
     const lineage = provenance[key];
     if (!isFiniteNumber(value) || !isRecord(lineage) || lineage.basis !== "reported-stat") continue;
-    if (typeof lineage.source !== "string" || !isLiveProviderSource(lineage.source)) continue;
-    sources.push(`${lineage.source} [live reported-stat]`);
+    if (typeof lineage.source !== "string") continue;
+    if (lineage.fetchMethod === "python_scraper") {
+      sources.push(`${lineage.source} [python_scraper reported-stat]`);
+      continue;
+    }
+    if (lineage.fetchMethod !== undefined && lineage.fetchMethod !== "rest_api") continue;
+    if (!isLiveProviderSource(lineage.source)) continue;
+    const sourceKind = lineage.fetchMethod === "rest_api" ? "rest_api" : "live";
+    sources.push(`${lineage.source} [${sourceKind} reported-stat]`);
   }
   return [...new Set(sources)];
 }

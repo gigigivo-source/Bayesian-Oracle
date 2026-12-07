@@ -31,7 +31,7 @@ import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField, StatS
 export type OracleProviderSourceName = StatSourceName;
 
 export interface OracleSourcePayloadEvent {
-  source_name: OracleProviderSourceName;
+  source_name: string;
   payload: SourcePayload;
   measurement_basis: MeasurementBasis;
 }

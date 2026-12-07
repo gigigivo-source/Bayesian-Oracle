@@ -178,6 +178,14 @@ export interface StatsFieldSources {
   away: Partial<Record<StatField, string>>;
 }
 
+/** Retrieval method retained for fields outside the canonical metric lifecycle. */
+export type StatsFieldFetchMethod = "rest_api" | "python_scraper" | "local_dataset";
+
+export interface StatsFieldFetchMethods {
+  home: Partial<Record<StatField, StatsFieldFetchMethod>>;
+  away: Partial<Record<StatField, StatsFieldFetchMethod>>;
+}
+
 export interface StatsFetchResult {
   stats: CanonicalMatchStats | null;
   cacheKey: string;
@@ -185,6 +193,8 @@ export interface StatsFetchResult {
   attempts: SourceAttempt[];
   /** Exact source attribution for each non-null home/away stat field. */
   fieldSources: StatsFieldSources;
+  /** Optional retrieval method for each field; legacy providers may omit it. */
+  fieldFetchMethods?: StatsFieldFetchMethods;
 }
 
 // ─── Diagnostics (per-source health + last-walk failure trace) ───────────────

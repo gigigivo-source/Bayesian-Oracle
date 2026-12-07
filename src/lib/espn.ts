@@ -1,4 +1,5 @@
 // ĞIGI GIVØ — Real football data layer (ESPN public API, no key required).
+import type { InjuryContext, WeatherContext } from "./engine/selector";
 import { LEAGUE_MAP } from "./leagues";
 import { resilientJson } from "./httpClient";
 import { deriveWeek } from "./matchweek";
@@ -790,6 +791,9 @@ export interface MatchSummary {
   awayFormation:   string | null;
   venue:           string | null;
   boxscore:        EspnBoxscoreStats | null;
+  /** Optional third-party context enrichments consumed by the match selector. */
+  injury?:         InjuryContext | null;
+  weather?:        WeatherContext | null;
 }
 
 /**

@@ -47,13 +47,16 @@ function mergeLifecycle(...fields: CanonicalFixtureFieldStates[]): CanonicalFixt
   return Object.assign({}, ...fields);
 }
 
-function shotStats(source: string): DeepStatsVector {
+function shotStats(
+  source: string,
+  fetchMethod?: "rest_api" | "python_scraper" | "local_dataset",
+): DeepStatsVector {
   return {
     homeSotAvg: 5,
     awaySotAvg: 4,
     provenance: {
-      homeSotAvg: { source, basis: "reported-stat" },
-      awaySotAvg: { source, basis: "reported-stat" },
+      homeSotAvg: { source, basis: "reported-stat", ...(fetchMethod ? { fetchMethod } : {}) },
+      awaySotAvg: { source, basis: "reported-stat", ...(fetchMethod ? { fetchMethod } : {}) },
     },
   } as DeepStatsVector;
 }
@@ -88,6 +91,19 @@ describe("advanced-stat betting qualification", () => {
     expect(result.metrics[1]).toMatchObject({ metric: "team_xGA", status: "unavailable" });
     expect(result.metrics[2]).toMatchObject({ metric: "shots_on_target", status: "observed" });
     expect(result.metrics[2]?.sources).toEqual(["StatsBomb [live reported-stat]"]);
+  });
+
+  it("accepts explicitly tagged Python-scraper shots-on-target provenance", () => {
+    const result = assessAdvancedMetricQualification({
+      statsFieldLifecycle: mergeLifecycle(
+        observedField("team_xG", "API-Football"),
+        observedField("team_xGA", "Understat"),
+      ),
+      deepStats: shotStats("soccerdata", "python_scraper"),
+    });
+
+    expect(result).toMatchObject({ required: 2, observedCount: 3, qualifies: true });
+    expect(result.metrics[2]?.sources).toEqual(["soccerdata [python_scraper reported-stat]"]);
   });
 
   it("does not count exhausted lifecycle fields or local-dataset provenance", () => {

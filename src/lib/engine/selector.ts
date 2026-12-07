@@ -843,6 +843,10 @@ export interface WeatherContext {
   condition?:     string | null;
   pitch?:         string | null;
   score?:         number | null;
+  temperatureC?:  number | null;
+  precipitationProbability?: number | null;
+  windKph?:       number | null;
+  asOf?:          string | null;
 }
 
 /** Optional enrichment passed into the selector (all fields optional). */

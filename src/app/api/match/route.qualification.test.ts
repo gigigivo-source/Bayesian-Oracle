@@ -1,11 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
-import { emptyCanonicalMatchStats, STAT_FIELDS, type CanonicalMatchStats, type MatchStatsQuery, type StatField, type TeamStats } from "@/lib/data/types";
-import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
-import type { OracleStatsFetchResult } from "@/lib/data/oracleStatsService";
-import type { StatsFieldSources } from "@/lib/data/aggregator";
-import type { RankingMode } from "@/lib/engine/selector";
-import { runEngineFromReal } from "@/lib/engine/engine";
+import {
+  emptyCanonicalMatchStats,
+  type CanonicalMatchStats,
+  type MatchStatsQuery,
+  type SourcePayload,
+  type TeamStats,
+} from "@/lib/data/types";
+import type {
+  CanonicalFixtureFieldStates,
+  CanonicalFixtureIdentity,
+  CanonicalMetricKey,
+} from "@/lib/data/oracleContract";
+import {
+  canonicalIdentityForStatsQuery as getCanonicalFixtureIdentity,
+  fetchOracleStats,
+  resetOracleStatsServiceForTests,
+  type OracleStatsFetchResult,
+  type OracleStatsProviderAdapter,
+} from "@/lib/data/oracleStatsService";
+import { createSoccerdataAdapter, type PythonScraperRunner } from "@/lib/data/pythonScraperAdapters";
+import type { InjuryContext, RankingMode, WeatherContext } from "@/lib/engine/selector";
+import { buildRankingContext, runEngineFromReal } from "@/lib/engine/engine";
 
 const routeMocks = vi.hoisted(() => ({
   runEngineFromRealWithProfiles: vi.fn(),
@@ -112,7 +128,7 @@ const EMPTY_TEAM: TeamStats = {
   avgCardsPerGame: null,
 };
 
-function mockStats(): CanonicalMatchStats {
+function mockStats(query: MatchStatsQuery = statsQuery): CanonicalMatchStats {
   const team = (xg: number, corners: number, shots: number): TeamStats => ({
     ...EMPTY_TEAM,
     goals: 1.3,
@@ -146,7 +162,7 @@ function mockStats(): CanonicalMatchStats {
     avgCornersPerGame: corners,
     avgCardsPerGame: 2,
   });
-  const result = emptyCanonicalMatchStats(statsQuery);
+  const result = emptyCanonicalMatchStats(query);
   result.home = team(1.5, 5.4, 13);
   result.away = team(1.2, 4.6, 11);
   result.metadata.source = "test-observation";
@@ -154,81 +170,492 @@ function mockStats(): CanonicalMatchStats {
   return result;
 }
 
-function mockPositiveStatsTrace(fixtureId: string): OracleStatsFetchResult {
-  const stats = mockStats();
-  stats.metadata.source = "PythonScraper";
-  const providerFor = (field: StatField): string =>
-    field === "xg" || field === "xga"
-      ? "PythonScraper"
-      : field === "shotsOnTarget"
-        ? "local_dataset"
-        : "StatsBomb";
-  const sideSources = Object.fromEntries(
-    STAT_FIELDS.map((field) => [field, providerFor(field)]),
-  ) as Partial<Record<StatField, string>>;
-  const fieldSources: StatsFieldSources = {
-    home: { ...sideSources },
-    away: { ...sideSources },
-  };
-  const observation = (
-    metric: "team_xG" | "team_xGA",
-    value: number,
-    orientation: "home" | "away",
-  ) => ({
+type RichMetric = Extract<
+  CanonicalMetricKey,
+  "team_xG" | "team_xGA" | "goals_scored" | "goals_conceded" | "corner_average_per_game"
+>;
+
+const MOCK_AUXILIARY_SOURCE_NAMES = [
+  "StatsBomb",
+  ...Array.from({ length: 49 }, (_, index) => `Fixture Squad Mock Source ${String(index + 1).padStart(2, "0")}`),
+];
+const MOCKED_SQUAD_SOURCE_CATALOG = [
+  "API-Football",
+  "Understat",
+  "soccerdata",
+  ...MOCK_AUXILIARY_SOURCE_NAMES,
+  "Open-Meteo",
+  "Injury API",
+];
+
+const RICH_SOURCE_VALUES = {
+  apiFootball: {
+    source_name: "API-Football",
+    transport: "rest_api",
+    metric: "team_xG" as const,
+    values: { home: 1.45, away: 1.22 },
+  },
+  understat: {
+    source_name: "Understat",
+    transport: "rest_api",
+    metric: "team_xGA" as const,
+    values: { home: 1.2, away: 1.34 },
+  },
+  pythonScraper: {
+    source_name: "soccerdata",
+    fetch_method: "python_scraper" as const,
+    shotsOnTarget: { home: 5.4, away: 4.8 },
+    goalsScored: { home: 1.7, away: 1.5 },
+  },
+  statsBomb: {
+    source_name: "StatsBomb",
+    transport: "rest_api",
+    goalsConceded: { home: 1.0, away: 1.2 },
+    avgCornersPerGame: { home: 5.4, away: 4.6 },
+  },
+  openMeteo: {
+    source_name: "Open-Meteo",
+    transport: "rest_api",
+    weather: {
+      dataAvailable: true,
+      condition: "Light rain",
+      temperatureC: 11.2,
+      precipitationProbability: 28,
+      windKph: 13,
+      asOf: `${MATCH_DATE}T12:00:00Z`,
+    } satisfies WeatherContext,
+  },
+  injuries: {
+    source_name: "Injury API",
+    transport: "rest_api",
+    status: {
+      home: {
+        teamName: "Arsenal",
+        dataAvailable: true,
+        fullSquadAvailable: false,
+        startersOut: 1,
+        confirmedOut: ["Mock Arsenal midfielder"],
+      },
+      away: {
+        teamName: "Chelsea",
+        dataAvailable: true,
+        fullSquadAvailable: false,
+        startersOut: 1,
+        confirmedOut: ["Mock Chelsea defender"],
+      },
+    } satisfies InjuryContext,
+  },
+} as const;
+
+const STATS_BOMB_LEGACY_PAYLOAD: SourcePayload = {
+  home: {
+    shots: 13,
+    shotsOnTarget: 4.6,
+    shotsOffTarget: 5,
+    blockedShots: 3,
+    corners: 5,
+    avgCornersPerGame: RICH_SOURCE_VALUES.statsBomb.avgCornersPerGame.home,
+    goalKicks: 8,
+    throwIns: 18,
+    freeKicks: 11,
+    penalties: 0,
+    yellowCards: 2,
+    avgCardsPerGame: 1.8,
+    redCards: 0,
+    fouls: 12,
+    offsides: 1,
+    possession: 56,
+    passes: 430,
+    passAccuracy: 82,
+    saves: 3,
+    cleanSheet: false,
+    dribbling: 9,
+    aerialBattlesWon: 20,
+    interceptions: 8,
+    tackles: 14,
+    clearances: 21,
+  },
+  away: {
+    shots: 11,
+    shotsOnTarget: 4.2,
+    shotsOffTarget: 4,
+    blockedShots: 3,
+    corners: 4,
+    avgCornersPerGame: RICH_SOURCE_VALUES.statsBomb.avgCornersPerGame.away,
+    goalKicks: 9,
+    throwIns: 17,
+    freeKicks: 12,
+    penalties: 0,
+    yellowCards: 2,
+    avgCardsPerGame: 2.1,
+    redCards: 0,
+    fouls: 13,
+    offsides: 2,
+    possession: 44,
+    passes: 390,
+    passAccuracy: 79,
+    saves: 4,
+    cleanSheet: false,
+    dribbling: 8,
+    aerialBattlesWon: 18,
+    interceptions: 9,
+    tackles: 16,
+    clearances: 24,
+  },
+};
+
+const PYTHON_SCRAPER_LEGACY_PAYLOAD: SourcePayload = {
+  home: { shotsOnTarget: RICH_SOURCE_VALUES.pythonScraper.shotsOnTarget.home },
+  away: { shotsOnTarget: RICH_SOURCE_VALUES.pythonScraper.shotsOnTarget.away },
+};
+
+function canonicalObservation(
+  metric: RichMetric,
+  value: number,
+  orientation: "home" | "away",
+  fixture: CanonicalFixtureIdentity,
+  sourceName: string,
+  fetchMethod?: "python_scraper" | "local_dataset",
+) {
+  const isCornerAverage = metric === "corner_average_per_game";
+  return {
     metric,
     value,
-    unit: "goals",
-    measurement_basis: "season_average",
+    unit: isCornerAverage ? "corners_per_game" as const : "goals" as const,
+    measurement_basis: "season_average" as const,
     subject: {
-      entity_type: "team",
-      canonical_team_id: orientation === "home" ? "arsenal" : "chelsea",
-      canonical_competition_id: "eng.1",
-      canonical_event_id: fixtureId,
+      entity_type: "team" as const,
+      canonical_team_id: orientation === "home"
+        ? fixture.canonical_home_team_id
+        : fixture.canonical_away_team_id,
+      canonical_competition_id: fixture.canonical_competition_id,
+      canonical_event_id: fixture.canonical_event_id,
       home_away_orientation: orientation,
     },
     provenance: {
-      source_name: "PythonScraper",
+      source_name: sourceName,
       timestamp: `${MATCH_DATE}T12:00:00Z`,
       as_of_date: MATCH_DATE,
-      measurement_basis: "season_average",
-      sample_size: 100,
-      fetch_method: "python_scraper",
+      measurement_basis: "season_average" as const,
+      sample_size: 38,
+      ...(fetchMethod ? { fetch_method: fetchMethod } : {}),
     },
-  });
-  const lifecycle = {
-    team_xG: {
-      metric: "team_xG",
-      status: "observed",
-      observations: [
-        observation("team_xG", 1.5, "home"),
-        observation("team_xG", 1.2, "away"),
-      ],
-      failures: [],
-      pending_source_names: [],
-    },
-    team_xGA: {
-      metric: "team_xGA",
-      status: "observed",
-      observations: [
-        observation("team_xGA", 1.1, "home"),
-        observation("team_xGA", 1.1, "away"),
-      ],
-      failures: [],
-      pending_source_names: [],
-    },
-  } as unknown as CanonicalFixtureFieldStates;
-
-  return {
-    stats,
-    cacheKey: `mock-positive-${fixtureId}`,
-    attempts: [],
-    fieldSources,
-    lifecycle,
-    requested_fields: ["team_xG", "team_xGA"],
-    version: 2,
-    initial_deadline_expired: false,
-    from_cache: false,
   };
+}
+
+function makeRestStatAdapter(
+  sourceName: string,
+  metric: "team_xG" | "team_xGA",
+  values: { home: number; away: number },
+  queriedSources: string[],
+): OracleStatsProviderAdapter {
+  return {
+    source_name: sourceName,
+    supports: [metric],
+    speed_tier: "fast",
+    reliability: 0.96,
+    credentials_available: true,
+    fetch_method: "rest_api",
+    fetch: async ({ fixture, fields }) => {
+      queriedSources.push(sourceName);
+      return {
+        kind: "observations",
+        observations: fields.includes(metric)
+          ? (["home", "away"] as const).map((orientation) =>
+              canonicalObservation(metric, values[orientation], orientation, fixture, sourceName),
+            )
+          : [],
+      };
+    },
+  };
+}
+
+function makeAuxiliaryStatAdapter(
+  sourceName: string,
+  queriedSources: string[],
+): OracleStatsProviderAdapter {
+  const isStatsBomb = sourceName === RICH_SOURCE_VALUES.statsBomb.source_name;
+  const supports: RichMetric[] = isStatsBomb
+    ? ["goals_scored", "goals_conceded", "corner_average_per_game"]
+    : ["goals_scored"];
+  return {
+    source_name: sourceName,
+    supports,
+    speed_tier: "fast",
+    reliability: isStatsBomb ? 0.94 : 0.7,
+    credentials_available: true,
+    ...(isStatsBomb ? {
+      legacy_payload: STATS_BOMB_LEGACY_PAYLOAD,
+      measurement_basis: "season_average" as const,
+      fetch_method: "rest_api" as const,
+    } : {}),
+    fetch: async ({ fixture, fields }) => {
+      queriedSources.push(sourceName);
+      const observations = fields.flatMap((metric) => {
+        if (metric === "goals_scored") {
+          return (["home", "away"] as const).map((orientation) =>
+            canonicalObservation(
+              metric,
+              RICH_SOURCE_VALUES.pythonScraper.goalsScored[orientation],
+              orientation,
+              fixture,
+              sourceName,
+            ),
+          );
+        }
+        if (isStatsBomb && metric === "goals_conceded") {
+          return (["home", "away"] as const).map((orientation) =>
+            canonicalObservation(
+              metric,
+              RICH_SOURCE_VALUES.statsBomb.goalsConceded[orientation],
+              orientation,
+              fixture,
+              sourceName,
+            ),
+          );
+        }
+        if (isStatsBomb && metric === "corner_average_per_game") {
+          return (["home", "away"] as const).map((orientation) =>
+            canonicalObservation(
+              metric,
+              RICH_SOURCE_VALUES.statsBomb.avgCornersPerGame[orientation],
+              orientation,
+              fixture,
+              sourceName,
+            ),
+          );
+        }
+        return [];
+      });
+      return { kind: "observations", observations };
+    },
+  };
+}
+
+function observationValueFor(
+  fields: CanonicalFixtureFieldStates,
+  metric: RichMetric,
+  orientation: "home" | "away",
+): number {
+  const state = fields[metric];
+  if (state?.status !== "observed" && state?.status !== "conflicting") {
+    throw new Error(`Expected Universal Ask to observe ${metric} for ${orientation}.`);
+  }
+  const observation = state.observations.find((entry) =>
+    entry.subject.home_away_orientation === orientation,
+  );
+  if (!observation) throw new Error(`Universal Ask returned no ${orientation} ${metric} observation.`);
+  return observation.value;
+}
+
+function observationSourceFor(
+  fields: CanonicalFixtureFieldStates,
+  metric: RichMetric,
+  orientation: "home" | "away",
+): string {
+  const state = fields[metric];
+  if (state?.status !== "observed" && state?.status !== "conflicting") {
+    throw new Error(`Expected Universal Ask to observe ${metric}.`);
+  }
+  const observation = state.observations.find((entry) =>
+    entry.subject.home_away_orientation === orientation,
+  );
+  if (!observation) throw new Error(`Universal Ask returned no ${orientation} ${metric} provenance.`);
+  return observation.provenance.source_name;
+}
+
+async function queryMockContextSource<T>(
+  sourceName: string,
+  payload: T,
+  queriedSources: string[],
+): Promise<T> {
+  // Local REST boundary for context feeds, separate from canonical team metrics.
+  queriedSources.push(sourceName);
+  return structuredClone(payload);
+}
+
+async function buildRichPositiveStatsTrace(fixture: FixtureLite) {
+  const query: MatchStatsQuery = {
+    leagueSlug: fixture.leagueSlug,
+    eventId: fixture.id,
+    homeTeam: fixture.home.name,
+    awayTeam: fixture.away.name,
+    date: fixture.date.slice(0, 10),
+    state: "pre",
+  };
+  const canonicalFixture = getCanonicalFixtureIdentity(query);
+  const universalAskQueries: string[] = [];
+  const contextSourceQueries: string[] = [];
+  let pythonScrapedShots: { home: number; away: number } | null = null;
+  const pythonRunner: PythonScraperRunner = async ({ fixture: scraperFixture, fields }) => {
+    universalAskQueries.push(RICH_SOURCE_VALUES.pythonScraper.source_name);
+    pythonScrapedShots = { ...RICH_SOURCE_VALUES.pythonScraper.shotsOnTarget };
+    return {
+      kind: "observations",
+      observations: fields.includes("goals_scored")
+        ? (["home", "away"] as const).map((orientation) => canonicalObservation(
+            "goals_scored",
+            RICH_SOURCE_VALUES.pythonScraper.goalsScored[orientation],
+            orientation,
+            scraperFixture,
+            "runner-provided-name-is-replaced-by-adapter",
+            "python_scraper",
+          ))
+        : [],
+    };
+  };
+  const pythonAdapter: OracleStatsProviderAdapter = {
+    ...createSoccerdataAdapter({
+      supports: ["goals_scored"],
+      runner: pythonRunner,
+      speed_tier: "fast",
+      reliability: 0.95,
+    }),
+    legacy_payload: PYTHON_SCRAPER_LEGACY_PAYLOAD,
+    measurement_basis: "season_average",
+    fetch_method: RICH_SOURCE_VALUES.pythonScraper.fetch_method,
+  };
+  const adapters: OracleStatsProviderAdapter[] = [
+    makeRestStatAdapter(
+      RICH_SOURCE_VALUES.apiFootball.source_name,
+      RICH_SOURCE_VALUES.apiFootball.metric,
+      RICH_SOURCE_VALUES.apiFootball.values,
+      universalAskQueries,
+    ),
+    makeRestStatAdapter(
+      RICH_SOURCE_VALUES.understat.source_name,
+      RICH_SOURCE_VALUES.understat.metric,
+      RICH_SOURCE_VALUES.understat.values,
+      universalAskQueries,
+    ),
+    pythonAdapter,
+    ...MOCK_AUXILIARY_SOURCE_NAMES.map((sourceName) =>
+      makeAuxiliaryStatAdapter(sourceName, universalAskQueries),
+    ),
+  ];
+  const [statsTrace, weather, injuryStatus] = await Promise.all([
+    fetchOracleStats(query, {
+      provider_adapters: adapters,
+      global_deadline_ms: 1_000,
+    }),
+    queryMockContextSource(
+      RICH_SOURCE_VALUES.openMeteo.source_name,
+      RICH_SOURCE_VALUES.openMeteo.weather,
+      contextSourceQueries,
+    ),
+    queryMockContextSource(
+      RICH_SOURCE_VALUES.injuries.source_name,
+      RICH_SOURCE_VALUES.injuries.status,
+      contextSourceQueries,
+    ),
+  ]);
+  if (!statsTrace.stats) throw new Error("The local Universal Ask mesh returned no merged stats.");
+  if (!pythonScrapedShots) throw new Error("Universal Ask never invoked the mocked Python scraper.");
+  for (const side of ["home", "away"] as const) {
+    if (statsTrace.stats[side].shotsOnTarget !== pythonScrapedShots[side]) {
+      throw new Error(`The Python-scraper ${side} shots-on-target result was not ingested.`);
+    }
+  }
+
+  const rankingContext = {
+    weather: { ...weather, dataAvailable: true },
+    injury: injuryStatus,
+  } satisfies { weather: WeatherContext; injury: InjuryContext };
+  const queriedSources = [...universalAskQueries, ...contextSourceQueries].sort();
+  const goalsState = statsTrace.lifecycle.goals_scored;
+  const sourceEvidence = {
+    mockedSourceCount: MOCKED_SQUAD_SOURCE_CATALOG.length,
+    universalAskSourceCount: universalAskQueries.length,
+    contextSourceCount: contextSourceQueries.length,
+    queriedSourceCount: queriedSources.length,
+    queriedSources,
+    universalAsk: {
+      requestedFields: [...statsTrace.requested_fields],
+      queriedSourceCount: universalAskQueries.length,
+      queriedSources: [...universalAskQueries].sort(),
+      lifecycle: {
+        team_xG: statsTrace.lifecycle.team_xG?.status,
+        team_xGA: statsTrace.lifecycle.team_xGA?.status,
+        goals_scored: goalsState?.status,
+        goals_conceded: statsTrace.lifecycle.goals_conceded?.status,
+        corner_average_per_game: statsTrace.lifecycle.corner_average_per_game?.status,
+      },
+      agreeingGoalEvidence: goalsState?.status === "observed" ? goalsState.observations.length : 0,
+    },
+    mergedStats: {
+      home: {
+        xg: statsTrace.stats.home.xg,
+        xga: statsTrace.stats.home.xga,
+        goals: statsTrace.stats.home.goals,
+        shotsOnTarget: statsTrace.stats.home.shotsOnTarget,
+      },
+      away: {
+        xg: statsTrace.stats.away.xg,
+        xga: statsTrace.stats.away.xga,
+        goals: statsTrace.stats.away.goals,
+        shotsOnTarget: statsTrace.stats.away.shotsOnTarget,
+      },
+      sources: statsTrace.stats.metadata.sources,
+    },
+    metricLineage: {
+      team_xG: {
+        home: {
+          value: statsTrace.stats.home.xg,
+          source: statsTrace.fieldSources.home.xg,
+          fetch_method: statsTrace.fieldFetchMethods?.home.xg,
+        },
+        away: {
+          value: statsTrace.stats.away.xg,
+          source: statsTrace.fieldSources.away.xg,
+          fetch_method: statsTrace.fieldFetchMethods?.away.xg,
+        },
+      },
+      team_xGA: {
+        home: {
+          value: statsTrace.stats.home.xga,
+          source: statsTrace.fieldSources.home.xga,
+          fetch_method: statsTrace.fieldFetchMethods?.home.xga,
+        },
+        away: {
+          value: statsTrace.stats.away.xga,
+          source: statsTrace.fieldSources.away.xga,
+          fetch_method: statsTrace.fieldFetchMethods?.away.xga,
+        },
+      },
+      shots_on_target: {
+        home: {
+          value: statsTrace.stats.home.shotsOnTarget,
+          source: statsTrace.fieldSources.home.shotsOnTarget,
+          fetch_method: statsTrace.fieldFetchMethods?.home.shotsOnTarget,
+        },
+        away: {
+          value: statsTrace.stats.away.shotsOnTarget,
+          source: statsTrace.fieldSources.away.shotsOnTarget,
+          fetch_method: statsTrace.fieldFetchMethods?.away.shotsOnTarget,
+        },
+      },
+    },
+    context: {
+      weather: {
+        source: RICH_SOURCE_VALUES.openMeteo.source_name,
+        transport: RICH_SOURCE_VALUES.openMeteo.transport,
+        ...weather,
+      },
+      injuries: {
+        source: RICH_SOURCE_VALUES.injuries.source_name,
+        transport: RICH_SOURCE_VALUES.injuries.transport,
+        ...injuryStatus,
+      },
+    },
+  };
+  return { statsTrace, sourceEvidence, rankingContext };
+}
+
+let positiveTracePromise: ReturnType<typeof buildRichPositiveStatsTrace> | null = null;
+
+async function richPositiveTraceFor(fixture: FixtureLite) {
+  positiveTracePromise ??= buildRichPositiveStatsTrace(fixture);
+  return positiveTracePromise;
 }
 
 function mockForm(teamId: string, teamName: string, gfAvg: number, gaAvg: number): TeamForm {
@@ -252,7 +679,10 @@ function mockForm(teamId: string, teamName: string, gfAvg: number, gaAvg: number
   };
 }
 
-function mockPositiveSummary(): MatchSummary {
+function mockPositiveSummary(context: {
+  weather: WeatherContext;
+  injury: InjuryContext;
+}): MatchSummary {
   return {
     odds: {
       provider: "Mock Sportsbook",
@@ -271,6 +701,8 @@ function mockPositiveSummary(): MatchSummary {
     awayFormation: null,
     venue: "Emirates Stadium",
     boxscore: null,
+    weather: context.weather,
+    injury: context.injury,
   };
 }
 
@@ -322,6 +754,8 @@ function pickerResponse(): Response {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetOracleStatsServiceForTests();
+  positiveTracePromise = null;
   routeMocks.persistedWrites.length = 0;
   routeMocks.fetchSummary.mockResolvedValue(null);
   routeMocks.loadOpenFootballRecentForm.mockImplementation(async (_fixture, summary) => summary);
@@ -331,17 +765,24 @@ beforeEach(() => {
     summary: MatchSummary | null,
     _liveStats: Record<string, number> | null,
     rankingMode: RankingMode,
-  ) => runEngineFromReal(
-    fixture,
-    summary,
-    undefined,
-    { rankingMode, stats: mockStats() },
-    fixture.id === POSITIVE_FIXTURE_ID ? mockPositiveStatsTrace(fixture.id) : undefined,
-  ));
+  ) => {
+    const richTrace = fixture.id === POSITIVE_FIXTURE_ID
+      ? await richPositiveTraceFor(fixture)
+      : null;
+    const stats = richTrace?.statsTrace.stats ?? mockStats();
+    return runEngineFromReal(
+      fixture,
+      summary,
+      undefined,
+      { rankingMode, stats, context: buildRankingContext(fixture, summary) },
+      richTrace?.statsTrace,
+    );
+  });
   vi.stubGlobal("fetch", vi.fn(async () => pickerResponse()));
 });
 
 afterEach(() => {
+  resetOracleStatsServiceForTests();
   vi.unstubAllGlobals();
 });
 
@@ -445,9 +886,12 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     console.log(`RANKING_ALL_HANDLER_PROOF=${JSON.stringify(proof, null, 2)}`);
   });
 
-  it("promotes the primary Top-1 only when 2/3 live/Python-scraper metrics qualify and persists value bets", async () => {
+  it("ingests the local 50+ source mesh, qualifies the actual route pick, and persists value bets", async () => {
     const fixture = mockFixture("pre", POSITIVE_FIXTURE_ID);
-    routeMocks.fetchSummary.mockResolvedValue(mockPositiveSummary());
+    routeMocks.fetchSummary.mockImplementation(async () => {
+      const richTrace = await richPositiveTraceFor(fixture);
+      return mockPositiveSummary(richTrace.rankingContext);
+    });
 
     type MockTransaction = {
       insert: (table: { table?: string }) => {
@@ -476,6 +920,7 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
       body: JSON.stringify({ fixture }),
     }));
     const body = await response.json() as {
+      summary: MatchSummary | null;
       bookOdds: { provider?: string } | null;
       rankings: Record<RankingMode, {
         prediction: Awaited<ReturnType<typeof runEngineFromReal>> & {
@@ -484,6 +929,7 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
         valueBets: unknown[];
       }>;
     };
+    const richTrace = await richPositiveTraceFor(fixture);
     const prediction = body.rankings.B.prediction;
     const primaryTop1 = prediction.top1[0];
     const metrics = prediction.qualification?.advancedMetrics.metrics ?? [];
@@ -500,6 +946,17 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
           : [],
       };
     });
+    const modeAContextPick = body.rankings.A.prediction.top10.find((pick) =>
+      typeof pick.factors?.["Weather / pitch"] === "number" &&
+      typeof pick.factors?.["Injury impact"] === "number",
+    );
+    const metricProvenanceLog =
+      `xG: ${richTrace.statsTrace.stats?.home.xg?.toFixed(2)} ` +
+      `[${richTrace.statsTrace.fieldSources.home.xg}, ${richTrace.statsTrace.fieldFetchMethods?.home.xg}]; ` +
+      `xGA: ${richTrace.statsTrace.stats?.home.xga?.toFixed(2)} ` +
+      `[${richTrace.statsTrace.fieldSources.home.xga}, ${richTrace.statsTrace.fieldFetchMethods?.home.xga}]; ` +
+      `shots_on_target: ${richTrace.statsTrace.stats?.home.shotsOnTarget?.toFixed(1)} ` +
+      `[${richTrace.statsTrace.fieldSources.home.shotsOnTarget}, ${richTrace.statsTrace.fieldFetchMethods?.home.shotsOnTarget}]`;
     const valueBetRows = routeMocks.persistedWrites
       .filter((write) => write.table === "valueBetLog")
       .reduce((total, write) => total + write.rowCount, 0);
@@ -509,6 +966,16 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     const proof = {
       request: "POST /api/match?ranking=all",
       bookOddsProvider: body.bookOdds?.provider,
+      sourceEvidence: richTrace.sourceEvidence,
+      metricProvenanceLog,
+      matchContext: {
+        weather: body.summary?.weather,
+        injury: body.summary?.injury,
+        modeASelectorFactors: {
+          weather: modeAContextPick?.factors?.["Weather / pitch"],
+          injury: modeAContextPick?.factors?.["Injury impact"],
+        },
+      },
       modeB: {
         rankOnlyRanking: prediction.rankOnlyRanking,
         registryFallback: prediction.registryFallback,
@@ -521,9 +988,17 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
           metrics: metrics.map(({ metric, status, sources }) => ({ metric, status, sources })),
         },
         lifecycleProvenance,
-        localOnlyShotsOnTargetSources: {
-          home: prediction.deepStats?.provenance?.homeSotAvg?.source,
-          away: prediction.deepStats?.provenance?.awaySotAvg?.source,
+        shotsOnTargetProvenance: {
+          home: {
+            value: prediction.deepStats?.homeSotAvg,
+            source: prediction.deepStats?.provenance?.homeSotAvg?.source,
+            fetchMethod: prediction.deepStats?.provenance?.homeSotAvg?.fetchMethod,
+          },
+          away: {
+            value: prediction.deepStats?.awaySotAvg,
+            source: prediction.deepStats?.provenance?.awaySotAvg?.source,
+            fetchMethod: prediction.deepStats?.provenance?.awaySotAvg?.fetchMethod,
+          },
         },
         top10Criteria: {
           dataQuality: prediction.top10Criteria?.dataQuality,
@@ -554,6 +1029,60 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
 
     expect(response.status).toBe(200);
     expect(body.bookOdds?.provider).toBe("Mock Sportsbook");
+    expect(richTrace.sourceEvidence).toMatchObject({
+      mockedSourceCount: 55,
+      universalAskSourceCount: 53,
+      contextSourceCount: 2,
+      queriedSourceCount: 55,
+      universalAsk: {
+        lifecycle: {
+          team_xG: "observed",
+          team_xGA: "observed",
+          goals_scored: "observed",
+          goals_conceded: "observed",
+          corner_average_per_game: "observed",
+        },
+      },
+    });
+    expect(richTrace.sourceEvidence.universalAsk.queriedSources).toEqual(
+      expect.arrayContaining(["API-Football", "Understat", "soccerdata", "StatsBomb"]),
+    );
+    expect(richTrace.sourceEvidence.queriedSources).toEqual(
+      expect.arrayContaining(["Open-Meteo", "Injury API"]),
+    );
+    expect(richTrace.statsTrace.stats?.home.xg).toBe(1.45);
+    expect(richTrace.statsTrace.stats?.home.xga).toBe(1.2);
+    expect(richTrace.statsTrace.stats?.home.shotsOnTarget).toBe(5.4);
+    expect(richTrace.statsTrace.fieldSources.home.xg).toBe("API-Football");
+    expect(richTrace.statsTrace.fieldSources.home.xga).toBe("Understat");
+    expect(richTrace.statsTrace.fieldSources.home.shotsOnTarget).toBe("soccerdata");
+    expect(richTrace.statsTrace.fieldFetchMethods?.home.xg).toBe("rest_api");
+    expect(richTrace.statsTrace.fieldFetchMethods?.home.xga).toBe("rest_api");
+    expect(richTrace.statsTrace.fieldFetchMethods?.home.shotsOnTarget).toBe("python_scraper");
+    expect(body.summary?.weather).toMatchObject({
+      dataAvailable: true,
+      condition: "Light rain",
+      temperatureC: 11.2,
+      precipitationProbability: 28,
+      windKph: 13,
+    });
+    expect(body.summary?.injury?.home).toMatchObject({
+      teamName: "Arsenal",
+      dataAvailable: true,
+      startersOut: 1,
+    });
+    expect(body.summary?.injury?.away).toMatchObject({
+      teamName: "Chelsea",
+      dataAvailable: true,
+      confirmedOut: ["Mock Chelsea defender"],
+    });
+    expect(metricProvenanceLog).toBe(
+      "xG: 1.45 [API-Football, rest_api]; xGA: 1.20 [Understat, rest_api]; " +
+      "shots_on_target: 5.4 [soccerdata, python_scraper]",
+    );
+    expect(modeAContextPick).toBeDefined();
+    expect(modeAContextPick?.factors?.["Weather / pitch"]).toBe(0.5);
+    expect(modeAContextPick?.factors?.["Injury impact"]).toBe(0.8);
     expect(prediction.top10).toHaveLength(10);
     expect(prediction.rankOnlyRanking).toBe(false);
     expect(prediction.registryFallback).toBe(false);
@@ -561,36 +1090,42 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     expect(prediction.qualification?.status).toBe("betting-qualified");
     expect(prediction.qualification?.advancedMetrics).toMatchObject({
       required: 2,
-      observedCount: 2,
+      observedCount: 3,
       qualifies: true,
     });
     expect(metrics.map(({ metric, status }) => [metric, status])).toEqual([
       ["team_xG", "observed"],
       ["team_xGA", "observed"],
-      ["shots_on_target", "unavailable"],
+      ["shots_on_target", "observed"],
     ]);
     expect(lifecycleProvenance).toEqual([
       {
         metric: "team_xG",
         status: "observed",
         observations: [
-          { source_name: "PythonScraper", fetch_method: "python_scraper" },
-          { source_name: "PythonScraper", fetch_method: "python_scraper" },
+          { source_name: "API-Football", fetch_method: null },
+          { source_name: "API-Football", fetch_method: null },
         ],
       },
       {
         metric: "team_xGA",
         status: "observed",
         observations: [
-          { source_name: "PythonScraper", fetch_method: "python_scraper" },
-          { source_name: "PythonScraper", fetch_method: "python_scraper" },
+          { source_name: "Understat", fetch_method: null },
+          { source_name: "Understat", fetch_method: null },
         ],
       },
     ]);
-    expect(prediction.deepStats?.homeSotAvg).toBe(4.5);
-    expect(prediction.deepStats?.awaySotAvg).toBe(4.5);
-    expect(prediction.deepStats?.provenance?.homeSotAvg?.source).toBe("local_dataset");
-    expect(prediction.deepStats?.provenance?.awaySotAvg?.source).toBe("local_dataset");
+    expect(prediction.deepStats?.homeSotAvg).toBe(5.4);
+    expect(prediction.deepStats?.awaySotAvg).toBe(4.8);
+    expect(prediction.deepStats?.provenance?.homeSotAvg).toMatchObject({
+      source: "soccerdata",
+      fetchMethod: "python_scraper",
+    });
+    expect(prediction.deepStats?.provenance?.awaySotAvg).toMatchObject({
+      source: "soccerdata",
+      fetchMethod: "python_scraper",
+    });
     expect(prediction.top10Criteria?.dataQuality).toBe("Real");
     expect(prediction.top10Criteria?.available).toBe(true);
     expect(primaryTop1).toBeDefined();
@@ -599,10 +1134,12 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     expect(prediction.top10[0]?.id).toBe(primaryTop1?.id);
     expect(prediction.top10[0]?.qualification?.status).toBe("betting-qualified");
     expect(body.rankings.B.valueBets.length).toBeGreaterThan(0);
-    expect(routeMocks.findValueBets).toHaveBeenCalled();
+    expect(routeMocks.findValueBets).toHaveBeenCalledTimes(4);
     expect(routeMocks.dbTransaction).toHaveBeenCalledOnce();
     expect(valueBetRows).toBeGreaterThan(0);
     expect(predictionRows).toBeGreaterThan(0);
+    console.log(`MATCH_METRIC_PROVENANCE=${metricProvenanceLog}`);
+    console.log(`RANKING_ALL_SOURCE_INGEST_PROOF=${JSON.stringify(richTrace.sourceEvidence, null, 2)}`);
     console.log(`RANKING_ALL_POSITIVE_HANDLER_PROOF=${JSON.stringify(proof, null, 2)}`);
   });
 

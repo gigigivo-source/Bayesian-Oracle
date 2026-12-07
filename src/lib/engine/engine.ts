@@ -818,7 +818,7 @@ function h2hGoalsAvg(sum: MatchSummary | null): number | null {
 }
 
 /** Build the ranking context from the fixture + ESPN summary (real data only). */
-function buildRankingContext(fx: FixtureLite, sum: MatchSummary | null): RankingContext {
+export function buildRankingContext(fx: FixtureLite, sum: MatchSummary | null): RankingContext {
   return {
     homeForm: teamFormSignal(fx.home.name, sum?.homeForm ?? null),
     awayForm: teamFormSignal(fx.away.name, sum?.awayForm ?? null),
@@ -833,9 +833,9 @@ function buildRankingContext(fx: FixtureLite, sum: MatchSummary | null): Ranking
     importance: deriveImportance(fx),
     leagueSlug: fx.leagueSlug,
     odds:       sum?.odds ?? fx.odds ?? null,
-    injury:     null,   // no injury feed on this route — weight redistributed
+    injury:     sum?.injury ?? null,
     marketVolatility: null,
-    weather:    null,
+    weather:    sum?.weather ?? null,
   };
 }
 

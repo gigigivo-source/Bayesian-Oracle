@@ -34,6 +34,7 @@ import {
   type CanonicalMetricObservation,
   type CanonicalMetricSubject,
   type FieldLifecycleState,
+  type MeasurementBasis,
   type SourceFailureReason,
 } from "./oracleContract";
 import {
@@ -51,6 +52,8 @@ import type {
   SourceAttempt as LegacyStatsAttempt,
   SourceFailureRecord as LegacySourceFailureRecord,
   SourceHealthRecord,
+  StatsFieldFetchMethod,
+  StatsFieldFetchMethods,
   StatsFieldSources,
   StatsFetchResult,
 } from "./aggregator";
@@ -104,6 +107,17 @@ export interface OracleStatsFetchResult extends StatsFetchResult {
   from_cache: boolean;
 }
 
+/**
+ * Optional adapter metadata for deterministic offline source meshes. Production
+ * adapters are built from the registered provider factory; injected adapters
+ * can return legacy-only fields alongside their canonical observations.
+ */
+export interface OracleStatsProviderAdapter extends MockSourceAdapter {
+  legacy_payload?: SourcePayload;
+  measurement_basis?: MeasurementBasis;
+  fetch_method?: StatsFieldFetchMethod;
+}
+
 export interface OracleStatsFetchOptions {
   /** Existing callers may provide a historical-first source order. */
   priority?: readonly string[];
@@ -111,6 +125,8 @@ export interface OracleStatsFetchOptions {
   force?: boolean;
   /** Initial-response deadline; all adapters still have a 3000 ms hard cap. */
   global_deadline_ms?: number;
+  /** Offline/test source mesh; when present, no registered provider or Academy adapter is constructed. */
+  provider_adapters?: readonly OracleStatsProviderAdapter[];
 }
 
 export interface OracleSourceReadiness {
@@ -214,13 +230,17 @@ function resolvedPriority(priority?: readonly string[]): StatSourceName[] {
 
 export function oracleStatsCacheKey(
   match: MatchStatsQuery,
-  options: Pick<OracleStatsFetchOptions, "priority"> = {},
+  options: Pick<OracleStatsFetchOptions, "priority" | "provider_adapters"> = {},
 ): string {
   const state = match.state ? `:${match.state}` : "";
   const identity = canonicalIdentityForStatsQuery(match);
   const asOfDate = encodeURIComponent(match.date);
   const base = `stats:${match.leagueSlug}:${match.eventId}${state}:asof:${asOfDate}:` +
     `${identity.canonical_home_team_id}:${identity.canonical_away_team_id}`;
+  if (options.provider_adapters !== undefined) {
+    const adapterNames = options.provider_adapters.map((adapter) => adapter.source_name);
+    return `${base}:adapters:${encodeURIComponent(adapterNames.join(","))}`;
+  }
   const priority = resolvedPriority(options.priority);
   const defaultOrder = REGISTERED_SOURCES.join(",");
   return priority.join(",") === defaultOrder
@@ -230,6 +250,31 @@ export function oracleStatsCacheKey(
 
 function cloneFieldSources(fieldSources: StatsFieldSources): StatsFieldSources {
   return { home: { ...fieldSources.home }, away: { ...fieldSources.away } };
+}
+
+function cloneFieldFetchMethods(fieldFetchMethods: StatsFieldFetchMethods): StatsFieldFetchMethods {
+  return { home: { ...fieldFetchMethods.home }, away: { ...fieldFetchMethods.away } };
+}
+
+function fieldFetchMethodsFor(
+  adapters: readonly OracleStatsProviderAdapter[],
+  fieldSources: StatsFieldSources,
+): StatsFieldFetchMethods | undefined {
+  const methodBySource = new Map(
+    adapters.flatMap((adapter) => adapter.fetch_method
+      ? [[adapter.source_name, adapter.fetch_method] as const]
+      : []),
+  );
+  const methods: StatsFieldFetchMethods = { home: {}, away: {} };
+  for (const side of ["home", "away"] as const) {
+    for (const [field, source] of Object.entries(fieldSources[side])) {
+      const method = source ? methodBySource.get(source) : undefined;
+      if (method) methods[side][field as StatField] = method;
+    }
+  }
+  return Object.keys(methods.home).length > 0 || Object.keys(methods.away).length > 0
+    ? methods
+    : undefined;
 }
 
 function cloneResult(result: OracleStatsFetchResult, fromCache = result.from_cache): OracleStatsFetchResult {
@@ -250,6 +295,9 @@ function cloneResult(result: OracleStatsFetchResult, fromCache = result.from_cac
       ...(attempt.http ? { http: attempt.http.map((call) => ({ ...call })) } : {}),
     })),
     fieldSources: cloneFieldSources(result.fieldSources),
+    ...(result.fieldFetchMethods
+      ? { fieldFetchMethods: cloneFieldFetchMethods(result.fieldFetchMethods) }
+      : {}),
     lifecycle: structuredClone(result.lifecycle),
     requested_fields: [...result.requested_fields],
     from_cache: fromCache,
@@ -352,9 +400,9 @@ function payloadFieldCount(payload: SourcePayload | undefined): number {
 function mergeLegacyPayloads(
   match: MatchStatsQuery,
   identity: CanonicalFixtureIdentity,
-  payloads: ReadonlyMap<StatSourceName, OracleSourcePayloadEvent>,
+  payloads: ReadonlyMap<string, OracleSourcePayloadEvent>,
   lifecycle: CanonicalFixtureFieldStates,
-  priority: readonly StatSourceName[],
+  priority: readonly string[],
 ): {
   stats: CanonicalMatchStats | null;
   fieldSources: StatsFieldSources;
@@ -545,7 +593,7 @@ function buildAttempts(
 }
 
 function updateHealth(
-  priority: readonly StatSourceName[],
+  priority: readonly string[],
   attempts: readonly LegacyStatsAttempt[],
 ): void {
   const at = nowIso();
@@ -745,17 +793,18 @@ export async function fetchOracleStats(
   options: OracleStatsFetchOptions = {},
 ): Promise<OracleStatsFetchResult> {
   const cacheKey = oracleStatsCacheKey(match, options);
-  if (!options.force) {
+  const cacheEnabled = options.provider_adapters === undefined;
+  if (cacheEnabled && !options.force) {
     const cached = peekOracleStats(match, options);
     if (cached) return cached;
   }
-  const existing = inFlight.get(cacheKey);
+  const existing = cacheEnabled ? inFlight.get(cacheKey) : undefined;
   if (existing && !options.force) return cloneResult(await existing, false);
 
   const pending = runOracleStatsAsk(match, cacheKey, options).finally(() => {
     if (inFlight.get(cacheKey) === pending) inFlight.delete(cacheKey);
   });
-  inFlight.set(cacheKey, pending);
+  if (cacheEnabled) inFlight.set(cacheKey, pending);
   return cloneResult(await pending, false);
 }
 
@@ -764,12 +813,15 @@ async function runOracleStatsAsk(
   cacheKey: string,
   options: OracleStatsFetchOptions,
 ): Promise<OracleStatsFetchResult> {
-  const priority = resolvedPriority(options.priority);
+  const injectedAdapters = options.provider_adapters;
+  const priority: string[] = injectedAdapters
+    ? injectedAdapters.map((adapter) => adapter.source_name)
+    : resolvedPriority(options.priority);
   const identity = canonicalIdentityForStatsQuery(match);
-  const runtimeBySource = new Map<StatSourceName, SourceRuntimeTrace>();
-  const payloads = new Map<StatSourceName, OracleSourcePayloadEvent>();
+  const runtimeBySource = new Map<string, SourceRuntimeTrace>();
+  const payloads = new Map<string, OracleSourcePayloadEvent>();
   const events: OracleOrchestratorEvent[] = [];
-  const runtimeFor = (source: StatSourceName): SourceRuntimeTrace => {
+  const runtimeFor = (source: string): SourceRuntimeTrace => {
     let runtime = runtimeBySource.get(source);
     if (!runtime) {
       runtime = { http: [], rateLimited: false };
@@ -778,16 +830,34 @@ async function runOracleStatsAsk(
     return runtime;
   };
 
-  const providerAdapters = createOracleSourceAdapters({
-    fixture: identity,
-    match,
-    priority,
-    now: Date.now,
-    context_for_source: (source) => createSourceContext(source, runtimeFor(source)),
-    on_payload: (event) => payloads.set(event.source_name, event),
-  });
-  const academyAdapter = createOracleAcademyAdapter({ match });
-  const adapters: MockSourceAdapter[] = [...providerAdapters, academyAdapter];
+  const providerAdapters: MockSourceAdapter[] = injectedAdapters
+    ? injectedAdapters.map((adapter) => ({
+        ...adapter,
+        fetch: async (request, context) => {
+          const response = await adapter.fetch(request, context);
+          if (response.kind === "observations" && response.observations.length > 0 && adapter.legacy_payload) {
+            payloads.set(adapter.source_name, {
+              source_name: adapter.source_name,
+              payload: structuredClone(adapter.legacy_payload),
+              measurement_basis: adapter.measurement_basis ?? "season_average",
+            });
+          }
+          return response;
+        },
+      }))
+    : createOracleSourceAdapters({
+        fixture: identity,
+        match,
+        priority,
+        now: Date.now,
+        context_for_source: (source) => createSourceContext(source, runtimeFor(source)),
+        on_payload: (event) => payloads.set(event.source_name, event),
+      });
+  const academyAdapter = injectedAdapters ? null : createOracleAcademyAdapter({ match });
+  const adapters: MockSourceAdapter[] = [
+    ...providerAdapters,
+    ...(academyAdapter ? [academyAdapter] : []),
+  ];
 
   let versioned: OracleVersionedResult;
   try {
@@ -846,11 +916,13 @@ async function runOracleStatsAsk(
   updateHealth(priority, attempts);
   recordDiagnostics(cacheKey, merged.stats, attempts);
 
+  const fieldFetchMethods = fieldFetchMethodsFor(injectedAdapters ?? [], merged.fieldSources);
   const result: OracleStatsFetchResult = {
     stats: merged.stats,
     cacheKey,
     attempts,
     fieldSources: merged.fieldSources,
+    ...(fieldFetchMethods ? { fieldFetchMethods } : {}),
     lifecycle: versioned.fields,
     requested_fields: versioned.requested_fields,
     version: versioned.version,
@@ -858,7 +930,7 @@ async function runOracleStatsAsk(
     from_cache: false,
   };
 
-  if (result.stats) {
+  if (result.stats && injectedAdapters === undefined) {
     resultCache.set(cacheKey, {
       result: cloneResult(result, false),
       expires_at: Date.now() + CACHE_TTL_MS,
