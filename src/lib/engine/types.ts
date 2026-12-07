@@ -258,7 +258,27 @@ export interface OmittedMarketFamily {
   reason: string;
 }
 
+export type DeepStatsValueKey =
+  | "homeXg" | "awayXg"
+  | "homeGfAvg" | "homeGaAvg" | "awayGfAvg" | "awayGaAvg"
+  | "homeSotAvg" | "awaySotAvg"
+  | "homeCornersAvg" | "awayCornersAvg"
+  | "homeCardsAvg" | "awayCardsAvg"
+  | "homeFoulsAvg" | "awayFoulsAvg"
+  | "homePossessionPct" | "awayPossessionPct";
+
+/** Exact lineage for a scalar shown in the deep-stat dashboard. */
+export interface DeepStatsProvenance {
+  source: string;
+  samples?: number;
+  basis?: "reported-stat" | "team-form" | "team-average" | "profile-mean" | "market-odds";
+}
+
 export interface DeepStatsVector {
+  /** Per-displayed-value lineage; absent means the source was not reported. */
+  provenance?: Partial<Record<DeepStatsValueKey, DeepStatsProvenance>>;
+  /** Provider for the optional de-vigged 1X2 probability row. */
+  marketOddsSource?: string | null;
   homeXg:             number | null;
   awayXg:             number | null;
   matchContext?:      MatchContextInsight;

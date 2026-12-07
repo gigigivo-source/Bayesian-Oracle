@@ -73,6 +73,11 @@ function profile(
     blockedShots: distribution(2),
     providers: ["ESPN Boxscore"],
     providerCount: 1,
+    fieldProviders: {
+      shots: ["ESPN Boxscore"], sot: ["ESPN Boxscore"], corners: ["ESPN Boxscore"],
+      cards: ["ESPN Boxscore"], fouls: ["ESPN Boxscore"], offsides: ["ESPN Boxscore"],
+      saves: ["ESPN Boxscore"], possession: ["ESPN Boxscore"], passes: ["ESPN Boxscore"],
+    },
     ...overrides,
   };
 }
@@ -118,18 +123,54 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
     meshProfiles.fetch.mockImplementation(async (team) => profile(team));
     vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
     const fetchTrace = vi.spyOn(statsAggregator, "fetchWithTrace");
-    const sum = { __homeXg: 1.7, __awayXg: 0.8, __homeXgSource: "bzzoiro-match" } as never;
+    const sum = {
+      __homeXg: 1.7,
+      __awayXg: 0.8,
+      __homeXgSource: "bzzoiro-match",
+      __awayXgSource: "bzzoiro-match",
+    } as never;
 
     const result = await runEngineFromRealWithProfiles(fixture(), sum);
 
     expect(fetchTrace).not.toHaveBeenCalled();
     expect(result.deepStats?.homeXg).toBe(1.7);
     expect(result.deepStats?.awayXg).toBe(0.8);
+    expect(result.deepStats?.provenance).toMatchObject({
+      homeXg: { source: "bzzoiro-match", basis: "reported-stat" },
+      awayXg: { source: "bzzoiro-match", basis: "reported-stat" },
+      homeSotAvg: { source: "ESPN Boxscore", samples: 4, basis: "profile-mean" },
+    });
     expect(result.deepStats?.sources).toContainEqual({
       name: "ESPN Boxscore",
       trust: null,
       coverage: "home team profile, away team profile",
     });
+  });
+
+  it("does not borrow one side's xG source or the dominant stats source for an unattributed field", async () => {
+    meshProfiles.fetch.mockImplementation(async (team) => profile(team));
+    vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
+    const trace = tracedStats(fixture(), "SportScore");
+    delete trace.fieldSources.away.xg;
+    vi.spyOn(statsAggregator, "peekWithTrace").mockReturnValue(trace);
+
+    const result = await runEngineFromRealWithProfiles(fixture(), null);
+
+    expect(result.deepStats?.provenance?.homeXg).toMatchObject({ source: "SportScore" });
+    expect(result.deepStats?.provenance?.awayXg).toBeUndefined();
+  });
+
+  it("does not infer per-stat profile attribution from an aggregate provider list", async () => {
+    meshProfiles.fetch.mockImplementation(async (team) => ({
+      ...profile(team),
+      fieldProviders: {},
+    }));
+    vi.spyOn(statsAggregator, "hasAvailableSourceForField").mockReturnValue(false);
+
+    const result = await runEngineFromRealWithProfiles(fixture(), null);
+
+    expect(result.deepStats?.homeSotAvg).toBe(4);
+    expect(result.deepStats?.provenance?.homeSotAvg).toBeUndefined();
   });
 
   it("queries an available source for canonical-only lambda fields despite complete profiles and summary xG", async () => {
@@ -166,6 +207,16 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
     }));
     expect(result.deepStats?.homeXg).toBe(1.2);
     expect(result.deepStats?.awayXg).toBe(0.8);
+    expect(result.fieldSources).toMatchObject({
+      home: { xg: "API-Football" },
+      away: { xg: "API-Football" },
+    });
+    expect(result.deepStats?.provenance).toMatchObject({
+      homeXg: { source: "API-Football", basis: "reported-stat" },
+      awayXg: { source: "API-Football", basis: "reported-stat" },
+      homeSotAvg: { source: "ESPN Boxscore", samples: 4, basis: "profile-mean" },
+      awayCornersAvg: { source: "ESPN Boxscore", samples: 4, basis: "profile-mean" },
+    });
     expect(result.lambdas["λ Home Goals"]).toBe(1.2);
     expect(result.lambdas["λ Away Goals"]).toBe(0.8);
     expect(result.lambdas["P(Red Card)"]).toBeNull();

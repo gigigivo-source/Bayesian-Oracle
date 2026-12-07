@@ -1,42 +1,46 @@
 #!/usr/bin/env tsx
 /**
- * ĞIGI GIVØ — Pre-match REAL-data verification (live).
+ * ĞIGI GIVØ — live pre-match real-data verification.
  *
- * Picks a REAL upcoming Premier League fixture, runs it through the full
- * multi-source StatsAggregator with state="pre", and verifies that the
- * API-Football source now returns REAL historical data (season averages +
- * last-10 form) instead of falling into the synthetic baseline.
+ * The proof is intentionally narrower than the UI's broad completeness badge:
+ * an upcoming fixture passes when at least one advanced team-stat field (xG,
+ * shots, shots on target, or corners) is present for BOTH teams and each value
+ * has exact aggregator field-source attribution. This proves real ingestion
+ * without requiring every optional field to be populated.
  *
- * What it reports:
- *   1. API-Football key health (GET /status)
- *   2. The upcoming fixture it tested
- *   3. Every endpoint the API-Football source called (URL + HTTP status + ms)
- *   4. What the response contained (the per-team payload fields)
- *   5. Whether the data-quality badge flips to REAL (not Synthetic)
- *
- * Usage (run where API_FOOTBALL_KEY / FOOTBALL_API_KEY is set, e.g. .env.local):
+ * Usage (run where API_FOOTBALL_KEY / FOOTBALL_API_KEY is configured):
  *   npx tsx scripts/verify-prematch.ts
- *   npx tsx scripts/verify-prematch.ts --home "Arsenal" --away "Chelsea" --date 2026-09-19
+ *   npx tsx scripts/verify-prematch.ts --json
+ *   npx tsx scripts/verify-prematch.ts --home "Arsenal" --away "Chelsea" --date 2026-09-19 --json
  *
- * Exit codes: 0 = REAL data confirmed · 1 = synthetic fallback (bug) ·
- *             2 = key not configured/valid · 3 = no upcoming fixture found
+ * Exit codes: 0 = advanced-stat proof with per-side source attribution ·
+ *             1 = no qualifying advanced-stat proof ·
+ *             2 = API-Football key missing/invalid/unreachable ·
+ *             3 = invalid manual fixture arguments or no fixture found.
+ * The report never contains an API key value.
  */
 
 import dotenv from "dotenv";
-dotenv.config({ path: ".env.local" });
-dotenv.config({ path: ".env" });
+dotenv.config({ path: ".env.local", quiet: true });
+dotenv.config({ path: ".env", quiet: true });
 
-import { StatsAggregator } from "../src/lib/data/aggregator";
+import { StatsAggregator, type StatsFetchResult } from "../src/lib/data/aggregator";
+import {
+  ADVANCED_PROOF_FIELDS,
+  buildAdvancedStatProof,
+  redactProofText,
+  redactProofUrl,
+  type AdvancedStatProof,
+} from "../src/lib/data/prematchVerification";
 import {
   checkApiFootballKey,
   footballSeason,
 } from "../src/lib/data/sources/apiFootball";
 import {
-  BOOLEAN_FIELDS,
   MATCH_STAT_FIELDS,
-  STAT_FIELDS,
   nonNullFieldCount,
   type CanonicalMatchStats,
+  type StatField,
 } from "../src/lib/data/types";
 
 const BASE =
@@ -47,21 +51,40 @@ interface CliArgs {
   home: string | null;
   away: string | null;
   date: string | null;
+  json: boolean;
+  invalidManualArgs: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
-  const args: CliArgs = { home: null, away: null, date: null };
-  for (let i = 2; i < argv.length; i += 2) {
-    const key = argv[i].replace(/^--/, "");
+  const args: CliArgs = { home: null, away: null, date: null, json: false, invalidManualArgs: false };
+  for (let i = 2; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--json") {
+      args.json = true;
+      continue;
+    }
+    if (!arg.startsWith("--")) continue;
+    const key = arg.slice(2);
     const value = argv[i + 1] ?? "";
+    if (!value.trim() || value.startsWith("--")) {
+      if (["home", "away", "date"].includes(key)) args.invalidManualArgs = true;
+      continue;
+    }
+    i++;
     switch (key) {
-      case "home": args.home = value || null; break;
-      case "away": args.away = value || null; break;
-      case "date": args.date = value || null; break;
+      case "home": args.home = value.trim() || null; break;
+      case "away": args.away = value.trim() || null; break;
+      case "date": args.date = value.trim() || null; break;
       default: break;
     }
   }
   return args;
+}
+
+function isValidDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
 interface AfFixture {
@@ -72,9 +95,47 @@ interface AfFixture {
   away: string;
 }
 
+interface VerificationProof {
+  schema: "gigi-givo.prematch-verification.v1";
+  checkedAt: string;
+  status: string;
+  passed: boolean;
+  exitCode: number;
+  key: {
+    configured: boolean;
+    valid: boolean | null;
+    reachable: boolean | null;
+    httpStatus: number | null;
+    note: string | null;
+  };
+  fixture: null | {
+    home: string;
+    away: string;
+    kickoff: string;
+    leagueSlug: "eng.1";
+    season: number;
+    apiFootballFixtureId: number | null;
+  };
+  dataQualityBadge: "Real" | "Mixed" | "Synthetic" | null;
+  canonicalFieldCount: { filled: number; required: number } | null;
+  advancedStatProof: AdvancedStatProof | null;
+  fieldSources: StatsFetchResult["fieldSources"] | null;
+  sourceAttempts: Array<{
+    source: string;
+    status: string;
+    reason: string | null;
+    detail: string | null;
+    fields: number;
+    http: Array<{ url: string; status: string; httpStatus: number | null; ms: number }>;
+  }>;
+  statsSources: string[];
+  error?: string;
+}
+
 async function nextPremierLeagueFixtures(key: string, season: number): Promise<AfFixture[]> {
   const res = await fetch(`${BASE}/fixtures?league=${LEAGUE_ID}&season=${season}&next=38`, {
     headers: { "x-apisports-key": key },
+    signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`/fixtures?next=38 → HTTP ${res.status}`);
   const body = (await res.json()) as {
@@ -84,145 +145,287 @@ async function nextPremierLeagueFixtures(key: string, season: number): Promise<A
     }>;
   };
   return (body.response ?? [])
-    .map((f) => ({
-      id: f.fixture.id,
-      date: f.fixture.date,
-      statusShort: f.fixture.status.short,
-      home: f.teams.home.name,
-      away: f.teams.away.name,
+    .map((fixture) => ({
+      id: fixture.fixture.id,
+      date: fixture.fixture.date,
+      statusShort: fixture.fixture.status.short,
+      home: fixture.teams.home.name,
+      away: fixture.teams.away.name,
     }))
-    .filter((f) => f.statusShort === "NS");
+    .filter((fixture) => fixture.statusShort === "NS");
 }
 
-/** Same gate the /api/match route uses for the badge (state="pre" aware). */
+/** Same broad completeness badge calculation as the prior verifier. */
 function classifyForBadge(stats: CanonicalMatchStats | null): "Real" | "Mixed" | "Synthetic" {
   if (!stats) return "Synthetic";
-  const required = MATCH_STAT_FIELDS.length * 2; // cleanSheet excluded pre-match
+  const required = MATCH_STAT_FIELDS.length * 2;
   return nonNullFieldCount(stats) >= required ? "Real" : "Mixed";
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv);
+function emptyProof(jsonKey: VerificationProof["key"]): VerificationProof {
+  return {
+    schema: "gigi-givo.prematch-verification.v1",
+    checkedAt: new Date().toISOString(),
+    status: "not-run",
+    passed: false,
+    exitCode: 1,
+    key: jsonKey,
+    fixture: null,
+    dataQualityBadge: null,
+    canonicalFieldCount: null,
+    advancedStatProof: null,
+    fieldSources: null,
+    sourceAttempts: [],
+    statsSources: [],
+  };
+}
 
-  console.log("═".repeat(72));
-  console.log("GIGI GIVO — pre-match REAL-data verification (API-Football)");
-  console.log("═".repeat(72));
+function configuredSecretValues(): string[] {
+  return Object.entries(process.env)
+    .filter(([name, value]) => Boolean(value?.trim()) && /(?:key|token|secret|password|credential|endpoint|database|url|base)/i.test(name))
+    .map(([, value]) => value!.trim());
+}
 
-  // ── 1. Key health ──────────────────────────────────────────────────────────
-  const key = ((process.env.API_FOOTBALL_KEY ?? "") || (process.env.FOOTBALL_API_KEY ?? "")).trim();
-  if (!key) {
-    console.error("\n✗ API_FOOTBALL_KEY (or FOOTBALL_API_KEY) is not set.");
-    console.error("  Set it in .env.local and re-run:  npx tsx scripts/verify-prematch.ts");
-    process.exit(2);
-  }
-  const keyReport = await checkApiFootballKey();
-  if (keyReport.valid !== true) {
-    console.error(`\n✗ Key check failed: ${keyReport.note}`);
-    process.exit(2);
-  }
-  console.log(`\n✓ Key check: ${keyReport.note}`);
-
-  // ── 2. Pick the fixture ────────────────────────────────────────────────────
-  const season = footballSeason(new Date().toISOString());
-  let fixture: AfFixture | null = null;
-  if (args.home && args.away && args.date) {
-    fixture = { id: 0, date: `${args.date}T15:00:00Z`, statusShort: "NS", home: args.home, away: args.away };
-    console.log(`\nFixture (CLI): ${args.home} vs ${args.away} on ${args.date}`);
-  } else {
-    const upcoming = await nextPremierLeagueFixtures(key, season);
-    fixture = upcoming[0] ?? null;
-    if (!fixture) {
-      console.error(`\n✗ No upcoming (NS) Premier League fixtures found for season ${season}.`);
-      console.error("  Off-season? Pass one explicitly: --home X --away Y --date YYYY-MM-DD");
-      process.exit(3);
+function safeFieldSources(
+  sources: StatsFetchResult["fieldSources"],
+  secrets: readonly string[],
+): StatsFetchResult["fieldSources"] {
+  const cleanSide = (side: StatsFetchResult["fieldSources"]["home"]) => {
+    const clean: StatsFetchResult["fieldSources"]["home"] = {};
+    for (const [field, source] of Object.entries(side)) {
+      if (typeof source !== "string") continue;
+      const safe = redactProofText(source, secrets);
+      if (safe === source) clean[field as StatField] = safe;
     }
-    console.log(`\nFixture: ${fixture.home} vs ${fixture.away}`);
-    console.log(`  kickoff: ${fixture.date} (API-Football fixture ${fixture.id}, season ${season})`);
+    return clean;
+  };
+  return { home: cleanSide(sources.home), away: cleanSide(sources.away) };
+}
+
+function safeSourceLabel(value: string, secrets: readonly string[]): string | null {
+  const safe = redactProofText(value, secrets);
+  return safe === value ? safe : null;
+}
+
+function emit(proof: VerificationProof, json: boolean): void {
+  if (json) {
+    console.log(JSON.stringify(proof, null, 2));
+    return;
   }
+
+  console.log("═".repeat(72));
+  console.log("GIGI GIVO — pre-match real-data verification");
+  console.log("═".repeat(72));
+  console.log(`Status: ${proof.status} · pass=${proof.passed}`);
+  const keyState = !proof.key.configured
+    ? "missing"
+    : proof.key.valid === true
+      ? "valid"
+      : proof.key.valid === false
+        ? "invalid"
+        : "unverified";
+  console.log(`API-Football key: ${keyState}${proof.key.note ? ` — ${proof.key.note}` : ""}`);
+  if (proof.fixture) {
+    console.log(`Fixture: ${proof.fixture.home} vs ${proof.fixture.away}`);
+    console.log(`  kickoff: ${proof.fixture.kickoff} · season ${proof.fixture.season} · API-Football ID ${proof.fixture.apiFootballFixtureId ?? "manual/unresolved"}`);
+  }
+  if (proof.error) console.log(`Error: ${proof.error}`);
+
+  if (proof.sourceAttempts.length) {
+    console.log("\nSource attempts:");
+    for (const attempt of proof.sourceAttempts) {
+      console.log(`  ${attempt.source}: ${attempt.status}${attempt.reason ? ` (${attempt.reason})` : ""} · fields=${attempt.fields}`);
+      for (const call of attempt.http) {
+        console.log(`    [${call.status}${call.httpStatus !== null ? ` ${call.httpStatus}` : ""}] ${call.url} (${call.ms}ms)`);
+      }
+    }
+  }
+  if (proof.advancedStatProof) {
+    console.log(`\nAdvanced-stat proof: ${proof.advancedStatProof.passed ? "PASS" : "FAIL"}`);
+    if (proof.advancedStatProof.field && proof.advancedStatProof.home && proof.advancedStatProof.away) {
+      console.log(`  ${proof.advancedStatProof.field}: home=${proof.advancedStatProof.home.value} (${proof.advancedStatProof.home.source}) · away=${proof.advancedStatProof.away.value} (${proof.advancedStatProof.away.source})`);
+    } else {
+      console.log(`  Required: ${ADVANCED_PROOF_FIELDS.join(", ")} with both-side values and sources.`);
+    }
+  }
+  if (proof.dataQualityBadge) {
+    console.log(`\nBroad data-quality badge: ${proof.dataQualityBadge}`);
+    if (proof.canonicalFieldCount) {
+      console.log(`  canonical fields ${proof.canonicalFieldCount.filled}/${proof.canonicalFieldCount.required}`);
+    }
+  }
+  console.log("\nJSON proof:");
+  console.log(JSON.stringify(proof, null, 2));
+}
+
+async function main(): Promise<number> {
+  const args = parseArgs(process.argv);
+  const secrets = configuredSecretValues();
+  const log = (message: string) =>
+    (args.json ? console.error : console.log)(redactProofText(message, secrets));
+  const key = ((process.env.API_FOOTBALL_KEY ?? "") || (process.env.FOOTBALL_API_KEY ?? "")).trim();
+  const proof = emptyProof({ configured: Boolean(key), valid: null, reachable: null, httpStatus: null, note: null });
+  const manualFields = [args.home, args.away, args.date].filter(Boolean).length;
+  const manual = manualFields === 3;
+
+  if (args.invalidManualArgs || (manualFields !== 0 && !manual)) {
+    proof.status = "incomplete-fixture-arguments";
+    proof.exitCode = 3;
+    proof.error = "Pass all three manual fixture arguments: --home, --away and --date.";
+    emit(proof, args.json);
+    return proof.exitCode;
+  }
+  if (manual && !isValidDate(args.date!)) {
+    proof.status = "invalid-fixture-date";
+    proof.exitCode = 3;
+    proof.error = "--date must be a valid calendar date in YYYY-MM-DD format.";
+    emit(proof, args.json);
+    return proof.exitCode;
+  }
+
+  if (!key) {
+    proof.status = "key-missing";
+    proof.exitCode = 2;
+    proof.key.note = "Set API_FOOTBALL_KEY or FOOTBALL_API_KEY in .env.local.";
+    emit(proof, args.json);
+    return proof.exitCode;
+  }
+
+  let keyReport: Awaited<ReturnType<typeof checkApiFootballKey>>;
+  try {
+    keyReport = await checkApiFootballKey({ log });
+  } catch (error) {
+    proof.status = "key-check-error";
+    proof.exitCode = 2;
+    proof.key.valid = null;
+    proof.key.reachable = null;
+    proof.key.httpStatus = null;
+    proof.key.note = redactProofText(error instanceof Error ? error.message : String(error), secrets);
+    emit(proof, args.json);
+    return proof.exitCode;
+  }
+  proof.key.valid = keyReport.valid;
+  proof.key.reachable = keyReport.reachable;
+  proof.key.httpStatus = keyReport.httpStatus;
+  proof.key.note = keyReport.note ? redactProofText(keyReport.note, secrets) : null;
+  if (keyReport.valid !== true) {
+    proof.status = keyReport.valid === false ? "key-invalid" : "key-check-unreachable";
+    proof.exitCode = 2;
+    emit(proof, args.json);
+    return proof.exitCode;
+  }
+
+  let fixture: AfFixture | null = null;
+  try {
+    if (manual) {
+      fixture = {
+        id: 0,
+        date: `${args.date}T15:00:00Z`,
+        statusShort: "NS",
+        home: args.home!,
+        away: args.away!,
+      };
+    } else {
+      const season = footballSeason(new Date().toISOString());
+      fixture = (await nextPremierLeagueFixtures(key, season))[0] ?? null;
+    }
+  } catch (error) {
+    proof.status = "fixture-fetch-error";
+    proof.exitCode = 3;
+    proof.error = redactProofText(error instanceof Error ? error.message : String(error), secrets);
+    emit(proof, args.json);
+    return proof.exitCode;
+  }
+
+  if (!fixture) {
+    proof.status = "no-upcoming-fixture";
+    proof.exitCode = 3;
+    proof.error = "No upcoming Premier League fixture found; pass --home, --away and --date explicitly.";
+    emit(proof, args.json);
+    return proof.exitCode;
+  }
+
+  const season = footballSeason(fixture.date);
+  proof.fixture = {
+    home: redactProofText(fixture.home, secrets),
+    away: redactProofText(fixture.away, secrets),
+    kickoff: redactProofText(fixture.date, secrets),
+    leagueSlug: "eng.1",
+    season,
+    apiFootballFixtureId: fixture.id || null,
+  };
 
   const query = {
     leagueSlug: "eng.1",
-    eventId: fixture!.id ? `apif:${fixture!.id}` : `verify:${fixture!.home}-vs-${fixture!.away}`,
-    homeTeam: fixture!.home,
-    awayTeam: fixture!.away,
-    date: fixture!.date,
+    eventId: fixture.id ? `apif:${fixture.id}` : `verify:${fixture.home}-vs-${fixture.away}`,
+    homeTeam: fixture.home,
+    awayTeam: fixture.away,
+    date: fixture.date,
     state: "pre" as const,
   };
 
-  // ── 3. Run the real aggregator (full source walk, fresh) ───────────────────
-  console.log("\nRunning the multi-source aggregator (state=pre)…\n");
-  const aggregator = new StatsAggregator();
-  const { stats, attempts } = await aggregator.fetchWithTrace(query, { force: true });
-
-  // ── 4. Endpoints the API-Football source called ────────────────────────────
-  const afAttempt = attempts.find((a) => a.source === "API-Football");
-  console.log("─".repeat(72));
-  console.log("API-Football source trace");
-  console.log("─".repeat(72));
-  if (afAttempt) {
-    for (const call of afAttempt.http ?? []) {
-      console.log(`  [${call.status}${call.httpStatus !== null ? ` ${call.httpStatus}` : ""}] ${call.url}  (${call.ms}ms)`);
-    }
-    console.log(`  → status=${afAttempt.status} reason=${afAttempt.reason ?? "-"} fields=${afAttempt.fields}`);
-  } else {
-    console.log("  (the API-Football source was not attempted — see readiness above)");
-  }
-  const other = attempts.filter((a) => a.source !== "API-Football");
-  if (other.length) {
-    console.log("\nOther sources:");
-    for (const a of other) {
-      console.log(`  ${a.source}: ${a.status}${a.reason ? ` (${a.reason})` : ""} fields=${a.fields}`);
-    }
+  let stats: CanonicalMatchStats | null = null;
+  let fieldSources: StatsFetchResult["fieldSources"] = { home: {}, away: {} };
+  let attempts: StatsFetchResult["attempts"] = [];
+  try {
+    const aggregator = new StatsAggregator({ log });
+    const result = await aggregator.fetchWithTrace(query, { force: true });
+    stats = result.stats;
+    fieldSources = result.fieldSources;
+    attempts = result.attempts;
+  } catch (error) {
+    proof.status = "aggregator-error";
+    proof.exitCode = 1;
+    proof.error = redactProofText(error instanceof Error ? error.message : String(error), secrets);
+    emit(proof, args.json);
+    return proof.exitCode;
   }
 
-  // ── 5. What the response contained ─────────────────────────────────────────
-  console.log("\n" + "─".repeat(72));
-  console.log("Resulting canonical stats (per-match values)");
-  console.log("─".repeat(72));
-  if (stats) {
-    console.log(`  primary source: ${stats.metadata.source}  ·  fetched ${stats.metadata.fetchedAt}`);
-    const fmt = (v: number | boolean | null | undefined) => (v === null || v === undefined ? "null" : String(v));
-    const pad = (s: string, n: number) => s.padEnd(n);
-    console.log(`  ${pad("field", 24)} ${pad("home", 14)} ${pad("away", 14)}`);
-    for (const field of STAT_FIELDS) {
-      console.log(`  ${pad(field, 24)} ${pad(fmt(stats.home[field]), 14)} ${pad(fmt(stats.away[field]), 14)}`);
-    }
-    for (const field of BOOLEAN_FIELDS) {
-      console.log(`  ${pad(field, 24)} ${pad(fmt(stats.home[field]), 14)} ${pad(fmt(stats.away[field]), 14)}`);
-    }
-    console.log(`\n  filled fields: ${nonNullFieldCount(stats)} / ${STAT_FIELDS.length * 2 + BOOLEAN_FIELDS.length * 2}`);
-  } else {
-    console.log("  (none — no source contributed a single field)");
-  }
-
-  // ── 6. Data-quality badge ──────────────────────────────────────────────────
+  const safeSources = safeFieldSources(fieldSources, secrets);
+  const advanced = buildAdvancedStatProof(stats, safeSources);
   const quality = classifyForBadge(stats);
-  const required = MATCH_STAT_FIELDS.length * 2;
   const filled = stats ? nonNullFieldCount(stats) : 0;
-  console.log("\n" + "─".repeat(72));
-  console.log("Data-quality badge (pre-match gate: cleanSheet excluded)");
-  console.log("─".repeat(72));
-  console.log(`  filled ${filled} / required ${required} (per-match numeric fields, both teams)`);
-  console.log(`  badge: ${quality}`);
+  const required = MATCH_STAT_FIELDS.length * 2;
+  proof.dataQualityBadge = quality;
+  proof.canonicalFieldCount = { filled, required };
+  proof.advancedStatProof = advanced;
+  proof.fieldSources = safeSources;
+  proof.sourceAttempts = attempts.map((attempt) => ({
+    source: redactProofText(attempt.source, secrets),
+    status: attempt.status,
+    reason: attempt.reason ? redactProofText(attempt.reason, secrets) : null,
+    detail: attempt.detail ? redactProofText(attempt.detail, secrets) : null,
+    fields: attempt.fields,
+    http: (attempt.http ?? []).map((call) => ({
+      url: redactProofText(redactProofUrl(call.url), secrets),
+      status: call.status,
+      httpStatus: call.httpStatus,
+      ms: call.ms,
+    })),
+  }));
+  proof.statsSources = (stats?.metadata.sources ?? [])
+    .map((source) => safeSourceLabel(source, secrets))
+    .filter((source): source is string => source !== null);
+  proof.passed = advanced.passed;
+  proof.exitCode = advanced.passed ? 0 : 1;
+  proof.status = advanced.passed ? "advanced-stat-proof-passed" : "advanced-stat-proof-missing";
 
-  const pass = stats !== null && quality === "Real";
-  console.log("\n" + "═".repeat(72));
-  if (pass) {
-    console.log("PASS — upcoming fixture produced REAL data (not synthetic).");
-    console.log("═".repeat(72));
-    process.exit(0);
-  } else if (stats !== null) {
-    console.log("PARTIAL — real data exists but not every pre-match field was filled (badge Mixed).");
-    console.log("═".repeat(72));
-    process.exit(1);
-  } else {
-    console.log("FAIL — synthetic fallback: no source contributed any field.");
-    console.log("═".repeat(72));
-    process.exit(1);
-  }
+  emit(proof, args.json);
+  return proof.exitCode;
 }
 
-main().catch((err) => {
-  console.error("verify-prematch crashed:", err);
-  process.exit(1);
-});
+main()
+  .then((code) => { process.exitCode = code; })
+  .catch((error) => {
+    const detail = error instanceof Error ? error.stack ?? error.message : String(error);
+    console.error("verify-prematch crashed:", redactProofText(detail, configuredSecretValues()));
+    process.exitCode = 1;
+    if (process.argv.includes("--json")) {
+      const key = ((process.env.API_FOOTBALL_KEY ?? "") || (process.env.FOOTBALL_API_KEY ?? "")).trim();
+      const proof = emptyProof({ configured: Boolean(key), valid: null, reachable: null, httpStatus: null, note: null });
+      proof.status = "unexpected-error";
+      proof.exitCode = 1;
+      proof.error = "Unexpected verifier error; see stderr for diagnostics.";
+      console.log(JSON.stringify(proof, null, 2));
+    }
+  });

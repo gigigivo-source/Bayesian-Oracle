@@ -233,7 +233,7 @@ interface Harness {
 
 /**
  * Fake SourceContext. `routes` maps deterministic keys to canned responses:
- *   teams:search:{name}:league:{id}    → /teams?search=&league=
+ *   teams:search:{name}:league:{id}:season:{year} → /teams?search=&league=&season=
  *   teams:statistics:{team}:{season}   → /teams/statistics?team=&season=
  *   fixtures:last10:{team}             → /fixtures?team=&last=10
  *   fixtures:byDate                    → /fixtures?date=...
@@ -258,7 +258,10 @@ function makeHarness(routes: Map<string, Canned>): Harness {
       const q = u.searchParams;
 
       if (u.pathname === "/teams") {
-        const key = `teams:search:${q.get("search") ?? ""}:league:${q.get("league") ?? ""}`;
+        const team = q.get("search") ?? "";
+        const league = q.get("league") ?? "";
+        const season = q.get("season") ?? "";
+        const key = `teams:search:${team}:league:${league}:season:${season}`;
         const c = routes.get(key);
         return c ? respond(c) : { status: "ok", data: { results: 0, response: [] }, httpStatus: 200 };
       }
@@ -312,8 +315,8 @@ function callsWith(h: Harness, needle: string): string[] {
 
 function standardRoutes(): Map<string, Canned> {
   return new Map<string, Canned>([
-    ["teams:search:Arsenal:league:39", ok(teamSearchResponse(35, "Arsenal"))],
-    ["teams:search:Chelsea:league:39", ok(teamSearchResponse(49, "Chelsea"))],
+    ["teams:search:Arsenal:league:39:season:2026", ok(teamSearchResponse(35, "Arsenal"))],
+    ["teams:search:Chelsea:league:39:season:2026", ok(teamSearchResponse(49, "Chelsea"))],
     ["teams:statistics:35:2026", ok(arsenalSeasonStats(2026))],
     ["teams:statistics:49:2026", ok(chelseaSeasonStats(2026))],
     ["fixtures:last10:35", ok(last10Fixtures(35, "Arsenal", 6, 3, 1))],
@@ -407,8 +410,8 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     expect(payload).not.toBeNull();
 
     // Endpoints called — the exact contract of the pre-match chain.
-    expect(callsWith(h, "/teams?search=Arsenal&league=39")).toHaveLength(1);
-    expect(callsWith(h, "/teams?search=Chelsea&league=39")).toHaveLength(1);
+    expect(callsWith(h, "/teams?search=Arsenal&league=39&season=2026")).toHaveLength(1);
+    expect(callsWith(h, "/teams?search=Chelsea&league=39&season=2026")).toHaveLength(1);
     expect(callsWith(h, "/teams/statistics?")).toHaveLength(2);
     expect(callsWith(h, "/teams/statistics?")).toContain(
       "https://v3.football.api-sports.io/teams/statistics?team=35&season=2026&league=39",
@@ -492,17 +495,17 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
       awayTeam: "Real Madrid",
     };
     const h = makeHarness(new Map<string, Canned>([
-      ["teams:search:Athletic Club:league:140", ok({ results: 0, response: [] })],
-      ["teams:search:Athletic Bilbao:league:140", ok(teamSearchResponse(531, "Athletic Bilbao"))],
-      ["teams:search:Real Madrid:league:140", ok(teamSearchResponse(541, "Real Madrid"))],
+      ["teams:search:Athletic Club:league:140:season:2026", ok({ results: 0, response: [] })],
+      ["teams:search:Athletic Bilbao:league:140:season:2026", ok(teamSearchResponse(531, "Athletic Bilbao"))],
+      ["teams:search:Real Madrid:league:140:season:2026", ok(teamSearchResponse(541, "Real Madrid"))],
     ]));
 
     await apiFootballSource.fetch(query, h.ctx);
 
     expect(callsWith(h, "/teams?search=")).toEqual(expect.arrayContaining([
-      "https://v3.football.api-sports.io/teams?search=Athletic%20Club&league=140",
-      "https://v3.football.api-sports.io/teams?search=Athletic%20Bilbao&league=140",
-      "https://v3.football.api-sports.io/teams?search=Real%20Madrid&league=140",
+      "https://v3.football.api-sports.io/teams?search=Athletic%20Club&league=140&season=2026",
+      "https://v3.football.api-sports.io/teams?search=Athletic%20Bilbao&league=140&season=2026",
+      "https://v3.football.api-sports.io/teams?search=Real%20Madrid&league=140&season=2026",
     ]));
     expect(h.logs.join("\n")).toContain("Resolved team Athletic Bilbao → id 531");
   });
@@ -510,10 +513,10 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
   // Canned responses verify alias lookup and normalization only; they are not live API proof.
   it("resolves Borussia Dortmund and Schalke 04 aliases for ger.1:401884711:pre", async () => {
     const routes = new Map<string, Canned>([
-      ["teams:search:Borussia Dortmund:league:78", ok({ results: 0, response: [] })],
-      ["teams:search:Dortmund:league:78", ok(teamSearchResponse(165, "Borussia Dortmund"))],
-      ["teams:search:Schalke 04:league:78", ok({ results: 0, response: [] })],
-      ["teams:search:FC Schalke 04:league:78", ok(teamSearchResponse(1746, "FC Schalke 04"))],
+      ["teams:search:Borussia Dortmund:league:78:season:2026", ok({ results: 0, response: [] })],
+      ["teams:search:Dortmund:league:78:season:2026", ok(teamSearchResponse(165, "Borussia Dortmund"))],
+      ["teams:search:Schalke 04:league:78:season:2026", ok({ results: 0, response: [] })],
+      ["teams:search:FC Schalke 04:league:78:season:2026", ok(teamSearchResponse(1746, "FC Schalke 04"))],
       ["teams:statistics:165:2026", ok(bundesligaSeasonStats(165, "Borussia Dortmund", 2026, 9, 11.4, 78))],
       ["teams:statistics:1746:2026", ok(bundesligaSeasonStats(1746, "FC Schalke 04", 2026, 8, 7.2, 54))],
     ]);
@@ -527,10 +530,10 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     const teamSearchCalls = callsWith(h, "/teams?search=");
     expect(teamSearchCalls).toHaveLength(4);
     expect(teamSearchCalls).toEqual(expect.arrayContaining([
-      "https://v3.football.api-sports.io/teams?search=Borussia%20Dortmund&league=78",
-      "https://v3.football.api-sports.io/teams?search=Dortmund&league=78",
-      "https://v3.football.api-sports.io/teams?search=Schalke%2004&league=78",
-      "https://v3.football.api-sports.io/teams?search=FC%20Schalke%2004&league=78",
+      "https://v3.football.api-sports.io/teams?search=Borussia%20Dortmund&league=78&season=2026",
+      "https://v3.football.api-sports.io/teams?search=Dortmund&league=78&season=2026",
+      "https://v3.football.api-sports.io/teams?search=Schalke%2004&league=78&season=2026",
+      "https://v3.football.api-sports.io/teams?search=FC%20Schalke%2004&league=78&season=2026",
     ]));
     expect(h.logs.join("\\n")).toContain("Resolved team Borussia Dortmund → id 165");
     expect(h.logs.join("\\n")).toContain("Resolved team FC Schalke 04 → id 1746");
@@ -597,8 +600,8 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
 
   it("falls back to the previous season when the current one has no games yet", async () => {
     const routes = new Map<string, Canned>([
-      ["teams:search:Arsenal:league:39", ok(teamSearchResponse(35, "Arsenal"))],
-      ["teams:search:Chelsea:league:39", ok(teamSearchResponse(49, "Chelsea"))],
+      ["teams:search:Arsenal:league:39:season:2026", ok(teamSearchResponse(35, "Arsenal"))],
+      ["teams:search:Chelsea:league:39:season:2026", ok(teamSearchResponse(49, "Chelsea"))],
       ["teams:statistics:35:2026", ok({
         results: 1,
         response: [{ team: { id: 35, name: "Arsenal" }, season: 2026, statistics: [{ type: "Games", value: 0 }] }],
@@ -733,9 +736,9 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
 
   it("team lookup failure → logs 'No team stats found' and returns the other team's data", async () => {
     const routes = new Map<string, Canned>([
-      ["teams:search:Arsenal:league:39", ok(teamSearchResponse(35, "Arsenal"))],
+      ["teams:search:Arsenal:league:39:season:2026", ok(teamSearchResponse(35, "Arsenal"))],
       // Chelsea search returns nothing.
-      ["teams:search:Chelsea:league:39", ok({ results: 0, response: [] })],
+      ["teams:search:Chelsea:league:39:season:2026", ok({ results: 0, response: [] })],
       ["teams:statistics:35:2026", ok(arsenalSeasonStats(2026))],
       ["fixtures:last10:35", ok(last10Fixtures(35, "Arsenal", 6, 3, 1))],
     ]);
@@ -780,8 +783,8 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
 
   it("429 on any pre-match call reports the rate limit (cooldown arm)", async () => {
     const routes = new Map<string, Canned>([
-      ["teams:search:Arsenal:league:39", fail("rate-limited", 429)],
-      ["teams:search:Chelsea:league:39", ok(teamSearchResponse(49, "Chelsea"))],
+      ["teams:search:Arsenal:league:39:season:2026", fail("rate-limited", 429)],
+      ["teams:search:Chelsea:league:39:season:2026", ok(teamSearchResponse(49, "Chelsea"))],
       ["teams:statistics:49:2026", ok(chelseaSeasonStats(2026))],
       ["fixtures:last10:49", ok(last10Fixtures(49, "Chelsea", 4, 4, 2))],
     ]);

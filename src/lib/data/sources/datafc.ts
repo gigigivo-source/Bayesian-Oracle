@@ -1,18 +1,19 @@
 // ĞIGI GIVØ — datafc (Sofascore scraper) normaliser.
 //
-// datafc is a local Python package (`datafc.get_match_stats(eventId)`). It is
-// not importable from the Node runtime, so this handler bridges to it through
-// an optional HTTP sidecar: set DATAFCC_ENDPOINT to a local proxy that returns
-// the datafc payload for an eventId. When no sidecar is configured the source
-// simply skips (returns null) — data is never fabricated.
+// This integration is an optional HTTP sidecar contract, not a direct import
+// of a Python package. Configure DATAFCC_ENDPOINT as a JSON endpoint (optionally
+// containing an `{eventId}` path placeholder); the sidecar receives the source
+// fixture event ID and must return home/away stats or long-form stat rows. The
+// package/API that produces that JSON is operator-owned and is not bundled or
+// assumed to exist. Without the endpoint this source is unavailable and is
+// skipped; data is never fabricated.
 //
-// Normalisation maps the documented datafc output fields (home_xg, away_xg,
-// shots, shots_on_target, corners, cards, fouls, passes, possession, saves,
-// throw-ins, offsides, dribbling, aerial battles, interceptions) into the
-// canonical shape.
+// Normalisation accepts common home/away fields and a defensive long-form JSON
+// representation (`period`, `stat_name`, `home_team_stat`, `away_team_stat`).
+// The sidecar must serialize its results to JSON before returning them.
 
 import type { SourceHandler } from "./context";
-import { asNumber, asNumberLoose, asRecord, asString, getPath, namesMatch, roundTo } from "./shared";
+import { asNumber, asNumberLoose, asRecord, asString, getPath, roundTo, teamNamesMatch } from "./shared";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatKey } from "../types";
 
 export const DATAFCC_CAPABILITIES: StatKey[] = [
@@ -81,9 +82,12 @@ function extractStats(node: unknown, out: PartialTeamStats, depth = 0): void {
  */
 export function normaliseDatafc(payload: unknown, homeName: string, awayName: string): SourcePayload {
   const root = asRecord(payload) ?? {};
+  const body = asRecord(root.data) ?? root;
   const homeRaw =
+    body.home ?? body.home_stats ?? body.home_team ?? getPath(body, "home.stats") ??
     root.home ?? root.home_stats ?? root.home_team ?? getPath(payload, "home.stats") ?? {};
   const awayRaw =
+    body.away ?? body.away_stats ?? body.away_team ?? getPath(body, "away.stats") ??
     root.away ?? root.away_stats ?? root.away_team ?? getPath(payload, "away.stats") ?? {};
 
   const home: PartialTeamStats = {};
@@ -91,9 +95,37 @@ export function normaliseDatafc(payload: unknown, homeName: string, awayName: st
   extractStats(homeRaw, home);
   extractStats(awayRaw, away);
 
+  // datafc.match_stats_data returns a long-form table (one row per stat) with
+  // `period`, `stat_name`, `home_team_stat`, and `away_team_stat` columns. Sidecar
+  // adapters commonly serialize that DataFrame as either a bare array or
+  // `{ data: [...] }`; use only the ALL-period row so half-time rows are never
+  // mistaken for full-match totals.
+  const tableRows = Array.isArray(payload)
+    ? payload
+    : Array.isArray(root.data)
+      ? root.data
+      : Array.isArray(root.rows)
+        ? root.rows
+        : Array.isArray(root.stats)
+          ? root.stats
+          : [];
+  for (const rawRow of tableRows) {
+    const row = asRecord(rawRow);
+    if (!row) continue;
+    const period = asString(row.period);
+    if (period && normKey(period) !== "all") continue;
+    const label = asString(row.stat_name ?? row.statName ?? row.displayName ?? row.name ?? row.type);
+    const field = label ? FIELD_ALIASES[normKey(label)] : undefined;
+    if (!field) continue;
+    const homeValue = asNumberLoose(row.home_team_stat ?? row.homeTeamStat ?? row.home);
+    const awayValue = asNumberLoose(row.away_team_stat ?? row.awayTeamStat ?? row.away);
+    if (homeValue !== null && home[field] === undefined) home[field] = homeValue;
+    if (awayValue !== null && away[field] === undefined) away[field] = awayValue;
+  }
+
   // datafc returns home_xg / away_xg as top-level keys in some versions.
-  const hxg = asNumber(root.home_xg);
-  const axg = asNumber(root.away_xg);
+  const hxg = asNumber(body.home_xg ?? body.homeXg ?? root.home_xg ?? root.homeXg);
+  const axg = asNumber(body.away_xg ?? body.awayXg ?? root.away_xg ?? root.awayXg);
   if (hxg !== null && home.xg == null) home.xg = hxg;
   if (axg !== null && away.xg == null) away.xg = axg;
 
@@ -106,9 +138,16 @@ export function normaliseDatafc(payload: unknown, homeName: string, awayName: st
   }
 
   // Verify the payload is actually for this fixture (best-effort).
-  const homeTitle = asString(getPath(homeRaw, "name") ?? root.home_name);
-  const awayTitle = asString(getPath(awayRaw, "name") ?? root.away_name);
-  if (homeTitle && awayTitle && !(namesMatch(homeTitle, homeName) && namesMatch(awayTitle, awayName))) {
+  const firstRow = asRecord(tableRows[0]);
+  const homeTitle = asString(
+    getPath(homeRaw, "name") ?? body.home_name ?? body.homeName ?? body.home_team_name ??
+    root.home_name ?? root.homeName ?? root.home_team_name ?? firstRow?.home_team ?? firstRow?.homeTeam,
+  );
+  const awayTitle = asString(
+    getPath(awayRaw, "name") ?? body.away_name ?? body.awayName ?? body.away_team_name ??
+    root.away_name ?? root.awayName ?? root.away_team_name ?? firstRow?.away_team ?? firstRow?.awayTeam,
+  );
+  if (homeTitle && awayTitle && !(teamNamesMatch(homeTitle, homeName) && teamNamesMatch(awayTitle, awayName))) {
     return { home: {}, away: {} };
   }
 

@@ -287,30 +287,79 @@ describe("checkApiFootballKey", () => {
   });
 });
 
-// ─── OpenFootAPI: side alignment for derived xG per shot ────────────────────
+// ─── OpenFootAPI: native fixture IDs, shot attribution and state gate ────────
 
 describe("OpenFootAPI", () => {
-  it("swaps shot counts together with xG when the provider sides are reversed", async () => {
-    stubFetch([
+  it("resolves its native fixture ID and attributes shot-map rows to the fixture sides", async () => {
+    const { calls, headers } = stubFetch([
       {
-        match: /\/matches\/of-1\/xg$/,
-        body: {
-          home: { name: "Chelsea", xg: 0.8, shots: 5 },
-          away: { name: "Arsenal", xg: 1.5, shots: 10 },
-        },
+        match: /openfootapi\.com\/v1\/matches\?date=2026-08-21$/,
+        body: { data: [{
+          id: "match_fmb_eng_20260821_ars_che",
+          kickoffAt: "2026-08-21T19:00:00.000Z",
+          homeTeam: { id: "of-home", name: "Arsenal" },
+          awayTeam: { id: "of-away", name: "Chelsea" },
+        }] },
+      },
+      {
+        match: /\/matches\/match_fmb_eng_20260821_ars_che\/xg$/,
+        body: { data: {
+          homeXG: 1.5,
+          awayXG: 0.8,
+          shots: [
+            { teamId: "of-home", result: "Goal" },
+            { teamId: "of-home", result: "BlockedShot" },
+            { teamId: "of-away", result: "SavedShot" },
+            { teamId: "of-away", result: "ShotOnPost" },
+          ],
+        } },
       },
     ]);
 
     const payload = await openfootSource.fetch(
-      { ...MATCH, eventId: "of-1" },
+      { ...MATCH, state: "post", eventId: "401879288" },
       makeCtx({ OPENFOOT_API_KEY: "key" }),
     );
 
-    expect(payload?.home.xg).toBe(1.5);
-    expect(payload?.away.xg).toBe(0.8);
-    expect(payload?.home.xgPerShot).toBe(0.15);
-    expect(payload?.away.xgPerShot).toBe(0.16);
+    expect(calls).toEqual([
+      "https://openfootapi.com/v1/matches?date=2026-08-21",
+      "https://openfootapi.com/v1/matches/match_fmb_eng_20260821_ars_che/xg",
+    ]);
+    expect(headers[calls[0]]).toMatchObject({ Authorization: "Bearer key", Accept: "application/json" });
+    expect(payload?.home).toMatchObject({ xg: 1.5, shots: 2, shotsOnTarget: 1, xgPerShot: 0.75 });
+    expect(payload?.away).toMatchObject({ xg: 0.8, shots: 2, shotsOnTarget: 1, xgPerShot: 0.4 });
     expect(OPENFOOT_CAPABILITIES).toContain("xgPerShot");
+  });
+
+  it("rejects ambiguous fixture matches and never sends an ESPN ID to the xG endpoint", async () => {
+    const { calls } = stubFetch([
+      {
+        match: /openfootapi\.com\/v1\/matches\?date=/,
+        body: { data: [
+          { id: "native-1", homeTeam: { name: "Arsenal" }, awayTeam: { name: "Chelsea" } },
+          { id: "native-2", homeTeam: { name: "Arsenal" }, awayTeam: { name: "Chelsea" } },
+        ] },
+      },
+    ]);
+
+    const payload = await openfootSource.fetch(
+      { ...MATCH, state: "post" },
+      makeCtx({ OPENFOOT_API_KEY: "key" }),
+    );
+
+    expect(payload).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).not.toContain("/matches/401879288/xg");
+  });
+
+  it("skips xG lookup for an upcoming fixture before contacting the provider", async () => {
+    const { calls } = stubFetch([]);
+    const ctx = makeCtx({ OPENFOOT_API_KEY: "key" });
+    const query = { ...MATCH, state: "pre" as const };
+
+    expect(openfootSource.available(query, ctx)).toBe(false);
+    await expect(openfootSource.fetch(query, ctx)).resolves.toBeNull();
+    expect(calls).toEqual([]);
   });
 });
 
@@ -791,10 +840,9 @@ describe("Understat", () => {
   });
 });
 
-// ─── Highlightly: network-error log (Problem 6) ──────────────────────────────
-
+// ─── Highlightly: native match lookup, RapidAPI key header and stat rows ────
 describe("Highlightly", () => {
-  it("logs the allowlist hint and skips when the host is unreachable", async () => {
+  it("logs the correct allowlist hint and skips when the documented host is unreachable", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => {
@@ -803,35 +851,72 @@ describe("Highlightly", () => {
     );
     const lines: string[] = [];
     const payload = await highlightlySource.fetch(
-      { ...MATCH, eventId: "hl-1" },
+      { ...MATCH, eventId: "401879288", state: "post" },
       makeCtx({ HIGHLIGHTLY_KEY: "k" }, lines),
     );
     expect(payload).toBeNull();
-    expect(lines.some((l) => l.includes("[Highlightly] Host unreachable — check network allowlist."))).toBe(true);
+    expect(lines.some((l) => l.includes("[Highlightly] Host unreachable — check network allowlist for soccer.highlightly.net."))).toBe(true);
   });
 
-  it("derives xG per total shot rather than per shot on target", async () => {
-    stubFetch([
+  it("resolves a native match ID and maps the documented team/statistics response", async () => {
+    const { calls, headers } = stubFetch([
       {
-        match: /\/v1\/matches\/hl-2$/,
-        body: {
-          home: { xG: 1.5, shots: 10, shotsOnTarget: 4, possession: 55 },
-          away: { xG: 0.8, totalShots: 5, shotsOnTarget: 2, possession: 45 },
-        },
+        match: /soccer\.highlightly\.net\/matches\?/,
+        body: { data: [{
+          id: 28473,
+          date: "2026-08-21T19:00:00.000Z",
+          homeTeam: { id: 35, name: "Arsenal" },
+          awayTeam: { id: 49, name: "Chelsea" },
+        }] },
+      },
+      {
+        match: /soccer\.highlightly\.net\/statistics\/28473$/,
+        body: [
+          { team: { id: 35, name: "Arsenal" }, statistics: [
+            { value: 1.5, displayName: "Expected Goals" },
+            { value: 10, displayName: "Total Shots" },
+            { value: 4, displayName: "Shots on target" },
+            { value: "55%", displayName: "Ball possession" },
+          ] },
+          { team: { id: 49, name: "Chelsea" }, statistics: [
+            { value: 0.8, displayName: "Expected Goals" },
+            { value: 5, displayName: "Total Shots" },
+            { value: 2, displayName: "Shots on target" },
+            { value: "45%", displayName: "Ball possession" },
+          ] },
+        ],
       },
     ]);
 
     const payload = await highlightlySource.fetch(
-      { ...MATCH, eventId: "hl-2" },
+      { ...MATCH, eventId: "401879288", state: "post" },
       makeCtx({ HIGHLIGHTLY_KEY: "k" }),
     );
 
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain("https://soccer.highlightly.net/matches?");
+    expect(calls[0]).toContain("homeTeamName=Arsenal");
+    expect(calls[0]).toContain("awayTeamName=Chelsea");
+    expect(calls[1]).toBe("https://soccer.highlightly.net/statistics/28473");
+    expect(calls.join(" ")).not.toContain("statistics/401879288");
+    expect(headers[calls[0]]).toMatchObject({ "x-rapidapi-key": "k" });
+    expect(headers[calls[1]]).toMatchObject({ "x-rapidapi-key": "k" });
     expect(payload?.home.xgPerShot).toBe(0.15);
     expect(payload?.away.xgPerShot).toBe(0.16);
-    expect(payload?.home.shots).toBe(10);
-    expect(payload?.away.shots).toBe(5);
+    expect(payload?.home).toMatchObject({ shots: 10, shotsOnTarget: 4, possession: 55 });
+    expect(payload?.away).toMatchObject({ shots: 5, shotsOnTarget: 2, possession: 45 });
     expect(HIGHLIGHTLY_CAPABILITIES).toContain("shots");
     expect(HIGHLIGHTLY_CAPABILITIES).toContain("xgPerShot");
+  });
+
+  it("skips statistics requests for pre-match fixtures", async () => {
+    const { calls } = stubFetch([]);
+    const ctx = makeCtx({ HIGHLIGHTLY_KEY: "k" });
+    const query = { ...MATCH, state: "pre" as const };
+
+    expect(highlightlySource.available(query, ctx)).toBe(false);
+    await expect(highlightlySource.fetch(query, ctx)).resolves.toBeNull();
+    expect(calls).toEqual([]);
   });
 });
 

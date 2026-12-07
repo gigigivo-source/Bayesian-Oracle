@@ -8,6 +8,17 @@ import { STATSBOMB_CAPABILITIES, normaliseStatsBombEvents } from "./statsbomb";
 import { normaliseFootballCsv, normaliseGithubFootballEvents } from "./githubDatasets";
 import { DATAFCC_CAPABILITIES, normaliseDatafc } from "./datafc";
 import { FBREF_CAPABILITIES, normaliseFbrefMatchHtml } from "./fbref";
+import { teamNamesMatch } from "./shared";
+
+describe("strict cross-provider team identity", () => {
+  it("accepts known name variants without colliding on generic words", () => {
+    expect(teamNamesMatch("FC Bayern München", "Bayern Munich")).toBe(true);
+    expect(teamNamesMatch("Athletic Bilbao", "Athletic Club")).toBe(true);
+    expect(teamNamesMatch("Tottenham Hotspur", "Tottenham")).toBe(true);
+    expect(teamNamesMatch("Real Madrid", "Real Sociedad")).toBe(false);
+    expect(teamNamesMatch("Manchester City", "Manchester United")).toBe(false);
+  });
+});
 
 describe("StatsBomb normaliser", () => {
   const home = "Manchester United";
@@ -231,5 +242,22 @@ describe("datafc normaliser", () => {
     expect(home.shotsOnTarget).toBe(6);
     expect(home.corners).toBe(7);
     expect(away.shotsOnTarget).toBe(3);
+  });
+
+  it("normalizes the package's long-form match_stats_data rows without double-counting halves", () => {
+    const { home, away } = normaliseDatafc(
+      { data: [
+        { period: "ALL", stat_name: "Expected goals", home_team_stat: "1.42", away_team_stat: "0.81" },
+        { period: "ALL", stat_name: "Total shots", home_team_stat: 15, away_team_stat: 8 },
+        { period: "ALL", stat_name: "Shots on target", home_team_stat: 6, away_team_stat: 3 },
+        { period: "ALL", stat_name: "Corners", home_team_stat: 7, away_team_stat: 4 },
+        { period: "1ST", stat_name: "Total shots", home_team_stat: 8, away_team_stat: 3 },
+      ] },
+      "Manchester United",
+      "Arsenal",
+    );
+
+    expect(home).toMatchObject({ xg: 1.42, shots: 15, shotsOnTarget: 6, corners: 7, xgPerShot: 0.095 });
+    expect(away).toMatchObject({ xg: 0.81, shots: 8, shotsOnTarget: 3, corners: 4, xgPerShot: 0.101 });
   });
 });

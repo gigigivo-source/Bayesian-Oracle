@@ -18,7 +18,7 @@ All hosts are HTTPS on port 443.
 | `v3.football.api-sports.io` | API-Football stats and 1X2-odds fallback — priority #2 | `API_FOOTBALL_KEY` or `FOOTBALL_API_KEY` |
 | `api.the-odds-api.com` | The Odds API league markets — 1X2 and per-market quote prices | `THE_ODDS_API_KEY` (or legacy `ODDS_API_KEY`) |
 | `sports.bzzoiro.com` | Bzzoiro event xG, rolling team xG and consensus 1X2 fallback | `BZOOIRO_KEY` |
-| `openfootapi.com` | OpenFootAPI optional xG source — aggregator priority #3 | `OPENFOOT_API_KEY` |
+| `openfootapi.com` | OpenFootAPI native fixture lookup and optional live/post-match xG shot maps — aggregator priority #3 | `OPENFOOT_API_KEY` (Developer+ for xG) |
 | `raw.githubusercontent.com` | StatsBomb handler; tennis Sackmann season CSVs (`/api/tennis/predictions`) | no |
 | `api.github.com` | GitHubDatasets historical football-data season files via the Contents API; OpenFootball fixture fallback | no (optional `GITHUB_TOKEN` raises the API rate limit) |
 | `a.espncdn.com` | Team/league crests (UI imagery) | no |
@@ -27,7 +27,7 @@ All hosts are HTTPS on port 443.
 | `fbref.com` | FBref handler — advanced stats | no |
 | `understat.com` | Understat handler — xG | no |
 | `api.openligadb.de` | OpenLigaDB handler — German football | no |
-| `api.highlightly.com` | Highlightly handler, `/api/highlights` | `HIGHLIGHTLY_KEY` |
+| `soccer.highlightly.net` | Highlightly match lookup/statistics and `/api/highlights` — `x-rapidapi-key` auth | `HIGHLIGHTLY_KEY` |
 | `worldcup2026-api.vercel.app` | worldcup2026 handler | no |
 | `www.tennis-data.co.uk` | Tennis odds layer — per-tournament CSVs (HTTP, not HTTPS) | no |
 
@@ -42,24 +42,28 @@ to the unchanged aggregator priority walk, which proceeds to later eligible
 sources such as Understat. No source failure aborts the full chain, and no stats
 are synthesized to hide a WAF block.
 
-### `api.highlightly.com` unreachable
+### `soccer.highlightly.net` unreachable
 
 If the Highlightly handler logs
 
 ```
-[Highlightly] Host unreachable — check network allowlist.
+[Highlightly] Host unreachable — check network allowlist for soccer.highlightly.net.
 ```
 
-then egress to `api.highlightly.com` is blocked in this environment (DNS /
+then egress to `soccer.highlightly.net` is blocked in this environment (DNS /
 TLS / firewall). It is an **environment** problem, not a data problem: the
 handler skips gracefully and the rest of the source chain keeps going. Add
-`api.highlightly.com` to the allowlist (table above) and confirm with
+`soccer.highlightly.net` to the allowlist (table above) and confirm with
 
 ```bash
 curl -s localhost:3000/api/diagnostics/data-sources | jq '.sources[] | select(.source=="Highlightly")'
 ```
 
 which shows the live probe outcome, the key state and the last attempt time.
+The stats handler resolves a numeric Highlightly match ID via `/matches` before
+requesting `/statistics/{matchId}`; the ESPN event ID is never reused as a
+Highlightly ID. The separate highlights client uses this same host and sends
+`x-rapidapi-key` as documented.
 
 ### Secondary hosts
 
@@ -84,7 +88,7 @@ requests. Allowlisting it verbatim would leave several sources blocked:
 | `api.thesportsdb.com` | `www.thesportsdb.com` | The handler calls `www.`, not `api.`. |
 | `openligadb.de` | `api.openligadb.de` | Bare domain will not match the API subdomain in a host-exact allowlist. |
 | *(absent)* | `site.api.espn.com` | **Missing from the quoted list.** This supplies the fixture feed itself — without it there are no matches to fetch stats for, so the entire app is empty regardless of the other ten hosts. |
-| *(absent)* | `api.highlightly.com` | **Missing.** Note the host is `api.highlightly.com`, not `soccer.highlightly.net`. |
+| *(absent)* | `soccer.highlightly.net` | **Missing.** The documented Highlightly football API base is `https://soccer.highlightly.net`, not `api.highlightly.com`. |
 | *(absent)* | `worldcup2026-api.vercel.app` | **Missing.** |
 
 ## Tennis (second sport)

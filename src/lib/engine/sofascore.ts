@@ -48,6 +48,10 @@ export interface TeamStatProfile {
   blockedShots:  StatDistribution;
 }
 
+/** Source providers that contributed each field of a merged team profile. */
+export type TeamStatField = Exclude<keyof TeamStatProfile, "teamId" | "samples">;
+export type TeamStatFieldSources = Partial<Record<TeamStatField, string[]>>;
+
 // ─── ESPN raw shapes ──────────────────────────────────────────────────────────
 
 interface EspnTeamEntry {

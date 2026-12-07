@@ -25,7 +25,7 @@ import {
   type RankingMode,
 } from "./selector";
 import { round } from "./stats";
-import { statsAggregator, type StatsFetchResult } from "../data/aggregator";
+import { statsAggregator, type StatsFetchResult, type StatsFieldSources } from "../data/aggregator";
 import { SOURCE_CAPABILITIES } from "../data/sources";
 import { fetchRealMatchEnrichment, mergeMarketOdds, missingOddsSides } from "../data/matchEnrichment";
 import type { CanonicalMatchStats, MatchStatsQuery, StatField } from "../data/types";
@@ -234,6 +234,7 @@ function assemble(
   opts?:      SelectOptions,
   realLam?:   RealLambdaSet,
   realStatuses?: RealLambdaStatuses,
+  statsFieldSources?: StatsFieldSources,
 ): EngineResult {
   // The corrected score grid the 1X2 + Correct Score families were priced from
   // — published only when both goal rates are available.
@@ -307,6 +308,7 @@ function assemble(
   return {
     match, input, lambdas, scoreGrid, deepStats, agents: AGENTS,
     ...(displayStatuses ? { lambdaStatuses: displayStatuses } : {}),
+    ...(statsFieldSources ? { fieldSources: statsFieldSources } : {}),
     omittedMarketFamilies,
     markets, top1, top3, top5, top10,
     registryFallback: selection.registryFallback ?? false,
@@ -401,6 +403,7 @@ export function runEngineFromReal(
     buildOpts,
     lam,
     lambdaStatuses,
+    statsTrace?.fieldSources,
   );
 }
 

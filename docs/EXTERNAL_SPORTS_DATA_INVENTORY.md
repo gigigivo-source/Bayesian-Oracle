@@ -19,16 +19,16 @@ These handlers feed the priority-ordered `StatsAggregator`; fields merge first-w
 | Priority | Source | Enablement and pre-match scope |
 |---:|---|---|
 | 1 | SportScore | General football source; no key. Fixture identity and provider coverage can still prevent a response. |
-| 2 | API-Football | `API_FOOTBALL_KEY` or `FOOTBALL_API_KEY`. Upcoming fixtures use historical team statistics; live/finished fixtures prefer match statistics. Fixture IDs are resolved against API-Football, not copied from ESPN. |
-| 3 | OpenFootAPI | `OPENFOOT_API_KEY` and a non-empty event ID; optional xG supplement. |
+| 2 | API-Football | `API_FOOTBALL_KEY` or `FOOTBALL_API_KEY`. Upcoming fixtures use historical team statistics; live/finished fixtures prefer match statistics. Fixture IDs are resolved against API-Football, not copied from ESPN. Pre-match team search includes the fixture league and season, and accepts only strict team-name matches. |
+| 3 | OpenFootAPI | `OPENFOOT_API_KEY`; a Developer+ plan is required for xG. For live/finished matches, the handler resolves a unique OpenFoot fixture by date and ordered team names, then uses the returned native match ID. The xG endpoint is not called for pre-match fixtures. |
 | 4 | StatsBomb | Open-data match archive; only completed matches in supported top-five domestic leagues. |
-| 5 | datafc | Self-hosted/sidecar endpoint; configured with `DATAFCC_ENDPOINT`. |
+| 5 | datafc | Operator-owned JSON sidecar; configured with `DATAFCC_ENDPOINT`. The repository does not import the Python package or verify a third-party package API. |
 | 6 | worldcup2026 | Completed matches in the supported FIFA World Cup slugs only. |
 | 7 | FBref | Mapped competitions only. A pre-match request uses the league page for season-to-date corner/card averages only; it does not request a nonexistent match report. Other states may resolve a Big-Five match report and retain available season averages if the report is absent. |
 | 8 | TheSportsDB | Event statistics where available; may use recent-result goal averages for pre-match or state-unknown queries. Uses its public tier when no key is configured. |
 | 9 | Understat | Completed Big-Five league matches provide match-event xG/shots. Upcoming mapped Big-Five fixtures use only season-to-date xG/goals from completed Understat league-page rows strictly before kickoff; the target fixture and future results are excluded. |
 | 10 | OpenLigaDB | Completed fixtures in mapped German leagues; score-focused fields. |
-| 11 | Highlightly | `HIGHLIGHTLY_KEY`; match lookup uses the event ID. |
+| 11 | Highlightly | `HIGHLIGHTLY_KEY`; `soccer.highlightly.net` with `x-rapidapi-key`. Match lookup uses date + ordered team names, then its returned numeric match ID for `/statistics/{matchId}`; explicit pre-match fixtures are skipped. |
 | 12 | GitHubDatasets | Active historical fallback through the GitHub Contents API for published Big-Five seasons (2014-15 through 2024-25); post-match only. Current/upcoming fixtures and unsupported seasons are skipped without a request. Optional `GITHUB_DATASET_URLS` can override with operator-provided historical CSVs. |
 
 The aggregator registry and priority order contain all 12 handlers. Scope gates determine which feeds are eligible for each fixture; the exact normalized capabilities are documented in the source coverage matrix.
