@@ -110,8 +110,8 @@ const EMPTY_TEAM_STATS: TeamStats = {
 
 function statsWithCorners(homeCorners: number, awayCorners: number): CanonicalMatchStats {
   return {
-    home: { ...EMPTY_TEAM_STATS, corners: homeCorners },
-    away: { ...EMPTY_TEAM_STATS, corners: awayCorners },
+    home: { ...EMPTY_TEAM_STATS, avgCornersPerGame: homeCorners },
+    away: { ...EMPTY_TEAM_STATS, avgCornersPerGame: awayCorners },
     metadata: {
       source: "test-observation",
       fetchedAt: "2026-09-20T12:00:00Z",

@@ -1552,8 +1552,8 @@ function DeepStatsDashboard({
       home: `${format(stats.homeGfAvg, 2)} / ${format(stats.homeGaAvg, 2)}`,
       label: "Goals Scored / Conceded per 90",
       away: `${format(stats.awayGfAvg, 2)} / ${format(stats.awayGaAvg, 2)}`,
-      homeSource: `GF: ${sourceText("home", "homeGfAvg", ["goals"])} · GA: ${sourceText("home", "homeGaAvg", ["goalsConceded"])}`,
-      awaySource: `GF: ${sourceText("away", "awayGfAvg", ["goals"])} · GA: ${sourceText("away", "awayGaAvg", ["goalsConceded"])}`,
+      homeSource: `GF: ${sourceText("home", "homeGfAvg")} · GA: ${sourceText("home", "homeGaAvg")}`,
+      awaySource: `GF: ${sourceText("away", "awayGfAvg")} · GA: ${sourceText("away", "awayGaAvg")}`,
     },
     {
       home: format(stats.homeSotAvg), label: "SOT per match", away: format(stats.awaySotAvg),
@@ -1562,13 +1562,13 @@ function DeepStatsDashboard({
     },
     {
       home: format(stats.homeCornersAvg), label: "Corners per match", away: format(stats.awayCornersAvg),
-      homeSource: sourceText("home", "homeCornersAvg", ["avgCornersPerGame", "corners"]),
-      awaySource: sourceText("away", "awayCornersAvg", ["avgCornersPerGame", "corners"]),
+      homeSource: sourceText("home", "homeCornersAvg", ["avgCornersPerGame"]),
+      awaySource: sourceText("away", "awayCornersAvg", ["avgCornersPerGame"]),
     },
     {
       home: format(stats.homeCardsAvg), label: "Yellow Cards per match", away: format(stats.awayCardsAvg),
-      homeSource: sourceText("home", "homeCardsAvg", ["avgCardsPerGame", "yellowCards"]),
-      awaySource: sourceText("away", "awayCardsAvg", ["avgCardsPerGame", "yellowCards"]),
+      homeSource: sourceText("home", "homeCardsAvg", ["avgCardsPerGame"]),
+      awaySource: sourceText("away", "awayCardsAvg", ["avgCardsPerGame"]),
     },
     {
       home: format(stats.homeFoulsAvg), label: "Fouls Committed per match", away: format(stats.awayFoulsAvg),

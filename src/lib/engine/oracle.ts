@@ -11,8 +11,12 @@ import type {
   MarketExplanation,
   MarketOddsAttempt,
   StatisticalSourceAttempt,
+  ContextDataField,
+  DeepStatsProvenance,
+  DeepStatsValueKey,
+  LambdaStatusDetail,
 } from "./types";
-import type { LambdaSet } from "./lambdas";
+import type { NullableLambdaSet } from "./lambdas";
 import { calibratedWinProb, type MatchVolatility } from "./calibration";
 import {
   selectTopPicks,
@@ -38,7 +42,7 @@ import { evidenceConfidence } from "./stats";
 import type { RankingMode } from "./selector";
 import { getStandings } from "../footballData";
 import { statsAggregator, type StatsFetchResult, type StatsFieldSources } from "../data/aggregator";
-import type { CanonicalMatchStats } from "../data/types";
+import type { CanonicalMatchStats, StatKey } from "../data/types";
 import { fetchRealMatchEnrichment, type RealMarketPrice } from "../data/matchEnrichment";
 import { applyRealMarketPrices } from "./oracleOdds";
 
@@ -52,9 +56,9 @@ export interface TableContext {
  * Oracle output = the standard EngineResult plus the match-level confidence
  * verdict produced by the selector's confidence gate (selector.ts, Step 8).
  *
- * `confidence` is always present for a ranked match, so API routes / the UI can
- * show a warning badge, and `lowConfidence` is a convenience mirror of
- * `confidence.lowConfidence` for consumers that only need the boolean.
+ * `confidence` carries the selector's gate verdict. `lowConfidence` also flags
+ * model-only league baselines and registry-ranking fallback, so consumers never
+ * mistake those results for source-grounded betting approval.
  */
 export type OracleResult = EngineResult & {
   confidence?:    MatchConfidence;
@@ -214,10 +218,10 @@ function buildRankingContext(fx: FixtureLite, enrichment?: EnrichmentOutcome | n
 // 404/5xx, partial results are kept (first-wins per field by priority), and
 // successful responses are cached per fixture for 2 hours.
 //
-// If EVERY source fails the match is marked UNPLAYABLE: a critical error is
-// logged and no picks are generated for it (integrity over volume — no fake
-// picks). Unavailable fields stay null and the selector redistributes their
-// ranking weight across the available factors.
+// If EVERY context source fails, this mesh returns null; the independent
+// canonical stats and odds meshes still run. The Oracle only marks a fixture
+// unrankable when both context and canonical stats provide no usable field.
+// Unavailable fields stay null and selector weights redistribute around them.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Unified, source-agnostic enrichment payload. Every field is REAL data from
@@ -1228,6 +1232,21 @@ const DATA_FIELDS = [
   "oddsMovement",
   "homeFormation", "awayFormation",
 ] as const;
+
+function hasUsableContextValue(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).some((entry) =>
+      entry !== null && entry !== undefined &&
+      (typeof entry !== "string" || entry.trim().length > 0),
+    );
+  }
+  return typeof value === "boolean";
+}
+
 // NOTE: injuriesHome/injuriesAway are deliberately NOT part of the completeness
 // contract. Only the keyed API-Football source ever filled them, so requiring
 // them made `isComplete` false on every normal walk and forced all seven
@@ -1278,8 +1297,9 @@ function emptyExternalData(): ExternalMatchData {
  * budget per source, 5-minute cooldown after a 429, immediate skip on 404/5xx,
  * partial data kept field-by-field (first-wins by priority).
  *
- * Returns null ONLY when every applicable source failed — the caller must then
- * mark the match unplayable and generate no picks for it.
+ * Returns null when this context mesh contributes no usable field. The caller
+ * must still try canonical stats and odds sources before deciding whether the
+ * fixture can be ranked.
  */
 export async function fetchExternalMatchData(
   fx: FixtureLite,
@@ -1334,7 +1354,7 @@ export async function fetchExternalMatchData(
         const fields: string[] = [];
         for (const field of DATA_FIELDS) {
           const value = result.partial[field];
-          if (value !== undefined && value !== null && data[field] === null) {
+          if (hasUsableContextValue(value) && data[field] === null) {
             // first-wins by priority
             (data as unknown as Record<DataField, unknown>)[field] = value;
             fieldSources[field] = source;
@@ -1359,10 +1379,11 @@ export async function fetchExternalMatchData(
 
   const filled = DATA_FIELDS.filter((f) => data[f] !== null);
   if (!filled.length) {
-    // ALL sources failed → unplayable. Critical error; NOT cached (retry later).
+    // This context mesh is empty; do not cache so its sources can be retried.
+    // The Oracle orchestration still runs the independent canonical stats mesh.
     console.error(
-      `[oracle] CRITICAL: ALL ${attempts.length} data sources failed for ${cacheKey} ` +
-      `(${attempts.map((a) => `${a.source}=${a.status}`).join(", ")}) — match marked UNPLAYABLE, no picks generated`,
+      `[oracle] context mesh returned no usable field for ${cacheKey} ` +
+      `(${attempts.map((a) => `${a.source}=${a.status}`).join(", ")}); canonical stats and odds meshes will still be tried`,
     );
     return null;
   }
@@ -1487,73 +1508,83 @@ function verifyDc(sel: string, hScore: number, aScore: number, hName: string): "
   return (homeWin || awayWin) ? "HIT" : "MISS";
 }
 
-// ─── λ adapter (oracle expected-rates → selector LambdaSet) ───────────────────
-function toLambdaSet(exp: {
-  homeGoals: number; awayGoals: number; totalGoals: number;
-  homeCorners: number; awayCorners: number;
-  homeCards: number; awayCards: number;
-  homeSot: number; awaySot: number;
-  homeShots: number; awayShots: number;
-  homeSaves: number; awaySaves: number;
-  fouls: number; offsides: number; goalKicks: number; throwIns: number;
-}): LambdaSet {
+// ─── λ adapter: only source-backed inputs may vote in selector factors ────────
+export function toLambdaSet(
+  stats: CanonicalMatchStats | null | undefined,
+  homeGoalInput: number | null,
+  awayGoalInput: number | null,
+): NullableLambdaSet {
+  const observedRate = (value: number | null | undefined): number | null =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  const pairSum = (home: number | null | undefined, away: number | null | undefined): number | null => {
+    const homeRate = observedRate(home);
+    const awayRate = observedRate(away);
+    return homeRate === null || awayRate === null ? null : homeRate + awayRate;
+  };
   return {
-    homeGoals:         exp.homeGoals,
-    awayGoals:         exp.awayGoals,
-    homeCorners:       exp.homeCorners,
-    awayCorners:       exp.awayCorners,
-    homeCards:         exp.homeCards,
-    awayCards:         exp.awayCards,
-    homeSot:           exp.homeSot,
-    awaySot:           exp.awaySot,
-    homeShots:         exp.homeShots,
-    awayShots:         exp.awayShots,
-    homeOffsides:      exp.offsides / 2,
-    awayOffsides:      exp.offsides / 2,
-    homeGoalKicks:     exp.goalKicks / 2,
-    awayGoalKicks:     exp.goalKicks / 2,
-    homeSaves:         exp.homeSaves,
-    awaySaves:         exp.awaySaves,
-    homeThrowIns:      exp.throwIns / 2,
-    awayThrowIns:      exp.throwIns / 2,
-    homeFouls:         exp.fouls * 0.52,
-    awayFouls:         exp.fouls * 0.48,
-    aerialTotal:       22,
-    passesTotal:       450,
-    interceptionsHome: 8,
-    interceptionsAway: 8,
-    dribblingHome:     8,
-    dribblingAway:     8,
-    redCardProb:       0.10,
-    penaltyProb:       0.22,
+    homeGoals:         observedRate(homeGoalInput),
+    awayGoals:         observedRate(awayGoalInput),
+    // Corners/cards are expected rates only when the source supplies their
+    // explicit per-game averages; raw event counts have no exposure basis.
+    homeCorners:       observedRate(stats?.home.avgCornersPerGame),
+    awayCorners:       observedRate(stats?.away.avgCornersPerGame),
+    homeCards:         observedRate(stats?.home.avgCardsPerGame),
+    awayCards:         observedRate(stats?.away.avgCardsPerGame),
+    homeSot:           observedRate(stats?.home.shotsOnTarget),
+    awaySot:           observedRate(stats?.away.shotsOnTarget),
+    homeShots:         observedRate(stats?.home.shots),
+    awayShots:         observedRate(stats?.away.shots),
+    homeOffsides:      observedRate(stats?.home.offsides),
+    awayOffsides:      observedRate(stats?.away.offsides),
+    homeGoalKicks:     observedRate(stats?.home.goalKicks),
+    awayGoalKicks:     observedRate(stats?.away.goalKicks),
+    homeSaves:         observedRate(stats?.home.saves),
+    awaySaves:         observedRate(stats?.away.saves),
+    homeThrowIns:      observedRate(stats?.home.throwIns),
+    awayThrowIns:      observedRate(stats?.away.throwIns),
+    homeFouls:         observedRate(stats?.home.fouls),
+    awayFouls:         observedRate(stats?.away.fouls),
+    aerialTotal:       pairSum(stats?.home.aerialBattlesWon, stats?.away.aerialBattlesWon),
+    passesTotal:       pairSum(stats?.home.passes, stats?.away.passes),
+    interceptionsHome: observedRate(stats?.home.interceptions),
+    interceptionsAway: observedRate(stats?.away.interceptions),
+    dribblingHome:     observedRate(stats?.home.dribbling),
+    dribblingAway:     observedRate(stats?.away.dribbling),
+    // Raw card/penalty counts do not carry the exposure denominator needed
+    // for an event probability, so they cannot be substituted here.
+    redCardProb:       null,
+    penaltyProb:       null,
     calibrationNotes:  [],
   };
 }
 
-/** Deep-stats source list — both canonical stats and market-data provenance. */
+/** Source list distinguishes observed providers from model-only baselines. */
 function enrichmentSources(
   enrichment?: EnrichmentOutcome | null,
   marketPrices: readonly RealMarketPrice[] = [],
   stats?: CanonicalMatchStats | null,
   statFieldSources?: StatsFieldSources,
+  contextFieldSources?: Partial<Record<ContextDataField, string>>,
+  marketOddsSource?: string | null,
+  modelBaselineFamilies: readonly string[] = [],
 ): DeepStatsVector["sources"] {
-  const base: DeepStatsVector["sources"] = [
-    { name: "ESPN Scoreboard API", trust: 98, coverage: "Live scores, fixtures, lineups" },
-    { name: "Poisson Model v3", trust: 92, coverage: "Goals, corners, cards, shots" },
-    { name: "Negative Binomial", trust: 89, coverage: "Overdispersion for fouls/saves" },
-    { name: "League Priors DB", trust: 95, coverage: "Per-league rolling averages" },
-    { name: "De-Vigged Implied Probs", trust: 90, coverage: "1X2 market consensus" },
+  const sources: DeepStatsVector["sources"] = [
+    { name: "ESPN Scoreboard API", trust: null, coverage: "Fixture identity and kickoff context; not a team-stat source." },
   ];
   const oddsProviders = [...new Set(marketPrices.map((price) =>
     price.bookmaker ? `${price.source} (${price.bookmaker})` : price.source,
   ))];
-  const oddsSource: DeepStatsVector["sources"] = marketPrices.length
-    ? [{
-        name: `Real bookmaker prices — ${oddsProviders.join(" + ")}`,
-        trust: null,
-        coverage: `${marketPrices.length} actual quote(s); per-market best prices are attached to matching picks`,
-      }]
-    : [];
+  if (marketPrices.length) {
+    sources.push({
+      name: `Real bookmaker prices — ${oddsProviders.join(" + ")}`,
+      trust: null,
+      coverage: `${marketPrices.length} actual quote(s); per-market best prices are attached only to matching picks`,
+    });
+  }
+  if (marketOddsSource) {
+    sources.push({ name: marketOddsSource, trust: null, coverage: "Reported 1X2 odds, de-vigged for market probabilities." });
+  }
+
   const attributedProviders = [
     ...Object.values(statFieldSources?.home ?? {}),
     ...Object.values(statFieldSources?.away ?? {}),
@@ -1562,26 +1593,36 @@ function enrichmentSources(
     ...(stats?.metadata.sources ?? []),
     ...attributedProviders,
   ])];
-  const canonicalStatsSource: DeepStatsVector["sources"] = statsProviders.length
-    ? [{
-        name: `Canonical stats aggregator — ${statsProviders.join(" + ")}`,
-        trust: null,
-        coverage: `${attributedProviders.length} home/away field attribution(s); exact mappings are in fieldSources`,
-      }]
+  if (statsProviders.length) {
+    sources.push({
+      name: `Canonical stats aggregator — ${statsProviders.join(" + ")}`,
+      trust: null,
+      coverage: `${attributedProviders.length} home/away field attribution(s); exact mappings are in fieldSources`,
+    });
+  }
+
+  const filled = enrichment
+    ? DATA_FIELDS.filter((field) => enrichment.data[field] !== null)
     : [];
-  if (!enrichment) return [...oddsSource, ...canonicalStatsSource, ...base];
-  const filled = DATA_FIELDS.filter((f) => enrichment.data[f] !== null);
-  const contributors = [...new Set(Object.values(enrichment.fieldSources))].join(" + ");
-  return [
-    ...oddsSource,
-    ...canonicalStatsSource,
-    {
-      name: `Match context enrichment — ${contributors}`,
-      trust: 95,
-      coverage: `${filled.length}/${DATA_FIELDS.length} real fields (${filled.join(", ")})`,
-    },
-    ...base,
-  ];
+  const contextProviders = [...new Set([
+    ...Object.values(enrichment?.fieldSources ?? {}),
+    ...Object.values(contextFieldSources ?? {}),
+  ])];
+  if (filled.length || contextProviders.length) {
+    sources.push({
+      name: `Match context enrichment — ${contextProviders.join(" + ") || "provider not reported"}`,
+      trust: null,
+      coverage: `${filled.length}/${DATA_FIELDS.length} real fields (${filled.join(", ") || "none"})`,
+    });
+  }
+  if (modelBaselineFamilies.length) {
+    sources.push({
+      name: "League Priors DB (model baseline)",
+      trust: null,
+      coverage: `Fallback model rates for ${modelBaselineFamilies.join(", ")}; not team-specific evidence or reported match statistics.`,
+    });
+  }
+  return sources;
 }
 
 /** Real coverage-based completeness score (0..100) across both stat pipelines. */
@@ -1658,8 +1699,12 @@ function buildSourceQuality(
   enrichment?: EnrichmentOutcome | null,
   stats?: CanonicalMatchStats | null,
   statFieldSources?: StatsFieldSources,
+  contextFieldSources?: Partial<Record<ContextDataField, string>>,
 ): SourceQualityContext | undefined {
-  const contextContributors = enrichment ? Object.values(enrichment.fieldSources) : [];
+  const contextContributors = [
+    ...(enrichment ? Object.values(enrichment.fieldSources) : []),
+    ...Object.values(contextFieldSources ?? {}),
+  ];
   const statContributors = [
     ...Object.values(statFieldSources?.home ?? {}),
     ...Object.values(statFieldSources?.away ?? {}),
@@ -1688,6 +1733,31 @@ function buildSourceQuality(
 }
 
 // ─── Main oracle ─────────────────────────────────────────────────────────────────
+function americanOddsProbability(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value === 0) return null;
+  return value > 0 ? 100 / (value + 100) : -value / (-value + 100);
+}
+
+function hasReportedOdds(odds: OddsInfo | null | undefined): boolean {
+  if (!odds) return false;
+  const hasMoneyLine = [odds.homeML, odds.drawML, odds.awayML]
+    .some((value) => americanOddsProbability(value) !== null);
+  const hasTotalLine = typeof odds.overUnder === "number" &&
+    Number.isFinite(odds.overUnder) && odds.overUnder > 0;
+  return hasMoneyLine || hasTotalLine;
+}
+
+function deViggedFixtureOdds(odds: OddsInfo | null | undefined) {
+  if (!odds) return null;
+  const home = americanOddsProbability(odds.homeML);
+  const draw = americanOddsProbability(odds.drawML);
+  const away = americanOddsProbability(odds.awayML);
+  if (home === null || draw === null || away === null) return null;
+  const total = home + draw + away;
+  if (!Number.isFinite(total) || total <= 0) return null;
+  return { home: home / total, draw: draw / total, away: away / total };
+}
+
 export interface OracleRunOptions {
   rankingMode?: RankingMode;
   /** Actual bookmaker quotes; absent prices must never be synthesized. */
@@ -1696,6 +1766,8 @@ export interface OracleRunOptions {
   marketOddsAttempts?: readonly MarketOddsAttempt[];
   /** Exact source attribution returned by the canonical stats aggregator. */
   statsFieldSources?: StatsFieldSources;
+  /** Exact provider attribution for form, xG, H2H, and other legacy context fields. */
+  contextFieldSources?: Partial<Record<ContextDataField, string>>;
   /** Effective source order passed to the canonical stats aggregator. */
   statsSourcePriority?: readonly string[];
   /** Sanitized stats-provider statuses; no raw URLs or headers are exposed. */
@@ -1721,19 +1793,19 @@ export function runOracle(
   const an = fixture.away.shortName || fixture.away.name;
   const hFull = fixture.home.name;
 
-  // ── Expected goals: REAL inputs only ──────────────────────────────────────
+  // ── Goal-model inputs: keep reported xG distinct from other evidence ───────
   // Preference: reported xG (canonical aggregator → legacy enrichment) →
-  // real last-5 goals-scored averages → league baseline. The league baseline is
-  // NOT a read on these two teams: when it is used the model is flagged as
-  // form-insufficient below, its data completeness is capped under the rejection
-  // gate, and no confident pick is produced. (Previously this block scaled the
-  // league prior by eight seeds derived from the fixture id — per-fixture
-  // "variation" that carried no information about the actual teams.)
+  // real last-five goals-scored averages → league baseline. The baseline is a
+  // model fallback only: it is not published as team xG or team-specific data.
   const clampNum = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
-  const realHomeXG = stats?.home.xg ?? enrichment?.data.homeXG ?? null;
-  const realAwayXG = stats?.away.xg ?? enrichment?.data.awayXG ?? null;
-  const hGf5 = enrichment?.data.homeAvgGoalsLast5 ?? null;
-  const aGf5 = enrichment?.data.awayAvgGoalsLast5 ?? null;
+  const observedRate = (value: number | null | undefined): number | null =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  const realHomeXG = observedRate(stats?.home.xg) ?? observedRate(enrichment?.data.homeXG);
+  const realAwayXG = observedRate(stats?.away.xg) ?? observedRate(enrichment?.data.awayXG);
+  const hGf5 = observedRate(enrichment?.data.homeAvgGoalsLast5);
+  const aGf5 = observedRate(enrichment?.data.awayAvgGoalsLast5);
+  const goalRateUsesLeaguePrior =
+    (realHomeXG == null && hGf5 == null) || (realAwayXG == null && aGf5 == null);
 
   const expHG = realHomeXG != null ? clampNum(realHomeXG, 0.15, 4.5)
     : hGf5 != null ? clampNum(hGf5 * (fixture.neutralSite ? 1.0 : 1.08), 0.15, 4.5)
@@ -1750,12 +1822,9 @@ export function runOracle(
     : hGf5 != null || aGf5 != null ? "form"
     : "none";
 
-  // Part 1 — Match Explosion Risk Score (inputs for the selector's contextual
-  // Top-1 ban). combinedXG uses the xG-grounded λ pair (stats-aggregator xG →
-  // enrichment xG → league-prior model, so real aggregator xG wins whenever a
-  // source provides it); recentAvgGoals uses REAL last-5 scoring averages from
-  // the enrichment fetchers — null means that leg of the OR condition is
-  // inert, never fabricated.
+  // Part 1 — Match Explosion Risk Score. Only a complete pair of reported xG
+  // values can vote on the xG leg; model priors and goal averages are never
+  // relabeled as xG. Recent-goals risk likewise requires both real averages.
   const recentAvgGoals =
     enrichment?.data.homeAvgGoalsLast5 != null && enrichment?.data.awayAvgGoalsLast5 != null
       ? (enrichment.data.homeAvgGoalsLast5 + enrichment.data.awayAvgGoalsLast5) / 2
@@ -1774,57 +1843,78 @@ export function runOracle(
   const tot = homeWin + draw + awayWin;
   homeWin /= tot; draw /= tot; awayWin /= tot;
 
-  // ── Secondary event rates: real canonical stats first, league baseline else ─
-  // The aggregator supplies per-match corners/cards/shots/SOT/fouls whenever a
-  // source answered. When it did not, the league baseline is used and the
-  // markets derived from it are capped out of a "confident" grade by the
-  // completeness score — the old code multiplied each baseline by a seeded
-  // factor, which manufactured per-fixture variation from nothing.
+  // ── Secondary event rates: reported rates first, league baseline else ───────
+  // Corners/cards use explicit per-game average fields. Raw event counts do not
+  // carry a pre-match exposure basis and are not rate substitutes. Other
+  // canonical event rates use the source's pre-match-normalised fields. When a
+  // rate is unavailable, the league baseline remains model-only and its market
+  // family is capped out of a confident grade below; no fixture-seeded
+  // variation is manufactured from missing evidence.
   const statRate = (v: number | null | undefined, fallback: number): number =>
-    v != null && Number.isFinite(v) && v > 0 ? v : fallback;
-  const homeShareOf = (home: number, away: number): number =>
-    clampNum(home / Math.max(0.01, home + away), 0.3, 0.7);
+    observedRate(v) ?? fallback;
+  const homeShareOf = (home: number, away: number): number => {
+    const total = home + away;
+    return total <= 0 ? 0.5 : clampNum(home / total, 0.3, 0.7);
+  };
 
-  const realCornersTotal = (stats?.home.corners != null && stats?.away.corners != null)
-    ? stats.home.corners + stats.away.corners : null;
+  const homeCornersRate = observedRate(stats?.home.avgCornersPerGame);
+  const awayCornersRate = observedRate(stats?.away.avgCornersPerGame);
+  const realCornersTotal = homeCornersRate !== null && awayCornersRate !== null
+    ? homeCornersRate + awayCornersRate : null;
   const expCorners   = statRate(realCornersTotal, prior.avgCorners);
-  const cornerShare  = realCornersTotal != null
-    ? homeShareOf(stats!.home.corners!, stats!.away.corners!)
+  const cornerShare  = homeCornersRate !== null && awayCornersRate !== null
+    ? homeShareOf(homeCornersRate, awayCornersRate)
     : 0.52;
   const expHCorners  = expCorners * cornerShare;
   const expACorners  = expCorners - expHCorners;
 
-  const realCardsTotal = (stats?.home.yellowCards != null && stats?.away.yellowCards != null)
-    ? stats.home.yellowCards + stats.away.yellowCards + (stats.home.redCards ?? 0) + (stats.away.redCards ?? 0)
-    : null;
+  const homeCardsRate = observedRate(stats?.home.avgCardsPerGame);
+  const awayCardsRate = observedRate(stats?.away.avgCardsPerGame);
+  const realCardsTotal = homeCardsRate !== null && awayCardsRate !== null
+    ? homeCardsRate + awayCardsRate : null;
   const expCards     = statRate(realCardsTotal, prior.avgCards);
-  const cardShare    = realCardsTotal != null
-    ? homeShareOf(stats!.home.yellowCards!, stats!.away.yellowCards!)
+  const cardShare    = homeCardsRate !== null && awayCardsRate !== null
+    ? homeShareOf(homeCardsRate, awayCardsRate)
     : 0.50;
   const expHCards    = expCards * cardShare;
   const expACards    = expCards - expHCards;
 
-  const realShotsTotal = (stats?.home.shots != null && stats?.away.shots != null)
-    ? stats.home.shots + stats.away.shots : null;
+  const homeShotsRate = observedRate(stats?.home.shots);
+  const awayShotsRate = observedRate(stats?.away.shots);
+  const realShotsTotal = homeShotsRate !== null && awayShotsRate !== null
+    ? homeShotsRate + awayShotsRate : null;
   const expShots     = statRate(realShotsTotal, prior.avgShots);
-  const shotShare    = realShotsTotal != null
-    ? homeShareOf(stats!.home.shots!, stats!.away.shots!)
+  const shotShare    = homeShotsRate !== null && awayShotsRate !== null
+    ? homeShareOf(homeShotsRate, awayShotsRate)
     : 0.52;
   const expHShots    = expShots * shotShare;
   const expAShots    = expShots - expHShots;
 
-  const realSotTotal = (stats?.home.shotsOnTarget != null && stats?.away.shotsOnTarget != null)
-    ? stats.home.shotsOnTarget + stats.away.shotsOnTarget : null;
+  const homeSotRate = observedRate(stats?.home.shotsOnTarget);
+  const awaySotRate = observedRate(stats?.away.shotsOnTarget);
+  const realSotTotal = homeSotRate !== null && awaySotRate !== null
+    ? homeSotRate + awaySotRate : null;
   const expSot       = statRate(realSotTotal, prior.avgSot);
-  const sotShare     = realSotTotal != null
-    ? homeShareOf(stats!.home.shotsOnTarget!, stats!.away.shotsOnTarget!)
+  const sotShare     = homeSotRate !== null && awaySotRate !== null
+    ? homeShareOf(homeSotRate, awaySotRate)
     : 0.52;
   const expHSot      = expSot * sotShare;
   const expASot      = expSot - expHSot;
 
-  const realFoulsTotal = (stats?.home.fouls != null && stats?.away.fouls != null)
-    ? stats.home.fouls + stats.away.fouls : null;
+  const homeFoulsRate = observedRate(stats?.home.fouls);
+  const awayFoulsRate = observedRate(stats?.away.fouls);
+  const realFoulsTotal = homeFoulsRate !== null && awayFoulsRate !== null
+    ? homeFoulsRate + awayFoulsRate : null;
   const expFouls     = statRate(realFoulsTotal, prior.avgFouls);
+
+  const modelBaselineFamilies = [
+    ...(goalRateUsesLeaguePrior ? ["team goal rates"] : []),
+    ...(realCornersTotal == null ? ["corners"] : []),
+    ...(realCardsTotal == null ? ["cards"] : []),
+    ...(realShotsTotal == null ? ["shots"] : []),
+    ...(realSotTotal == null ? ["shots on target"] : []),
+    ...(realFoulsTotal == null ? ["fouls"] : []),
+  ];
 
   const realThrowIns = (stats?.home.throwIns != null && stats?.away.throwIns != null)
     ? stats.home.throwIns + stats.away.throwIns : null;
@@ -1867,7 +1957,7 @@ export function runOracle(
     const hr = overP >= 0.5 ? overP : 1 - overP;
     markets.push(mkMarket(
       `Total Goals O/U ${line}`, sel, hr, "goals",
-      `xG total ${expTotal.toFixed(2)} → P(>${line}) = ${(overP*100).toFixed(0)}%`,
+      `Goal-model total λ=${expTotal.toFixed(2)} → P(>${line}) = ${(overP*100).toFixed(0)}%`,
       isPost ? verifyGoalLine(overP >= 0.5, totalGoals, line) : "PENDING"
     ));
   }
@@ -1886,14 +1976,14 @@ export function runOracle(
     const hSel = hOver >= 0.5 ? `Over ${line}` : `Under ${line}`;
     markets.push(mkMarket(
       `${hn} Goals O/U ${line}`, hSel, hOver >= 0.5 ? hOver : 1 - hOver, "goals",
-      `xG(H)=${expHG.toFixed(2)} → P(>=${Math.ceil(line)})=${(hOver*100).toFixed(0)}%`,
+      `Home goal-model λ=${expHG.toFixed(2)} → P(>=${Math.ceil(line)})=${(hOver*100).toFixed(0)}%`,
       isPost ? verifyGoalLine(hOver >= 0.5, hScore, line) : "PENDING"
     ));
     const aOver = poissonGe(expAG, Math.ceil(line));
     const aSel = aOver >= 0.5 ? `Over ${line}` : `Under ${line}`;
     markets.push(mkMarket(
       `${an} Goals O/U ${line}`, aSel, aOver >= 0.5 ? aOver : 1 - aOver, "goals",
-      `xG(A)=${expAG.toFixed(2)} → P(>=${Math.ceil(line)})=${(aOver*100).toFixed(0)}%`,
+      `Away goal-model λ=${expAG.toFixed(2)} → P(>=${Math.ceil(line)})=${(aOver*100).toFixed(0)}%`,
       isPost ? verifyGoalLine(aOver >= 0.5, aScore, line) : "PENDING"
     ));
   }
@@ -2027,7 +2117,7 @@ export function runOracle(
     const sel = op >= 0.5 ? `Over ${line}` : `Under ${line}`;
     markets.push(mkMarket(
       `1st Half Goals O/U ${line}`, sel, op >= 0.5 ? op : 1 - op, "halftime",
-      `1H xG ≈ ${expFHGoals.toFixed(2)} → P(>${line})=${(op*100).toFixed(0)}%`,
+      `First-half goal-model λ≈${expFHGoals.toFixed(2)} → P(>${line})=${(op*100).toFixed(0)}%`,
       "PENDING"
     ));
   }
@@ -2195,7 +2285,7 @@ export function runOracle(
   const realMarketPrices = fixture.state === "pre" ? runOpts?.marketPrices : undefined;
   const coverageHits = [
     formHomeGames >= 3 && formAwayGames >= 3,
-    Boolean(fixture.odds) || (realMarketPrices?.length ?? 0) > 0,
+    hasReportedOdds(fixture.odds) || (realMarketPrices?.length ?? 0) > 0,
     (enrichment?.data.h2h?.length ?? 0) >= 3,
     Boolean(enrichment?.data.homeFormation || enrichment?.data.awayFormation),
     stats != null,
@@ -2240,19 +2330,37 @@ export function runOracle(
   const qualified = markets.filter((m) => !m.rejected);
   const rejected  = markets.filter((m) => m.rejected);
 
-  // Rank via the shared multi-factor selector. Pass the full generated registry
-  // so a non-empty market set can still be ranked for display if every market
-  // is flagged by the normal qualification gates.
-  const lam = toLambdaSet({
-    homeGoals: expHG, awayGoals: expAG, totalGoals: expTotal,
-    homeCorners: expHCorners, awayCorners: expACorners,
-    homeCards: expHCards, awayCards: expACards,
-    homeSot: expHSot, awaySot: expASot,
-    homeShots: expHShots, awayShots: expAShots,
-    homeSaves: expHSaves, awaySaves: expASaves,
-    fouls: expFouls, offsides: expOffsides,
-    goalKicks: expGoalKicks, throwIns: expThrowIns ?? 0,
-  });
+  // Rank via the shared multi-factor selector. Its lambda factors receive
+  // reported values only; prior-derived model rates do not stand in for missing
+  // xG, shots, corners, saves, or any other source field.
+  const lam = toLambdaSet(stats, realHomeXG ?? hGf5, realAwayXG ?? aGf5);
+  const lambdaStatuses: Record<string, LambdaStatusDetail> = {
+    homeGoals: {
+      status: realHomeXG !== null ? "observed" : hGf5 !== null ? "form-derived" : "insufficient_data",
+      reason: realHomeXG !== null
+        ? "Reported home xG is used."
+        : hGf5 !== null
+          ? "Reported home last-five goals average is used."
+          : "Home goal rate uses a model-only league prior; no source-backed selector lambda is available.",
+    },
+    awayGoals: {
+      status: realAwayXG !== null ? "observed" : aGf5 !== null ? "form-derived" : "insufficient_data",
+      reason: realAwayXG !== null
+        ? "Reported away xG is used."
+        : aGf5 !== null
+          ? "Reported away last-five goals average is used."
+          : "Away goal rate uses a model-only league prior; no source-backed selector lambda is available.",
+    },
+  };
+  const sourceQuality = buildSourceQuality(
+    enrichment,
+    stats,
+    runOpts?.statsFieldSources,
+    runOpts?.contextFieldSources,
+  );
+  if (sourceQuality && modelBaselineFamilies.length) {
+    sourceQuality.fieldCoverage = Math.min(sourceQuality.fieldCoverage ?? 0, 0.59);
+  }
   const selection = selectTopPicks(markets, lam, hn, an, undefined, {
 
     homeTable: tables?.home ??
@@ -2265,19 +2373,24 @@ export function runOracle(
     // ── Canonical stats (Part 3) — grounds every stat-backed λ in real data
     //    and applies the per-market stat-confidence weight multiplier.
     stats:     stats ?? null,
+    // This real-data adapter already chose valid reported/form inputs and nulls;
+    // disable the selector's legacy raw-stat lambda substitution path.
+    lambdaStatuses,
     // ── Contextual Top-1 ban (Part 1) — match-explosion risk inputs for
     //    high-line Unders (Under 4.5 / 5.5+). Real xG + real last-5 scoring
     //    averages × league factor; the selector demotes the market out of the
     //    Top-1 slot when the risk exceeds the thresholds.
     explosionRisk: {
-      combinedXG: expTotal,
+      combinedXG: realHomeXG != null && realAwayXG != null
+        ? realHomeXG + realAwayXG
+        : null,
       recentAvgGoals,
       leagueFactor: leagueExplosionFactor(fixture.leagueSlug),
     },
     // ── Confidence gate inputs (selector.ts, Step 8) ────────────────────────
     // Which feeds supplied the real data drives the source-priority component;
     // the policy decides what happens to a low-confidence match.
-    sourceQuality: buildSourceQuality(enrichment, stats, runOpts?.statsFieldSources),
+    sourceQuality,
     confidence:    confidenceOptionsFromEnv(),
     // Ranking mode A (Classic 11-factor) / B (12-Factor) / C (Hybrid) /
     // D (Consensus) — the run option wins, then RANKING_MODE, defaulting to B.
@@ -2320,35 +2433,136 @@ export function runOracle(
     "λ(1H Goals)": expFHGoals.toFixed(3),
   };
 
-  // Deep stats vector
+  // Deep-stat values are observed fields only. Model lambdas (including
+  // league-baseline fallbacks) are kept out of this source-backed dashboard.
+  const contextFieldSources: Partial<Record<ContextDataField, string>> = {
+    ...(enrichment?.fieldSources as Partial<Record<ContextDataField, string>> | undefined),
+    ...(runOpts?.contextFieldSources ?? {}),
+  };
+  const sourceForContext = (field: ContextDataField): string | null =>
+    contextFieldSources[field]?.trim() || null;
+  const observedStat = (side: "home" | "away", fields: readonly StatKey[]) => {
+    for (const field of fields) {
+      const value = stats?.[side][field];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        return { value, source: runOpts?.statsFieldSources?.[side]?.[field] ?? null };
+      }
+    }
+    return { value: null, source: null };
+  };
+  const homeXgSource = stats?.home.xg != null
+    ? runOpts?.statsFieldSources?.home.xg ?? null
+    : sourceForContext("homeXG");
+  const awayXgSource = stats?.away.xg != null
+    ? runOpts?.statsFieldSources?.away.xg ?? null
+    : sourceForContext("awayXG");
+  const homeXgValue = realHomeXG;
+  const awayXgValue = realAwayXG;
+  const homeXga = observedStat("home", ["xga"]);
+  const awayXga = observedStat("away", ["xga"]);
+  // These dashboard fields are averages, not raw match counts. Goals scored
+  // uses the explicitly averaged last-five form field; canonical `goals` and
+  // `goalsConceded` may be a single-match score, so they are not substituted.
+  const homeGf = enrichment?.data.homeAvgGoalsLast5 != null
+    ? { value: enrichment.data.homeAvgGoalsLast5, source: sourceForContext("homeAvgGoalsLast5") }
+    : { value: null, source: null };
+  const awayGf = enrichment?.data.awayAvgGoalsLast5 != null
+    ? { value: enrichment.data.awayAvgGoalsLast5, source: sourceForContext("awayAvgGoalsLast5") }
+    : { value: null, source: null };
+  const homeGa = { value: null, source: null };
+  const awayGa = { value: null, source: null };
+  const homeSot = observedStat("home", ["shotsOnTarget"]);
+  const awaySot = observedStat("away", ["shotsOnTarget"]);
+  const homeCorners = observedStat("home", ["avgCornersPerGame"]);
+  const awayCorners = observedStat("away", ["avgCornersPerGame"]);
+  const homeCards = observedStat("home", ["avgCardsPerGame"]);
+  const awayCards = observedStat("away", ["avgCardsPerGame"]);
+  const homeFouls = observedStat("home", ["fouls"]);
+  const awayFouls = observedStat("away", ["fouls"]);
+  const homePossession = observedStat("home", ["possession"]);
+  const awayPossession = observedStat("away", ["possession"]);
+  const oddsProbabilities = deViggedFixtureOdds(fixture.odds);
+  const marketOddsSource = oddsProbabilities
+    ? fixture.odds?.provider?.trim() || null
+    : null;
+  const deepStatsProvenance: Partial<Record<DeepStatsValueKey, DeepStatsProvenance>> = {};
+  const addDeepStatProvenance = (
+    key: DeepStatsValueKey,
+    value: number | null,
+    source: string | null,
+    basis: DeepStatsProvenance["basis"] = "reported-stat",
+  ) => {
+    if (value !== null && source) deepStatsProvenance[key] = { source, basis };
+  };
+  addDeepStatProvenance("homeXg", homeXgValue, homeXgSource);
+  addDeepStatProvenance("awayXg", awayXgValue, awayXgSource);
+  addDeepStatProvenance("homeXga", homeXga.value, homeXga.source);
+  addDeepStatProvenance("awayXga", awayXga.value, awayXga.source);
+  addDeepStatProvenance(
+    "homeGfAvg", homeGf.value, homeGf.source,
+    enrichment?.data.homeAvgGoalsLast5 != null ? "team-form" : "reported-stat",
+  );
+  addDeepStatProvenance(
+    "awayGfAvg", awayGf.value, awayGf.source,
+    enrichment?.data.awayAvgGoalsLast5 != null ? "team-form" : "reported-stat",
+  );
+  addDeepStatProvenance("homeGaAvg", homeGa.value, homeGa.source);
+  addDeepStatProvenance("awayGaAvg", awayGa.value, awayGa.source);
+  addDeepStatProvenance("homeSotAvg", homeSot.value, homeSot.source);
+  addDeepStatProvenance("awaySotAvg", awaySot.value, awaySot.source);
+  addDeepStatProvenance("homeCornersAvg", homeCorners.value, homeCorners.source, "team-average");
+  addDeepStatProvenance("awayCornersAvg", awayCorners.value, awayCorners.source, "team-average");
+  addDeepStatProvenance("homeCardsAvg", homeCards.value, homeCards.source, "team-average");
+  addDeepStatProvenance("awayCardsAvg", awayCards.value, awayCards.source, "team-average");
+  addDeepStatProvenance("homeFoulsAvg", homeFouls.value, homeFouls.source);
+  addDeepStatProvenance("awayFoulsAvg", awayFouls.value, awayFouls.source);
+  addDeepStatProvenance("homePossessionPct", homePossession.value, homePossession.source);
+  addDeepStatProvenance("awayPossessionPct", awayPossession.value, awayPossession.source);
+
+  const homeGoalInput = realHomeXG != null ? "reported xG"
+    : hGf5 != null ? "reported last-five goals average"
+    : "league prior only (no team-specific goal evidence)";
+  const awayGoalInput = realAwayXG != null ? "reported xG"
+    : aGf5 != null ? "reported last-five goals average"
+    : "league prior only (no team-specific goal evidence)";
   const deepStats: DeepStatsVector = {
-    homeXg: expHG,
-    awayXg: expAG,
-    homeXga: stats?.home.xga ?? null,
-    awayXga: stats?.away.xga ?? null,
-    homeGfAvg: expHG,
-    homeGaAvg: expAG * 0.9,
-    awayGfAvg: expAG,
-    awayGaAvg: expHG * 0.9,
-    homeSotAvg: expHSot,
-    awaySotAvg: expASot,
-    homeCornersAvg: expHCorners,
-    awayCornersAvg: expACorners,
-    homeCardsAvg: expHCards,
-    awayCardsAvg: expACards,
-    homeFoulsAvg: expFouls * 0.52,
-    awayFoulsAvg: expFouls * 0.48,
-    homePossessionPct: Math.round(Math.min(Math.max(hPoss, 35), 65)),
-    awayPossessionPct: Math.round(Math.min(Math.max(100 - hPoss, 35), 65)),
-    marketHomeProb: Math.round(homeWin * 100),
-    marketDrawProb: Math.round(draw * 100),
-    marketAwayProb: Math.round(awayWin * 100),
-    sources: enrichmentSources(enrichment, realMarketPrices, stats, runOpts?.statsFieldSources),
+    provenance: deepStatsProvenance,
+    marketOddsSource,
+    homeXg: homeXgValue,
+    awayXg: awayXgValue,
+    homeXga: homeXga.value,
+    awayXga: awayXga.value,
+    homeGfAvg: homeGf.value,
+    homeGaAvg: homeGa.value,
+    awayGfAvg: awayGf.value,
+    awayGaAvg: awayGa.value,
+    homeSotAvg: homeSot.value,
+    awaySotAvg: awaySot.value,
+    homeCornersAvg: homeCorners.value,
+    awayCornersAvg: awayCorners.value,
+    homeCardsAvg: homeCards.value,
+    awayCardsAvg: awayCards.value,
+    homeFoulsAvg: homeFouls.value,
+    awayFoulsAvg: awayFouls.value,
+    homePossessionPct: homePossession.value,
+    awayPossessionPct: awayPossession.value,
+    marketHomeProb: oddsProbabilities ? Math.round(oddsProbabilities.home * 100) : null,
+    marketDrawProb: oddsProbabilities ? Math.round(oddsProbabilities.draw * 100) : null,
+    marketAwayProb: oddsProbabilities ? Math.round(oddsProbabilities.away * 100) : null,
+    sources: enrichmentSources(
+      enrichment,
+      realMarketPrices,
+      stats,
+      runOpts?.statsFieldSources,
+      contextFieldSources,
+      marketOddsSource,
+      modelBaselineFamilies,
+    ),
     matchContext: {
-      tactics: `${fixture.home.name} playing home with expected ${expHG.toFixed(1)} xG. Projected ${Math.round(hPoss)}% possession. ${homeWin > awayWin ? "Favourites" : "Underdogs"} according to model.`,
-      importance: `League fixture — ${fixture.leagueName}. Both teams incentivised for full points. Model expects ${expTotal.toFixed(1)} total goals.`,
-      playerMatchups: `${fixture.home.name} attack (${expHSot.toFixed(1)} SOT avg) vs ${fixture.away.name} defence. Away attack (${expASot.toFixed(1)} SOT avg) vs home GK (${expHSaves.toFixed(1)} saves exp).`,
-      biasStatement: "All probabilities generated from real ESPN data and statistical priors only. No manual adjustments, no editorial bias, no favourite-team boosting. Pure Bayesian inference.",
+      tactics: `Goal-model inputs: home ${homeGoalInput}; away ${awayGoalInput}. Model-implied home win probability ${(homeWin * 100).toFixed(0)}% (not an observed possession statistic).`,
+      importance: `League fixture — ${fixture.leagueName}. Model total-goals rate λ=${expTotal.toFixed(2)}; any league baseline is not team-specific evidence.`,
+      playerMatchups: `Reported shots on target: ${fixture.home.name} ${homeSot.value ?? "not reported"}; ${fixture.away.name} ${awaySot.value ?? "not reported"}. Missing saves/SOT are not substituted in this dashboard.`,
+      biasStatement: "Observed statistics remain unavailable when no provider reports them. League priors may be used as model-only baselines and are not represented as team-specific evidence; bookmaker odds and EV are shown only when real quotes exist.",
     },
   };
 
@@ -2357,19 +2571,29 @@ export function runOracle(
     ...Object.values(runOpts?.statsFieldSources?.home ?? {}),
     ...Object.values(runOpts?.statsFieldSources?.away ?? {}),
   ])];
+  const contextProviderNames = [...new Set([
+    ...Object.values(enrichment?.fieldSources ?? {}),
+    ...Object.values(runOpts?.contextFieldSources ?? {}),
+  ])];
   const dataSourceDescriptions = [
-    enrichment
-      ? `match context (${[...new Set(Object.values(enrichment.fieldSources))].join(" + ")})`
+    enrichment || contextProviderNames.length
+      ? `match context (${contextProviderNames.join(" + ") || "provider not reported"})`
       : null,
     statsProviderNames.length ? `canonical stats (${statsProviderNames.join(" + ")})` : null,
   ].filter((description): description is string => description !== null);
 
   const calibrationNotes: string[] = [
-    `xG model: Poisson on ${goalsGroundedOn === "xg" ? "reported xG" : goalsGroundedOn === "form" ? "real last-5 goals averages" : "the league baseline (form insufficient — no team read)"}, μ=${expTotal.toFixed(2)}`,
+    `Goal model: Poisson λ total=${expTotal.toFixed(2)}; home input=${homeGoalInput}; away input=${awayGoalInput}. League baselines are model-only, not team-specific evidence.`,
+    ...(modelBaselineFamilies.length
+      ? [`LOW CONFIDENCE / RANKING ONLY: league model baselines used for ${modelBaselineFamilies.join(", ")}; these are not team-specific evidence or betting approval.`]
+      : []),
     `${markets.length} markets generated across 18 families`,
     `${qualified.length} qualified (hitRate ≥ 50%), ${rejected.length} rejected`,
     `Confidence intervals: 90% Wilson on ${evidenceSamples} observed match(es)${evidenceSamples ? "" : " — no sample size available, interval not widened"}`,
-    `Data source: ${dataSourceDescriptions.join(" + ") || "ESPN fixture identity only"} — real data only`,
+    `Observed inputs: ${dataSourceDescriptions.join(" + ") || "ESPN fixture identity only"}; model-only fallbacks are distinguished from provider data.`,
+    ...(goalRateUsesLeaguePrior
+      ? ["Goal-data limitation: at least one team lacks reported xG and a recent-goals average; the league baseline is not team-specific evidence, so picks are low-confidence/rank-only."]
+      : []),
     ...(enrichment
       ? [
           `Enrichment provided: ${DATA_FIELDS.filter((f) => enrichment.data[f] !== null).join(", ") || "none"}`,
@@ -2377,9 +2601,12 @@ export function runOracle(
         ]
       : []),
     ...(realHomeXG != null || realAwayXG != null
-      ? [`λ grounded on REAL xG from aggregator: home ${realHomeXG?.toFixed(2) ?? "n/a"} / away ${realAwayXG?.toFixed(2) ?? "n/a"}`]
+      ? [`Reported xG: home ${realHomeXG?.toFixed(2) ?? "n/a"} (${homeXgSource ?? "source not reported"}); away ${realAwayXG?.toFixed(2) ?? "n/a"} (${awayXgSource ?? "source not reported"}).`]
       : []),
-    `De-vigged implied probs: H${Math.round(homeWin*100)}% D${Math.round(draw*100)}% A${Math.round(awayWin*100)}%`,
+    `Model 1X2 probabilities: H${Math.round(homeWin * 100)}% D${Math.round(draw * 100)}% A${Math.round(awayWin * 100)}% (not bookmaker-implied probabilities).`,
+    ...(oddsProbabilities
+      ? [`De-vigged bookmaker 1X2 probabilities${marketOddsSource ? ` from ${marketOddsSource}` : " (provider not reported)"}: H${Math.round(oddsProbabilities.home * 100)}% D${Math.round(oddsProbabilities.draw * 100)}% A${Math.round(oddsProbabilities.away * 100)}%.`]
+      : ["No complete 1X2 bookmaker quote reported; bookmaker-implied probabilities remain unavailable."]),
     `Bookmaker prices: ${pricedMarketCount}/${markets.length} generated markets matched to actual provider quotes; unpriced markets have no marketOdds, valueEdge, or Kelly estimate.`,
     ...(runOpts?.marketOddsAttempts?.length
       ? [`Odds provider trace: ${runOpts.marketOddsAttempts.map((attempt) => `${attempt.source}=${attempt.status} (${attempt.detail})`).join(" | ")}`]
@@ -2476,6 +2703,10 @@ export function runOracle(
     "λ Total Shots":   parseFloat((expHShots + expAShots).toFixed(3)),
   };
 
+  const sourceCompleteness = enrichmentCompleteness(enrichment, stats);
+  const dataCompletenessScore = modelBaselineFamilies.length
+    ? Math.min(sourceCompleteness, 59)
+    : sourceCompleteness;
   const lockedMatch: import("./types").LockedMatchObject = {
     homeTeam:              fixture.home.name,
     awayTeam:              fixture.away.name,
@@ -2484,11 +2715,11 @@ export function runOracle(
     date:                  fixture.date.slice(0, 10),
     timeUtc:               new Date(fixture.date).toISOString().slice(11, 16) + " UTC",
     tournamentStage:       "League Match",
-    refereeName:           "Assigned near kickoff",
-    weatherForecast:       "Live conditions applied",
+    refereeName:           "Not reported by feed",
+    weatherForecast:       "No weather feed integrated",
     keyInjuryFlags:        [],
-    dataCompletenessScore: enrichmentCompleteness(enrichment, stats),
-    fallbackMode:          enrichmentCompleteness(enrichment, stats) < 60,
+    dataCompletenessScore,
+    fallbackMode:          modelBaselineFamilies.length > 0 || sourceCompleteness < 60,
   };
 
   const predictInput: import("./types").PredictInput = {
@@ -2510,6 +2741,9 @@ export function runOracle(
       : {}),
     ...(runOpts?.statsFieldSources
       ? { fieldSources: cloneStatFieldSources(runOpts.statsFieldSources) }
+      : {}),
+    ...(Object.keys(contextFieldSources).length
+      ? { contextFieldSources: { ...contextFieldSources } }
       : {}),
     ...(runOpts?.statsSourcePriority
       ? { statsSourcePriority: [...runOpts.statsSourcePriority] }
@@ -2537,7 +2771,9 @@ export function runOracle(
     evaluatedCount,
     // Confidence gate output — lets the UI warn (or hide) low-confidence matches.
     confidence,
-    lowConfidence: confidence?.lowConfidence ?? false,
+    lowConfidence: Boolean(
+      confidence?.lowConfidence || modelBaselineFamilies.length > 0 || selection.registryFallback,
+    ),
   };
 }
 
@@ -2573,20 +2809,19 @@ function tableInfoFor(
 /**
  * Async oracle entry — the full multi-source pipeline:
  *
- *   1. fetchExternalMatchData() walks the source priority list (cache →
- *      cooldowns → 15s budget per source) and normalises the first real
- *      values it finds into ExternalMatchData.
- *   2. If EVERY source failed, the match is UNPLAYABLE: a critical error is
- *      logged and null is returned — no picks are generated for it, ever
- *      (integrity over volume: no fabricated data, no fake picks).
+ *   1. The legacy context mesh and canonical stats capability registry run
+ *      independently, alongside bookmaker-quote enrichment; a null/empty
+ *      result from one path never short-circuits the others.
+ *   2. The match is unrankable only when neither the context mesh nor the
+ *      canonical stats mesh contributes a usable real field. League priors
+ *      may inform a clearly labeled model fallback but never become reported
+ *      team statistics or substitute for source-backed selector inputs.
  *   3. League standings (football-data.org) are resolved for title-race /
- *      relegation stakes on top of the aggregator's table positions.
- *   4. runOracle() ranks every generated market with dynamically
- *      redistributed factor weights (see selector.ts) and fills the Top 10.
- *   5. The match-level confidence gate scores the resulting pick set
- *      (calibration 50% / factor coverage 30% / source priority 20%) and, when
- *      it lands below the threshold, reduces the pick count (or skips the
- *      match) so only high-confidence matches are bet at full size.
+ *      relegation stakes on top of the source-provided table positions.
+ *   4. runOracle() ranks the available market registry and the selector's
+ *      full-registry fallback remains explicitly rank-only, never approval.
+ *   5. The match-level confidence gate scores the resulting pick set and its
+ *      provenance; low-evidence goal-rate fallbacks are separately surfaced.
  */
 export interface OracleStatsOptions {
   /**
@@ -2701,19 +2936,60 @@ async function fetchOracleMarketOdds(fixture: FixtureLite): Promise<OracleMarket
   }
 }
 
+function hasUsableCanonicalStats(stats: CanonicalMatchStats | null): boolean {
+  if (!stats) return false;
+  return [...Object.values(stats.home), ...Object.values(stats.away)].some((value) =>
+    value !== null && value !== undefined &&
+    (typeof value !== "number" || (Number.isFinite(value) && value >= 0)) &&
+    (typeof value !== "string" || value.trim().length > 0),
+  );
+}
+
+function hasUsableContextData(enrichment: EnrichmentOutcome | null): boolean {
+  if (!enrichment) return false;
+  return DATA_FIELDS.some((field) => hasUsableContextValue(enrichment.data[field]));
+}
+
+interface OracleSourceBundle {
+  enrichment: EnrichmentOutcome | null;
+  statsTrace: StatsFetchResult;
+  marketOdds: OracleMarketOdds;
+}
+
+/** Fetch the independent source meshes concurrently; one empty/failing mesh
+ * must never short-circuit another source path. */
+async function fetchOracleSources(
+  fixture: FixtureLite,
+  opts?: OracleStatsOptions,
+): Promise<OracleSourceBundle> {
+  const contextPromise = fetchExternalMatchData(fixture).catch((error): null => {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(`[oracle][context] match enrichment failed for ${fixture.home.name} vs ${fixture.away.name}: ${detail}`);
+    return null;
+  });
+  const statsPromise = fetchOracleStats(fixture, opts);
+  const oddsPromise = fetchOracleMarketOdds(fixture);
+  const [enrichment, statsTrace, marketOdds] = await Promise.all([
+    contextPromise,
+    statsPromise,
+    oddsPromise,
+  ]);
+  return { enrichment, statsTrace, marketOdds };
+}
+
 export async function runOracleWithStandings(
   fixture: FixtureLite,
   opts?: OracleStatsOptions,
 ): Promise<OracleResult | null> {
-  // ── Step 1+2: multi-source enrichment with the unplayable guard ──────────
-  const enrichment = await fetchExternalMatchData(fixture);
-  if (!enrichment) {
-    // fetchExternalMatchData already logged the CRITICAL error with per-source
-    // statuses. Mark unplayable: skip the match — no reliable ranking is
-    // possible without real data, so none is produced.
+  // Run the legacy context, canonical statistics, and bookmaker quote meshes
+  // independently. A null/empty context response is not a reason to skip the
+  // canonical capability registry.
+  const { enrichment, statsTrace, marketOdds } = await fetchOracleSources(fixture, opts);
+  const stats = statsTrace.stats;
+  if (!hasUsableContextData(enrichment) && !hasUsableCanonicalStats(stats)) {
+    console.error(`[oracle] no usable real context or canonical stats for ${fixture.home.name} vs ${fixture.away.name}; no ranking generated`);
     return null;
   }
-  const marketOddsPromise = fetchOracleMarketOdds(fixture);
 
   // ── Step 3: standings for match-importance (best-effort, fail-soft) ──────
   let tables: TableContext | undefined;
@@ -2730,14 +3006,7 @@ export async function runOracleWithStandings(
     // or is excluded with its weight redistributed by the selector.
   }
 
-  // ── Step 3.5: canonical match stats (full aggregator trace, fail-soft) ───
-  // Use the canonical 12-source chain and preserve the field-level attribution
-  // and provider attempts in the legacy Oracle result.
-  const statsTrace = await fetchOracleStats(fixture, opts);
-  const stats = statsTrace.stats;
-
-  // ── Step 4: rank all markets and fill the Top 10 with real data only ─────
-  const marketOdds = await marketOddsPromise;
+  // ── Step 4: rank with every real contribution and retain both traces ────
   const pricedFixture = { ...fixture, odds: marketOdds.odds };
   return runOracle(pricedFixture, tables, enrichment, stats, {
     rankingMode: opts?.rankingMode,
@@ -2765,10 +3034,11 @@ export async function runOracleAllModesWithStandings(
 ): Promise<Map<RankingMode, OracleResult>> {
   const out = new Map<RankingMode, OracleResult>();
 
-  // ── Step 1+2: multi-source enrichment with the unplayable guard ──────────
-  const enrichment = await fetchExternalMatchData(fixture);
-  if (!enrichment) return out;
-  const marketOddsPromise = fetchOracleMarketOdds(fixture);
+  // Fetch context, canonical stats, and odds independently. Continue whenever
+  // either real context or canonical stats contributes at least one field.
+  const { enrichment, statsTrace, marketOdds } = await fetchOracleSources(fixture, opts);
+  const stats = statsTrace.stats;
+  if (!hasUsableContextData(enrichment) && !hasUsableCanonicalStats(stats)) return out;
 
   // ── Step 3: standings for match-importance (best-effort, fail-soft) ──────
   let tables: TableContext | undefined;
@@ -2785,12 +3055,7 @@ export async function runOracleAllModesWithStandings(
     // or is excluded with its weight redistributed by the selector.
   }
 
-  // ── Step 3.5: canonical match stats (full aggregator trace, fail-soft) ───
-  const statsTrace = await fetchOracleStats(fixture, opts);
-  const stats = statsTrace.stats;
-
   // ── Step 4: one ranking pass per mode over the shared fetch results ──────
-  const marketOdds = await marketOddsPromise;
   const pricedFixture = { ...fixture, odds: marketOdds.odds };
   for (const mode of ALL_RANKING_MODES) {
     out.set(mode, runOracle(pricedFixture, tables, enrichment, stats, {

@@ -1744,7 +1744,12 @@ function scoreMarketConfidenceClassic(
     return { score: 0.8 };
   }
   const odds = context?.odds ?? null;
-  if (!odds) {
+  const hasMoneyLine = [odds?.homeML, odds?.drawML, odds?.awayML].some(
+    (value) => typeof value === "number" && Number.isFinite(value) && value !== 0,
+  );
+  const hasTotalLine = typeof odds?.overUnder === "number" &&
+    Number.isFinite(odds.overUnder) && odds.overUnder > 0;
+  if (!odds || (!hasMoneyLine && !hasTotalLine)) {
     return {
       score: 0.5,
       available: false,

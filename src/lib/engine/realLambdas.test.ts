@@ -373,6 +373,40 @@ describe("buildRealLambdas — observed secondary fields only", () => {
     expect(rejected.lambdaStatuses.homeCorners.reason).toMatch(/at least 3/);
   });
 
+  it("does not reinterpret raw corner/card event counts as pre-match rates", () => {
+    const rawCounts = buildRealLambdas(
+      fixture(),
+      null,
+      undefined,
+      canonicalStats(
+        { corners: 8, yellowCards: 3, redCards: 1 },
+        { corners: 5, yellowCards: 2, redCards: 0 },
+      ),
+    );
+    expect(rawCounts.lam.homeCorners).toBeNull();
+    expect(rawCounts.lam.awayCorners).toBeNull();
+    expect(rawCounts.lam.homeCards).toBeNull();
+    expect(rawCounts.lam.awayCards).toBeNull();
+    expect(rawCounts.lambdaStatuses.homeCorners.status).toBe("insufficient_data");
+    expect(rawCounts.lambdaStatuses.homeCards.status).toBe("insufficient_data");
+    expect(rawCounts.deepStats.homeCornersAvg).toBeNull();
+    expect(rawCounts.deepStats.homeCardsAvg).toBeNull();
+
+    const averages = buildRealLambdas(
+      fixture(),
+      null,
+      undefined,
+      canonicalStats(
+        { corners: 8, yellowCards: 3, avgCornersPerGame: 5.25, avgCardsPerGame: 1.6 },
+        { corners: 5, yellowCards: 2, avgCornersPerGame: 4.1, avgCardsPerGame: 2.2 },
+      ),
+    );
+    expect(averages.lam.homeCorners).toBe(5.25);
+    expect(averages.lam.awayCorners).toBe(4.1);
+    expect(averages.lam.homeCards).toBe(1.6);
+    expect(averages.lam.awayCards).toBe(2.2);
+  });
+
   it("uses observed interception/dribbling fields only, never tackles or pressing proxies", () => {
     const observed = buildRealLambdas(
       fixture(),
