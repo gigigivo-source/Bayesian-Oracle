@@ -626,8 +626,9 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
    * Chip-only view for the Consecutive Goals markets: when active, the Top-10
    * section is replaced by the 3 Consecutive Goals markets (scores, hit rates
    * and explanations). These markets are scored by the engine exactly like all
-   * others but are never ranked into top1/top3/top5/top10 — this chip is their
-   * dedicated access point.
+   * others but are normally excluded from top1/top3/top5/top10 — this chip is
+   * their dedicated access point. Registry fallback may promote a non-rejected
+   * entry for rank-only Top-1 while preserving its unverifiable status.
    */
   const [consecutiveView, setConsecutiveView] = useState(false);
 
@@ -687,6 +688,15 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   // Derived view for the currently-selected ranking mode — purely client-side.
   const activePayload: RankingPayload | null = cached?.rankings[selectedMode] ?? null;
   const result = activePayload?.prediction ?? null;
+  // Keep the display Top-1 populated from the ranked list if an older or
+  // partial response omitted the dedicated top1 array.
+  const primaryTopPick = result?.top1[0];
+  const topPick = isRenderableTopPick(primaryTopPick)
+    ? primaryTopPick
+    : result?.top10.find(isRenderableTopPick) ?? null;
+  const rankOnlyTopPick = Boolean(
+    result && topPick && (result.registryFallback || topPick !== primaryTopPick),
+  );
   const summary = cached?.summary ?? null;
   const valueBets = activePayload?.valueBets ?? [];
   const availableValueBets = valueBets.filter((valueBet) =>
@@ -702,7 +712,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
     return [...list].sort((a, b) => b.hitRate - a.hitRate);
   }, [result, familyFilter]);
 
-  /** The 3 chip-only Consecutive Goals markets (scored, but never ranked). */
+  /** The 3 Consecutive Goals chip markets, normally excluded from ranking. */
   const consecutiveMarkets: Market[] = useMemo(() => {
     if (!result) return [];
     return result.markets.filter((m) => m.family === "Consecutive Goals");
@@ -821,8 +831,8 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                   {s.label}
                 </button>
               ))}
-              {/* Dedicated chip for the chip-only Consecutive Goals markets —
-                  scored by every engine factor but never ranked into the Top 10. */}
+              {/* Dedicated chip for Consecutive Goals markets — normally
+                  excluded from Top-10 ranking; rank-only fallback preserves status. */}
               <button
                 onClick={() => {
                   setConsecutiveView((v) => !v);
@@ -959,27 +969,36 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             </div>
 
             {/* Top Pick */}
-            {result.top1[0] ? (
+            {topPick ? (
               <Section
                 id="sec-top-pick"
-                title="HIGH-LIKELIHOOD TOP PICK"
+                title={rankOnlyTopPick ? "RANKED MARKET — VERIFY STATUS" : "HIGH-LIKELIHOOD TOP PICK"}
                 subtitle={`Data Completeness ${formatFixed(result.match.dataCompletenessScore, 0)}% · ${formatFixed(result.qualifiedMarkets, 0)}/${formatFixed(result.totalMarkets, 0)} Markets Scanned`}
               >
                 <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 p-5 shadow-inner">
+                  {rankOnlyTopPick ? (
+                    <p role="status" className="mb-3 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-xs text-amber-200">
+                      {result.registryFallback
+                        ? "Normal qualification gates returned no conventional picks. This is a registry ranking only, not a betting approval."
+                        : "No primary Top-1 was supplied; showing the first ranked registry market for visibility only."}
+                      {topPick.verifiable === false ? " The market is not verifiable from the available result feed." : ""}
+                      {topPick.rejected ? ` Rejected: ${topPick.rejectReason ?? "insufficient evidence"}.` : ""}
+                    </p>
+                  ) : null}
                   <div className="flex flex-wrap items-center gap-3">
-                    <GradeBadge grade={result.top1[0].grade} />
-                    <span className="text-xl font-bold text-amber-200">{result.top1[0].name}</span>
+                    <GradeBadge grade={topPick.grade} />
+                    <span className="text-xl font-bold text-amber-200">{topPick.name}</span>
                     <span className="rounded bg-emerald-500/20 px-2.5 py-1 text-xs font-bold text-emerald-300 border border-emerald-500/30">
-                      {result.top1[0].selection}
+                      {topPick.selection}
                     </span>
                   </div>
                   <div className="mt-3">
-                    <ConfidenceBar value={result.top1[0].hitRate} lower={result.top1[0].ciLower} upper={result.top1[0].ciUpper} />
+                    <ConfidenceBar value={topPick.hitRate} lower={topPick.ciLower} upper={topPick.ciUpper} />
                   </div>
                   <div className="mt-3 text-sm text-slate-300 flex flex-wrap gap-4 font-mono">
-                    <span>Fair Odds (Worst Case): <strong className="text-amber-300">{formatFixed(result.top1[0].fairOddsWorst, 2)}</strong></span>
-                    <span>MQS: <strong className="text-slate-100">{formatFixed(result.top1[0].mqs, 1)}/10</strong></span>
-                    <span>Disagreement Index: <strong className="text-slate-100">{formatPercentPoints(result.top1[0].disagreementIndex)}</strong></span>
+                    <span>Fair Odds (Worst Case): <strong className="text-amber-300">{formatFixed(topPick.fairOddsWorst, 2)}</strong></span>
+                    <span>MQS: <strong className="text-slate-100">{formatFixed(topPick.mqs, 1)}/10</strong></span>
+                    <span>Disagreement Index: <strong className="text-slate-100">{formatPercentPoints(topPick.disagreementIndex)}</strong></span>
                   </div>
                 </div>
               </Section>
@@ -1048,13 +1067,13 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               dataSource={dataSource}
             />
 
-            {/* Top 10 — or the chip-only Consecutive Goals view (never ranked) */}
+            {/* Top 10 — or the dedicated Consecutive Goals chip view */}
             <Section
               id="sec-top-10"
               title={consecutiveView ? "🎯 CONSECUTIVE GOALS MARKETS" : "TOP 10 HIGHEST HIT RATE MARKETS"}
               subtitle={
                 consecutiveView
-                  ? "3 goals in a row without opponent scoring in between — scored by every engine factor, but never ranked into the Top 10"
+                  ? "3 goals in a row without opponent scoring in between — normally excluded from Top-10 rankings; rank-only fallback status remains visible"
                   : "Every pick contains rationale: Why Qualified · Why Selected · Why Outcome is Possible"
               }
             >
@@ -1336,6 +1355,13 @@ const MODE_LABEL: Record<RankingMode, string> = {
   D: "D (Consensus)",
 };
 
+function isRenderableTopPick(market: Market | undefined): market is Market {
+  return !!market && market.rejected === false &&
+    typeof market.id === "string" && market.id.trim().length > 0 &&
+    typeof market.name === "string" && market.name.trim().length > 0 &&
+    typeof market.selection === "string" && market.selection.trim().length > 0;
+}
+
 function pickLabel(m: Market | undefined): string {
   if (!m) return "—";
   return m.name;
@@ -1357,7 +1383,10 @@ function RankingDebugPanel({
   cached: CachedRankings | null;
   dataSource: "cache" | "api";
 }) {
-  const top1 = result.top1[0];
+  const primaryTop1 = result.top1[0];
+  const top1 = isRenderableTopPick(primaryTop1)
+    ? primaryTop1
+    : result.top10.find(isRenderableTopPick);
   const cachedAt = cached ? formatUtcTime(cached.timestamp) : null;
   const sourceLabel =
     dataSource === "cache" && cachedAt
@@ -1381,13 +1410,18 @@ function RankingDebugPanel({
           Ranking: {MODE_LABEL[selectedMode]}
         </span>
         <span className="text-amber-200">
-          Top 1: {top1 ? pickLabel(top1) : "—"}
+          Top 1: {top1 ? pickLabel(top1) : "No eligible non-rejected market"}
         </span>
         <span className="text-slate-300">
           Score: {isFiniteNumber(top1?.compositeScore) ? formatStat(top1.compositeScore, 3, "Insufficient Data") : "Insufficient Data"}
         </span>
         <span className="text-slate-400">{sourceLabel}</span>
       </div>
+      {result.registryFallback ? (
+        <p role="status" className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">
+          Registry fallback: normal qualification gates returned no conventional picks. Top-1 is the best-ranked non-rejected registry entry when available; any unverified status is preserved. This ranking is not a betting approval.
+        </p>
+      ) : null}
 
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
         {(["A", "B", "C", "D"] as RankingMode[]).map((mode) => (

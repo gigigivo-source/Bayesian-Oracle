@@ -16,6 +16,7 @@ import { MarketEngine, type CorrectScoreGrid, type MarketLambdaSet } from "./mar
 import {
   selectTopPicks,
   isRankingExcluded,
+  sourceTierOf,
   type ImportanceContext,
   type RankingContext,
   type SelectOptions,
@@ -237,8 +238,16 @@ function assemble(
   // The corrected score grid the 1X2 + Correct Score families were priced from
   // — published only when both goal rates are available.
   const marketLambdas: MarketLambdaSet = realLam ?? lam;
-  const { markets, scoreGrid, omittedMarketFamilies } =
-    buildMarketsOnce(match, marketLambdas, realStatuses);
+  const marketBuild = buildMarketsOnce(match, marketLambdas, realStatuses);
+  // The generated registry is cached across the four concurrent mode runs, but
+  // selectors attach mode-specific factors/composite scores to Market objects.
+  // Give each mode a shallow copy so one ranking cannot overwrite another's
+  // returned scores or the shared registry cache.
+  const markets = marketBuild.markets.map((market) => ({
+    ...market,
+    factors: market.factors ? { ...market.factors } : undefined,
+  }));
+  const { scoreGrid, omittedMarketFamilies } = marketBuild;
   const selectionOptions = realStatuses
     ? { ...opts, lambdaStatuses: realStatuses }
     : opts;
@@ -251,7 +260,10 @@ function assemble(
     confidenceMap[m.id] = 1 - i / Math.max(1, rankOrder.length - 1);
   });
 
-  const selection = selectTopPicks(qualified, lam, match.homeTeam, match.awayTeam, confidenceMap, selectionOptions);
+  // Pass the complete generated registry. The selector keeps its normal
+  // qualification pipeline, then ranks the whole registry as a visible fallback
+  // only if those gates would otherwise return no Top-10 picks.
+  const selection = selectTopPicks(markets, lam, match.homeTeam, match.awayTeam, confidenceMap, selectionOptions);
   const { top10, top5, top3, top1 } = selection;
 
   // Chip-only families (Consecutive Goals) never occupy ranked/tiered output
@@ -297,10 +309,17 @@ function assemble(
     ...(displayStatuses ? { lambdaStatuses: displayStatuses } : {}),
     omittedMarketFamilies,
     markets, top1, top3, top5, top10,
+    registryFallback: selection.registryFallback ?? false,
     safeMode, ultraSafe, rejected, familyCounts,
     totalMarkets:    markets.length,
     qualifiedMarkets: qualified.length,
-    calibrationNotes: [...extraNotes, "Market families were evaluated only when their required lambda inputs were available."],
+    calibrationNotes: [
+      ...extraNotes,
+      "Market families were evaluated only when their required lambda inputs were available.",
+      ...(selection.registryFallback
+        ? ["Full-registry ranking fallback used: normal qualification gates returned no picks. Fallback entries retain their original rejection/verifiability flags and are rank-only, not betting approval."]
+        : []),
+    ],
     generatedAt:     new Date().toISOString(),
   };
 }
@@ -737,16 +756,38 @@ function buildRankingContext(fx: FixtureLite, sum: MatchSummary | null): Ranking
 }
 
 /** Source provenance for the confidence gate + all-data-mesh factor. */
-function buildSourceQuality(
+export function buildSourceQuality(
   sum:      MatchSummary | null,
   stats:    CanonicalMatchStats | null,
   profiles?: RealProfiles,
 ): SourceQualityContext {
-  const sources = new Set<string>(["espn"]);
-  if (stats?.metadata.source) sources.add(stats.metadata.source);
-  for (const p of [profiles?.home, profiles?.away]) {
-    for (const prov of p?.providers ?? []) sources.add(prov);
+  const sources = new Set<string>();
+  const addSource = (source: string | null | undefined) => {
+    if (source?.trim()) sources.add(source.trim());
+  };
+
+  for (const form of [sum?.homeForm, sum?.awayForm]) {
+    if (form) addSource(form.source ?? "ESPN");
   }
+  if (sum?.odds) addSource(sum.odds.provider ?? "ESPN");
+  if (
+    sum?.h2h?.length || sum?.lineupAvailable ||
+    sum?.homeFormation || sum?.awayFormation
+  ) addSource("ESPN");
+  addSource(stats?.metadata.source);
+  for (const source of stats?.metadata.sources ?? []) addSource(source);
+  for (const profile of [profiles?.home, profiles?.away]) {
+    for (const provider of profile?.providers ?? []) addSource(provider);
+  }
+
+  // Report the highest-trust source that actually contributed a field; do not
+  // claim ESPN when this request only had a fixture and an OpenFootball form.
+  const tierOrder = { high: 0, medium: 1, low: 2, unknown: 3 } as const;
+  const contributingSources = [...sources];
+  const primarySource = contributingSources.sort((a, b) =>
+    tierOrder[sourceTierOf(a)] - tierOrder[sourceTierOf(b)],
+  )[0] ?? null;
+
   // Field coverage: which real signals this route actually carried.
   const fields = [
     sum?.homeForm, sum?.awayForm, sum?.odds,
@@ -756,8 +797,8 @@ function buildSourceQuality(
   ];
   const filled = fields.filter((f) => f != null && f !== undefined).length;
   return {
-    primarySource:       "espn",
-    contributingSources: [...sources],
+    primarySource,
+    contributingSources,
     fieldCoverage:       filled / fields.length,
   };
 }

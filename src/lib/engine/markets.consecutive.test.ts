@@ -117,6 +117,7 @@ describe("MarketEngine Consecutive Goals registry integration", () => {
       expect(m.family).toBe("Consecutive Goals");
       expect(m.selection).toBe("No");
       expect(m.rejected).toBe(false);
+      expect(m.rejectReason).toBeUndefined();
       expect(typeof m.hitRate).toBe("number");
       expect(m.hitRate).toBeGreaterThan(0);
       expect(m.hitRate).toBeLessThan(1);

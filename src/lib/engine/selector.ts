@@ -265,17 +265,17 @@ const VERIFIABLE = new Set([
   "Match Result", "Double Chance", "Draw No Bet / Asian Handicap",
 ]);
 
-// ─── Chip-only markets (never ranked) ─────────────────────────────────────────
+// ─── Chip-only markets (excluded from normal rankings) ─────────────────────────
 //
 // Markets in these families are scored EXACTLY like every other market (they
 // pass through the same 12-factor composite in `scoreMarket`) but are excluded
-// from ALL ranked output arrays — top1 / top3 / top5 / top10 in every ranking
-// mode. They are only reachable through the dedicated UI chip (🎯 Consecutive
-// Goals) in the match detail panel. The factor breakdown and composite score
-// are still attached to every scored market so the chip view can render them.
+// from normal Top-N output. If every normal market fails qualification, the
+// rank-only registry fallback may promote the best valid, non-rejected entry
+// to Top-1; its unverified status remains visible and it is not betting approval.
+// The factor breakdown and composite score remain attached for the chip view.
 export const RANKING_EXCLUDED_FAMILIES = ["Consecutive Goals"] as const;
 
-/** True when a market must never occupy a Top-N / ranked output slot. */
+/** True when a market is excluded from normal ranking and penalized in fallback ranking. */
 export function isRankingExcluded(m: Market): boolean {
   return (RANKING_EXCLUDED_FAMILIES as readonly string[]).includes(m.family);
 }
@@ -2074,9 +2074,9 @@ export function selectTopPicksClassic(
       return s;
     });
 
-  // Chip-only families (Consecutive Goals) are scored exactly like every other
-  // market — factor breakdown + composite attached for the dedicated UI chip —
-  // then excluded from every ranked output array (top1/top3/top5/top10).
+  // Chip-only families (Consecutive Goals) are scored like every other market,
+  // then excluded from this normal ranking function's Top-N arrays. The public
+  // selector wrapper may promote a valid non-rejected entry only in registry fallback.
   for (const s of scored) {
     s.market.factors = labelledFactorsClassic(s);
     s.market.compositeScore = Math.round(s.composite * 100) / 100;
@@ -2591,8 +2591,8 @@ export interface MatchConfidence {
   level:          "HIGH" | "LOW" | "VERY_LOW";
   /** True when the score is below the configured threshold. */
   lowConfidence:  boolean;
-  /** What the gate did: full Top-10, reduced pick set, or skipped match. */
-  action:         "full" | "reduced" | "skipped";
+  /** What the gate did; registry-fallback means picks are shown for ranking only. */
+  action:         "full" | "reduced" | "skipped" | "registry-fallback";
   /** Number of picks actually returned after the gate. */
   picksReturned:  number;
   threshold:      number;
@@ -2843,6 +2843,8 @@ export interface SelectionResult {
   confidence?:     MatchConfidence;
   /** Human-readable confidence lines for the per-match monitoring log. */
   confidenceLog?:  string[];
+  /** True when no normal-ranked pick survived and the full registry was surfaced. */
+  registryFallback?: boolean;
 }
 
 const EMPTY_SELECTION = (reason: string, gaps: string[] = []): SelectionResult => ({
@@ -2882,6 +2884,361 @@ function hardSafetyRejectReason(
   return null;
 }
 
+// ─── Full-registry fallback ranking ───────────────────────────────────────────
+
+interface RegistryFallbackCandidate {
+  market: Market;
+  classic: ClassicMarketScore;
+  balanced: MarketScore;
+  hybridComposite: number;
+  hybridHitRate: number;
+  hybridMarginUnits: number;
+  hybridFactorCoverage: number;
+}
+
+function scoreFullRegistry(
+  markets: Market[],
+  lam: NullableLambdaSet,
+  homeName: string,
+  awayName: string,
+  confidenceMap?: Record<string, number>,
+  opts?: SelectOptions,
+): RegistryFallbackCandidate[] {
+  return markets.map((market) => {
+    const classic = scoreMarketClassic(market, lam, homeName, awayName, confidenceMap, opts);
+    const balanced = scoreMarket(market, lam, homeName, awayName, confidenceMap, opts);
+    const classicCoverage = (ALL_CLASSIC_KEYS.length - classic.excludedFactors.length) / ALL_CLASSIC_KEYS.length;
+    const balancedCoverage = (ALL_FACTOR_KEYS.length - balanced.excludedFactors.length) / ALL_FACTOR_KEYS.length;
+    const hybridHitRate = (classic.effectiveHitRate + balanced.effectiveHitRate) / 2;
+    return {
+      market,
+      classic,
+      balanced,
+      hybridComposite: (classic.composite + balanced.composite) / 2,
+      hybridHitRate,
+      hybridMarginUnits: (classic.marginUnits + balanced.marginUnits) / 2,
+      hybridFactorCoverage: (classicCoverage + balancedCoverage) / 2,
+    };
+  });
+}
+
+function fallbackComposite(candidate: RegistryFallbackCandidate, mode: RankingMode): number {
+  if (mode === "A") return candidate.classic.composite;
+  if (mode === "C" || mode === "D") return candidate.hybridComposite;
+  return candidate.balanced.composite;
+}
+
+function fallbackHitRate(candidate: RegistryFallbackCandidate, mode: RankingMode): number {
+  if (mode === "A") return candidate.classic.effectiveHitRate;
+  if (mode === "C" || mode === "D") return candidate.hybridHitRate;
+  return candidate.balanced.effectiveHitRate;
+}
+
+function fallbackFactorCoverage(candidate: RegistryFallbackCandidate, mode: RankingMode): number {
+  if (mode === "A") {
+    return (ALL_CLASSIC_KEYS.length - candidate.classic.excludedFactors.length) / ALL_CLASSIC_KEYS.length;
+  }
+  if (mode === "C" || mode === "D") return candidate.hybridFactorCoverage;
+  return (ALL_FACTOR_KEYS.length - candidate.balanced.excludedFactors.length) / ALL_FACTOR_KEYS.length;
+}
+
+function fallbackVerifiable(candidate: RegistryFallbackCandidate): boolean {
+  return typeof candidate.market.verifiable === "boolean"
+    ? candidate.market.verifiable
+    : candidate.balanced.verifiable;
+}
+
+function isValidNonRejectedRegistryMarket(market: Market): boolean {
+  return market.rejected === false &&
+    typeof market.id === "string" && market.id.trim().length > 0 &&
+    typeof market.name === "string" && market.name.trim().length > 0 &&
+    typeof market.selection === "string" && market.selection.trim().length > 0;
+}
+
+/**
+ * Registry fallback keeps the normal qualification, settlement and safety
+ * rules as ranking preferences, not exclusion gates. That distinction means a
+ * populated registry still yields a visible ranking when every market is
+ * flagged, unverified, below the backfill floor, or fails the usual safety
+ * filters. The original Market flags and rejection reasons are not changed.
+ */
+function compareRegistryFallbackPriority(
+  a: RegistryFallbackCandidate,
+  b: RegistryFallbackCandidate,
+  mode: RankingMode,
+  homeName: string,
+  awayName: string,
+  context: RankingContext | null,
+): number {
+  const priority = (candidate: RegistryFallbackCandidate): number[] => [
+    Number(isRankingExcluded(candidate.market)),
+    Number(!fallbackVerifiable(candidate)),
+    Number(injurySeverityBlocksMarket(candidate.market, context, homeName, awayName)),
+    Number(isBlockedTeamSpecificUnder35Goals(candidate.market, homeName, awayName)),
+    Number(candidate.market.rejected),
+    Number(fallbackHitRate(candidate, mode) < MIN_BACKFILL_CALIBRATION_HIT_RATE),
+  ];
+  const aPriority = priority(a);
+  const bPriority = priority(b);
+  for (let i = 0; i < aPriority.length; i++) {
+    if (aPriority[i] !== bPriority[i]) return aPriority[i] - bPriority[i];
+  }
+
+  const coverageDiff = fallbackFactorCoverage(b, mode) - fallbackFactorCoverage(a, mode);
+  if (Math.abs(coverageDiff) > 1e-9) return coverageDiff;
+  const compositeDiff = fallbackComposite(b, mode) - fallbackComposite(a, mode);
+  if (Math.abs(compositeDiff) > 1e-6) return compositeDiff;
+  const hitDiff = fallbackHitRate(b, mode) - fallbackHitRate(a, mode);
+  if (Math.abs(hitDiff) > 1e-6) return hitDiff;
+  const marginA = mode === "A" ? a.classic.marginUnits : mode === "B" ? a.balanced.marginUnits : a.hybridMarginUnits;
+  const marginB = mode === "A" ? b.classic.marginUnits : mode === "B" ? b.balanced.marginUnits : b.hybridMarginUnits;
+  if (Math.abs(marginB - marginA) > 1e-6) return marginB - marginA;
+  return a.market.id.localeCompare(b.market.id);
+}
+
+function diversifyRegistryFallback<T extends { market: Market }>(ordered: T[]): T[] {
+  const seen = new Set<string>();
+  const distinct: T[] = [];
+  const repeats: T[] = [];
+  for (const candidate of ordered) {
+    const key = statKey(candidate.market);
+    if (seen.has(key)) repeats.push(candidate);
+    else {
+      seen.add(key);
+      distinct.push(candidate);
+    }
+  }
+  return [...distinct, ...repeats];
+}
+
+function selectFromFullRegistry(
+  markets: Market[],
+  lam: NullableLambdaSet,
+  homeName: string,
+  awayName: string,
+  confidenceMap: Record<string, number> | undefined,
+  opts: SelectOptions | undefined,
+  mode: RankingMode,
+  originalReason: string,
+): SelectionResult {
+  const scored = scoreFullRegistry(markets, lam, homeName, awayName, confidenceMap, opts);
+  const context = opts?.context ?? null;
+  const sortMode = (sortBy: RankingMode) => diversifyRegistryFallback(
+    [...scored].sort((a, b) =>
+      compareRegistryFallbackPriority(a, b, sortBy, homeName, awayName, context),
+    ),
+  );
+
+  let selected: RegistryFallbackCandidate[];
+  let consensusScores: Array<ConsensusScore & { candidate: RegistryFallbackCandidate }> = [];
+  let bestNonRejectedTop1: RegistryFallbackCandidate | undefined;
+  const rankedA = sortMode("A");
+  const rankedB = sortMode("B");
+  const rankedC = sortMode("C");
+  const rankMap = (ordered: RegistryFallbackCandidate[]) =>
+    new Map(ordered.map((candidate, index) => [candidate, index + 1]));
+  const ranksA = rankMap(rankedA);
+  const ranksB = rankMap(rankedB);
+  const ranksC = rankMap(rankedC);
+  if (mode === "A") {
+    selected = rankedA.slice(0, 10);
+    bestNonRejectedTop1 = rankedA.find((candidate) =>
+      isValidNonRejectedRegistryMarket(candidate.market),
+    );
+  } else if (mode === "B") {
+    selected = rankedB.slice(0, 10);
+    bestNonRejectedTop1 = rankedB.find((candidate) =>
+      isValidNonRejectedRegistryMarket(candidate.market),
+    );
+  } else if (mode === "C") {
+    selected = rankedC.slice(0, 10);
+    bestNonRejectedTop1 = rankedC.find((candidate) =>
+      isValidNonRejectedRegistryMarket(candidate.market),
+    );
+  } else {
+    consensusScores = scored.map((candidate) => {
+      const rankA = ranksA.get(candidate) ?? scored.length + 1;
+      const rankB = ranksB.get(candidate) ?? scored.length + 1;
+      const rankC = ranksC.get(candidate) ?? scored.length + 1;
+      return {
+        candidate,
+        market: candidate.market,
+        rankA,
+        rankB,
+        rankC,
+        avgRank: (rankA + rankB + rankC) / 3,
+        rankCComposite: candidate.hybridComposite,
+      };
+    });
+    const rankedConsensus = diversifyRegistryFallback(
+      consensusScores.sort((a, b) => {
+        const rankDiff = a.avgRank - b.avgRank;
+        if (Math.abs(rankDiff) > 1e-9) return rankDiff;
+        const compositeDiff = b.rankCComposite - a.rankCComposite;
+        if (Math.abs(compositeDiff) > 1e-9) return compositeDiff;
+        return compareRegistryFallbackPriority(
+          a.candidate,
+          b.candidate,
+          "D",
+          homeName,
+          awayName,
+          context,
+        );
+      }),
+    );
+    bestNonRejectedTop1 = rankedConsensus.find((entry) =>
+      isValidNonRejectedRegistryMarket(entry.candidate.market),
+    )?.candidate;
+    selected = rankedConsensus.slice(0, 10).map((entry) => entry.candidate);
+  }
+
+  // Promote the highest-ranked valid, non-rejected registry market for this
+  // mode when one exists. It may be a chip-only or unverifiable market, so
+  // preserve those flags and label the result as rank-only in the UI. If the
+  // registry has no such market, keep the ranked Top-10 but leave Top-1 empty.
+  if (bestNonRejectedTop1) {
+    selected = [
+      bestNonRejectedTop1,
+      ...selected.filter((candidate) => candidate !== bestNonRejectedTop1),
+    ].slice(0, 10);
+  }
+
+  // Keep the Top-10 visible from scored registry rows even if no valid,
+  // non-rejected candidate exists. In that case the dedicated Top-1 stays empty;
+  // no rejected market is relabeled as an eligible Top-1.
+  let picks = selected.map((candidate) => candidate.market);
+  picks = applyTop1ExplosionBan(picks, homeName, awayName, opts);
+  if (bestNonRejectedTop1 && !isValidNonRejectedRegistryMarket(picks[0])) {
+    const firstCleanNonRejected = picks.find((market) =>
+      isValidNonRejectedRegistryMarket(market) && !explosionRiskBlocked(market, opts),
+    );
+    const promoted = firstCleanNonRejected ?? bestNonRejectedTop1.market;
+    picks = [promoted, ...picks.filter((market) => market !== promoted)].slice(0, 10);
+  }
+  const selectedById = new Map(selected.map((candidate) => [candidate.market.id, candidate]));
+  for (const market of picks) {
+    const fallbackCandidate = selectedById.get(market.id);
+    if (fallbackCandidate && typeof market.verifiable !== "boolean") {
+      market.verifiable = fallbackCandidate.balanced.verifiable;
+    }
+    if (mode === "A") {
+      const candidate = selectedById.get(market.id);
+      if (!candidate) continue;
+      market.factors = labelledFactorsClassic(candidate.classic);
+      market.compositeScore = Math.round(candidate.classic.composite * 100) / 100;
+    } else if (mode === "B" || mode === "C") {
+      const candidate = selectedById.get(market.id);
+      if (!candidate) continue;
+      market.factors = labelledFactors(candidate.balanced);
+      market.compositeScore = Math.round(fallbackComposite(candidate, mode) * 100) / 100;
+    } else {
+      const candidate = consensusScores.find((entry) => entry.market.id === market.id);
+      if (!candidate) continue;
+      market.factors = {
+        "Consensus Avg Rank": Math.round(candidate.avgRank * 1000) / 1000,
+        "Rank A Position": candidate.rankA,
+        "Rank B Position": candidate.rankB,
+        "Rank C Position": candidate.rankC,
+        "Rank C Tiebreak Score": Math.round(candidate.rankCComposite * 1000) / 1000,
+      };
+      market.compositeScore = Math.round(candidate.avgRank * 1000) / 1000;
+    }
+  }
+
+  const selectedCandidates = picks
+    .map((market) => selectedById.get(market.id))
+    .filter((candidate): candidate is RegistryFallbackCandidate => candidate !== undefined);
+  const confidenceOptions = resolveConfidenceOptions(opts?.confidence);
+  const confidenceCandidatesA = mode === "D" ? rankedA.slice(0, 10) : selectedCandidates;
+  const confidenceCandidatesB = mode === "D" ? rankedB.slice(0, 10) : selectedCandidates;
+  const confidenceA = computeMatchConfidenceClassic(
+    confidenceCandidatesA.map((candidate) => candidate.classic),
+    opts,
+  );
+  const confidenceB = computeMatchConfidence(
+    confidenceCandidatesB.map((candidate) => candidate.balanced),
+    opts,
+  );
+  const confidenceC = averageMatchConfidence(confidenceA, confidenceB, confidenceOptions);
+  const confidence = mode === "A"
+    ? confidenceA
+    : mode === "B"
+      ? confidenceB
+      : mode === "D"
+        ? averageThreeMatchConfidence(confidenceA, confidenceB, confidenceC, confidenceOptions, picks.length)
+        : confidenceC;
+  if (confidence) {
+    confidence.action = "registry-fallback";
+    confidence.picksReturned = picks.length;
+    confidence.summary =
+      `Full-registry ranking returned ${picks.length} market(s) despite the normal qualification gates; ` +
+      `confidence ${confidence.scorePct.toFixed(1)}% (${confidence.level}) vs ` +
+      `${(confidence.threshold * 100).toFixed(0)}% threshold. This is a ranking fallback, not a betting approval.`;
+    confidence.reasons.unshift(
+      "Full-registry fallback is rank-only: rejected, unverified, and safety-filtered markets are retained with their original flags; review them before use.",
+    );
+  }
+
+  const modeLabel = mode === "A" ? "Classic 11-factor" : mode === "B" ? "12-factor" : mode === "C" ? "Hybrid A+B" : "Consensus A+B+C";
+  const fallbackNote =
+    `Full-registry fallback ranked ${markets.length} market(s) with ${modeLabel}; ` +
+    "qualification, verifiability, safety, calibration and chip-only rules were retained as ranking preferences, not exclusion filters. " +
+    (bestNonRejectedTop1
+      ? "Top-1 is the highest-ranked valid, non-rejected registry market for this mode; its original verifiability status is preserved."
+      : "No valid, non-rejected registry market was available for a Top-1.");
+  const gaps = new Set<string>([
+    `Normal selector returned no picks: ${originalReason}`,
+    fallbackNote,
+  ]);
+  const missingFactors = new Set<FactorKey | ClassicFactorKey>();
+  const rankingNotes: string[] = [];
+  const weightLog = [fallbackNote];
+  for (const candidate of selectedCandidates) {
+    candidate.classic.gaps.forEach((gap) => gaps.add(gap));
+    candidate.balanced.gaps.forEach((gap) => gaps.add(gap));
+    candidate.classic.excludedFactors.forEach((factor) => missingFactors.add(factor));
+    candidate.balanced.excludedFactors.forEach((factor) => missingFactors.add(factor));
+    if (mode === "A") rankingNotes.push(candidate.classic.notes);
+    else if (mode === "B") rankingNotes.push(candidate.balanced.notes);
+    else rankingNotes.push(
+      `hybrid composite=${candidate.hybridComposite.toFixed(3)} ` +
+      `(A Classic=${candidate.classic.composite.toFixed(3)} + B 12-Factor=${candidate.balanced.composite.toFixed(3)})`,
+    );
+  }
+  if (mode === "D") {
+    rankingNotes.splice(0, rankingNotes.length, ...picks.map((market) => {
+      const candidate = consensusScores.find((entry) => entry.market.id === market.id);
+      return candidate ? consensusNote(candidate) : `${market.name} · ${market.selection}`;
+    }));
+    weightLog.push("Consensus D uses the average full-registry rank position from A, B and C; lower average rank wins.");
+  }
+  if (confidence) {
+    confidence.reasons.push(fallbackNote);
+  }
+  const confidenceLog = confidence
+    ? [confidence.summary, ...confidence.reasons.map((reason) => `· ${reason}`)]
+    : undefined;
+
+  console.warn(
+    `[selector][registry-fallback] ${homeName} vs ${awayName} — ` +
+    `${mode} returned ${picks.length}/${Math.min(10, markets.length)} picks from ${markets.length} registry markets; ${originalReason}`,
+  );
+
+  return {
+    top1: isValidNonRejectedRegistryMarket(picks[0]) ? picks.slice(0, 1) : [],
+    top3: picks.slice(0, 3),
+    top5: picks.slice(0, 5),
+    top10: picks,
+    gaps: [...gaps],
+    rankingNotes,
+    weightLog,
+    missingFactors: [...missingFactors],
+    confidence,
+    confidenceLog,
+    registryFallback: true,
+  };
+}
+
 // ─── Main selector ────────────────────────────────────────────────────────────
 
 export function selectTopPicks(
@@ -2892,19 +3249,28 @@ export function selectTopPicks(
   confidenceMap?: Record<string, number>,
   opts?:          SelectOptions,
 ): SelectionResult {
-
   const rankingMode = resolveRankingMode(opts);
   console.log(rankingModeLogLine(rankingMode));
-  if (rankingMode === 'A') {
-    return rankClassic(markets, lam, homeName, awayName, confidenceMap, opts);
-  }
-  if (rankingMode === 'C') {
-    return rankHybrid(markets, lam, homeName, awayName, confidenceMap, opts);
-  }
-  if (rankingMode === 'D') {
-    return rankConsensus(markets, lam, homeName, awayName, confidenceMap, opts);
-  }
-  return rankNew(markets, lam, homeName, awayName, confidenceMap, opts);
+  const normalSelection = rankingMode === "A"
+    ? rankClassic(markets, lam, homeName, awayName, confidenceMap, opts)
+    : rankingMode === "C"
+      ? rankHybrid(markets, lam, homeName, awayName, confidenceMap, opts)
+      : rankingMode === "D"
+        ? rankConsensus(markets, lam, homeName, awayName, confidenceMap, opts)
+        : rankNew(markets, lam, homeName, awayName, confidenceMap, opts);
+
+  if (markets.length === 0 || normalSelection.top10.length > 0) return normalSelection;
+
+  return selectFromFullRegistry(
+    markets,
+    lam,
+    homeName,
+    awayName,
+    confidenceMap,
+    opts,
+    rankingMode,
+    normalSelection.skipped ?? "no normal-qualified ranked market remained",
+  );
 }
 
 /** Rank B — balanced 12-factor engine (no mode dispatch). */
@@ -2930,8 +3296,9 @@ export function rankNew(
 
   // Chip-only families (Consecutive Goals) are scored EXACTLY like every other
   // market — the full 12-factor composite + factor breakdown is attached here
-  // so the dedicated UI chip can render scores — but they are then excluded
-  // from every ranked output array below (top1/top3/top5/top10).
+  // so the dedicated UI chip can render scores — but this normal-ranking
+  // function excludes them from Top-N output. Registry fallback is handled by
+  // the public selector wrapper.
   for (const s of scored) {
     s.market.factors = labelledFactors(s);
     s.market.compositeScore = Math.round(s.composite * 100) / 100;
@@ -3324,8 +3691,8 @@ export function rankHybrid(
 
   // Chip-only families (Consecutive Goals) are scored by BOTH engines exactly
   // like every other market — the averaged composite + 12-factor breakdown are
-  // attached here for the dedicated UI chip — then excluded from every ranked
-  // output array (top1/top3/top5/top10).
+  // attached here for the dedicated UI chip — then excluded from this normal
+  // ranking function's Top-N output. Registry fallback is handled by the wrapper.
   for (const s of scored) {
     s.market.factors = labelledFactors(s.balanced);
     s.market.compositeScore = Math.round(s.composite * 100) / 100;

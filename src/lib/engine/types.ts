@@ -94,6 +94,8 @@ export interface Market {
   disagreementIndex: number;
   rejected:          boolean;
   rejectReason?:     string;
+  /** Whether the market can be settled from the available result feed; set explicitly on registry-fallback picks. */
+  verifiable?:       boolean;
   niche:             boolean;
   reason?:           string;          // summary rationale
   explanation?:      PickExplanation; // 3-part deep rationale
@@ -316,6 +318,8 @@ export interface EngineResult {
   top3:              Market[];
   top5:              Market[];
   top10:             Market[];
+  /** True when the selector populated ranked panels from the full registry fallback. */
+  registryFallback?: boolean;
   safeMode:          Market[];
   ultraSafe:         Market[];
   rejected:          Market[];

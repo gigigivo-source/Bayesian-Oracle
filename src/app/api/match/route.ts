@@ -11,6 +11,7 @@ import { fetchSummary, type FixtureLite } from "@/lib/espn";
 import type { RankingMode } from "@/lib/engine/selector";
 import { resolveRankingMode } from "@/lib/engine/selector";
 import { runEngineFromRealWithProfiles, evaluateFinishedMatch } from "@/lib/engine";
+import { loadOpenFootballRecentForm } from "@/lib/engine/openFootballForm";
 import { findValueBets, type BookmakerOdds, type ValueBet } from "@/lib/engine/value";
 import { evaluateLeg } from "@/lib/settlement/evaluate";
 import { searchFixture, getMultiBookOdds } from "@/lib/apiFootball";
@@ -192,7 +193,7 @@ async function buildPersistRows(
   const writes = emptyWrites();
   // ── Post-match: fetch real boxscore, verify Top-10 ──────────────────────────
   let boxscore: Record<string, number> | null = null;
-  if (fixture.state === "post" && fixture.home.score !== null) {
+  if (fixture.state === "post" && fixture.home.score !== null && !prediction.registryFallback) {
     boxscore = await fetchBoxscore(fixture.leagueSlug, fixture.id);
     evaluateFinishedMatch(fixture, prediction, boxscore);
 
@@ -286,23 +287,27 @@ async function buildPersistRows(
     }
   }
 
-  // ── The full prediction (all states) ────────────────────────────────────────
-  writes.prediction = {
-    matchLabel:       `${fixture.home.name} vs ${fixture.away.name}`,
-    homeTeam:         fixture.home.name,
-    awayTeam:         fixture.away.name,
-    league:           fixture.leagueName,
-    leagueSlug:       fixture.leagueSlug,
-    eventId:          fixture.id,
-    matchDate:        fixture.date.slice(0, 10),
-    tournamentStage:  prediction.match.tournamentStage ?? "",
-    topPick:          prediction.top1[0]?.name ?? "N/A",
-    topHitRate:       prediction.top1[0]?.hitRate ?? 0,
-    totalMarkets:     prediction.totalMarkets,
-    qualifiedMarkets: prediction.qualifiedMarkets,
-    dataCompleteness: prediction.match.dataCompletenessScore,
-    result:           prediction,
-  };
+  // Registry fallback is visible in the live API response for diagnosis only.
+  // Do not persist it as a normal prediction row that downstream dashboards
+  // could mistake for an approved pick.
+  if (!prediction.registryFallback) {
+    writes.prediction = {
+      matchLabel:       `${fixture.home.name} vs ${fixture.away.name}`,
+      homeTeam:         fixture.home.name,
+      awayTeam:         fixture.away.name,
+      league:           fixture.leagueName,
+      leagueSlug:       fixture.leagueSlug,
+      eventId:          fixture.id,
+      matchDate:        fixture.date.slice(0, 10),
+      tournamentStage:  prediction.match.tournamentStage ?? "",
+      topPick:          prediction.top1[0]?.name ?? "N/A",
+      topHitRate:       prediction.top1[0]?.hitRate ?? 0,
+      totalMarkets:     prediction.totalMarkets,
+      qualifiedMarkets: prediction.qualifiedMarkets,
+      dataCompleteness: prediction.match.dataCompletenessScore,
+      result:           prediction,
+    };
+  }
 
   return { writes, boxscore };
 }
@@ -436,7 +441,9 @@ function computeValueBets(
   bookOdds: BookmakerOdds | null,
   fixture: FixtureLite,
 ): ValueBet[] {
-  if (!bookOdds || fixture.state !== "pre") return [];
+  // Registry fallback picks are ranked for visibility only, never treated as
+  // value bets even if another qualified row in the registry has a price.
+  if (!bookOdds || fixture.state !== "pre" || prediction.registryFallback) return [];
   return findValueBets(
     prediction.markets,
     bookOdds,
@@ -984,7 +991,12 @@ async function handlePost(req: Request): Promise<Response> {
     return Response.json({ error: "Unknown league." }, { status: 400 });
   }
 
-  const summary = await fetchSummary(fixture.leagueSlug, fixture.id);
+  const fetchedSummary = await fetchSummary(fixture.leagueSlug, fixture.id);
+  // ESPN summary can be unavailable for a scheduled fixture. Use only actual,
+  // completed current-season scores from OpenFootball to fill missing form;
+  // if fewer than the minimum number of results exist for either side, keep
+  // the form/lambdas absent rather than inventing a baseline.
+  const summary = await loadOpenFootballRecentForm(fixture, fetchedSummary);
 
   // For LIVE matches, fetch current in-play stats so the engine can calibrate
   // against live reality

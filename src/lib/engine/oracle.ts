@@ -2147,13 +2147,14 @@ export function runOracle(
     `Most likely HT-FT combination from Poisson model`, "PENDING"
   ));
 
-  // ── FAMILY 19: Consecutive Goals (chip-only, never ranked) ─────────────────
+  // ── FAMILY 19: Consecutive Goals (normally chip-only) ───────────────────────
   // "Team scores 3 goals in a row without the opponent scoring in between".
   // Uses the same exact run-length model as the MarketEngine registry (each
   // goal belongs to the home side with share λH/(λH+λA), Poisson-weighted
   // total). These markets are scored by the selector exactly like every other
-  // market, but the selector excludes the "Consecutive Goals" family from ALL
-  // ranked output arrays — they are only reachable via the dedicated UI chip.
+  // market, but normal rankings exclude the "Consecutive Goals" family. A
+  // rank-only registry fallback may promote one non-rejected entry to Top-1,
+  // with verifiability retained; the dedicated UI chip remains their usual view.
   const consecTotal   = Math.max(0.01, expHG + expAG);
   const consecShare   = clampNum(expHG / consecTotal, 0.02, 0.98);
   const consecPHome   = probRunOfAtLeast(consecShare, consecTotal, 3);
@@ -2239,11 +2240,9 @@ export function runOracle(
   const qualified = markets.filter((m) => !m.rejected);
   const rejected  = markets.filter((m) => m.rejected);
 
-  // Rank via the shared multi-factor selector (every qualified market is scored
-  // across the balanced 12-factor composite — deep statistical analysis, all
-  // data mesh, stats, tactical analysis, match importance, player vs player
-  // forms, deep statistical vector, zero bias, form, conditional λ values,
-  // Poisson, statistics all states filled — and ranked by composite score).
+  // Rank via the shared multi-factor selector. Pass the full generated registry
+  // so a non-empty market set can still be ranked for display if every market
+  // is flagged by the normal qualification gates.
   const lam = toLambdaSet({
     homeGoals: expHG, awayGoals: expAG, totalGoals: expTotal,
     homeCorners: expHCorners, awayCorners: expACorners,
@@ -2254,7 +2253,7 @@ export function runOracle(
     fouls: expFouls, offsides: expOffsides,
     goalKicks: expGoalKicks, throwIns: expThrowIns ?? 0,
   });
-  const selection = selectTopPicks(qualified, lam, hn, an, undefined, {
+  const selection = selectTopPicks(markets, lam, hn, an, undefined, {
 
     homeTable: tables?.home ??
       (enrichment?.data.leagueTablePositionHome != null
@@ -2390,6 +2389,9 @@ export function runOracle(
       ? ["Stats provider trace: cached canonical merge reused; no provider calls made in this request."]
       : []),
     `Ranked by balanced 12-factor composite (deep-analysis/data-mesh/stats/tactical/importance/pvp-form/deep-vector/zero-bias/form/conditional-λ/poisson/states-filled) with dynamic weight redistribution — unavailable factors are excluded and remaining weights rescaled to Σ=100% (no neutral stand-ins)`,
+    ...(selection.registryFallback
+      ? ["Full-registry ranking fallback used: normal qualification gates returned no picks. Fallback entries retain their original rejection/verifiability flags and are rank-only, not betting approval."]
+      : []),
     top1[0]
       ? `Pinned Top-1: ${top1[0].name} · ${top1[0].selection}`
       : (selection.skipped ?? "No Top-1 — match skipped or no eligible market"),
@@ -2430,7 +2432,9 @@ export function runOracle(
           ? `LOW CONFIDENCE — match skipped by the gate: the engine is not confident enough to bet it.`
           : confidence.action === "reduced"
             ? `LOW CONFIDENCE — pick count reduced to the safest ${confidence.picksReturned} to protect the hit rate.`
-            : `LOW CONFIDENCE — full Top-${confidence.picksReturned} returned with a warning flag for the UI.`,
+            : confidence.action === "registry-fallback"
+              ? `LOW CONFIDENCE — ${confidence.picksReturned} registry markets are ranked for visibility only; do not treat them as betting approval.`
+              : `LOW CONFIDENCE — full Top-${confidence.picksReturned} returned with a warning flag for the UI.`,
       );
     }
 
@@ -2518,6 +2522,7 @@ export function runOracle(
     top3,
     top5,
     top10,
+    registryFallback: selection.registryFallback ?? false,
     safeMode,
     ultraSafe,
     rejected,

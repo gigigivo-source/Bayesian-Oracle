@@ -84,6 +84,7 @@ const prediction = {
   top3: [],
   top5: [],
   top10: [missingDataPick],
+  registryFallback: true,
   safeMode: [],
   ultraSafe: [],
   rejected: [],
@@ -151,11 +152,13 @@ describe("MatchDetail null-safe rendering", () => {
     });
 
     const text = container?.textContent ?? "";
-    expect(text).toContain("Insufficient Data — no eligible top pick is available for this match.");
+    expect(text).toContain("RANKED MARKET — VERIFY STATUS");
+    expect(text).toContain("Normal qualification gates returned no conventional picks.");
     expect(text).toContain("Total Goals Over 2.5");
     expect(text).toContain("Over 2.5");
     expect(text).toContain("Insufficient Data");
     expect(text).not.toContain("NaN");
+    expect(text).not.toContain("Top 1: —");
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
 
     const factorToggle = Array.from(container?.querySelectorAll("button") ?? [])
@@ -166,6 +169,38 @@ describe("MatchDetail null-safe rendering", () => {
     });
 
     expect(container?.textContent).toContain("Insufficient Data");
+    expect(container?.textContent).not.toContain("Top 1: —");
     expect(container?.textContent).not.toContain("NaN");
+  });
+
+  it("does not display a rejected registry market as Top-1", async () => {
+    const rejectedPick = { ...missingDataPick, rejected: true, rejectReason: "Insufficient data" } as Market;
+    const rejectedPrediction = {
+      ...prediction,
+      top1: [rejectedPick],
+      top10: [rejectedPick],
+      markets: [rejectedPick],
+      rejected: [rejectedPick],
+      registryFallback: true,
+    } as EngineResult;
+    const payload = { prediction: rejectedPrediction, boxscore: null, valueBets: [] };
+    rankingsCache().set(fixture.id, {
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings: { A: payload, B: payload, C: payload, D: payload },
+      timestamp: Date.now(),
+    });
+
+    await act(async () => {
+      root?.render(createElement(MatchDetail, { fixture, onClose: vi.fn() }));
+    });
+
+    const text = container?.textContent ?? "";
+    expect(text).toContain("Top 1: No eligible non-rejected market");
+    expect(text).toContain("Insufficient Data — no eligible top pick is available for this match.");
+    expect(text).not.toContain("RANKED MARKET — VERIFY STATUS");
+    expect(text).not.toContain("Top 1: —");
   });
 });
