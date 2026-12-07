@@ -6,6 +6,7 @@ import type { StatField } from "@/lib/data/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
 import type { BookmakerOdds } from "@/lib/engine/value";
 import { formatStat } from "@/lib/utils";
+import { OracleFieldLifecyclePanel } from "./OracleFieldLifecyclePanel";
 import {
   ConfidenceBar,
   formatFixed,
@@ -74,6 +75,124 @@ function factorBarColor(v: number): string {
   if (v >= 0.70) return "bg-amber-400";
   if (v >= 0.55) return "bg-cyan-400";
   return "bg-rose-400";
+}
+
+function PickQualificationBadge({
+  qualified,
+  title,
+}: {
+  qualified: boolean;
+  title: string;
+}) {
+  return (
+    <span
+      data-testid="pick-qualification-badge"
+      data-qualification={qualified ? "betting-qualified" : "rank-only"}
+      title={title}
+      className={`inline-flex rounded-full border px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${
+        qualified
+          ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-200"
+          : "border-amber-400/40 bg-amber-400/10 text-amber-200"
+      }`}
+    >
+      {qualified ? "BETTING-QUALIFIED" : "RANK-ONLY / LOW CONFIDENCE"}
+    </span>
+  );
+}
+
+type DeepStatQualificationMetric = "xG" | "xGA" | "shots on target";
+
+interface DeepStatQualificationEvidence {
+  metric: DeepStatQualificationMetric;
+  sources: string[];
+}
+
+const DEEP_STAT_QUALIFICATION_THRESHOLD = 2;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isKnownLocalDatasetSource(source: string): boolean {
+  const normalized = source.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return normalized.includes("oracleacademy") || normalized.includes("localdataset");
+}
+
+function isLiveOrPythonScraperProvenance(provenance: unknown): provenance is Record<string, unknown> {
+  if (!isRecord(provenance)) return false;
+  const sourceName = provenance.source_name;
+  if (typeof sourceName !== "string" || !sourceName.trim()) return false;
+  if (provenance.fetch_method === "python_scraper") return true;
+  if (provenance.fetch_method !== undefined) return false;
+  return !isKnownLocalDatasetSource(sourceName);
+}
+
+function observedLifecycleSources(fields: unknown, aliases: readonly string[]): string[] {
+  if (!isRecord(fields)) return [];
+  for (const alias of aliases) {
+    const state = fields[alias];
+    if (!isRecord(state) || state.status !== "observed" || !Array.isArray(state.observations)) continue;
+    const sources = state.observations.flatMap((observation) => {
+      if (!isRecord(observation) || !isFiniteNumber(observation.value)) return [];
+      const provenance = observation.provenance;
+      if (!isLiveOrPythonScraperProvenance(provenance)) return [];
+      const sourceName = String(provenance.source_name);
+      const sourceKind = provenance.fetch_method === "python_scraper" ? "python_scraper" : "live";
+      return [`${sourceName} [${sourceKind}]`];
+    });
+    if (sources.length > 0) return [...new Set(sources)];
+  }
+  return [];
+}
+
+function reportedShotSources(deepStats: DeepStatsVector | undefined): string[] {
+  if (!deepStats || !isRecord(deepStats.provenance)) return [];
+  const values = deepStats as unknown as Record<string, unknown>;
+  const provenance = deepStats.provenance as Record<string, unknown>;
+  const sources: string[] = [];
+  for (const key of ["homeSotAvg", "awaySotAvg", "homeShotsAvg", "awayShotsAvg"]) {
+    const value = values[key];
+    const lineage = provenance[key];
+    if (!isFiniteNumber(value) || !isRecord(lineage) || lineage.basis !== "reported-stat") continue;
+    if (typeof lineage.source !== "string" || !lineage.source.trim() || isKnownLocalDatasetSource(lineage.source)) continue;
+    sources.push(`${lineage.source} [reported-stat]`);
+  }
+  return [...new Set(sources)];
+}
+
+function deepStatQualificationEvidence(result: EnrichedEngineResult): DeepStatQualificationEvidence[] {
+  const fields = result.statsFieldLifecycle;
+  const metricSources: DeepStatQualificationEvidence[] = [
+    {
+      metric: "xG",
+      sources: observedLifecycleSources(fields, ["team_xG", "match_xG"]),
+    },
+    {
+      metric: "xGA",
+      sources: observedLifecycleSources(fields, ["team_xGA", "match_xGA"]),
+    },
+    {
+      metric: "shots on target",
+      sources: [
+        ...observedLifecycleSources(fields, [
+          "shots_on_target",
+          "team_shots_on_target",
+          "match_shots_on_target",
+          "shots",
+        ]),
+        ...reportedShotSources(result.deepStats),
+      ],
+    },
+  ];
+  return metricSources
+    .filter(({ sources }) => sources.length > 0)
+    .map(({ metric, sources }) => ({ metric, sources: [...new Set(sources)] }));
+}
+
+function formatDeepStatQualification(evidence: readonly DeepStatQualificationEvidence[]): string {
+  const qualifiedMetrics = evidence.map(({ metric, sources }) => `${metric} (${sources.join(", ")})`);
+  return `${evidence.length}/3 qualifying observed metrics; ${DEEP_STAT_QUALIFICATION_THRESHOLD} required` +
+    (qualifiedMetrics.length ? `: ${qualifiedMetrics.join("; ")}` : ". No eligible live/Python-scraper provenance was reported.");
 }
 
 function RankingFactorsToggle({ market }: { market: Market }) {
@@ -695,9 +814,31 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const topPick = isRenderableTopPick(primaryTopPick)
     ? primaryTopPick
     : result?.top10.find(isRenderableTopPick) ?? null;
-  const rankOnlyTopPick = Boolean(
-    result && topPick && (result.registryFallback || topPick !== primaryTopPick),
+  const deepStatEvidence = result ? deepStatQualificationEvidence(result) : [];
+  const deepStatEvidenceSummary = formatDeepStatQualification(deepStatEvidence);
+  const deepStatThresholdMet = deepStatEvidence.length >= DEEP_STAT_QUALIFICATION_THRESHOLD;
+  // The mixed-field 80% API quality label is necessary but is not a substitute
+  // for the Constitution's advanced-metric gate. Require two observed xG/xGA/
+  // shot metrics from live or python_scraper provenance as well.
+  const bettingQualifiedTopPick = Boolean(
+    result && topPick && topPick === primaryTopPick &&
+    !result.registryFallback && !result.match.fallbackMode &&
+    result.top10Criteria?.dataQuality === "Real" && deepStatThresholdMet,
   );
+  const rankOnlyTopPick = Boolean(result && topPick && !bettingQualifiedTopPick);
+  const deepStatGateMessage = `Deep-stat gate: ${deepStatEvidenceSummary}.`;
+  const rankOnlyReason = result?.registryFallback
+    ? `Normal qualification gates returned no conventional picks; this is a registry ranking only. ${deepStatGateMessage}`
+    : result?.match.fallbackMode
+      ? `The engine marked this match as fallback/low-confidence evidence. ${deepStatGateMessage}`
+      : result?.top10Criteria?.dataQuality !== "Real"
+        ? `The general stats-coverage gate is not Real. ${deepStatGateMessage}`
+        : !deepStatThresholdMet
+          ? `Deep-stat threshold not met. ${deepStatGateMessage}`
+          : "No primary Top-1 was supplied; this is the first ranked market for visibility only.";
+  const qualificationTitle = bettingQualifiedTopPick
+    ? `Primary selector pick; Constitution deep-stat threshold met. ${deepStatEvidenceSummary}.`
+    : `Rank-only / low-confidence display. ${rankOnlyReason}`;
   const summary = cached?.summary ?? null;
   const valueBets = activePayload?.valueBets ?? [];
   const availableValueBets = valueBets.filter((valueBet) =>
@@ -928,6 +1069,10 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               </Section>
             ) : null}
 
+            {result.statsFieldLifecycle !== undefined ? (
+              <OracleFieldLifecyclePanel fields={result.statsFieldLifecycle} />
+            ) : null}
+
             {/* MATCH INTELLIGENCE CONTEXT */}
             {result.deepStats?.matchContext ? (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -974,19 +1119,24 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             {topPick ? (
               <Section
                 id="sec-top-pick"
-                title={rankOnlyTopPick ? "RANKED MARKET — VERIFY STATUS" : "HIGH-LIKELIHOOD TOP PICK"}
+                title={rankOnlyTopPick ? "RANKED MARKET — VERIFY STATUS" : "BETTING-QUALIFIED TOP PICK"}
                 subtitle={`Data Completeness ${formatFixed(result.match.dataCompletenessScore, 0)}% · ${formatFixed(result.qualifiedMarkets, 0)}/${formatFixed(result.totalMarkets, 0)} Markets Scanned`}
               >
                 <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 p-5 shadow-inner">
-                  {rankOnlyTopPick ? (
-                    <p role="status" className="mb-3 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-xs text-amber-200">
-                      {result.registryFallback
-                        ? "Normal qualification gates returned no conventional picks. This is a registry ranking only, not a betting approval."
-                        : "No primary Top-1 was supplied; showing the first ranked registry market for visibility only."}
-                      {topPick.verifiable === false ? " The market is not verifiable from the available result feed." : ""}
-                      {topPick.rejected ? ` Rejected: ${topPick.rejectReason ?? "insufficient evidence"}.` : ""}
-                    </p>
-                  ) : null}
+                  <div className="mb-3 flex flex-wrap items-center gap-2">
+                    <PickQualificationBadge qualified={bettingQualifiedTopPick} title={qualificationTitle} />
+                    {rankOnlyTopPick ? (
+                      <p role="status" className="text-xs text-amber-200">
+                        {rankOnlyReason} Not betting approval.
+                        {topPick.verifiable === false ? " The market is not verifiable from the available result feed." : ""}
+                        {topPick.rejected ? ` Rejected: ${topPick.rejectReason ?? "insufficient evidence"}.` : ""}
+                      </p>
+                    ) : (
+                      <p role="status" className="text-xs text-emerald-200">
+                        {deepStatEvidenceSummary}
+                      </p>
+                    )}
+                  </div>
                   <div className="flex flex-wrap items-center gap-3">
                     <GradeBadge grade={topPick.grade} />
                     <span className="text-xl font-bold text-amber-200">{topPick.name}</span>
@@ -1085,7 +1235,19 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               <MarketTable
                 markets={consecutiveView ? consecutiveMarkets : result.top10}
                 showDeepExplanation={true}
-                renderPickFooter={(m) => <RankingFactorsToggle market={m} />}
+                renderPickFooter={(m) => {
+                  const isPrimaryPick = m.id === topPick?.id;
+                  const pickIsBettingQualified = bettingQualifiedTopPick && isPrimaryPick && !consecutiveView;
+                  const badgeTitle = isPrimaryPick
+                    ? qualificationTitle
+                    : "Secondary ranked markets are rank-only; only the primary Top-1 can be Betting-Qualified.";
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <PickQualificationBadge qualified={pickIsBettingQualified} title={badgeTitle} />
+                      <RankingFactorsToggle market={m} />
+                    </div>
+                  );
+                }}
               />
             </Section>
 

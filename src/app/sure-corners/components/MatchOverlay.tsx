@@ -1,6 +1,7 @@
 "use client";
 
 import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
+import { OracleFieldLifecyclePanel } from "../../_components/OracleFieldLifecyclePanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { TeamBadge, formatUtcDateTime, utcFixtureStatus } from "../../_components/ui";
 import {
@@ -65,7 +66,7 @@ export interface SureCornerMatch {
   confidence: "HIGH";
   realStats: true;
   statsSource: string;
-  /** Optional source lifecycle metadata; the existing field rendering is unchanged. */
+  /** Canonical stats lifecycle and provenance returned by the Oracle API. */
   statsFieldLifecycle?: CanonicalFixtureFieldStates;
   /** Optional – added by the API but omitted in the page's local type. */
   dataAvailability?: "HIGH" | "MEDIUM" | "LOW";
@@ -348,6 +349,8 @@ export default function MatchOverlay({ match, now = null, onClose }: MatchOverla
               )}
             </div>
           </div>
+
+          <OracleFieldLifecyclePanel fields={match.statsFieldLifecycle} />
 
           {/* ── Corner Markets Table ── */}
           <div>

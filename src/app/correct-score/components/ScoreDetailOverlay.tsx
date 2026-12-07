@@ -11,6 +11,7 @@
 // opening it never triggers a second API call or a navigation.
 
 import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
+import { OracleFieldLifecyclePanel } from "../../_components/OracleFieldLifecyclePanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { TeamBadge, formatUtcDate, formatUtcTime } from "../../_components/ui";
 import { GLASS_PANEL, NAV_PILL_PREMIUM } from "../../_components/design";
@@ -83,7 +84,7 @@ export interface CorrectScoreMatch {
   h2hGoalAverage: number | null;
   dataQuality: DataQuality;
   statsSources: string[];
-  /** Optional field lifecycle metadata; current field rendering is unchanged. */
+  /** Canonical stats lifecycle and provenance returned by the Oracle API. */
   statsFieldLifecycle?: CanonicalFixtureFieldStates;
   topScorelines: Scoreline[];
   // ── Supercomputer diagnostics (optional: absent from cached older payloads) ──
@@ -526,6 +527,8 @@ export default function ScoreDetailOverlay({ match, onClose }: ScoreDetailOverla
             {match.h2hGoalAverage !== null && ` · H2H avg ${match.h2hGoalAverage.toFixed(2)} goals`}
           </p>
         </section>
+
+        <OracleFieldLifecyclePanel fields={match.statsFieldLifecycle} />
 
         {/* ── Full top-10 scoreline table ── */}
         <section className="mt-6">
