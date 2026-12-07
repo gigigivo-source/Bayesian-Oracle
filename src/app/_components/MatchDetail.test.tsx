@@ -471,4 +471,103 @@ describe("MatchDetail null-safe rendering", () => {
     expect(text).not.toContain("RANKED MARKET — VERIFY STATUS");
     expect(text).not.toContain("Top 1: —");
   });
+
+  it("renders lifecycle states instead of formatting null deep stats", async () => {
+    const lifecycle = {
+      ...MOCK_ORACLE_FIELD_LIFECYCLE,
+      team_xG: {
+        status: "exhausted",
+        metric: "team_xG",
+        n_a_reason: "all-eligible-sources-exhausted",
+        failures: [],
+      },
+      team_xGA: {
+        status: "deferred",
+        metric: "team_xGA",
+        reason: "global-deadline-expired",
+        pending_source_names: ["Understat"],
+        failures: [],
+      },
+      goals_scored: {
+        status: "deferred",
+        metric: "goals_scored",
+        reason: "global-deadline-expired",
+        pending_source_names: ["StatsBomb"],
+        failures: [],
+      },
+      goals_conceded: {
+        status: "exhausted",
+        metric: "goals_conceded",
+        n_a_reason: "all-eligible-sources-exhausted",
+        failures: [],
+      },
+      corner_average_per_game: {
+        status: "exhausted",
+        metric: "corner_average_per_game",
+        n_a_reason: "all-eligible-sources-exhausted",
+        failures: [],
+      },
+    } as unknown as EngineResult["statsFieldLifecycle"];
+    const nullDeepStats = {
+      homeXg: null,
+      awayXg: null,
+      homeXga: null,
+      awayXga: null,
+      homeGfAvg: null,
+      homeGaAvg: null,
+      awayGfAvg: null,
+      awayGaAvg: null,
+      homeSotAvg: null,
+      awaySotAvg: null,
+      homeCornersAvg: null,
+      awayCornersAvg: null,
+      homeCardsAvg: null,
+      awayCardsAvg: null,
+      homeFoulsAvg: null,
+      awayFoulsAvg: null,
+      homePossessionPct: null,
+      awayPossessionPct: null,
+      marketHomeProb: null,
+      marketDrawProb: null,
+      marketAwayProb: null,
+      sources: [],
+    } as NonNullable<EngineResult["deepStats"]>;
+    const predictionWithNullStats = {
+      ...prediction,
+      deepStats: nullDeepStats,
+      statsFieldLifecycle: lifecycle,
+    } as EngineResult;
+    const payload = { prediction: predictionWithNullStats, boxscore: null, valueBets: [] };
+    rankingsCache().set(fixture.id, {
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings: { A: payload, B: payload, C: payload, D: payload },
+      timestamp: Date.now(),
+    });
+
+    await act(async () => {
+      root?.render(createElement(MatchDetail, { fixture, onClose: vi.fn() }));
+    });
+
+    const dashboard = container?.querySelector<HTMLElement>("#sec-deep-stats");
+    const rowValues = (label: string): [string | undefined, string | undefined] => {
+      const row = Array.from(dashboard?.querySelectorAll<HTMLTableRowElement>("tbody tr") ?? [])
+        .find((candidate) => candidate.children.item(1)?.textContent?.trim() === label);
+      return [
+        row?.children.item(0)?.querySelector("div")?.textContent?.trim(),
+        row?.children.item(2)?.querySelector("div")?.textContent?.trim(),
+      ];
+    };
+
+    expect(rowValues("Expected Goals (xG)")).toEqual(["N/A", "N/A"]);
+    expect(rowValues("Expected Goals Against (xGA)")).toEqual(["Pending", "Pending"]);
+    expect(rowValues("Goals Scored / Conceded per 90")).toEqual([
+      "Pending / N/A",
+      "Pending / N/A",
+    ]);
+    expect(rowValues("SOT per match")).toEqual(["Not reported", "Not reported"]);
+    expect(rowValues("Corners per match")).toEqual(["N/A", "N/A"]);
+  });
 });

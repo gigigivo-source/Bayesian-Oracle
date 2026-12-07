@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState, useCallback } from "react";
 import type { EngineResult, Market, DeepStatsVector, DeepStatsValueKey } from "@/lib/engine/types";
+import type { CanonicalMetricKey } from "@/lib/data/oracleContract";
 import type { StatField } from "@/lib/data/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
 import type { BookmakerOdds } from "@/lib/engine/value";
@@ -1018,6 +1019,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                 <DeepStatsDashboard
                   stats={result.deepStats}
                   fieldSources={result.fieldSources}
+                  statsFieldLifecycle={result.statsFieldLifecycle}
                   homeName={fixture.home.name}
                   awayName={fixture.away.name}
                 />
@@ -1630,17 +1632,36 @@ const IX_BASE =
 function DeepStatsDashboard({
   stats,
   fieldSources,
+  statsFieldLifecycle,
   homeName,
   awayName,
 }: {
   stats: DeepStatsVector;
   fieldSources?: EngineResult["fieldSources"];
+  statsFieldLifecycle?: EngineResult["statsFieldLifecycle"];
   homeName: string;
   awayName: string;
 }) {
-  const format = (value: unknown, digits = 1, suffix = "") => {
-    const formatted = formatStat(value, digits, "Insufficient Data");
-    return formatted === "Insufficient Data" ? formatted : `${formatted}${suffix}`;
+  const missingValueLabel = (metric?: CanonicalMetricKey): string => {
+    const state = metric ? statsFieldLifecycle?.[metric] : undefined;
+    if (state?.status === "exhausted") return "N/A";
+    if (state?.status === "deferred" || state?.status === "unresolved") return "Pending";
+    return "Not reported";
+  };
+  const format = (
+    value: unknown,
+    metric?: CanonicalMetricKey,
+    digits = 1,
+    suffix = "",
+  ): string => {
+    if (value === null || value === undefined) return missingValueLabel(metric);
+    const numericValue = typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() !== ""
+        ? Number(value)
+        : Number.NaN;
+    if (!Number.isFinite(numericValue)) return "Insufficient Data";
+    return `${numericValue.toFixed(digits)}${suffix}`;
   };
   const sourceText = (
     side: "home" | "away",
@@ -1662,23 +1683,23 @@ function DeepStatsDashboard({
     awaySource: string;
   }> = [
     {
-      home: format(stats.homeXg, 2),
+      home: format(stats.homeXg, "team_xG", 2),
       label: "Expected Goals (xG)",
-      away: format(stats.awayXg, 2),
+      away: format(stats.awayXg, "team_xG", 2),
       homeSource: sourceText("home", "homeXg", ["xg"]),
       awaySource: sourceText("away", "awayXg", ["xg"]),
     },
     {
-      home: format(stats.homeXga, 2),
+      home: format(stats.homeXga, "team_xGA", 2),
       label: "Expected Goals Against (xGA)",
-      away: format(stats.awayXga, 2),
+      away: format(stats.awayXga, "team_xGA", 2),
       homeSource: sourceText("home", "homeXga", ["xga"]),
       awaySource: sourceText("away", "awayXga", ["xga"]),
     },
     {
-      home: `${format(stats.homeGfAvg, 2)} / ${format(stats.homeGaAvg, 2)}`,
+      home: `${format(stats.homeGfAvg, "goals_scored", 2)} / ${format(stats.homeGaAvg, "goals_conceded", 2)}`,
       label: "Goals Scored / Conceded per 90",
-      away: `${format(stats.awayGfAvg, 2)} / ${format(stats.awayGaAvg, 2)}`,
+      away: `${format(stats.awayGfAvg, "goals_scored", 2)} / ${format(stats.awayGaAvg, "goals_conceded", 2)}`,
       homeSource: `GF: ${sourceText("home", "homeGfAvg")} · GA: ${sourceText("home", "homeGaAvg")}`,
       awaySource: `GF: ${sourceText("away", "awayGfAvg")} · GA: ${sourceText("away", "awayGaAvg")}`,
     },
@@ -1688,7 +1709,7 @@ function DeepStatsDashboard({
       awaySource: sourceText("away", "awaySotAvg", ["shotsOnTarget"]),
     },
     {
-      home: format(stats.homeCornersAvg), label: "Corners per match", away: format(stats.awayCornersAvg),
+      home: format(stats.homeCornersAvg, "corner_average_per_game"), label: "Corners per match", away: format(stats.awayCornersAvg, "corner_average_per_game"),
       homeSource: sourceText("home", "homeCornersAvg", ["avgCornersPerGame"]),
       awaySource: sourceText("away", "awayCornersAvg", ["avgCornersPerGame"]),
     },
@@ -1703,7 +1724,7 @@ function DeepStatsDashboard({
       awaySource: sourceText("away", "awayFoulsAvg", ["fouls"]),
     },
     {
-      home: format(stats.homePossessionPct, 0, "%"), label: "Possession Share Baseline", away: format(stats.awayPossessionPct, 0, "%"),
+      home: format(stats.homePossessionPct, undefined, 0, "%"), label: "Possession Share Baseline", away: format(stats.awayPossessionPct, undefined, 0, "%"),
       homeSource: sourceText("home", "homePossessionPct", ["possession"]),
       awaySource: sourceText("away", "awayPossessionPct", ["possession"]),
     },
