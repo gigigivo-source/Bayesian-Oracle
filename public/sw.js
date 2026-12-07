@@ -36,7 +36,7 @@
  * Overrides live in localStorage and are untouched by any of this.
  */
 
-const VERSION = "oracle-pwa-v2";
+const VERSION = "oracle-pwa-v3";
 const STATIC_CACHE = `${VERSION}-static`;
 const PAGE_CACHE = `${VERSION}-pages`;
 
@@ -64,7 +64,7 @@ self.addEventListener("activate", (event) => {
     (async () => {
       // Drop caches from older versions so a deploy cannot serve a mix of two
       // builds — the classic "half-updated Next.js app" white screen. This also
-      // removes the v1 feature-scoped caches from the previous release.
+      // clears cached page shells that might reference removed UI assets.
       const keys = await caches.keys();
       await Promise.all(
         keys
@@ -83,8 +83,8 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(request.url);
 
-  // Only our own origin. Never intercept third-party requests — the hub pulls
-  // team crests from ESPN's CDN and ambient images from Pexels.
+  // Only our own origin. Never intercept third-party requests — team crests
+  // are loaded directly from their provider CDNs.
   if (url.origin !== self.location.origin) return;
 
   // Live predictions and fixtures are never cached. Fail loudly instead of
@@ -153,7 +153,6 @@ const OFFLINE_HTML = `<!doctype html>
 <style>
   :root{color-scheme:dark}
   body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#05070d;
-       background-image:radial-gradient(circle at 50% 30%,rgba(245,158,11,0.13),transparent 62%);
        color:#e2e8f0;font:16px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;
        padding:24px;text-align:center;-webkit-font-smoothing:antialiased}
   .wrap{max-width:22rem}

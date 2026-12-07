@@ -145,6 +145,30 @@ describe("home feed hook order", () => {
       json: async () => ({ featured: [], extra: [], live: [], liveCount: 0 }),
     } as Response);
 
+  it("keeps the home background and sticky chrome solid and opaque", async () => {
+    const { container, root } = await renderHome(emptyTop);
+    const page = container.firstElementChild as HTMLElement;
+    const backgroundColor = page.style.backgroundColor.replaceAll(" ", "").toLowerCase();
+
+    expect(page.className).toContain("bg-[#05070d]");
+    expect(["#05070d", "rgb(5,7,13)"]).toContain(backgroundColor);
+    expect(page.style.backgroundImage).toBe("none");
+
+    const header = container.querySelector("header");
+    expect(header?.className).toContain("bg-[#0a0c12]");
+    expect(header?.className).not.toContain("backdrop-blur");
+    expect(header?.className).not.toContain("bg-[#0a0c12]/");
+
+    const filterBar = [...container.querySelectorAll<HTMLElement>("div")]
+      .find((element) => element.className.includes("sticky top-[76px]"));
+    expect(filterBar?.className).toContain("bg-[#05070d]");
+    expect(filterBar?.className).not.toMatch(/bg-gradient|backdrop-blur/);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it("renders an empty top feed without a hook-order crash", async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     const { container, root } = await renderHome(emptyTop);

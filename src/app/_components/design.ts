@@ -7,8 +7,8 @@
 //   · Secondary CTAs: Cyan (#06B6D4)
 //   · Backgrounds: Deep slate (#0F1117, #1E293B)
 //   · Text: White for active states, Slate-400 for inactive states
-//   · Fixture cards: dark tinted surfaces with subtle accent washes for contrast
-//     on the deep-slate background — see TYPE 10 · ACCENT FIXTURE CARDS
+//   · Fixture cards: opaque dark surfaces with accent top edges; no page
+//     background can bleed through — see TYPE 10 · ACCENT FIXTURE CARDS
 //
 // Global interaction rules baked into every token:
 //   · cursor-pointer + select-none
@@ -110,12 +110,11 @@ export const CARD_SURFACE =
   "rounded-2xl border border-slate-700 bg-slate-800 transition-all duration-200 " +
   "hover:-translate-y-1 hover:border-t-2 hover:border-t-amber-400/70 hover:shadow-2xl hover:shadow-amber-500/10";
 
-/* ═══ TYPE 10 · ACCENT FIXTURE CARDS — tinted surfaces on deep slate ═══════ */
+/* ═══ TYPE 10 · ACCENT FIXTURE CARDS — opaque surfaces on deep slate ═══════ */
 /*
- * Fixture cards use a dark tinted surface with a subtle accent wash for
- * readable contrast on the solid deep-slate background. Each card wears one
- * accent skin (amber → teal → violet → cyan → rose → emerald, cycled by list
- * position) so long match lists get a premium visual rhythm.
+ * Fixture card surfaces are fully opaque so no page background or image can
+ * bleed through. The accent stays on the top border and hover shadow, preserving
+ * a premium visual rhythm without a translucent gradient wash.
  */
 
 /** Accent keys for the glass card deck. */
@@ -132,7 +131,7 @@ export const CARD_ACCENT_ORDER: readonly CardAccent[] = [
 ];
 
 /**
- * Structural baseline shared by every fixture card: tinted dark surface,
+ * Structural baseline shared by every fixture card: opaque dark surface,
  * physical hover lift and a lit 2px top edge (colour supplied by the accent skin).
  */
 export const CARD_GLASS =
@@ -141,33 +140,33 @@ export const CARD_GLASS =
   "focus:outline-none focus-visible:ring-2";
 
 /**
- * Per-accent glass skin: tinted diagonal wash, glowing top edge, and a
- * matching hover glow + focus ring. Combine as `${CARD_GLASS} ${skin}`.
+ * Per-accent skin: opaque dark fill, glowing top edge, and a matching hover
+ * glow + focus ring. Combine as `${CARD_GLASS} ${skin}`.
  */
 export const CARD_GLASS_SKIN: Record<CardAccent, string> = {
   amber:
-    "bg-gradient-to-br from-amber-400/[0.12] via-slate-950/40 to-slate-950/55 border-t-amber-400/60 " +
-    "hover:border-t-amber-300 hover:from-amber-400/[0.20] hover:shadow-amber-500/25 focus-visible:ring-amber-400/70",
+    "bg-[#0a0c12] border-t-amber-400/60 " +
+    "hover:border-t-amber-300 hover:bg-[#11141d] hover:shadow-amber-500/25 focus-visible:ring-amber-400/70",
   teal:
-    "bg-gradient-to-br from-teal-400/[0.12] via-slate-950/40 to-slate-950/55 border-t-teal-400/60 " +
-    "hover:border-t-teal-300 hover:from-teal-400/[0.20] hover:shadow-teal-500/25 focus-visible:ring-teal-400/70",
+    "bg-[#0a0c12] border-t-teal-400/60 " +
+    "hover:border-t-teal-300 hover:bg-[#11141d] hover:shadow-teal-500/25 focus-visible:ring-teal-400/70",
   violet:
-    "bg-gradient-to-br from-violet-400/[0.12] via-slate-950/40 to-slate-950/55 border-t-violet-400/60 " +
-    "hover:border-t-violet-300 hover:from-violet-400/[0.20] hover:shadow-violet-500/25 focus-visible:ring-violet-400/70",
+    "bg-[#0a0c12] border-t-violet-400/60 " +
+    "hover:border-t-violet-300 hover:bg-[#11141d] hover:shadow-violet-500/25 focus-visible:ring-violet-400/70",
   cyan:
-    "bg-gradient-to-br from-cyan-400/[0.12] via-slate-950/40 to-slate-950/55 border-t-cyan-400/60 " +
-    "hover:border-t-cyan-300 hover:from-cyan-400/[0.20] hover:shadow-cyan-500/25 focus-visible:ring-cyan-400/70",
+    "bg-[#0a0c12] border-t-cyan-400/60 " +
+    "hover:border-t-cyan-300 hover:bg-[#11141d] hover:shadow-cyan-500/25 focus-visible:ring-cyan-400/70",
   rose:
-    "bg-gradient-to-br from-rose-400/[0.12] via-slate-950/40 to-slate-950/55 border-t-rose-400/60 " +
-    "hover:border-t-rose-300 hover:from-rose-400/[0.20] hover:shadow-rose-500/25 focus-visible:ring-rose-400/70",
+    "bg-[#0a0c12] border-t-rose-400/60 " +
+    "hover:border-t-rose-300 hover:bg-[#11141d] hover:shadow-rose-500/25 focus-visible:ring-rose-400/70",
   emerald:
-    "bg-gradient-to-br from-emerald-400/[0.12] via-slate-950/40 to-slate-950/55 border-t-emerald-400/60 " +
-    "hover:border-t-emerald-300 hover:from-emerald-400/[0.20] hover:shadow-emerald-500/25 focus-visible:ring-emerald-400/70",
+    "bg-[#0a0c12] border-t-emerald-400/60 " +
+    "hover:border-t-emerald-300 hover:bg-[#11141d] hover:shadow-emerald-500/25 focus-visible:ring-emerald-400/70",
 };
 
 /**
  * Subtle dark text shadow that helps labels remain legible against the
- * tinted card surfaces. `text-shadow` inherits, so applying it on the card
+ * opaque card surfaces. `text-shadow` inherits, so applying it on the card
  * root covers all children.
  */
 export const GLASS_TEXT_SHADOW = "[text-shadow:0_1px_4px_rgba(2,4,10,0.85)]";
@@ -192,16 +191,16 @@ export const CHIP_ON_CYAN = "border-l-cyan-400 bg-cyan-600 font-bold text-white 
 export const CHIP_ON_ROSE = "border-l-rose-400 bg-rose-600 font-bold text-white hover:bg-rose-500";
 export const CHIP_ON_VIOLET = CHIP_ON_AMBER;
 
-/* ═══ TYPE 7 · PREMIUM GLASS SURFACES — for header, chips, dropdowns ═══════ */
+/* ═══ TYPE 7 · PREMIUM OPAQUE SURFACES — header, chips, dropdowns ══════════ */
 
 export const GLASS_PANEL =
-  "bg-white/[0.03] border border-white/[0.08] backdrop-blur-2xl shadow-[0_0_30px_-10px_rgba(245,158,11,0.15)]";
+  "bg-[#0a0c12] border border-white/[0.08] shadow-[0_0_30px_-10px_rgba(245,158,11,0.15)]";
 
 export const GLASS_PILL_CONTAINER =
-  "flex gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] backdrop-blur-xl p-1 shadow-inner shadow-black/20";
+  "flex gap-1 rounded-full border border-white/[0.08] bg-[#0a0c12] p-1 shadow-inner shadow-black/20";
 
 export const GLASS_DROPDOWN =
-  "bg-[#080a10]/95 backdrop-blur-2xl border border-white/[0.08] shadow-[0_30px_60px_-15px_rgba(0,0,0,0.85)]";
+  "bg-[#080a10] border border-white/[0.08] shadow-[0_30px_60px_-15px_rgba(0,0,0,0.85)]";
 
 export const GOLD_GLOW_LINE =
   "absolute top-0 left-0 right-0 h-px bg-gradient-to-r from-transparent via-amber-400/60 to-transparent";
