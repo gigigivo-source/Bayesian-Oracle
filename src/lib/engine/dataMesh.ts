@@ -12,7 +12,13 @@
 //
 // Each source is fail-soft: if one is down/missing, the mesh uses the rest.
 
-import { buildTeamStatProfile, type TeamStatProfile, type StatDistribution } from "./sofascore";
+import {
+  buildTeamStatProfile,
+  type TeamStatField,
+  type TeamStatFieldSources,
+  type TeamStatProfile,
+  type StatDistribution,
+} from "./sofascore";
 import { resilientJson } from "./httpClient";
 import { db } from "@/db";
 import { teamProfiles } from "@/db/schema";
@@ -45,7 +51,15 @@ export interface ProviderStat {
 export interface MeshProfile extends TeamStatProfile {
   providers:     string[]; // which real sources contributed
   providerCount: number;
+  /** Per-stat contributors; avoids implying every provider filled every field. */
+  fieldProviders: TeamStatFieldSources;
 }
+
+const PROFILE_STAT_FIELDS: TeamStatField[] = [
+  "shots", "sot", "corners", "cards", "fouls", "offsides", "saves", "possession",
+  "passes", "passAccuracy", "crosses", "longBalls", "tackles", "clearances",
+  "interceptions", "blockedShots",
+];
 
 // ─── Provider 2: ESPN Core season per-game aggregates ────────────────────────
 
@@ -183,11 +197,33 @@ export async function buildMeshProfile(
       }
     : start;
 
+  const fieldProviders: TeamStatFieldSources = {};
+  const addFieldProvider = (field: TeamStatField, provider: string) => {
+    const sources = fieldProviders[field] ?? [];
+    if (!sources.includes(provider)) fieldProviders[field] = [...sources, provider];
+  };
+  if (base) {
+    for (const field of PROFILE_STAT_FIELDS) {
+      const distribution = base[field];
+      if (distribution.mean !== null && Number.isFinite(distribution.mean) && distribution.n > 0) {
+        addFieldProvider(field, "ESPN Boxscore");
+      }
+    }
+  }
+  if (core) {
+    for (const [field, value] of [
+      ["shots", core.shots], ["sot", core.sot], ["fouls", core.fouls], ["saves", core.saves],
+    ] as const) {
+      if (typeof value === "number" && Number.isFinite(value)) addFieldProvider(field, core.provider);
+    }
+  }
+
   return {
     ...merged,
     samples:       Math.max(merged.samples, core ? 1 : 0),
     providers,
     providerCount: providers.length,
+    fieldProviders,
   };
 }
 
@@ -218,7 +254,9 @@ export async function getCachedMeshProfile(
   // same fail-soft behaviour now that `@/db` is lazy. The provider walk still
   // happens — it is cached in-process instead of in Postgres, so a DB-less
   // deployment (Termux) gets the same 6-hour reuse the DB cache provides.
-  const key = `${leagueSlug}|${teamName}`.toLowerCase().trim();
+  // Bump the cache namespace so profiles without per-stat lineage are rebuilt
+  // rather than being displayed as if their provider list applied to every field.
+  const key = `v2-field-sources|${leagueSlug}|${teamName}`.toLowerCase().trim();
 
   // Current cache entries are not point-in-time snapshots. Never read or
   // overwrite them for a cutoff request.

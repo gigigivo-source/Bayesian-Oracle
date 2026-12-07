@@ -6,8 +6,8 @@
 //
 // Match pages embed the shot-by-shot xG timeline as `shotsData`; league pages
 // embed season fixtures/results as `datesData`. Pre-match requests derive only
-// team goals/xG averages from completed rows before kickoff (never the target
-// match's shots or xG). Completed-match requests retain event xG/shots.
+// team goals/xG/xGA averages from completed rows before kickoff (never the
+// target match's shots or xG). Completed-match requests retain event xG/shots.
 //
 // ─── Match id resolution ────────────────────────────────────────────────────
 // Understat uses its OWN numeric match ids; ESPN event ids do not exist there.
@@ -21,7 +21,7 @@
 
 import type { SourceHandler } from "./context";
 import {
-  asArray, asBoolean, asNumber, asRecord, asString, namesMatch, normalizeName, roundTo,
+  asArray, asBoolean, asNumber, asRecord, asString, namesMatch, normalizeName, roundTo, teamNamesMatch,
 } from "./shared";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatKey } from "../types";
 
@@ -30,15 +30,15 @@ const BASE = "https://understat.com";
 const BROWSER_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
-export const UNDERSTAT_CAPABILITIES: StatKey[] = ["goals", "xg", "xgPerShot", "shots"];
+export const UNDERSTAT_CAPABILITIES: StatKey[] = ["goals", "xg", "xga", "xgPerShot", "shots"];
 
 /** ESPN slug → Understat league slug (Big 5 only). */
-const LEAGUE_SLUGS: Record<string, string> = {
+export const UNDERSTAT_LEAGUE_SLUGS: Readonly<Record<string, string>> = {
   "eng.1": "EPL",
-  "esp.1": "LaLiga",
+  "esp.1": "La_liga",
   "ger.1": "Bundesliga",
-  "ita.1": "SerieA",
-  "fra.1": "Ligue1",
+  "ita.1": "Serie_A",
+  "fra.1": "Ligue_1",
 };
 
 /**
@@ -66,7 +66,7 @@ function alias(s: string): string {
 
 /** Team-name match with Understat short-name aliases applied to both sides. */
 function understatNamesMatch(pageName: string, queryName: string): boolean {
-  if (namesMatch(pageName, queryName)) return true;
+  if (teamNamesMatch(pageName, queryName) || namesMatch(pageName, queryName)) return true;
   const p = alias(pageName);
   const q = alias(queryName);
   if (p.length >= 4 && q.length >= 4 && (p === q || p.startsWith(q) || q.startsWith(p))) return true;
@@ -74,10 +74,14 @@ function understatNamesMatch(pageName: string, queryName: string): boolean {
 }
 
 /** Football season start year for a date (Aug 2026 → 2026, Mar 2026 → 2025). */
-function seasonFor(date: string): number {
-  const d = new Date(`${date.slice(0, 10)}T00:00:00Z`);
-  const year = Number.isFinite(d.getTime()) ? d.getUTCFullYear() : new Date().getUTCFullYear();
-  return d.getUTCMonth() + 1 >= 7 ? year : year - 1;
+export function understatSeasonFor(date: string): number {
+  const inputDate = date.slice(0, 10);
+  const parsed = new Date(`${inputDate}T00:00:00Z`);
+  const d = Number.isFinite(parsed.getTime()) ? parsed : new Date();
+  const year = d.getUTCFullYear();
+  // Understat seasons begin in August. July fixtures still belong to the
+  // season that just ended, so do not advance the page year on July 1.
+  return d.getUTCMonth() >= 7 ? year : year - 1;
 }
 
 /** Extract the JSON payload of `var NAME = JSON.parse('…')` from an HTML page. */
@@ -104,15 +108,49 @@ interface UnderstatShot {
  * date. Rows look like:
  *   <td>21.08.16</td> <td><a href="/match/17638">Arsenal</a> - <a href="/match/17638">Chelsea</a></td>
  */
+function understatDateKey(day: string, month: string, shortYear: string): string | null {
+  const year = 2000 + Number(shortYear);
+  const key = `${year}-${month}-${day}`;
+  const parsed = new Date(`${key}T00:00:00Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === key
+    ? key
+    : null;
+}
+
+function understatTargetDateKeys(date: string): Set<string> {
+  const keys = new Set<string>();
+  const explicitDay = date.slice(0, 10);
+  const explicit = new Date(`${explicitDay}T00:00:00Z`);
+  if (Number.isFinite(explicit.getTime()) && explicit.toISOString().slice(0, 10) === explicitDay) {
+    keys.add(explicitDay);
+  }
+
+  // Only add the parsed UTC day when the caller supplied a numeric timezone
+  // offset. A Z timestamp is already the authoritative fixture day; blindly
+  // checking adjacent days would match a different same-pair fixture.
+  if (/[+-]\d{2}:?\d{2}$/.test(date)) {
+    const timestamp = Date.parse(date);
+    if (Number.isFinite(timestamp)) {
+      keys.add(new Date(timestamp).toISOString().slice(0, 10));
+    }
+  }
+  return keys;
+}
+
+/**
+ * Find the Understat match id in a league schedule page by ordered team pair
+ * and calendar day. When the query has an explicit numeric timezone offset,
+ * accept both its written day and parsed UTC day; ambiguous candidates are
+ * rejected instead of silently selecting another fixture.
+ */
 export function findUnderstatMatchId(
   scheduleHtml: string,
   match: MatchStatsQuery,
 ): string | null {
-  const date = match.date.slice(0, 10);
-  const day = date.slice(8, 10);
-  const month = date.slice(5, 7);
-  const year2 = date.slice(2, 4);
+  const targetDates = understatTargetDateKeys(match.date);
+  if (!targetDates.size) return null;
 
+  const candidates: Array<{ id: string; exactDay: boolean }> = [];
   const rows = scheduleHtml.split("<tr>").slice(1);
   for (const row of rows) {
     const end = row.indexOf("</tr>");
@@ -124,17 +162,21 @@ export function findUnderstatMatchId(
       .map((m) => m[1].trim())
       .filter(Boolean);
     if (teamLinks.length < 2) continue;
-    const [h, a] = teamLinks;
-    if (!understatNamesMatch(h, match.homeTeam) || !understatNamesMatch(a, match.awayTeam)) continue;
+    const [homeName, awayName] = teamLinks;
+    if (!understatNamesMatch(homeName, match.homeTeam) || !understatNamesMatch(awayName, match.awayTeam)) continue;
 
-    // Understat dates are DD.MM.YY — verify the day + month + year.
     const dateMatch = body.match(/(\d{2})\.(\d{2})\.(\d{2})/);
-    if (dateMatch) {
-      if (!(dateMatch[1] === day && dateMatch[2] === month && dateMatch[3] === year2)) continue;
-    }
-    return idMatch[1];
+    if (!dateMatch) continue;
+    const rowDate = understatDateKey(dateMatch[1], dateMatch[2], dateMatch[3]);
+    if (!rowDate || !targetDates.has(rowDate)) continue;
+    candidates.push({ id: idMatch[1], exactDay: rowDate === match.date.slice(0, 10) });
   }
-  return null;
+
+  const exact = [...new Set(candidates.filter((candidate) => candidate.exactDay).map((candidate) => candidate.id))];
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) return null;
+  const near = [...new Set(candidates.map((candidate) => candidate.id))];
+  return near.length === 1 ? near[0] : null;
 }
 
 interface UnderstatLeagueFixture {
@@ -156,6 +198,8 @@ interface TeamSeasonAverage {
   goalsGames: number;
   xg: number;
   xgGames: number;
+  xga: number;
+  xgaGames: number;
 }
 
 function understatTimestamp(value: unknown): number | null {
@@ -178,6 +222,7 @@ function addTeamSeasonAverage(
   totals: TeamSeasonAverage,
   goals: number | null,
   xg: number | null,
+  xga: number | null,
 ): void {
   if (goals !== null) {
     totals.goals += goals;
@@ -186,6 +231,10 @@ function addTeamSeasonAverage(
   if (xg !== null) {
     totals.xg += xg;
     totals.xgGames++;
+  }
+  if (xga !== null) {
+    totals.xga += xga;
+    totals.xgaGames++;
   }
 }
 
@@ -205,8 +254,12 @@ export function normaliseUnderstatPreMatchHistory(
     .filter((row): row is Record<string, unknown> => row !== null) as UnderstatLeagueFixture[];
   if (!rows.length) return null;
 
-  const homeTotals: TeamSeasonAverage = { goals: 0, goalsGames: 0, xg: 0, xgGames: 0 };
-  const awayTotals: TeamSeasonAverage = { goals: 0, goalsGames: 0, xg: 0, xgGames: 0 };
+  const homeTotals: TeamSeasonAverage = {
+    goals: 0, goalsGames: 0, xg: 0, xgGames: 0, xga: 0, xgaGames: 0,
+  };
+  const awayTotals: TeamSeasonAverage = {
+    goals: 0, goalsGames: 0, xg: 0, xgGames: 0, xga: 0, xgaGames: 0,
+  };
 
   for (const row of rows) {
     const timestamp = understatTimestamp(row.datetime ?? row.date);
@@ -227,14 +280,14 @@ export function normaliseUnderstatPreMatchHistory(
     if (!homeName || !awayName) continue;
 
     if (understatNamesMatch(homeName, match.homeTeam)) {
-      addTeamSeasonAverage(homeTotals, homeGoals, homeXg);
+      addTeamSeasonAverage(homeTotals, homeGoals, homeXg, awayXg);
     } else if (understatNamesMatch(awayName, match.homeTeam)) {
-      addTeamSeasonAverage(homeTotals, awayGoals, awayXg);
+      addTeamSeasonAverage(homeTotals, awayGoals, awayXg, homeXg);
     }
     if (understatNamesMatch(homeName, match.awayTeam)) {
-      addTeamSeasonAverage(awayTotals, homeGoals, homeXg);
+      addTeamSeasonAverage(awayTotals, homeGoals, homeXg, awayXg);
     } else if (understatNamesMatch(awayName, match.awayTeam)) {
-      addTeamSeasonAverage(awayTotals, awayGoals, awayXg);
+      addTeamSeasonAverage(awayTotals, awayGoals, awayXg, homeXg);
     }
   }
 
@@ -242,8 +295,10 @@ export function normaliseUnderstatPreMatchHistory(
   const away: PartialTeamStats = {};
   if (homeTotals.goalsGames > 0) home.goals = roundTo(homeTotals.goals / homeTotals.goalsGames, 2);
   if (homeTotals.xgGames > 0) home.xg = roundTo(homeTotals.xg / homeTotals.xgGames, 2);
+  if (homeTotals.xgaGames > 0) home.xga = roundTo(homeTotals.xga / homeTotals.xgaGames, 2);
   if (awayTotals.goalsGames > 0) away.goals = roundTo(awayTotals.goals / awayTotals.goalsGames, 2);
   if (awayTotals.xgGames > 0) away.xg = roundTo(awayTotals.xg / awayTotals.xgGames, 2);
+  if (awayTotals.xgaGames > 0) away.xga = roundTo(awayTotals.xga / awayTotals.xgaGames, 2);
 
   const hasAny = Object.keys(home).length > 0 || Object.keys(away).length > 0;
   return hasAny ? { home, away } : null;
@@ -254,18 +309,18 @@ export const understatSource: SourceHandler = {
   capabilities: UNDERSTAT_CAPABILITIES,
 
   // Completed Big-Five fixtures use match-event xG/shots. Upcoming fixtures
-  // can use only season-to-date xG/goals from completed rows before kickoff.
+  // can use only season-to-date xG/xGA/goals from completed rows before kickoff.
   available: (match) =>
-    (match.state === "pre" || match.state === "post") && LEAGUE_SLUGS[match.leagueSlug] !== undefined,
+    (match.state === "pre" || match.state === "post") && UNDERSTAT_LEAGUE_SLUGS[match.leagueSlug] !== undefined,
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
     if (match.state === "pre") {
-      const leagueSlug = LEAGUE_SLUGS[match.leagueSlug];
+      const leagueSlug = UNDERSTAT_LEAGUE_SLUGS[match.leagueSlug];
       if (!leagueSlug) {
         ctx.log(`[Understat] League ${match.leagueSlug} not in the Big-5 map — skipping.`);
         return null;
       }
-      const season = seasonFor(match.date);
+      const season = understatSeasonFor(match.date);
       const scheduleUrl = `${BASE}/league/${leagueSlug}/${season}`;
       const page = await ctx.http(scheduleUrl, {
         timeoutMs: ctx.timeoutMs,
@@ -282,7 +337,7 @@ export const understatSource: SourceHandler = {
         ctx.log(`[Understat] No completed ${leagueSlug} season-to-date xG history before ${match.date.slice(0, 10)} — skipping.`);
         return null;
       }
-      ctx.log(`[Understat] Used only completed ${leagueSlug} matches before kickoff for pre-match team xG/goals averages.`);
+      ctx.log(`[Understat] Used only completed ${leagueSlug} matches before kickoff for pre-match team xG/xGA/goals averages.`);
       return payload;
     }
 
@@ -293,12 +348,12 @@ export const understatSource: SourceHandler = {
     let matchId: string | null = namespaced ? namespaced[1] : null;
 
     if (!matchId) {
-      const leagueSlug = LEAGUE_SLUGS[match.leagueSlug];
+      const leagueSlug = UNDERSTAT_LEAGUE_SLUGS[match.leagueSlug];
       if (!leagueSlug) {
         ctx.log(`[Understat] League ${match.leagueSlug} not in the Big-5 map — skipping.`);
         return null;
       }
-      const season = seasonFor(match.date);
+      const season = understatSeasonFor(match.date);
       const scheduleUrl = `${BASE}/league/${leagueSlug}/${season}`;
       const sched = await ctx.http(scheduleUrl, {
         timeoutMs: ctx.timeoutMs,
@@ -361,12 +416,14 @@ export const understatSource: SourceHandler = {
     const homeOut: PartialTeamStats = {
       goals: home.goals,
       xg: roundTo(home.xg, 2),
+      xga: roundTo(away.xg, 2),
       xgPerShot: home.shots > 0 ? roundTo(home.xg / home.shots, 3) : null,
       shots: home.shots,
     };
     const awayOut: PartialTeamStats = {
       goals: away.goals,
       xg: roundTo(away.xg, 2),
+      xga: roundTo(home.xg, 2),
       xgPerShot: away.shots > 0 ? roundTo(away.xg / away.shots, 3) : null,
       shots: away.shots,
     };

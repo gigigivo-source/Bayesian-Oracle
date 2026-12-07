@@ -78,6 +78,7 @@ function summaryWithForm(): MatchSummary {
 const EMPTY_TEAM_STATS: TeamStats = {
   goals: null,
   xg: null,
+  xga: null,
   xgPerShot: null,
   shots: null,
   shotsOnTarget: null,

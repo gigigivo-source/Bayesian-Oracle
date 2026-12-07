@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useState, useCallback } from "react";
-import type { EngineResult, Market, DeepStatsVector } from "@/lib/engine/types";
+import type { EngineResult, Market, DeepStatsVector, DeepStatsValueKey } from "@/lib/engine/types";
+import type { StatField } from "@/lib/data/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
 import type { BookmakerOdds } from "@/lib/engine/value";
 import { formatStat } from "@/lib/utils";
@@ -920,6 +921,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               >
                 <DeepStatsDashboard
                   stats={result.deepStats}
+                  fieldSources={result.fieldSources}
                   homeName={fixture.home.name}
                   awayName={fixture.away.name}
                 />
@@ -1498,29 +1500,92 @@ function RankingChip({
 const IX_BASE =
   "cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60 active:scale-95";
 
-function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVector; homeName: string; awayName: string }) {
+function DeepStatsDashboard({
+  stats,
+  fieldSources,
+  homeName,
+  awayName,
+}: {
+  stats: DeepStatsVector;
+  fieldSources?: EngineResult["fieldSources"];
+  homeName: string;
+  awayName: string;
+}) {
   const format = (value: unknown, digits = 1, suffix = "") => {
     const formatted = formatStat(value, digits, "Insufficient Data");
     return formatted === "Insufficient Data" ? formatted : `${formatted}${suffix}`;
   };
-  const rows: Array<[string, string, string]> = [
-    [format(stats.homeXg, 2), "Expected Goals (xG)", format(stats.awayXg, 2)],
-    [
-      `${format(stats.homeGfAvg, 2)} / ${format(stats.homeGaAvg, 2)}`,
-      "Goals Scored / Conceded per 90",
-      `${format(stats.awayGfAvg, 2)} / ${format(stats.awayGaAvg, 2)}`,
-    ],
-    [format(stats.homeSotAvg), "SOT per match", format(stats.awaySotAvg)],
-    [format(stats.homeCornersAvg), "Corners per match", format(stats.awayCornersAvg)],
-    [format(stats.homeCardsAvg), "Yellow Cards per match", format(stats.awayCardsAvg)],
-    [format(stats.homeFoulsAvg), "Fouls Committed per match", format(stats.awayFoulsAvg)],
-    [format(stats.homePossessionPct, 0, "%"), "Possession Share Baseline", format(stats.awayPossessionPct, 0, "%")],
+  const sourceText = (
+    side: "home" | "away",
+    key: DeepStatsValueKey,
+    fallbackFields: StatField[] = [],
+  ) => {
+    const provenance = stats.provenance?.[key];
+    const source = provenance?.source ?? fallbackFields
+      .map((field) => fieldSources?.[side]?.[field])
+      .find((value): value is string => Boolean(value));
+    if (!source) return "Source not reported";
+    return `${source}${provenance?.samples !== undefined ? ` · n=${provenance.samples}` : ""}`;
+  };
+  const rows: Array<{
+    home: string;
+    label: string;
+    away: string;
+    homeSource: string;
+    awaySource: string;
+  }> = [
+    {
+      home: format(stats.homeXg, 2),
+      label: "Expected Goals (xG)",
+      away: format(stats.awayXg, 2),
+      homeSource: sourceText("home", "homeXg", ["xg"]),
+      awaySource: sourceText("away", "awayXg", ["xg"]),
+    },
+    {
+      home: format(stats.homeXga, 2),
+      label: "Expected Goals Against (xGA)",
+      away: format(stats.awayXga, 2),
+      homeSource: sourceText("home", "homeXga", ["xga"]),
+      awaySource: sourceText("away", "awayXga", ["xga"]),
+    },
+    {
+      home: `${format(stats.homeGfAvg, 2)} / ${format(stats.homeGaAvg, 2)}`,
+      label: "Goals Scored / Conceded per 90",
+      away: `${format(stats.awayGfAvg, 2)} / ${format(stats.awayGaAvg, 2)}`,
+      homeSource: `GF: ${sourceText("home", "homeGfAvg", ["goals"])} · GA: ${sourceText("home", "homeGaAvg", ["goalsConceded"])}`,
+      awaySource: `GF: ${sourceText("away", "awayGfAvg", ["goals"])} · GA: ${sourceText("away", "awayGaAvg", ["goalsConceded"])}`,
+    },
+    {
+      home: format(stats.homeSotAvg), label: "SOT per match", away: format(stats.awaySotAvg),
+      homeSource: sourceText("home", "homeSotAvg", ["shotsOnTarget"]),
+      awaySource: sourceText("away", "awaySotAvg", ["shotsOnTarget"]),
+    },
+    {
+      home: format(stats.homeCornersAvg), label: "Corners per match", away: format(stats.awayCornersAvg),
+      homeSource: sourceText("home", "homeCornersAvg", ["avgCornersPerGame", "corners"]),
+      awaySource: sourceText("away", "awayCornersAvg", ["avgCornersPerGame", "corners"]),
+    },
+    {
+      home: format(stats.homeCardsAvg), label: "Yellow Cards per match", away: format(stats.awayCardsAvg),
+      homeSource: sourceText("home", "homeCardsAvg", ["avgCardsPerGame", "yellowCards"]),
+      awaySource: sourceText("away", "awayCardsAvg", ["avgCardsPerGame", "yellowCards"]),
+    },
+    {
+      home: format(stats.homeFoulsAvg), label: "Fouls Committed per match", away: format(stats.awayFoulsAvg),
+      homeSource: sourceText("home", "homeFoulsAvg", ["fouls"]),
+      awaySource: sourceText("away", "awayFoulsAvg", ["fouls"]),
+    },
+    {
+      home: format(stats.homePossessionPct, 0, "%"), label: "Possession Share Baseline", away: format(stats.awayPossessionPct, 0, "%"),
+      homeSource: sourceText("home", "homePossessionPct", ["possession"]),
+      awaySource: sourceText("away", "awayPossessionPct", ["possession"]),
+    },
   ];
 
   return (
     <div className="space-y-4">
       <div className="overflow-x-auto rounded-lg border border-slate-700 bg-slate-800 p-4">
-        <table className="w-full min-w-[420px] text-center text-xs font-mono">
+        <table className="w-full min-w-[600px] text-center text-xs font-mono">
           <thead>
             <tr className="border-b border-slate-700 text-slate-400 text-[11px] uppercase">
               <th className="py-2 text-left font-sans text-amber-300">{homeName}</th>
@@ -1529,11 +1594,17 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-700 text-slate-200">
-            {rows.map(([h, label, a], i) => (
-              <tr key={i}>
-                <td className="py-2 text-left font-bold text-amber-300">{h}</td>
-                <td className="py-2 px-3 text-slate-400 font-sans">{label}</td>
-                <td className="py-2 text-right font-bold text-amber-300">{a}</td>
+            {rows.map((row) => (
+              <tr key={row.label}>
+                <td className="py-2 pr-2 text-left font-bold text-amber-300">
+                  <div>{row.home}</div>
+                  <div className="mt-0.5 break-words text-[9px] font-normal leading-tight text-slate-500">Source: {row.homeSource}</div>
+                </td>
+                <td className="py-2 px-3 text-slate-400 font-sans">{row.label}</td>
+                <td className="py-2 pl-2 text-right font-bold text-amber-300">
+                  <div>{row.away}</div>
+                  <div className="mt-0.5 break-words text-[9px] font-normal leading-tight text-slate-500">Source: {row.awaySource}</div>
+                </td>
               </tr>
             ))}
             {isFiniteNumber(stats.marketHomeProb) &&
@@ -1541,7 +1612,10 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
               isFiniteNumber(stats.marketAwayProb) ? (
                 <tr className="bg-amber-400/5">
                   <td className="py-2 text-left font-bold text-emerald-300">{stats.marketHomeProb}%</td>
-                  <td className="py-2 px-3 text-slate-300 font-sans font-medium">De-vigged Bookmaker Implied Probs (1X2)</td>
+                  <td className="py-2 px-3 text-slate-300 font-sans font-medium">
+                    De-vigged Bookmaker Implied Probs (1X2)
+                    <div className="mt-0.5 text-[9px] font-normal text-slate-500">Source: {stats.marketOddsSource ?? "Source not reported"}</div>
+                  </td>
                   <td className="py-2 text-right font-bold text-emerald-300">{stats.marketAwayProb}% (X: {stats.marketDrawProb}%)</td>
                 </tr>
               ) : null}

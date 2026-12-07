@@ -215,6 +215,7 @@ function makeMeshProfile(opts: {
     blockedShots: dist(4, n),
     providers: ["ESPN Boxscore"],
     providerCount: 1,
+    fieldProviders: {},
   };
 }
 

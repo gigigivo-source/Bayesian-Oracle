@@ -25,7 +25,7 @@ import {
   type RankingMode,
 } from "./selector";
 import { round } from "./stats";
-import { statsAggregator, type StatsFetchResult } from "../data/aggregator";
+import { statsAggregator, type StatsFetchResult, type StatsFieldSources } from "../data/aggregator";
 import { SOURCE_CAPABILITIES } from "../data/sources";
 import { fetchRealMatchEnrichment, mergeMarketOdds, missingOddsSides } from "../data/matchEnrichment";
 import type { CanonicalMatchStats, MatchStatsQuery, StatField } from "../data/types";
@@ -234,6 +234,7 @@ function assemble(
   opts?:      SelectOptions,
   realLam?:   RealLambdaSet,
   realStatuses?: RealLambdaStatuses,
+  statsFieldSources?: StatsFieldSources,
 ): EngineResult {
   // The corrected score grid the 1X2 + Correct Score families were priced from
   // — published only when both goal rates are available.
@@ -307,6 +308,7 @@ function assemble(
   return {
     match, input, lambdas, scoreGrid, deepStats, agents: AGENTS,
     ...(displayStatuses ? { lambdaStatuses: displayStatuses } : {}),
+    ...(statsFieldSources ? { fieldSources: statsFieldSources } : {}),
     omittedMarketFamilies,
     markets, top1, top3, top5, top10,
     registryFallback: selection.registryFallback ?? false,
@@ -401,6 +403,7 @@ export function runEngineFromReal(
     buildOpts,
     lam,
     lambdaStatuses,
+    statsTrace?.fieldSources,
   );
 }
 
@@ -424,10 +427,10 @@ const REQUIRED_PROFILE_FIELDS = [
   "shots", "sot", "corners", "cards", "fouls", "offsides", "saves", "interceptions", "passes",
 ] as const satisfies readonly (keyof TeamStatProfile)[];
 
-// These lambda inputs have no team-profile fallback, so a complete profile
-// cannot justify skipping a registered stats source that could supply them.
-const CANONICAL_ONLY_LAMBDA_FIELDS = [
-  "goalKicks", "throwIns", "aerialBattlesWon", "dribbling",
+// These engine/deep-stat inputs have no team-profile fallback, so a complete
+// profile cannot justify skipping a registered source that could supply them.
+const CANONICAL_ONLY_ENGINE_FIELDS = [
+  "goalKicks", "throwIns", "aerialBattlesWon", "dribbling", "xga",
 ] as const satisfies readonly StatField[];
 
 function missingProfileFields(profiles?: RealProfiles): string[] {
@@ -580,14 +583,14 @@ export async function runEngineFromRealWithProfiles(
     profilesCoverInputs && !pointInTime && !hasResolvedXgPair
       ? statsAggregator.hasAvailableSourceForField("xg", statsQuery)
       : false;
-  const missingCanonicalOnlyFields = CANONICAL_ONLY_LAMBDA_FIELDS.filter(
+  const missingCanonicalFields = CANONICAL_ONLY_ENGINE_FIELDS.filter(
     (field) => cachedStats?.home[field] == null || cachedStats?.away[field] == null,
   );
-  const canonicalOnlySourceAvailable =
+  const canonicalSourceAvailable =
     profilesCoverInputs && !pointInTime &&
-    missingCanonicalOnlyFields.some((field) => statsAggregator.hasAvailableSourceForField(field, statsQuery));
+    missingCanonicalFields.some((field) => statsAggregator.hasAvailableSourceForField(field, statsQuery));
   const shouldRunAggregator = !pointInTime && (
-    !profilesCoverInputs || xgSourceAvailable || canonicalOnlySourceAvailable
+    !profilesCoverInputs || xgSourceAvailable || canonicalSourceAvailable
   );
 
   let statsTrace: StatsFetchResult | null = cachedStatsTrace;
@@ -607,8 +610,8 @@ export async function runEngineFromRealWithProfiles(
         !hasResolvedXgPair
           ? `reported xG is incomplete${xgSourceAvailable ? " and a registered xG source is eligible" : "; walking sources to record every applicable/gated outcome"}`
           : null,
-        canonicalOnlySourceAvailable
-          ? "canonical-only lambda inputs are missing and a capable source is available"
+        canonicalSourceAvailable
+          ? "canonical-only engine/deep-stat inputs are missing and a capable source is available"
           : null,
       ].filter((reason): reason is string => reason !== null);
       console.log(

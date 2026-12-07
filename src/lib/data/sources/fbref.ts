@@ -48,7 +48,7 @@ const SCHEDULE_SLUGS: Record<string, string> = {
 };
 
 export const FBREF_CAPABILITIES: StatKey[] = [
-  "xg", "xgPerShot", "shots", "shotsOnTarget", "blockedShots", "corners", "fouls", "possession", "passes",
+  "xg", "xga", "xgPerShot", "shots", "shotsOnTarget", "blockedShots", "corners", "fouls", "possession", "passes",
   "passAccuracy", "tackles", "interceptions", "clearances", "dribbling", "yellowCards",
   "redCards", "saves", "offsides", "aerialBattlesWon", "avgCornersPerGame",
   "avgCardsPerGame",
@@ -58,6 +58,9 @@ export const FBREF_CAPABILITIES: StatKey[] = [
 const MATCH_LABELS: Record<string, StatKey> = {
   possession: "possession",
   expectedgoalsxg: "xg",
+  expectedgoalsagainstxga: "xga",
+  expectedgoalsagainst: "xga",
+  xga: "xga",
   xg: "xg",
   shotsontarget: "shotsOnTarget",
   shots: "shots",
@@ -98,6 +101,11 @@ export function normaliseFbrefMatchHtml(
     if (hv !== null && home[field] === undefined) home[field] = hv;
     if (av !== null && away[field] === undefined) away[field] = av;
   }
+
+  // FBref reports match xG for both teams. In the absence of a separate xGA
+  // row, each side's xGA is the opponent's reported xG for that same fixture.
+  if (home.xga === undefined && away.xg != null) home.xga = away.xg;
+  if (away.xga === undefined && home.xg != null) away.xga = home.xg;
 
   // Shot quality is derived only from total shots, never shots on target.
   if (home.xg != null && home.shots != null && home.shots > 0) {
@@ -158,18 +166,51 @@ export function normaliseFbrefLeagueHtml(html: string, teamName: string): Partia
 
 // ─── Rate limiter (1 request / second, shared by all FBref fetches) ──────────
 
-let lastFbrefRequestAt = 0;
-
-/** Await until at least 1s has passed since the previous FBref request. */
-async function fbrefThrottle(): Promise<void> {
-  const wait = lastFbrefRequestAt + 1000 - Date.now();
-  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  lastFbrefRequestAt = Date.now();
-}
+const FBREF_REQUEST_INTERVAL_MS = 1_000;
+let lastFbrefRequestAt: number | null = null;
+let fbrefRequestQueue: Promise<void> = Promise.resolve();
 
 /** Reset the rate limiter (tests). */
 export function resetFbrefRateLimiter(): void {
-  lastFbrefRequestAt = 0;
+  lastFbrefRequestAt = null;
+  fbrefRequestQueue = Promise.resolve();
+}
+
+/** All FBref traffic is queued end-to-end, with a one-second minimum start gap. */
+async function requestFbref(
+  ctx: SourceContext,
+  url: string,
+  referer = REFERER,
+) {
+  let release!: () => void;
+  const previous = fbrefRequestQueue;
+  fbrefRequestQueue = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+
+  try {
+    const wait = lastFbrefRequestAt === null
+      ? 0
+      : lastFbrefRequestAt + FBREF_REQUEST_INTERVAL_MS - Date.now();
+    if (wait > 0) await new Promise<void>((resolve) => setTimeout(resolve, wait));
+    lastFbrefRequestAt = Date.now();
+    return await ctx.http(url, {
+      timeoutMs: ctx.timeoutMs,
+      text: true,
+      userAgent: BROWSER_UA,
+      headers: {
+        Referer: referer,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-origin",
+      },
+    });
+  } finally {
+    // Hold the shared queue until the request itself settles: concurrent match
+    // lookups cannot stack outbound requests or bypass the spacing delay.
+    release();
+  }
 }
 
 /** Football season start year for a date (Aug 2026 → 2026, Mar 2026 → 2025). */
@@ -221,13 +262,7 @@ async function resolveFbrefMatchId(
 
   const season = seasonFor(match.date);
   const url = `${BASE}/comps/${leagueId}/schedule/${season}/${scheduleSlug}-Schedule-and-Results`;
-  await fbrefThrottle();
-  const res = await ctx.http(url, {
-    timeoutMs: ctx.timeoutMs,
-    text: true,
-    userAgent: BROWSER_UA,
-    headers: { Referer: REFERER },
-  });
+  const res = await requestFbref(ctx, url);
 
   if (res.status === "http-error" && res.httpStatus === 403) {
     ctx.log("[FBref] HTTP 403 from fbref.com — request blocked by their WAF despite browser headers; moving on (datacenter egress is usually the cause).");
@@ -272,14 +307,8 @@ export const fbrefSource: SourceHandler = {
       const namespaced = match.eventId.match(/^fbref:([0-9a-f]+)$/i);
       const matchId = namespaced ? namespaced[1] : await resolveFbrefMatchId(match, ctx);
       if (matchId) {
-        await fbrefThrottle();
         const pageUrl = `${BASE}/matches/${matchId}/`;
-        const page = await ctx.http(pageUrl, {
-          timeoutMs: ctx.timeoutMs,
-          text: true,
-          userAgent: BROWSER_UA,
-          headers: { Referer: REFERER },
-        });
+        const page = await requestFbref(ctx, pageUrl);
 
         if (page.status === "http-error" && page.httpStatus === 403) {
           ctx.log(`[FBref] HTTP 403 fetching ${pageUrl} — fbref.com is blocking this request (datacenter WAF). Nothing fixable from headers here; continuing to the season-average page.`);
@@ -298,13 +327,7 @@ export const fbrefSource: SourceHandler = {
     // match-specific table was empty or the fixture id could not be resolved.
     const leagueId = LEAGUE_IDS[match.leagueSlug];
     if (leagueId) {
-      await fbrefThrottle();
-      const stats = await ctx.http(`${BASE}/comps/${leagueId}/`, {
-        timeoutMs: ctx.timeoutMs,
-        text: true,
-        userAgent: BROWSER_UA,
-        headers: { Referer: REFERER },
-      });
+      const stats = await requestFbref(ctx, `${BASE}/comps/${leagueId}/`);
       if (stats.status === "http-error" && stats.httpStatus === 403) {
         ctx.log("[FBref] HTTP 403 fetching season-to-date squad averages — FBref WAF blocked the request.");
       } else if (stats.status === "ok" && typeof stats.data === "string") {

@@ -2,7 +2,7 @@
 //
 // Endpoints (https://v3.football.api-sports.io):
 //   · /fixtures/statistics?fixture={id}  — per-match stats (LIVE/FINISHED only)
-//   · /teams?search={name}               — team name → numeric team id
+//   · /teams?search={name}&league={id}&season={year} — team name → numeric team id
 //   · /teams/statistics?league=&season=&team= — season totals per team
 //   · /fixtures?team={id}&last=10        — last 10 finished fixtures (form)
 // Key: API_FOOTBALL_KEY (or FOOTBALL_API_KEY) via env.
@@ -22,8 +22,8 @@
 //     ONLY one taken — settlement must use the actual match stats, never
 //     season averages.
 //   · state "pre" → the HISTORICAL path:
-//       1. GET /teams?search={teamName}(&league={id}) → team id (cached for
-//          30 days — team ids are immutable; misses retried after 24h)
+//       1. GET /teams?search={teamName}&league={id}&season={year} → team id
+//          (cached per league/season/name for 30 days; misses retried after 24h)
 //       2. GET /teams/statistics?league={id}&season={year}&team={teamId} →
 //          season totals per team ("Games" = matches played is the
 //          denominator; "Ball Possession %" / "Passes Accurate %" are already
@@ -45,7 +45,7 @@
 // fixture={espnId} call always 404s. So before fetching statistics the fixture
 // is resolved:
 //   1. GET /fixtures?date={YYYY-MM-DD}&league={leagueId}&season={YYYY}
-//   2. fuzzy-match homeTeam / awayTeam against the returned fixtures
+//   2. strictly match ordered homeTeam / awayTeam names against those fixtures
 //   3. extract the correct fixture.id
 //   4. GET /fixtures/statistics?fixture={fixtureId}
 // Resolved ids (and misses) are cached per league+date+teams, so repeated
@@ -65,7 +65,7 @@
 import type { SourceContext, SourceHandler } from "./context";
 import {
   asArray, asNumber, asNumberLoose, asRecord, asString, fetchErrorBody, getPath,
-  namesMatch, normalizeName, pct, roundTo,
+  normalizeName, pct, roundTo, teamNamesMatch,
 } from "./shared";
 import { fetchWithTimeout } from "../http";
 import type { OddsInfo } from "../../espn";
@@ -84,7 +84,7 @@ function base(): string {
  * (`avgCornersPerGame`, `avgCardsPerGame`) come from the pre-match
  * `/teams/statistics` path. */
 export const API_FOOTBALL_CAPABILITIES: StatField[] = [
-  "goals", "xg", "xgPerShot", "shots", "shotsOnTarget", "shotsOffTarget",
+  "goals", "xg", "xga", "xgPerShot", "shots", "shotsOnTarget", "shotsOffTarget",
   "blockedShots", "corners", "goalKicks", "throwIns", "freeKicks", "penalties",
   "yellowCards", "redCards", "fouls", "offsides", "possession", "passes",
   "passAccuracy", "saves", "goalsConceded", "cleanSheet", "dribbling",
@@ -108,6 +108,9 @@ const TYPE_MAP: Record<string, StatKey> = {
   expectedgoals: "xg",
   // The live API's exact label is "Expected Goals (xG)" → "expectedgoalsxg".
   expectedgoalsxg: "xg",
+  expectedgoalsagainstxga: "xga",
+  expectedgoalsagainst: "xga",
+  xga: "xga",
   xg: "xg",
   shotsongoal: "shotsOnTarget",
   shotsoffgoal: "shotsOffTarget",
@@ -310,7 +313,7 @@ async function resolveFixture(
       const h = asString(getPath(rec, "teams.home.name"));
       const a = asString(getPath(rec, "teams.away.name"));
       if (!h || !a) continue;
-      if (!namesMatch(h, match.homeTeam) || !namesMatch(a, match.awayTeam)) continue;
+      if (!teamNamesMatch(h, match.homeTeam) || !teamNamesMatch(a, match.awayTeam)) continue;
       const fixtureId = asNumber(getPath(rec, "fixture.id"));
       if (fixtureId === null) continue;
       hit = {
@@ -544,19 +547,22 @@ export function clearTeamIdCache(): void {
 
 /**
  * Resolve a team name to its API-Football team id via
- * GET /teams?search={name}(&league={id}). If the exact wording has no usable
- * result, retry a bounded set of known/provider-friendly aliases (e.g. Dortmund
- * after Borussia Dortmund). Every request remains league-filtered where
- * possible, and only a name-matching candidate is accepted. Hits and misses
- * are cached per league + normalised name.
+ * GET /teams?search={name}&league={id}&season={year}. Keep team resolution
+ * scoped to the fixture's league and season rather than reusing a cross-season
+ * search result. If the exact wording has no usable result, retry a bounded set
+ * of known/provider-friendly aliases (e.g. Dortmund after Borussia Dortmund).
+ * Every request remains scoped to the fixture's league season where possible,
+ * and only a name-matching candidate is accepted. Hits and misses are cached
+ * per league + season + normalised name.
  */
 async function resolveTeamId(
   teamName: string,
   leagueId: number | undefined,
+  season: number,
   ctx: SourceContext,
   headers: Record<string, string>,
 ): Promise<number | null> {
-  const ck = `${leagueId ?? "any"}|${normalizeName(teamName)}`;
+  const ck = `${leagueId ?? "any"}|${leagueId == null ? "any-season" : season}|${normalizeName(teamName)}`;
   const cached = teamIdCache.get(ck);
   if (cached) {
     const ttl = cached.teamId != null ? TEAM_ID_TTL_MS : TEAM_ID_NEGATIVE_TTL_MS;
@@ -574,7 +580,7 @@ async function resolveTeamId(
 
   for (const searchTerm of searchTerms) {
     const params = [`search=${encodeURIComponent(searchTerm)}`];
-    if (leagueId != null) params.push(`league=${leagueId}`);
+    if (leagueId != null) params.push(`league=${leagueId}`, `season=${season}`);
     const url = `${base()}/teams?${params.join("&")}`;
     const res = await ctx.http(url, { headers, timeoutMs: ctx.timeoutMs });
 
@@ -587,6 +593,7 @@ async function resolveTeamId(
       ctx.reportRateLimit?.("API-Football 429 (team search)");
       return null;
     }
+    if (res.status === "not-found" || res.status === "empty") continue;
     if (res.status !== "ok") return null;
 
     const candidates = asArray(getPath(res.data, "response"))
@@ -595,7 +602,7 @@ async function resolveTeamId(
     const hit = candidates.find((candidate) => {
       const candidateName = getPath(candidate, "team.name");
       return asNumber(getPath(candidate, "team.id")) !== null &&
-        (namesMatch(candidateName, teamName) || namesMatch(candidateName, searchTerm));
+        (teamNamesMatch(candidateName, teamName) || teamNamesMatch(candidateName, searchTerm));
     });
     if (!hit) continue;
 
@@ -637,6 +644,9 @@ interface TeamSeasonTotals {
 const SEASON_TYPE_MAP: Record<string, StatKey> = {
   expectedgoalsxg: "xg",
   expectedgoals: "xg",
+  expectedgoalsagainstxga: "xga",
+  expectedgoalsagainst: "xga",
+  xga: "xga",
   xg: "xg",
   totalshots: "shots",
   shotsongoal: "shotsOnTarget",
@@ -734,6 +744,7 @@ function seasonTotalsToPerMatch(totals: TeamSeasonTotals): PartialTeamStats {
     goals: per(totals.goalsFor),
     goalsConceded: per(totals.goalsAgainst),
     xg: per(totals.totals.xg),
+    xga: per(totals.totals.xga),
     shots: per(totals.totals.shots),
     shotsOnTarget: per(totals.totals.shotsOnTarget),
     shotsOffTarget: per(totals.totals.shotsOffTarget),
@@ -814,8 +825,8 @@ async function fetchLast10Form(
     let isHome: boolean | null = null;
     if (homeId === teamId) isHome = true;
     else if (awayId === teamId) isHome = false;
-    else if (namesMatch(getPath(rec, "teams.home.name"), teamName)) isHome = true;
-    else if (namesMatch(getPath(rec, "teams.away.name"), teamName)) isHome = false;
+    else if (teamNamesMatch(getPath(rec, "teams.home.name"), teamName)) isHome = true;
+    else if (teamNamesMatch(getPath(rec, "teams.away.name"), teamName)) isHome = false;
     if (isHome === null) continue;
 
     const teamGoals = isHome ? homeGoals : awayGoals;
@@ -833,7 +844,7 @@ async function fetchLast10Form(
 
 /**
  * Pre-match historical stats for ONE team:
- *   1. team id          — GET /teams?search={name} (cached 30 days)
+ *   1. team id          — GET /teams?search={name}&league=&season= (cached 30 days)
  *   2. season totals    — GET /teams/statistics?league=&season=&team=
  *                         (previous season when the current one has no games)
  *   3. last-10 form     — GET /fixtures?team=&last=10 (logged)
@@ -847,7 +858,7 @@ async function fetchPreMatchTeamStats(
   ctx: SourceContext,
   headers: Record<string, string>,
 ): Promise<PartialTeamStats | null> {
-  const teamId = await resolveTeamId(teamName, leagueId, ctx, headers);
+  const teamId = await resolveTeamId(teamName, leagueId, season, ctx, headers);
   if (teamId === null) {
     ctx.log(`[API-Football] No team stats found for ${teamName} (team id could not be resolved)`);
     return null;
@@ -1169,13 +1180,13 @@ async function fetchMatchStats(
     const homeIdx = entries.findIndex((e) => {
       const rec = asRecord(e);
       const t = asString(getPath(rec, "team.name"));
-      return t ? namesMatch(t, homeName) : false;
+      return t ? teamNamesMatch(t, homeName) : false;
     });
     const awayIdx = entries.findIndex((e, i) => {
       if (i === homeIdx) return false;
       const rec = asRecord(e);
       const t = asString(getPath(rec, "team.name"));
-      return t ? namesMatch(t, awayName) : false;
+      return t ? teamNamesMatch(t, awayName) : false;
     });
 
     const home = parseTeam(entries[homeIdx >= 0 ? homeIdx : 0]);
@@ -1213,7 +1224,7 @@ async function fetchMatchStats(
 
 /**
  * Pre-match payload for both teams, built from historical data:
- *   1. GET /teams?search={name}(&league={id})        → team id (cached 30d)
+ *   1. GET /teams?search={name}&league={id}&season={year} → team id (cached 30d)
  *   2. GET /teams/statistics?league=&season=&team=   → season totals
  *   3. GET /fixtures?team={id}&last=10               → last-10 form (logged)
  * Season totals are converted to per-match averages. Returns a payload when

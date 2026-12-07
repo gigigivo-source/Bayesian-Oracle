@@ -68,10 +68,10 @@ const PROBES: Record<StatSourceName, SourceProbe> = {
     note: "German leagues only",
   },
   "Highlightly": {
-    host: "api.highlightly.com",
-    url: "https://api.highlightly.com/v1/matches",
+    host: "soccer.highlightly.net",
+    url: `https://soccer.highlightly.net/matches?date=${new Date().toISOString().slice(0, 10)}`,
     keyEnv: ["HIGHLIGHTLY_KEY"],
-    note: "an unreachable host is an egress/allowlist problem — the handler skips with a clear log",
+    note: "matches and statistics use Highlightly-native match IDs and the x-rapidapi-key header",
   },
   "worldcup2026": {
     host: "worldcup2026-api.vercel.app",
@@ -93,7 +93,7 @@ const PROBES: Record<StatSourceName, SourceProbe> = {
     host: "openfootapi.com",
     url: "https://openfootapi.com/v1/health",
     keyEnv: ["OPENFOOT_API_KEY"],
-    note: "optional xG fallback (free tier) — null without a key, never throws",
+    note: "native fixture ID lookup; xG is available only after kickoff and requires a Developer+ key",
   },
 };
 

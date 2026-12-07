@@ -69,14 +69,20 @@ const PROBES: Probe[] = [
     usedBy: "Understat handler (xG)",
   },
   {
+    host: "openfootapi.com",
+    url: "https://openfootapi.com/v1/health",
+    usedBy: "OpenFootAPI match lookup and live/post xG shot maps",
+    requiresKey: "OPENFOOT_API_KEY",
+  },
+  {
     host: "api.openligadb.de",
     url: "https://api.openligadb.de/getavailableleagues",
     usedBy: "OpenLigaDB handler (German football)",
   },
   {
-    host: "api.highlightly.com",
-    url: "https://api.highlightly.com/football/leagues?limit=1",
-    usedBy: "Highlightly handler",
+    host: "soccer.highlightly.net",
+    url: `https://soccer.highlightly.net/matches?date=${new Date().toISOString().slice(0, 10)}`,
+    usedBy: "Highlightly match/statistics and highlights APIs",
     requiresKey: "HIGHLIGHTLY_KEY",
   },
   {

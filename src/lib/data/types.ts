@@ -20,7 +20,8 @@ export interface TeamStats {
   goals: number | null;
 
   // --- Expected / Advanced Metrics ---
-  xg: number | null;                  // Expected Goals
+  xg: number | null;                  // Expected Goals For
+  xga: number | null;                 // Expected Goals Against
   xgPerShot: number | null;           // Shot quality (xg / shots)
 
   // --- Core Match Events ---
@@ -136,6 +137,7 @@ export interface MatchStatsQuery {
 export const STAT_FIELDS = [
   "goals",
   "xg",
+  "xga",
   "xgPerShot",
   "shots",
   "shotsOnTarget",
@@ -192,6 +194,7 @@ export function emptyTeamStats(): TeamStats {
   return {
     goals: null,
     xg: null,
+    xga: null,
     xgPerShot: null,
     shots: null,
     shotsOnTarget: null,
@@ -262,6 +265,7 @@ export function hasAnyStat(team: TeamStats): boolean {
 export interface PartialTeamStats {
   goals?: number | null;
   xg?: number | null;
+  xga?: number | null;
   xgPerShot?: number | null;
   shots?: number | null;
   shotsOnTarget?: number | null;

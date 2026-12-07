@@ -98,6 +98,49 @@ function significantWords(s: string): string[] {
     .filter((w) => w.length > 2 && !NAME_STOPWORDS.has(w));
 }
 
+/**
+ * Strict team identity comparison for cross-provider fixture resolution. Unlike
+ * `namesMatch`, this never accepts a shared generic token (e.g. Real Madrid vs
+ * Real Sociedad); it only strips club-form prefixes/suffixes and applies known
+ * provider aliases before requiring the complete normalized names to match.
+ */
+const TEAM_IDENTITY_ALIASES: Record<string, string> = {
+  manutd: "manchesterunited",
+  manunited: "manchesterunited",
+  manchesterutd: "manchesterunited",
+  mancity: "manchestercity",
+  wolves: "wolverhampton",
+  wolverhamptonwanderers: "wolverhampton",
+  spurs: "tottenham",
+  tottenhamhotspur: "tottenham",
+  athleticbilbao: "athleticclub",
+  dortmund: "borussiadortmund",
+  bayerleverkusen: "leverkusen",
+  bayernmunich: "bayernmunchen",
+  inter: "internazionale",
+  intermilan: "internazionale",
+  psg: "parissaintgermain",
+  atleticodemadrid: "atleticomadrid",
+};
+
+function teamIdentityKey(value: unknown): string | null {
+  const text = asString(value);
+  if (!text) return null;
+  const withoutClubTag = text
+    .replace(/^(?:(?:1\.)?\s*(?:FC|CF|AFC|SC|AC|AS|SV|VfL|VfB|TSG|BSC)\s+)/i, "")
+    .replace(/\s+(?:FC|CF|AFC|SC)$/i, "");
+  const normalized = normalizeName(withoutClubTag);
+  if (!normalized) return null;
+  return TEAM_IDENTITY_ALIASES[normalized] ?? normalized;
+}
+
+/** Strict equality for resolving a fixture across provider IDs/naming. */
+export function teamNamesMatch(a: unknown, b: unknown): boolean {
+  const A = teamIdentityKey(a);
+  const B = teamIdentityKey(b);
+  return A !== null && B !== null && A === B;
+}
+
 /** Loose team-name equality across providers ("Bayern München" ≈ "FC Bayern Munich"). */
 export function namesMatch(a: unknown, b: unknown): boolean {
   const sa = asString(a);

@@ -8,16 +8,21 @@
 import { clamp } from "./stats";
 import type { LambdaSet } from "./lambdas";
 import type {
+  DeepStatsProvenance,
+  DeepStatsValueKey,
   DeepStatsVector,
   LambdaStatusDetail,
 } from "./types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
-import type { StatDistribution, TeamStatProfile } from "./sofascore";
+import type { StatDistribution, TeamStatField, TeamStatFieldSources, TeamStatProfile } from "./sofascore";
 import type { StatsFetchResult } from "../data/aggregator";
 import type { CanonicalMatchStats } from "../data/types";
 
-// Mesh profiles carry an optional list of contributing real-data providers.
-export type ProfileWithProviders = TeamStatProfile & { providers?: string[] };
+// Mesh profiles carry both provider-level coverage and per-stat lineage.
+export type ProfileWithProviders = TeamStatProfile & {
+  providers?: string[];
+  fieldProviders?: TeamStatFieldSources;
+};
 
 /** Minimum sample sizes for form/profile-derived rates on the real path. */
 export const MIN_FORM_GAMES = 3;
@@ -436,6 +441,35 @@ function observedContextValue(
   return finiteRate(canonicalValue) ?? observedDistribution(profileDistribution)?.mean ?? null;
 }
 
+function nonEmptySource(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function attributableSource(value: unknown): string | null {
+  const source = nonEmptySource(value);
+  return source && !/^(?:unknown|unavailable|mixed|n\/?a|null)$/i.test(source) ? source : null;
+}
+
+function statFieldSource(
+  trace: StatsFetchResult | null | undefined,
+  side: "home" | "away",
+  field: keyof CanonicalMatchStats["home"],
+): string | null {
+  return attributableSource(
+    trace?.fieldSources[side][field as keyof StatsFetchResult["fieldSources"]["home"]],
+  );
+}
+
+function profileFieldSource(
+  profile: ProfileWithProviders | null | undefined,
+  field: TeamStatField,
+): string | null {
+  const recorded = (profile?.fieldProviders?.[field] ?? [])
+    .map(attributableSource)
+    .filter((source): source is string => source !== null);
+  return recorded.length ? [...new Set(recorded)].join(" + ") : null;
+}
+
 export function buildRealLambdas(
   fx: FixtureLite,
   sum: MatchSummary | null,
@@ -669,7 +703,7 @@ export function buildRealLambdas(
     `sample size ${evidence.samples > 0 ? `${evidence.samples} real matches` : "unknown"}.`,
   );
 
-  const getStat = (side: "home" | "away", key: keyof NonNullable<typeof stats>["home"]): number | null =>
+  const getStat = (side: "home" | "away", key: keyof CanonicalMatchStats["home"]): number | null =>
     finiteRate(stats?.[side][key]);
   const runSources = buildRunSources(stats, profiles, statsTrace, homeForm, awayForm);
   if (marketProbs && marketOddsSource) {
@@ -677,13 +711,133 @@ export function buildRealLambdas(
     if (existing) existing.coverage = `${existing.coverage}, 1X2 odds`;
     else runSources.push({ name: marketOddsSource, trust: null, coverage: "1X2 odds" });
   }
+
+  const statOrProfileLineage = (
+    side: "home" | "away",
+    canonicalFields: readonly (keyof CanonicalMatchStats["home"])[],
+    profileField: TeamStatField,
+  ): DeepStatsProvenance | null => {
+    for (const field of canonicalFields) {
+      if (getStat(side, field) === null) continue;
+      const source = statFieldSource(statsTrace, side, field);
+      return source ? { source, basis: "reported-stat" } : null;
+    }
+    const distribution = profiles?.[side]?.[profileField];
+    const observed = observedDistribution(distribution);
+    if (!observed) return null;
+    const source = profileFieldSource(profiles?.[side], profileField);
+    return source
+      ? { source, samples: observed.n, basis: "profile-mean" }
+      : null;
+  };
+
+  const summaryXg = (sum as unknown as {
+    __homeXg?: number | null;
+    __awayXg?: number | null;
+    __homeXgSource?: string | null;
+    __awayXgSource?: string | null;
+  } | null) ?? null;
+  const xgLineage = (side: "home" | "away"): DeepStatsProvenance | null => {
+    const summaryValue = side === "home" ? summaryXg?.__homeXg : summaryXg?.__awayXg;
+    if (finiteRate(summaryValue) !== null) {
+      const rawSource = side === "home"
+        ? summaryXg?.__homeXgSource
+        : summaryXg?.__awayXgSource;
+      const source = attributableSource(rawSource);
+      if (!source) return null;
+      return {
+        source,
+        basis: source.includes("team-avg") ? "team-average" : "reported-stat",
+      };
+    }
+
+    if (getStat(side, "xg") !== null) {
+      const source = statFieldSource(statsTrace, side, "xg");
+      return source ? { source, basis: "reported-stat" } : null;
+    }
+
+    const value = finiteRate(enrichment?.data[side === "home" ? "homeXG" : "awayXG"]);
+    if (value === null) return null;
+    const rawSource = side === "home"
+      ? enrichment?.homeSource ?? enrichment?.source
+      : enrichment?.awaySource ?? enrichment?.source;
+    const source = attributableSource(rawSource);
+    if (!source) return null;
+    const sampleValue = side === "home" ? enrichment?.homeSamples : enrichment?.awaySamples;
+    return {
+      source,
+      ...(typeof sampleValue === "number" && Number.isFinite(sampleValue)
+        ? { samples: Math.max(0, Math.floor(sampleValue)) }
+        : {}),
+      basis: source.includes("team-avg") ? "team-average" : "reported-stat",
+    };
+  };
+
+  const homeGfAvg = homeFormValid ? finiteRate(homeForm.gfAvg) : getStat("home", "goals");
+  const homeGaAvg = homeFormValid ? finiteRate(homeForm.gaAvg) : getStat("home", "goalsConceded");
+  const awayGfAvg = awayFormValid ? finiteRate(awayForm.gfAvg) : getStat("away", "goals");
+  const awayGaAvg = awayFormValid ? finiteRate(awayForm.gaAvg) : getStat("away", "goalsConceded");
+  const homeXga = getStat("home", "xga");
+  const awayXga = getStat("away", "xga");
+  const xgaLineage = (side: "home" | "away"): DeepStatsProvenance | null => {
+    if (getStat(side, "xga") === null) return null;
+    const source = statFieldSource(statsTrace, side, "xga");
+    return source ? { source, basis: "reported-stat" } : null;
+  };
+  const homePossessionPct = observedContextValue(stats?.home.possession, profiles?.home?.possession);
+  const awayPossessionPct = observedContextValue(stats?.away.possession, profiles?.away?.possession);
+  const provenance: Partial<Record<DeepStatsValueKey, DeepStatsProvenance>> = {};
+  const addProvenance = (
+    key: DeepStatsValueKey,
+    value: number | null,
+    lineage: DeepStatsProvenance | null,
+  ) => {
+    if (value !== null && lineage) provenance[key] = lineage;
+  };
+  addProvenance("homeXg", realHomeXG, xgLineage("home"));
+  addProvenance("awayXg", realAwayXG, xgLineage("away"));
+  addProvenance("homeXga", homeXga, xgaLineage("home"));
+  addProvenance("awayXga", awayXga, xgaLineage("away"));
+  addProvenance("homeGfAvg", homeGfAvg, homeFormValid
+    ? { source: homeFormSource, samples: formGameCount(homeForm), basis: "team-form" }
+    : (getStat("home", "goals") !== null && statFieldSource(statsTrace, "home", "goals")
+      ? { source: statFieldSource(statsTrace, "home", "goals")!, basis: "reported-stat" }
+      : null));
+  addProvenance("homeGaAvg", homeGaAvg, homeFormValid
+    ? { source: homeFormSource, samples: formGameCount(homeForm), basis: "team-form" }
+    : (getStat("home", "goalsConceded") !== null && statFieldSource(statsTrace, "home", "goalsConceded")
+      ? { source: statFieldSource(statsTrace, "home", "goalsConceded")!, basis: "reported-stat" }
+      : null));
+  addProvenance("awayGfAvg", awayGfAvg, awayFormValid
+    ? { source: awayFormSource, samples: formGameCount(awayForm), basis: "team-form" }
+    : (getStat("away", "goals") !== null && statFieldSource(statsTrace, "away", "goals")
+      ? { source: statFieldSource(statsTrace, "away", "goals")!, basis: "reported-stat" }
+      : null));
+  addProvenance("awayGaAvg", awayGaAvg, awayFormValid
+    ? { source: awayFormSource, samples: formGameCount(awayForm), basis: "team-form" }
+    : (getStat("away", "goalsConceded") !== null && statFieldSource(statsTrace, "away", "goalsConceded")
+      ? { source: statFieldSource(statsTrace, "away", "goalsConceded")!, basis: "reported-stat" }
+      : null));
+  addProvenance("homeSotAvg", fields.homeSot, statOrProfileLineage("home", ["shotsOnTarget"], "sot"));
+  addProvenance("awaySotAvg", fields.awaySot, statOrProfileLineage("away", ["shotsOnTarget"], "sot"));
+  addProvenance("homeCornersAvg", fields.homeCorners, statOrProfileLineage("home", ["avgCornersPerGame", "corners"], "corners"));
+  addProvenance("awayCornersAvg", fields.awayCorners, statOrProfileLineage("away", ["avgCornersPerGame", "corners"], "corners"));
+  addProvenance("homeCardsAvg", fields.homeCards, statOrProfileLineage("home", ["avgCardsPerGame", "yellowCards"], "cards"));
+  addProvenance("awayCardsAvg", fields.awayCards, statOrProfileLineage("away", ["avgCardsPerGame", "yellowCards"], "cards"));
+  addProvenance("homeFoulsAvg", fields.homeFouls, statOrProfileLineage("home", ["fouls"], "fouls"));
+  addProvenance("awayFoulsAvg", fields.awayFouls, statOrProfileLineage("away", ["fouls"], "fouls"));
+  addProvenance("homePossessionPct", homePossessionPct, statOrProfileLineage("home", ["possession"], "possession"));
+  addProvenance("awayPossessionPct", awayPossessionPct, statOrProfileLineage("away", ["possession"], "possession"));
+
   const deepStats: DeepStatsVector = {
     homeXg: realHomeXG,
     awayXg: realAwayXG,
-    homeGfAvg: homeFormValid ? finiteRate(homeForm.gfAvg) : getStat("home", "goals"),
-    homeGaAvg: homeFormValid ? finiteRate(homeForm.gaAvg) : getStat("home", "goalsConceded"),
-    awayGfAvg: awayFormValid ? finiteRate(awayForm.gfAvg) : getStat("away", "goals"),
-    awayGaAvg: awayFormValid ? finiteRate(awayForm.gaAvg) : getStat("away", "goalsConceded"),
+    homeXga,
+    awayXga,
+    homeGfAvg,
+    homeGaAvg,
+    awayGfAvg,
+    awayGaAvg,
     homeSotAvg: fields.homeSot,
     awaySotAvg: fields.awaySot,
     homeCornersAvg: fields.homeCorners,
@@ -692,11 +846,13 @@ export function buildRealLambdas(
     awayCardsAvg: fields.awayCards,
     homeFoulsAvg: fields.homeFouls,
     awayFoulsAvg: fields.awayFouls,
-    homePossessionPct: observedContextValue(stats?.home.possession, profiles?.home?.possession),
-    awayPossessionPct: observedContextValue(stats?.away.possession, profiles?.away?.possession),
+    homePossessionPct,
+    awayPossessionPct,
     marketHomeProb: marketProbs ? Number((marketProbs.home * 100).toFixed(1)) : null,
     marketDrawProb: marketProbs ? Number((marketProbs.draw * 100).toFixed(1)) : null,
     marketAwayProb: marketProbs ? Number((marketProbs.away * 100).toFixed(1)) : null,
+    marketOddsSource,
+    provenance,
     sources: runSources,
     matchContext: {
       tactics: "No tactical multiplier is applied to observed rates.",
