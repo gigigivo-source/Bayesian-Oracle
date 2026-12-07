@@ -81,9 +81,9 @@ describe("isRankingExcluded", () => {
   });
 });
 
-describe("selectTopPicks — Consecutive Goals never rank", () => {
+describe("selectTopPicks — Consecutive Goals normal-rank exclusion", () => {
   for (const mode of ["A", "B", "C", "D"] as const) {
-    it(`keeps them out of top1/top3/top5/top10 in mode ${mode}`, () => {
+    it(`keeps them out of ranked arrays when regular picks survive in mode ${mode}`, () => {
       const res = selectTopPicks(marketSet(), lam(), HOME, AWAY, undefined, { rankingMode: mode });
       const rankedIds = new Set(
         [...res.top1, ...res.top3, ...res.top5, ...res.top10].map((m) => m.id),

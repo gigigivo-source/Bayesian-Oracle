@@ -10,13 +10,15 @@ import {
   statConfidenceFor,
   effectiveLambdas,
   selectTopPicks,
+  ALL_RANKING_MODES,
   scoreMarket,
   scoreMarketClassic,
   RANKING_WEIGHTS,
   FACTOR_LABELS,
   type FactorKey,
 } from "./selector";
-import type { Market } from "./types";
+import { MarketEngine } from "./markets";
+import type { LockedMatchObject, Market } from "./types";
 import type { LambdaSet, NullableLambdaSet } from "./lambdas";
 import {
   emptyCanonicalMatchStats,
@@ -267,6 +269,115 @@ describe("composite score", () => {
     expect(s.excludedFactors).toContain("deepStatisticalVector");
     // Stats factor still votes via its calibration component.
     expect(s.excludedFactors).not.toContain("stats");
+  });
+});
+
+function lowEvidenceRegistry(): Market[] {
+  const match: LockedMatchObject = {
+    homeTeam: HOME,
+    awayTeam: AWAY,
+    venue: `${HOME} (Home)`,
+    venueType: "HOME",
+    date: "2026-12-12",
+    timeUtc: "15:00 UTC",
+    tournamentStage: "League Match",
+    refereeName: "Not reported",
+    weatherForecast: "Not reported",
+    keyInjuryFlags: [],
+    dataCompletenessScore: 44,
+    fallbackMode: true,
+    evidenceSamples: 0,
+    evidenceCoverage: 0,
+  };
+  return new MarketEngine(match, baseLam()).buildAll();
+}
+
+describe("full-registry ranking fallback", () => {
+  it.each(ALL_RANKING_MODES)("ranks a populated rejected registry in mode %s", (mode) => {
+    const registry = lowEvidenceRegistry();
+    expect(registry).toHaveLength(285);
+    expect(registry.filter((entry) => !entry.rejected)).toHaveLength(3);
+
+    const result = selectTopPicks(registry, baseLam(), HOME, AWAY, undefined, { rankingMode: mode });
+
+    expect(result.registryFallback).toBe(true);
+    expect(result.top1).toHaveLength(1);
+    expect(result.top1[0]?.rejected).toBe(false);
+    expect(result.top10[0]?.id).toBe(result.top1[0]?.id);
+    expect(result.top10.length).toBeGreaterThan(0);
+    expect(result.top10.length).toBeLessThanOrEqual(10);
+    expect(result.top10.every((pick) => registry.some((entry) => entry.id === pick.id))).toBe(true);
+    expect(result.top10.some((pick) => pick.rejected)).toBe(true);
+    for (const pick of result.top10) {
+      const original = registry.find((entry) => entry.id === pick.id);
+      expect(pick.rejected).toBe(original?.rejected);
+      expect(pick.rejectReason).toBe(original?.rejectReason);
+      expect(typeof pick.verifiable).toBe("boolean");
+    }
+    expect(result.confidence?.action).toBe("registry-fallback");
+  });
+
+  it("promotes the highest-ranked valid, non-rejected registry market in every fallback mode", () => {
+    const registry = lowEvidenceRegistry();
+    const results = ALL_RANKING_MODES.map((mode) =>
+      selectTopPicks(
+        registry.map((market) => ({ ...market })),
+        baseLam(),
+        HOME,
+        AWAY,
+        undefined,
+        { rankingMode: mode },
+      ),
+    );
+    for (const result of results) {
+      const top1 = result.top1[0];
+      expect(result.registryFallback).toBe(true);
+      expect(result.top10).toHaveLength(10);
+      expect(top1).toBeDefined();
+      expect(top1?.id.trim()).not.toBe("");
+      expect(top1?.name.trim()).not.toBe("");
+      expect(top1?.selection.trim()).not.toBe("");
+      expect(top1?.rejected).toBe(false);
+      expect(top1?.rejectReason).toBeUndefined();
+      expect(top1?.verifiable).toBe(false);
+      expect(result.top10[0]?.id).toBe(top1?.id);
+      expect(registry.some((market) => market.id === top1?.id)).toBe(true);
+    }
+  });
+
+  it("still returns a ranked registry when the configured confidence policy would skip it", () => {
+    const result = selectTopPicks(marketSet(), baseLam(), HOME, AWAY, undefined, {
+      rankingMode: "B",
+      confidence: { threshold: 1, skipThreshold: 1, policy: "skip" },
+    });
+
+    expect(result.registryFallback).toBe(true);
+    expect(result.top10.length).toBeGreaterThan(0);
+    expect(result.confidence).toMatchObject({
+      action: "registry-fallback",
+      lowConfidence: true,
+      policy: "skip",
+    });
+    expect(result.confidence?.summary).toContain("not a betting approval");
+  });
+
+  it("retains rejection reason and verifiability flags on fallback picks", () => {
+    const [market] = marketSet();
+    market.rejected = true;
+    market.rejectReason = "insufficient sample evidence";
+    market.verifiable = false;
+
+    const result = selectTopPicks([market], baseLam(), HOME, AWAY, undefined, { rankingMode: "B" });
+
+    expect(result.registryFallback).toBe(true);
+    expect(result.top1).toHaveLength(0);
+    expect(result.top10).toHaveLength(1);
+    expect(result.top10[0]).toMatchObject({
+      id: market.id,
+      rejected: true,
+      rejectReason: "insufficient sample evidence",
+      verifiable: false,
+    });
   });
 });
 

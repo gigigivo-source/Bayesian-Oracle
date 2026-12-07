@@ -14,8 +14,8 @@
 // F12 Goal Sequence    —  2 lines
 // F13 Goalkeeper       —  8 lines (CS ×2, Team Saves ×3×2)
 // F14 Consecutive Goals—  3 lines (Chip-only markets — Team A/B/Either "No",
-//                        scored by every engine factor but NEVER ranked into
-//                        top1/top3/top5/top10 — see selector.isRankingExcluded)
+//                        scored by every engine factor, excluded from normal
+//                        rankings; fallback may promote one for rank-only Top-1)
 // TOTAL: 284 (one race-to-corners per-match adds 1 = 285)
 
 import {
@@ -774,9 +774,11 @@ export class MarketEngine {
   // Probability = exact run-length model over the Poisson-weighted goal
   // sequence (see probRunOfAtLeast / probRunOfEither above). The markets are
   // scored by every engine factor exactly like all other markets (they flow
-  // through the same 12-factor composite), but the selector excludes the
-  // "Consecutive Goals" family from ALL ranked output arrays — they are only
-  // reachable through the dedicated 🎯 chip in the match detail panel.
+  // through the same 12-factor composite), but normal ranking excludes the
+  // "Consecutive Goals" family from ranked output arrays. When a rank-only
+  // registry fallback is necessary, a valid non-rejected entry may be promoted
+  // for Top-1 with its unverifiable status preserved; the dedicated 🎯 chip
+  // remains the usual access point.
   private buildConsecutiveGoals() {
     const F    = "Consecutive Goals";
     const lamH = this.lam.homeGoals;
@@ -813,6 +815,7 @@ export class MarketEngine {
       // for display, but the rejection gate never drops them, and the selector
       // (isRankingExcluded) keeps them out of every ranked output array.
       m.rejected = false;
+      m.rejectReason = undefined;
       return m;
     };
 

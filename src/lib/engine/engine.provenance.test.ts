@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MeshProfile } from "./dataMesh";
-import type { FixtureLite } from "../espn";
+import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
 import type { StatsFetchResult } from "../data/aggregator";
 import { emptyCanonicalMatchStats } from "../data/types";
 
@@ -18,7 +18,7 @@ vi.mock("./dataMesh", () => ({ getCachedMeshProfile: meshProfiles.fetch }));
 
 import { getCachedMeshProfile } from "./dataMesh";
 import { statsAggregator } from "../data/aggregator";
-import { runEngineFromRealWithProfiles } from "./engine";
+import { buildSourceQuality, runEngineFromRealWithProfiles } from "./engine";
 
 const fixture = (): FixtureLite => {
   const team = (side: "home" | "away", name: string) => ({
@@ -343,5 +343,40 @@ describe("runEngineFromRealWithProfiles — coverage-aware aggregator decision",
     expect(result.deepStats?.awayXg).toBeNull();
     expect(result.deepStats?.marketHomeProb).toBeNull();
     expect(result.lambdas["λ Home Goals"]).toBeNull();
+  });
+
+  it("uses OpenFootball form as source provenance instead of assuming ESPN", () => {
+    const makeForm = (teamName: string): TeamForm => ({
+      teamId: teamName,
+      teamName,
+      source: "OpenFootball completed league results",
+      games: [
+        { date: "2026-09-12", opponent: "One", opponentLogo: null, result: "W", scoreFor: 2, scoreAgainst: 0, atVs: "vs", competition: "Premier League" },
+        { date: "2026-09-13", opponent: "Two", opponentLogo: null, result: "D", scoreFor: 1, scoreAgainst: 1, atVs: "@", competition: "Premier League" },
+        { date: "2026-09-14", opponent: "Three", opponentLogo: null, result: "L", scoreFor: 0, scoreAgainst: 1, atVs: "vs", competition: "Premier League" },
+      ],
+      gfAvg: 1,
+      gaAvg: 2 / 3,
+      points: 4,
+    });
+    const summary: MatchSummary = {
+      odds: null,
+      homeForm: makeForm("Home FC"),
+      awayForm: makeForm("Away FC"),
+      h2h: [],
+      homeLineup: [],
+      awayLineup: [],
+      lineupAvailable: false,
+      homeFormation: null,
+      awayFormation: null,
+      venue: null,
+      boxscore: null,
+    };
+
+    const sourceQuality = buildSourceQuality(summary, null);
+
+    expect(sourceQuality.primarySource).toBe("OpenFootball completed league results");
+    expect(sourceQuality.contributingSources).toEqual(["OpenFootball completed league results"]);
+    expect(sourceQuality.contributingSources).not.toContain("ESPN");
   });
 });

@@ -120,6 +120,52 @@ function statsWithCorners(homeCorners: number, awayCorners: number): CanonicalMa
   };
 }
 
+/** Complete stat-rate inputs with no historical sample denominator. */
+function statsWithRatesButNoSamples(): CanonicalMatchStats {
+  const team = (xg: number, corners: number, shots: number): TeamStats => ({
+    ...EMPTY_TEAM_STATS,
+    goals: 1.3,
+    xg,
+    xgPerShot: 0.1,
+    shots,
+    shotsOnTarget: 4.5,
+    shotsOffTarget: 5,
+    blockedShots: 3,
+    corners,
+    goalKicks: 8,
+    throwIns: 18,
+    freeKicks: 11,
+    penalties: 0,
+    yellowCards: 2,
+    redCards: 0,
+    fouls: 12,
+    offsides: 1,
+    possession: 50,
+    passes: 430,
+    passAccuracy: 82,
+    saves: 3,
+    goalsConceded: 1,
+    cleanSheet: false,
+    dribbling: 9,
+    aerialBattlesWon: 20,
+    interceptions: 8,
+    tackles: 14,
+    clearances: 21,
+    avgCornersPerGame: corners,
+    avgCardsPerGame: 2,
+  });
+  return {
+    home: team(1.5, 5.4, 13),
+    away: team(1.2, 4.6, 11),
+    metadata: {
+      source: "test-observation",
+      fetchedAt: "2026-09-20T12:00:00Z",
+      matchDate: "2026-09-20",
+      leagueSlug: "eng.1",
+    },
+  };
+}
+
 /** Rebuild the uncalibrated market set from the same real-evidence inputs. */
 function rawPipeline(
   fx: FixtureLite,
@@ -245,6 +291,20 @@ describe("runEngineFromReal — evidence-gated market assembly", () => {
     expect(goalOmission?.reason).toMatch(/No reported home xG/);
     expect(result.omittedMarketFamilies?.some((entry) => entry.family === "Interceptions")).toBe(true);
     expect(result.omittedMarketFamilies?.some((entry) => entry.marketGroup === "Successful Dribbles")).toBe(true);
+  });
+
+  it("ranks a large generated registry when its markets are all low-evidence/rejected", () => {
+    const result = runEngineFromReal(fixture(), null, undefined, {
+      stats: statsWithRatesButNoSamples(),
+    });
+
+    expect(result.totalMarkets).toBeGreaterThan(248);
+    expect(result.registryFallback).toBe(true);
+    expect(result.top1).toHaveLength(1);
+    expect(result.top10.length).toBeGreaterThan(0);
+    expect(result.top10.every((pick) => result.markets.some((market) => market.id === pick.id))).toBe(true);
+    expect(result.top10.some((pick) => pick.rejected)).toBe(true);
+    expect(result.calibrationNotes).toContainEqual(expect.stringContaining("Full-registry ranking fallback used"));
   });
 
   it("keeps goal markets for an upcoming Tier 1 match when xG and corners are missing but form goals are observed", () => {
