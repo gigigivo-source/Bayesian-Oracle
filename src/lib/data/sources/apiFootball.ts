@@ -1039,7 +1039,7 @@ export const apiFootballSource: SourceHandler = {
   async fetch(match, ctx): Promise<SourcePayload | null> {
     const key = ctx.env("API_FOOTBALL_KEY") || ctx.env("FOOTBALL_API_KEY");
     if (!key) {
-      // available() normally gates this path inside StatsAggregator, but keep
+      // available() normally gates this path in the Oracle adapter, but keep
       // direct handler calls fail-soft too: never send an unauthenticated
       // request just because a caller bypassed the registry pre-flight.
       ctx.log("[API-Football] No API_FOOTBALL_KEY or FOOTBALL_API_KEY configured — skipping.");

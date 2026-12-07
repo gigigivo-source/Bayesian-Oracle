@@ -10,6 +10,7 @@
 // Client-side only: the overlay reads the match object already in memory, so
 // opening it never triggers a second API call or a navigation.
 
+import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { TeamBadge, formatUtcDate, formatUtcTime } from "../../_components/ui";
 import { GLASS_PANEL, NAV_PILL_PREMIUM } from "../../_components/design";
@@ -82,6 +83,8 @@ export interface CorrectScoreMatch {
   h2hGoalAverage: number | null;
   dataQuality: DataQuality;
   statsSources: string[];
+  /** Optional field lifecycle metadata; current field rendering is unchanged. */
+  statsFieldLifecycle?: CanonicalFixtureFieldStates;
   topScorelines: Scoreline[];
   // ── Supercomputer diagnostics (optional: absent from cached older payloads) ──
   model?: string;

@@ -11,12 +11,36 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  peek: vi.fn(() => null as unknown),
+  peek: vi.fn((_query?: unknown) => null as unknown),
   fetch: vi.fn(async (_query?: unknown): Promise<unknown> => null),
 }));
 
-vi.mock("@/lib/data/aggregator", () => ({
-  statsAggregator: { peek: mocks.peek, fetch: mocks.fetch },
+vi.mock("@/lib/data/oracleStatsService", () => ({
+  peekOracleStats: vi.fn((query: unknown) => {
+    const stats = mocks.peek(query);
+    return stats == null ? null : {
+      stats,
+      cacheKey: "test-cache-key",
+      attempts: [],
+      fieldSources: { home: {}, away: {} },
+      lifecycle: {},
+      requested_fields: [],
+      version: 2,
+      initial_deadline_expired: false,
+      from_cache: true,
+    };
+  }),
+  fetchOracleStats: vi.fn(async (query: unknown, options?: unknown) => ({
+    stats: await mocks.fetch(query),
+    cacheKey: "test-cache-key",
+    attempts: [],
+    fieldSources: { home: {}, away: {} },
+    lifecycle: {},
+    requested_fields: [],
+    version: 2,
+    initial_deadline_expired: false,
+    from_cache: false,
+  })),
 }));
 vi.mock("@/lib/espn", () => ({ fetchScoreboard: vi.fn(async () => []) }));
 

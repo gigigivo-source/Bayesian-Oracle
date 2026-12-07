@@ -1,5 +1,6 @@
 "use client";
 
+import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { TeamBadge, formatUtcDateTime, utcFixtureStatus } from "../../_components/ui";
 import {
@@ -64,6 +65,8 @@ export interface SureCornerMatch {
   confidence: "HIGH";
   realStats: true;
   statsSource: string;
+  /** Optional source lifecycle metadata; the existing field rendering is unchanged. */
+  statsFieldLifecycle?: CanonicalFixtureFieldStates;
   /** Optional – added by the API but omitted in the page's local type. */
   dataAvailability?: "HIGH" | "MEDIUM" | "LOW";
   /** Optional score info present for live / finished fixtures. */

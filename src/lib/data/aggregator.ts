@@ -1,7 +1,12 @@
-// ĞIGI GIVØ — Multi-source Data Stats Aggregator.
+// ĞIGI GIVØ — Legacy multi-source stats aggregation compatibility layer.
 //
-// Fetches canonical match statistics from a priority-ordered chain of external
-// sources, merging every source's partial result into one CanonicalMatchStats.
+// Production requests now enter through oracleStatsService (Universal Ask →
+// source adapters → field lifecycle). This first-wins aggregator is retained
+// only for compatibility/regression tests and is deprecated for new callers.
+// Its former responsibilities are documented below for historical context.
+//
+// Legacy behavior: fetch canonical match statistics from a priority-ordered
+// chain of external sources, merging every source's partial result into one CanonicalMatchStats.
 // The design goals, in order of importance:
 //
 //   1. NO MOCK DATA — a stat not provided by any source stays `null`.
@@ -447,6 +452,7 @@ function describeFailure(
 
 // ─── Aggregator ───────────────────────────────────────────────────────────────
 
+/** @deprecated Production code must use oracleStatsService; retained for regression tests. */
 export class StatsAggregator {
   private sourcePriority: string[] = [...DEFAULT_PRIORITY];
   private cooldowns: Map<string, number> = new Map();
@@ -505,13 +511,13 @@ export class StatsAggregator {
     return `stats:${match.leagueSlug}:${match.eventId}${match.state ? `:${match.state}` : ""}`;
   }
 
-  /** Read a fresh cached result without fetching (used by the settlement engine). */
+  /** @deprecated Use peekOracleStats from oracleStatsService. */
   peek(match: MatchStatsQuery): CanonicalMatchStats | null {
     const entry = this.cache.get(this.cacheKey(match));
     return entry && Date.now() < entry.expires ? entry.data : null;
   }
 
-  /** Read a fresh cached result together with its field-level provenance. */
+  /** @deprecated Use peekOracleStats from oracleStatsService. */
   peekWithTrace(match: MatchStatsQuery): StatsFetchResult | null {
     const key = this.cacheKey(match);
     const entry = this.cache.get(key);
@@ -835,11 +841,12 @@ export class StatsAggregator {
    * Fetch canonical stats for a match from the priority-ordered source chain.
    * Returns null ONLY when no source contributed a single field.
    */
+  /** @deprecated Use fetchOracleStats from oracleStatsService. */
   async fetch(match: MatchStatsQuery, opts: StatsFetchOptions = {}): Promise<CanonicalMatchStats | null> {
     return (await this.fetchWithTrace(match, opts)).stats;
   }
 
-  /** Like fetch(), but also returns the per-source attempt trace + field sources. */
+  /** @deprecated Use fetchOracleStats from oracleStatsService. */
   async fetchWithTrace(match: MatchStatsQuery, opts: StatsFetchOptions = {}): Promise<StatsFetchResult> {
     const key = this.cacheKey(match);
     const priority = opts.priority?.length
@@ -1122,8 +1129,9 @@ export class StatsAggregator {
   }
 }
 
-// ─── Shared singleton (cross-route cache — cron fills it, settlement reads it) ─
+// ─── Legacy singleton (test/compatibility only; not used by production paths) ─
 
+/** @deprecated Test/compatibility singleton; production data paths use oracleStatsService. */
 export const statsAggregator = new StatsAggregator();
 
 // Re-export the capability matrix for the debug endpoint + PR docs.

@@ -39,7 +39,7 @@
 
 import { GET as first5GET, type First5MinutesResponse } from "@/app/api/first-5-minutes/core";
 import { GET as sureCornersGET, type SureCornersResponse } from "@/app/api/sure-corners/route";
-import { statsAggregator } from "@/lib/data/aggregator";
+import { peekOracleStats } from "@/lib/data/oracleStatsService";
 import {
   assessMarketConfidence,
   toConfidenceBreakdown,
@@ -374,7 +374,7 @@ function evaluateMarket(candidate: CandidateMarket): ProfitMaximizerMarket | nul
 // The engine's `Market` type carries no such field, so the ranked picks reuse
 // the same shared scorer on the fixture's canonical stats — the exact
 // (dataQuality / sourceCount / completeness) triple the aggregator produced for
-// that match. `statsAggregator.peek` is a cache read: the oracle run above just
+// that match. `peekOracleStats` is a cache read: the oracle run above just
 // fetched (and cached) those stats, so this costs no extra network traffic.
 
 const TOTAL_TEAM_FIELDS = STAT_FIELDS.length * 2;
@@ -535,7 +535,7 @@ async function scanRankingModes(
 
         // Read-only cache hit: the oracle run above just fetched (and cached)
         // these canonical stats, so the Data Quality score costs no extra traffic.
-        const stats = statsAggregator.peek(rankingStatsQuery(fx));
+        const stats = peekOracleStats(rankingStatsQuery(fx))?.stats ?? null;
         const quality = rankingMatchConfidence(stats);
         const odds = bookmakerOddsFor(fx);
 

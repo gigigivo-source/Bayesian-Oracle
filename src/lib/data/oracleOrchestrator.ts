@@ -116,6 +116,11 @@ export class ProviderCircuitBreakers {
   recordSuccess(sourceName: string): void {
     this.states.set(sourceName, { status: "closed", consecutive_failures: 0 });
   }
+
+  /** Clear process-local state for isolated test runs and administrative reset. */
+  reset(): void {
+    this.states.clear();
+  }
 }
 
 export interface OracleVersionedResult {

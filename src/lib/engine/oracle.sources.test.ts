@@ -4,9 +4,9 @@ import { emptyCanonicalMatchStats, type MatchStatsQuery } from "../data/types";
 import type { EnrichmentOutcome, ExternalMatchData } from "./oracle";
 
 const mocks = vi.hoisted(() => ({
-  fetchWithTrace: vi.fn(),
-  cacheKey: vi.fn(() => "stats-cache-key"),
-  prioritySnapshot: vi.fn(() => [
+  fetchOracleStats: vi.fn(),
+  oracleStatsCacheKey: vi.fn(() => "stats-cache-key"),
+  oracleSourcePriority: vi.fn(() => [
     "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc", "worldcup2026",
     "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly", "GitHubDatasets",
   ]),
@@ -14,12 +14,10 @@ const mocks = vi.hoisted(() => ({
   fetchRealMatchEnrichment: vi.fn(),
 }));
 
-vi.mock("../data/aggregator", () => ({
-  statsAggregator: {
-    fetchWithTrace: mocks.fetchWithTrace,
-    cacheKey: mocks.cacheKey,
-    prioritySnapshot: mocks.prioritySnapshot,
-  },
+vi.mock("../data/oracleStatsService", () => ({
+  fetchOracleStats: mocks.fetchOracleStats,
+  oracleStatsCacheKey: mocks.oracleStatsCacheKey,
+  oracleSourcePriority: mocks.oracleSourcePriority,
 }));
 vi.mock("../footballData", () => ({ getStandings: mocks.getStandings }));
 vi.mock("../data/matchEnrichment", () => ({
@@ -105,9 +103,9 @@ function emptyContextData(): ExternalMatchData {
 beforeEach(() => {
   clearEnrichmentCache();
   vi.stubEnv("ORACLE_BLOCK_SOURCES", BLOCK_CONTEXT_SOURCES);
-  mocks.fetchWithTrace.mockReset();
-  mocks.cacheKey.mockReturnValue("stats-cache-key");
-  mocks.prioritySnapshot.mockReturnValue([
+  mocks.fetchOracleStats.mockReset();
+  mocks.oracleStatsCacheKey.mockReturnValue("stats-cache-key");
+  mocks.oracleSourcePriority.mockReturnValue([
     "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc", "worldcup2026",
     "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly", "GitHubDatasets",
   ]);
@@ -136,7 +134,7 @@ describe("Oracle independent source meshes", () => {
     stats.away.xg = null;
     stats.metadata.source = "FBref";
     stats.metadata.sources = ["FBref"];
-    mocks.fetchWithTrace.mockResolvedValue({
+    mocks.fetchOracleStats.mockResolvedValue({
       stats,
       cacheKey: "stats-cache-key",
       attempts: [{ source: "FBref", status: "ok", fields: 2, reason: "merged" }],
@@ -148,7 +146,7 @@ describe("Oracle independent source meshes", () => {
 
     const result = await runOracleWithStandings(fixture());
 
-    expect(mocks.fetchWithTrace).toHaveBeenCalledOnce();
+    expect(mocks.fetchOracleStats).toHaveBeenCalledOnce();
     expect(result).not.toBeNull();
     expect(result?.deepStats?.homeXg).toBeNull();
     expect(result?.deepStats?.awayXg).toBeNull();
@@ -260,7 +258,7 @@ describe("Oracle independent source meshes", () => {
     const stats = emptyCanonicalMatchStats(query);
     stats.home.corners = 5;
     stats.away.corners = 3;
-    mocks.fetchWithTrace.mockResolvedValue({
+    mocks.fetchOracleStats.mockResolvedValue({
       stats,
       cacheKey: "stats-cache-key",
       attempts: [{ source: "SportScore", status: "ok", fields: 2 }],
@@ -272,7 +270,7 @@ describe("Oracle independent source meshes", () => {
 
     const result = await runOracleWithStandings(fixture("context-failure"));
 
-    expect(mocks.fetchWithTrace).toHaveBeenCalledOnce();
+    expect(mocks.fetchOracleStats).toHaveBeenCalledOnce();
     expect(result).not.toBeNull();
     expect(result?.deepStats?.homeXg).toBeNull();
     expect(result?.deepStats?.homeCornersAvg).toBeNull();
@@ -283,7 +281,7 @@ describe("Oracle independent source meshes", () => {
     stats.home.xg = 1.55;
     stats.away.xg = 1.1;
     stats.metadata.sources = ["Understat"];
-    mocks.fetchWithTrace.mockResolvedValue({
+    mocks.fetchOracleStats.mockResolvedValue({
       stats,
       cacheKey: "stats-cache-key",
       attempts: [{ source: "Understat", status: "ok", fields: 2 }],
@@ -295,7 +293,7 @@ describe("Oracle independent source meshes", () => {
 
     const results = await runOracleAllModesWithStandings(fixture("all-modes-stats-only"));
 
-    expect(mocks.fetchWithTrace).toHaveBeenCalledOnce();
+    expect(mocks.fetchOracleStats).toHaveBeenCalledOnce();
     expect(results.size).toBe(4);
     for (const result of results.values()) {
       expect(result.deepStats?.homeXg).toBe(1.55);
@@ -309,14 +307,14 @@ describe("Oracle independent source meshes", () => {
   });
 
   it("returns no prediction when both context and canonical stats meshes are empty", async () => {
-    mocks.fetchWithTrace.mockResolvedValue(emptyStatsTrace());
+    mocks.fetchOracleStats.mockResolvedValue(emptyStatsTrace());
 
     const single = await runOracleWithStandings(fixture("empty-single"));
     const allModes = await runOracleAllModesWithStandings(fixture("empty-all-modes"));
 
     expect(single).toBeNull();
     expect(allModes.size).toBe(0);
-    expect(mocks.fetchWithTrace).toHaveBeenCalledTimes(2);
+    expect(mocks.fetchOracleStats).toHaveBeenCalledTimes(2);
   });
 
   it("preserves context and canonical field provenance separately, without treating goals-conceded as xGA", () => {

@@ -25,8 +25,17 @@ import {
   type RankingMode,
 } from "./selector";
 import { round } from "./stats";
-import { statsAggregator, type StatsFetchResult, type StatsFieldSources } from "../data/aggregator";
+import type { StatsFetchResult, StatsFieldSources } from "../data/aggregator";
 import { SOURCE_CAPABILITIES } from "../data/sources";
+import {
+  fetchOracleStats,
+  hasAvailableOracleSourceForField,
+  oracleSourceReadiness,
+  oracleStatsCacheKey,
+  peekOracleStats,
+  type OracleStatsFetchResult,
+} from "../data/oracleStatsService";
+import type { CanonicalFixtureFieldStates } from "../data/oracleContract";
 import { fetchRealMatchEnrichment, mergeMarketOdds, missingOddsSides } from "../data/matchEnrichment";
 import type { CanonicalMatchStats, MatchStatsQuery, StatField } from "../data/types";
 import type { TeamStatProfile } from "./sofascore";
@@ -41,6 +50,8 @@ import type {
   DeepStatsVector,
 } from "./types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
+
+type EngineStatsTrace = StatsFetchResult | OracleStatsFetchResult;
 
 const AGENTS: AgentSignal[] = [
   { name: "Statistical Agent",    weight: 0.16, description: "Poisson/NegBin/Beta on split λ from real form." },
@@ -235,6 +246,7 @@ function assemble(
   realLam?:   RealLambdaSet,
   realStatuses?: RealLambdaStatuses,
   statsFieldSources?: StatsFieldSources,
+  statsFieldLifecycle?: CanonicalFixtureFieldStates,
 ): EngineResult {
   // The corrected score grid the 1X2 + Correct Score families were priced from
   // — published only when both goal rates are available.
@@ -309,6 +321,7 @@ function assemble(
     match, input, lambdas, scoreGrid, deepStats, agents: AGENTS,
     ...(displayStatuses ? { lambdaStatuses: displayStatuses } : {}),
     ...(statsFieldSources ? { fieldSources: statsFieldSources } : {}),
+    ...(statsFieldLifecycle ? { statsFieldLifecycle: structuredClone(statsFieldLifecycle) } : {}),
     omittedMarketFamilies,
     markets, top1, top3, top5, top10,
     registryFallback: selection.registryFallback ?? false,
@@ -341,7 +354,7 @@ export function runEngineFromReal(
   sum:      MatchSummary | null,
   profiles?: RealProfiles,
   opts?:    SelectOptions,
-  statsTrace?: StatsFetchResult | null,
+  statsTrace?: EngineStatsTrace | null,
   xgEnrichment?: XgEnrichmentLike | null,
 ): EngineResult {
   // Carry the complete aggregator result into real-lambda provenance. When a
@@ -404,6 +417,7 @@ export function runEngineFromReal(
     lam,
     lambdaStatuses,
     statsTrace?.fieldSources,
+    statsTrace && "lifecycle" in statsTrace ? statsTrace.lifecycle : undefined,
   );
 }
 
@@ -464,9 +478,9 @@ function statsQueryForFixture(fx: FixtureLite): MatchStatsQuery {
 }
 
 /** Emit one honest outcome for every registered canonical xG provider. */
-function logXgSourceTrace(fx: FixtureLite, trace: StatsFetchResult | null): void {
+function logXgSourceTrace(fx: FixtureLite, trace: EngineStatsTrace | null): void {
   const readiness = new Map(
-    statsAggregator.sourceReadiness(statsQueryForFixture(fx)).map((row) => [row.source, row]),
+    oracleSourceReadiness(statsQueryForFixture(fx)).map((row) => [row.source, row]),
   );
   const xgSources = Object.entries(SOURCE_CAPABILITIES)
     .filter((entry): entry is [string, StatField[]] => Boolean(entry[1]?.includes("xg")))
@@ -505,26 +519,28 @@ function logXgSourceTrace(fx: FixtureLite, trace: StatsFetchResult | null): void
   }
 }
 
-/** In-flight aggregator walk, keyed per fixture (one walk, N waiters). */
-const statsInFlight = new Map<string, Promise<StatsFetchResult>>();
+/** In-flight orchestrated stats query, keyed per fixture (one walk, N waiters). */
+const statsInFlight = new Map<string, Promise<OracleStatsFetchResult>>();
 
-function fetchStatsOnce(fx: FixtureLite): Promise<StatsFetchResult> {
+function fetchStatsOnce(fx: FixtureLite): Promise<OracleStatsFetchResult> {
   const key = `${fx.leagueSlug}|${fx.id}|${fx.state ?? ""}`;
   const existing = statsInFlight.get(key);
   if (existing) return existing;
 
   const query = statsQueryForFixture(fx);
-  const walk = statsAggregator
-    .fetchWithTrace(query)
-    .catch((): StatsFetchResult => ({
-      stats: null,
-      cacheKey: statsAggregator.cacheKey(query),
-      attempts: [], // the failed wrapper did not observe an aggregator attempt
-      fieldSources: { home: {}, away: {} },
-    }))
-    .finally(() => {
-      statsInFlight.delete(key);
-    });
+  const walk = fetchOracleStats(query).catch((): OracleStatsFetchResult => ({
+    stats: null,
+    cacheKey: oracleStatsCacheKey(query),
+    attempts: [],
+    fieldSources: { home: {}, away: {} },
+    lifecycle: {},
+    requested_fields: [],
+    version: 2,
+    initial_deadline_expired: false,
+    from_cache: false,
+  })).finally(() => {
+    statsInFlight.delete(key);
+  });
 
   statsInFlight.set(key, walk);
   return walk;
@@ -574,26 +590,26 @@ export async function runEngineFromRealWithProfiles(
   const profilesCoverInputs = missingProfileCoverage.length === 0;
   const statsQuery = statsQueryForFixture(fx);
   const cachedStatsTrace = profilesCoverInputs && !pointInTime
-    ? statsAggregator.peekWithTrace(statsQuery)
+    ? peekOracleStats(statsQuery)
     : null;
   const cachedStats = cachedStatsTrace?.stats ?? null;
   const existingXg = resolveRealXg(summaryForPrediction, cachedStats, profiles);
   const hasResolvedXgPair = existingXg.realHomeXG !== null && existingXg.realAwayXG !== null;
   const xgSourceAvailable =
     profilesCoverInputs && !pointInTime && !hasResolvedXgPair
-      ? statsAggregator.hasAvailableSourceForField("xg", statsQuery)
+      ? hasAvailableOracleSourceForField("xg", statsQuery)
       : false;
   const missingCanonicalFields = CANONICAL_ONLY_ENGINE_FIELDS.filter(
     (field) => cachedStats?.home[field] == null || cachedStats?.away[field] == null,
   );
   const canonicalSourceAvailable =
     profilesCoverInputs && !pointInTime &&
-    missingCanonicalFields.some((field) => statsAggregator.hasAvailableSourceForField(field, statsQuery));
+    missingCanonicalFields.some((field) => hasAvailableOracleSourceForField(field, statsQuery));
   const shouldRunAggregator = !pointInTime && (
     !profilesCoverInputs || xgSourceAvailable || canonicalSourceAvailable
   );
 
-  let statsTrace: StatsFetchResult | null = cachedStatsTrace;
+  let statsTrace: OracleStatsFetchResult | null = cachedStatsTrace;
   if (pointInTime) {
     console.log(
       `[engine] point-in-time mode for ${fx.home.name} vs ${fx.away.name} — ` +

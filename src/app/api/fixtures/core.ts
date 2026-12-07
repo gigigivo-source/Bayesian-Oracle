@@ -27,13 +27,21 @@ import {
   compareLeaguePriority,
   espnSlugCandidates,
 } from "@/lib/leaguePriority";
-import { statsAggregator, type StatsAggregator } from "@/lib/data/aggregator";
+import {
+  fetchOracleStats,
+  oracleSourceCooldownSnapshot,
+  oracleSourcePriority,
+  oracleSourceReadiness,
+  peekOracleStats,
+} from "@/lib/data/oracleStatsService";
+import type { OracleSourceReadiness } from "@/lib/data/oracleStatsService";
 import {
   fullTimeScore,
   OPENFOOTBALL_CODES,
   seasonCodes,
 } from "@/lib/data/historical";
 import type { CanonicalMatchStats, TeamStats } from "@/lib/data/types";
+import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
 import { resilientJson, isHostSkippedForLatency } from "@/lib/httpClient";
 import { rankProviders, recordProviderFailure, recordProviderSuccess } from "@/lib/providerScore";
 import { resolveCrests } from "@/lib/crests";
@@ -86,6 +94,8 @@ interface FixtureStats {
   home: PreMatchTeamStats;
   away: PreMatchTeamStats;
   canonical: CanonicalMatchStats | null;
+  /** Canonical source lifecycle, passed through without changing UI rendering. */
+  lifecycle?: CanonicalFixtureFieldStates;
 }
 
 type FixtureWithStats = FixtureLite & { stats: FixtureStats | null };
@@ -1400,6 +1410,7 @@ function statsHasField(s: PreMatchTeamStats): boolean {
 function extractFixtureStats(
   fx: FixtureLite,
   canonical: CanonicalMatchStats | null,
+  lifecycle?: CanonicalFixtureFieldStates,
 ): FixtureStats | null {
   const importance = deriveImportance(fx);
   const homeForm = formatForm(fx.home.form);
@@ -1418,13 +1429,15 @@ function extractFixtureStats(
 
   const home = teamFromCanonical(canonical?.home, homeForm, extras);
   const away = teamFromCanonical(canonical?.away, awayForm, extras);
-  if (!statsHasField(home) && !statsHasField(away) && !canonical) return null;
+  const hasLifecycle = Boolean(lifecycle && Object.keys(lifecycle).length > 0);
+  if (!statsHasField(home) && !statsHasField(away) && !canonical && !hasLifecycle) return null;
 
   return {
     source: canonical?.metadata.source || null,
     home,
     away,
     canonical,
+    ...(hasLifecycle ? { lifecycle } : {}),
   };
 }
 
@@ -1480,13 +1493,12 @@ async function attachStatsToFixtures(
       // team stats for them; finished matches keep per-match stats.
       state: fx.state,
     };
-    const peeked = statsAggregator.peek(query);
-    let canonical = peeked;
-    if (!canonical && fetches < maxFetches && Date.now() < deadline) {
+    let result = peekOracleStats(query);
+    if (!result && fetches < maxFetches && Date.now() < deadline) {
       fetches++;
-      canonical = await statsAggregator.fetch(query).catch(() => null);
+      result = await fetchOracleStats(query).catch(() => null);
     }
-    const stats = extractFixtureStats(fx, canonical);
+    const stats = extractFixtureStats(fx, result?.stats ?? null, result?.lifecycle);
     logStatsLine(fx, stats);
     return { ...fx, stats };
   });
@@ -1559,13 +1571,13 @@ async function attachCrests(fixtures: FixtureLite[]): Promise<FixtureLite[]> {
  * Why does every fixture carry `stats: null`?
  *
  * A null `stats` object has two very different causes — no fixtures reached the
- * aggregator at all, or they did and every source failed. The response payload
+ * Universal Ask at all, or they did and every eligible source failed. The response payload
  * cannot tell them apart, and the server log scrolls past. This block is
  * attached to both feed shapes so `curl /api/fixtures?days=7 | jq .statsDiagnostics`
  * answers the question without reading logs.
  *
- * No network: it reports the aggregator's source priority, each source's
- * readiness in the current process env, and active rate-limit cooldowns.
+ * No network: it reports the orchestrator's source priority, each source's
+ * readiness in the current process env, and active circuit-breaker cooldowns.
  */
 function buildStatsDiagnostics(
   fixtures: FixtureWithStats[],
@@ -1573,17 +1585,25 @@ function buildStatsDiagnostics(
 ): {
   fixtureCount: number;
   fixturesWithStats: number;
+  fixturesWithDeferredFields: number;
+  fixturesWithExhaustedFields: number;
   statsAttached: boolean;
   statsBudgetMs: number;
   statsMaxFetches: number;
   sourcePriority: string[];
-  sourceReadiness: ReturnType<StatsAggregator["sourceReadiness"]>;
+  sourceReadiness: OracleSourceReadiness[];
   cooldowns: Record<string, number>;
   verdict: string;
   hint: string;
 } {
   const attached = opts?.attached !== false;
   const withStats = fixtures.filter((fx) => fx.stats?.source).length;
+  const withDeferredFields = fixtures.filter((fx) =>
+    Object.values(fx.stats?.lifecycle ?? {}).some((field) => field.status === "deferred"),
+  ).length;
+  const withExhaustedFields = fixtures.filter((fx) =>
+    Object.values(fx.stats?.lifecycle ?? {}).some((field) => field.status === "exhausted"),
+  ).length;
   const probe = fixtures[0]
     ? {
         leagueSlug: fixtures[0].leagueSlug,
@@ -1594,44 +1614,50 @@ function buildStatsDiagnostics(
       }
     : undefined;
 
-  const readiness = statsAggregator.sourceReadiness(probe);
+  const readiness = oracleSourceReadiness(probe);
   const gatedOnKey = readiness.filter((s) => s.keyPresent === false).map((s) => s.source);
   const attemptable = readiness.filter((s) => s.registered && s.keyPresent !== false);
 
   const verdict =
     !attached
-      ? "stats not requested — this response was built with ?stats=0, so the aggregator was skipped by design"
+      ? "stats not requested — this response was built with ?stats=0, so Universal Ask was skipped by design"
       : fixtures.length === 0
-        ? "no fixtures in feed — the fixture feed itself returned nothing, so the aggregator was never called"
+        ? "no fixtures in feed — the fixture feed itself returned nothing, so Universal Ask was never called"
         : withStats === 0
-          ? `all ${fixtures.length} fixture(s) returned null stats — every source failed (see sourceReadiness + server log)`
+          ? `no real stats in ${fixtures.length} fixture(s); ${withDeferredFields} have deferred fields and ${withExhaustedFields} have exhausted fields`
           : `${withStats}/${fixtures.length} fixture(s) carry real stats`;
 
   const hint =
     !attached
-      ? "Re-request without ?stats=0 to have the aggregator attach stats to every fixture."
+      ? "Re-request without ?stats=0 to have Universal Ask attach stats and lifecycle states to eligible fixtures."
       : fixtures.length === 0
         ? "The fixture feed is sourced from site.api.espn.com (src/lib/espn.ts). " +
           "If that host is firewalled the feed is empty and no stats source is ever tried. " +
           "Verify with GET /api/diagnostics/connectivity."
-        : withStats === 0
-          ? gatedOnKey.length > 0
-            ? `Keyed sources skipped for a missing env var: ${gatedOnKey.join(", ")}. ` +
-              `Only ${attemptable.length} source(s) are actually attemptable. ` +
-              `Set the keys in .env.local, or check egress with GET /api/diagnostics/connectivity.`
-            : "No source is gated off by env, so the failures are network/upstream. " +
-              "Check GET /api/diagnostics/connectivity and the per-source [stats] log lines."
-          : "Stats are flowing.";
+        : withStats === 0 && withDeferredFields > 0
+          ? "Some requested fields are still deferred; deferred work is not exhausted. Inspect each fixture's lifecycle before retrying."
+          : withStats === 0 && withExhaustedFields > 0
+            ? "At least one requested field is exhausted for these fixtures; inspect its lifecycle for the source-level reason and check network/key diagnostics for other fields."
+            : withStats === 0
+              ? gatedOnKey.length > 0
+                ? `Keyed sources skipped for a missing env var: ${gatedOnKey.join(", ")}. ` +
+                  `Only ${attemptable.length} source(s) are actually attemptable. ` +
+                  `Set the keys in .env.local, or check egress with GET /api/diagnostics/connectivity.`
+                : "No real stats were observed and no deferred/exhausted field states are present. " +
+                  "Check GET /api/diagnostics/connectivity and the per-source orchestration diagnostics."
+              : "Stats are flowing.";
 
   return {
     fixtureCount: fixtures.length,
     fixturesWithStats: withStats,
+    fixturesWithDeferredFields: withDeferredFields,
+    fixturesWithExhaustedFields: withExhaustedFields,
     statsAttached: attached,
     statsBudgetMs: STATS_BUDGET_MS,
     statsMaxFetches: STATS_MAX_FETCHES,
-    sourcePriority: statsAggregator.prioritySnapshot(),
+    sourcePriority: oracleSourcePriority(),
     sourceReadiness: readiness,
-    cooldowns: statsAggregator.cooldownSnapshot(),
+    cooldowns: oracleSourceCooldownSnapshot(),
     verdict,
     hint,
   };

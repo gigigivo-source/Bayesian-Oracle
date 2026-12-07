@@ -1,20 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { GET, type SureCornersResponse } from "./route";
 import * as espn from "@/lib/espn";
-import { statsAggregator } from "@/lib/data/aggregator";
-
-const aggregatorMocks = vi.hoisted(() => {
-  const fetch = vi.fn();
-  return {
-    fetch,
-    fetchWithTrace: vi.fn(async (query: unknown) => ({
-      stats: await fetch(query),
-      cacheKey: "test-cache-key",
-      attempts: [],
-      fieldSources: { home: {}, away: {} },
-    })),
-  };
-});
+const oracleStatsMocks = vi.hoisted(() => ({
+  fetch: vi.fn(),
+}));
 
 vi.mock("@/lib/espn", async () => {
   const actual = await vi.importActual<typeof import("@/lib/espn")>("@/lib/espn");
@@ -25,16 +14,26 @@ vi.mock("@/lib/espn", async () => {
   };
 });
 
-vi.mock("@/lib/data/aggregator", () => ({
-  statsAggregator: {
-    fetch: aggregatorMocks.fetch,
-    fetchWithTrace: aggregatorMocks.fetchWithTrace,
-    // The standard real engine emits reasoned xG source outcomes when a pair
-    // is missing; provide the no-network diagnostics surface in this route mock.
-    sourceReadiness: vi.fn(() => []),
-    hasAvailableSourceForField: vi.fn(() => false),
-    peekWithTrace: vi.fn(() => null),
-  },
+vi.mock("@/lib/data/oracleStatsService", () => ({
+  fetchOracleStats: vi.fn(async (query: unknown, options?: unknown) => ({
+    stats: await oracleStatsMocks.fetch(query, options),
+    cacheKey: "test-cache-key",
+    attempts: [],
+    fieldSources: { home: {}, away: {} },
+    lifecycle: {},
+    requested_fields: [],
+    version: 2,
+    initial_deadline_expired: false,
+    from_cache: false,
+  })),
+  // The standard real engine emits source outcomes if a pair is missing; these
+  // synchronous reads stay local and deterministic in this route test.
+  oracleSourceReadiness: vi.fn(() => []),
+  hasAvailableOracleSourceForField: vi.fn(() => false),
+  peekOracleStats: vi.fn(() => null),
+  oracleStatsCacheKey: vi.fn(() => "test-cache-key"),
+  oracleSourcePriority: vi.fn(() => []),
+  oracleSourceCooldownSnapshot: vi.fn(() => ({})),
 }));
 
 vi.mock("@/lib/engine/dataMesh", () => ({
@@ -97,7 +96,7 @@ describe("Sure Bet Corners Route & Corner Winner Market", () => {
     });
 
     // High difference stats: Home avg 8.5, Away avg 2.5 (difference > 2.0)
-    vi.mocked(statsAggregator.fetch).mockResolvedValue({
+    vi.mocked(oracleStatsMocks.fetch).mockResolvedValue({
       home: {
         avgCornersPerGame: 8.5,
         avgCornersConcededPerGame: 3.0,
@@ -118,6 +117,10 @@ describe("Sure Bet Corners Route & Corner Winner Market", () => {
     const req = new Request("http://localhost/api/sure-corners?refresh=true");
     const res = await GET(req);
     expect(res.status).toBe(200);
+    expect(oracleStatsMocks.fetch).toHaveBeenCalledWith(
+      expect.objectContaining({ eventId: "fixture-1", state: "pre" }),
+      { force: true },
+    );
 
     const data = (await res.json()) as SureCornersResponse;
     expect(data.matches.length).toBe(1);
@@ -143,7 +146,7 @@ describe("Sure Bet Corners Route & Corner Winner Market", () => {
     });
 
     // Low difference stats: Home avg 5.5, Away avg 5.0 (difference 0.5 <= 2.0)
-    vi.mocked(statsAggregator.fetch).mockResolvedValue({
+    vi.mocked(oracleStatsMocks.fetch).mockResolvedValue({
       home: {
         avgCornersPerGame: 5.5,
         avgCornersConcededPerGame: 5.0,
@@ -181,7 +184,7 @@ describe("Sure Bet Corners Route & Corner Winner Market", () => {
       return [];
     });
 
-    vi.mocked(statsAggregator.fetch).mockResolvedValue({
+    vi.mocked(oracleStatsMocks.fetch).mockResolvedValue({
       home: {
         avgCornersPerGame: 3.2,
         avgCornersConcededPerGame: 1.1,
@@ -225,7 +228,7 @@ describe("Sure Corners data quality & confidence annotations", () => {
 
     // Both teams grounded in team-specific corner data, every weighted field
     // present, and three aggregator sources contributed → top-of-scale score.
-    vi.mocked(statsAggregator.fetch).mockResolvedValue({
+    vi.mocked(oracleStatsMocks.fetch).mockResolvedValue({
       home: {
         avgCornersPerGame: 6.4,
         avgCornersConcededPerGame: 3.4,
@@ -272,7 +275,7 @@ describe("Sure Corners data quality & confidence annotations", () => {
       return [];
     });
 
-    vi.mocked(statsAggregator.fetch).mockResolvedValue({
+    vi.mocked(oracleStatsMocks.fetch).mockResolvedValue({
       home: {
         avgCornersPerGame: 6.4,
         avgCornersConcededPerGame: 3.4,
@@ -316,7 +319,7 @@ describe("Sure Corners data quality & confidence annotations", () => {
       return [];
     });
 
-    vi.mocked(statsAggregator.fetch).mockImplementation(async (query: any) => {
+    vi.mocked(oracleStatsMocks.fetch).mockImplementation(async (query: any) => {
       if (query.homeTeam === "Real Home") {
         return {
           home: { avgCornersPerGame: 6.4, xg: 1.7, possession: 55 },

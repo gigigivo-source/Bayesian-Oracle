@@ -10,25 +10,39 @@ import {
   fuzzyTeamNameEq,
   hasLooseFixtureDuplicate,
   openfootballFixture,
+  GET,
   type OpenfootballRow,
 } from "./core";
+import { fetchOracleStats } from "@/lib/data/oracleStatsService";
 import { resilientJson } from "@/lib/httpClient";
 import type { FixtureLite } from "@/lib/espn";
+
+const fixtureRouteMocks = vi.hoisted(() => ({
+  fetchScoreboard: vi.fn(),
+  fetchAllScoreboard: vi.fn(),
+  fetchOracleStats: vi.fn().mockResolvedValue({ stats: null, lifecycle: {} }),
+}));
+
+vi.mock("@/lib/espn", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/espn")>("@/lib/espn");
+  return {
+    ...actual,
+    fetchScoreboard: fixtureRouteMocks.fetchScoreboard,
+    fetchAllScoreboard: fixtureRouteMocks.fetchAllScoreboard,
+  };
+});
 
 vi.mock("@/lib/httpClient", () => ({
   resilientJson: vi.fn(),
 }));
 
-// The route instantiates the aggregator at import time; none of these tests
-// exercise stats attachment, so a stub keeps the module graph light.
-vi.mock("@/lib/data/aggregator", () => ({
-  statsAggregator: {
-    fetch: vi.fn().mockResolvedValue(null),
-    peek: vi.fn().mockReturnValue(null),
-    sourceReadiness: vi.fn().mockReturnValue([]),
-    prioritySnapshot: vi.fn().mockReturnValue([]),
-    cooldownSnapshot: vi.fn().mockReturnValue({}),
-  },
+// The route test exercises the real handler but not any external stats source.
+vi.mock("@/lib/data/oracleStatsService", () => ({
+  fetchOracleStats: fixtureRouteMocks.fetchOracleStats,
+  peekOracleStats: vi.fn().mockReturnValue(null),
+  oracleSourceReadiness: vi.fn().mockReturnValue([]),
+  oracleSourcePriority: vi.fn().mockReturnValue([]),
+  oracleSourceCooldownSnapshot: vi.fn().mockReturnValue({}),
 }));
 
 const CONTEXT = {
@@ -214,5 +228,108 @@ describe("fetchOpenfootballFixtures", () => {
       new Date("2026-09-06"),
     );
     expect(result).toEqual([]);
+  });
+});
+
+describe("GET /api/fixtures — canonical stats orchestration", () => {
+  it("calls the Oracle service, preserves deferred status, and ignores an empty lifecycle", async () => {
+    const kickoff = new Date(Date.now() + 86_400_000);
+    const routeFixture: FixtureLite = {
+      id: "fixture-route-oracle-1",
+      leagueSlug: "eng.1",
+      leagueName: "English Premier League",
+      date: kickoff.toISOString(),
+      state: "pre",
+      statusDetail: "Scheduled",
+      venue: null,
+      neutralSite: false,
+      home: {
+        id: "arsenal",
+        name: "Arsenal",
+        shortName: "Arsenal",
+        abbrev: "ARS",
+        logo: "https://assets.example/arsenal.svg",
+        color: null,
+        score: null,
+        homeAway: "home",
+      },
+      away: {
+        id: "chelsea",
+        name: "Chelsea",
+        shortName: "Chelsea",
+        abbrev: "CHE",
+        logo: "https://assets.example/chelsea.svg",
+        color: null,
+        score: null,
+        homeAway: "away",
+      },
+    };
+    const lifecycle = { team_xG: { status: "deferred" } };
+    fixtureRouteMocks.fetchScoreboard.mockReset().mockResolvedValue([routeFixture]);
+    fixtureRouteMocks.fetchOracleStats.mockReset().mockResolvedValue({ stats: null, lifecycle });
+
+    const date = kickoff.toISOString().slice(0, 10).replace(/-/g, "");
+    const response = await GET(
+      new Request(`http://localhost/api/fixtures?league=eng.1&dates=${date}`),
+    );
+    const body = await response.json() as {
+      upcoming: Array<{
+        id: string;
+        stats: { source: string | null; lifecycle?: Record<string, { status: string }> } | null;
+      }>;
+      statsDiagnostics: {
+        fixturesWithStats: number;
+        fixturesWithDeferredFields: number;
+        fixturesWithExhaustedFields: number;
+        verdict: string;
+        hint: string;
+      };
+    };
+
+    expect(response.status).toBe(200);
+    expect(fixtureRouteMocks.fetchOracleStats).toHaveBeenCalledOnce();
+    expect(fixtureRouteMocks.fetchOracleStats).toHaveBeenCalledWith(
+      expect.objectContaining({ eventId: routeFixture.id, state: "pre" }),
+    );
+    expect(body.upcoming).toHaveLength(1);
+    expect(body.upcoming[0].stats).toMatchObject({ lifecycle });
+    expect(body.statsDiagnostics).toMatchObject({
+      fixturesWithStats: 0,
+      fixturesWithDeferredFields: 1,
+      fixturesWithExhaustedFields: 0,
+    });
+    expect(body.statsDiagnostics.verdict).toContain("1 have deferred fields");
+    expect(body.statsDiagnostics.hint).toContain("deferred work is not exhausted");
+
+    fixtureRouteMocks.fetchOracleStats.mockResolvedValue({ stats: null, lifecycle: {} });
+    const emptyLifecycleResponse = await GET(
+      new Request(`http://localhost/api/fixtures?league=eng.1&dates=${date}`),
+    );
+    const emptyLifecycleBody = await emptyLifecycleResponse.json() as {
+      upcoming: Array<{ stats: unknown | null }>;
+    };
+    expect(emptyLifecycleBody.upcoming[0].stats).toBeNull();
+    expect(fixtureRouteMocks.fetchOracleStats).toHaveBeenCalledTimes(2);
+
+    fixtureRouteMocks.fetchOracleStats.mockResolvedValue({
+      stats: null,
+      lifecycle: { team_xG: { status: "exhausted" } },
+    });
+    const exhaustedResponse = await GET(
+      new Request(`http://localhost/api/fixtures?league=eng.1&dates=${date}`),
+    );
+    const exhaustedBody = await exhaustedResponse.json() as {
+      statsDiagnostics: {
+        fixturesWithDeferredFields: number;
+        fixturesWithExhaustedFields: number;
+        hint: string;
+      };
+    };
+    expect(exhaustedBody.statsDiagnostics).toMatchObject({
+      fixturesWithDeferredFields: 0,
+      fixturesWithExhaustedFields: 1,
+    });
+    expect(exhaustedBody.statsDiagnostics.hint).toContain("field is exhausted");
+    expect(fixtureRouteMocks.fetchOracleStats).toHaveBeenCalledTimes(3);
   });
 });

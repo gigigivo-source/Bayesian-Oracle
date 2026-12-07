@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { FixtureLite } from "../espn";
 import type { RealMarketPrice } from "../data/matchEnrichment";
 
-vi.mock("../data/aggregator", () => ({ statsAggregator: {} }));
 vi.mock("../footballData", () => ({ getStandings: vi.fn() }));
 vi.mock("../data/matchEnrichment", () => ({ fetchRealMatchEnrichment: vi.fn() }));
 

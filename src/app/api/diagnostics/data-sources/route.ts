@@ -10,13 +10,13 @@
 //                    live against /status (checkApiFootballKey)
 //   · last success — last time the aggregator merged real fields from it
 //                    (and how many), plus last failure reason + http status
-//   · diagnostics.perSourceFailures — the exact per-source failure reasons
-//                    from the aggregator's most recent walk
+//   · diagnostics.perSourceFailures — the per-source outcomes from the most
+//                    recent Universal Ask run
 //
-// Read-only: performs lightweight GET probes and reads aggregator state. It
-// never writes, caches, or mutates aggregator state.
+// Read-only: performs lightweight GET probes and reads orchestration state. It
+// never writes, caches, or mutates provider results.
 
-import { statsAggregator } from "@/lib/data/aggregator";
+import { oracleStatsDiagnostics } from "@/lib/data/oracleStatsService";
 import { checkApiFootballKey } from "@/lib/data/sources/apiFootball";
 import { fetchWithTimeout } from "@/lib/data/http";
 import type { StatSourceName } from "@/lib/data/types";
@@ -116,8 +116,8 @@ export async function GET(req: Request) {
   );
   const started = Date.now();
 
-  // Aggregator state: per-source health + the last walk's failure trace.
-  const diag = statsAggregator.diagnostics();
+  // Universal Ask state: per-source health + the last orchestration trace.
+  const diag = oracleStatsDiagnostics();
 
   // Live key check for API-Football (GET /status with the configured key).
   const apiFootballKey = await checkApiFootballKey({ timeoutMs });

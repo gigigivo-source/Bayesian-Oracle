@@ -41,7 +41,9 @@ import { probRunOfAtLeast, probRunOfEither } from "./markets";
 import { evidenceConfidence } from "./stats";
 import type { RankingMode } from "./selector";
 import { getStandings } from "../footballData";
-import { statsAggregator, type StatsFetchResult, type StatsFieldSources } from "../data/aggregator";
+import type { StatsFetchResult, StatsFieldSources } from "../data/aggregator";
+import { fetchOracleStats as fetchOrchestratedStats, oracleSourcePriority, type OracleStatsFetchResult } from "../data/oracleStatsService";
+import type { CanonicalFixtureFieldStates } from "../data/oracleContract";
 import type { CanonicalMatchStats, StatKey } from "../data/types";
 import { fetchRealMatchEnrichment, type RealMarketPrice } from "../data/matchEnrichment";
 import { applyRealMarketPrices } from "./oracleOdds";
@@ -1764,8 +1766,10 @@ export interface OracleRunOptions {
   marketPrices?: readonly RealMarketPrice[];
   /** Provider attempts for the corresponding live market-price fetch. */
   marketOddsAttempts?: readonly MarketOddsAttempt[];
-  /** Exact source attribution returned by the canonical stats aggregator. */
+  /** Exact source attribution returned by canonical stats orchestration. */
   statsFieldSources?: StatsFieldSources;
+  /** Canonical per-field lifecycle resolved by Universal Ask. */
+  statsFieldLifecycle?: CanonicalFixtureFieldStates;
   /** Exact provider attribution for form, xG, H2H, and other legacy context fields. */
   contextFieldSources?: Partial<Record<ContextDataField, string>>;
   /** Effective source order passed to the canonical stats aggregator. */
@@ -2742,6 +2746,9 @@ export function runOracle(
     ...(runOpts?.statsFieldSources
       ? { fieldSources: cloneStatFieldSources(runOpts.statsFieldSources) }
       : {}),
+    ...(runOpts?.statsFieldLifecycle
+      ? { statsFieldLifecycle: structuredClone(runOpts.statsFieldLifecycle) }
+      : {}),
     ...(Object.keys(contextFieldSources).length
       ? { contextFieldSources: { ...contextFieldSources } }
       : {}),
@@ -2833,11 +2840,11 @@ export interface OracleStatsOptions {
   rankingMode?: RankingMode;
 }
 
-/** Run the canonical 12-source stats chain and keep its field-level trace. */
+/** Run the Universal Ask provider adapters and keep lifecycle + source trace. */
 async function fetchOracleStats(
   fixture: FixtureLite,
   opts?: OracleStatsOptions,
-): Promise<StatsFetchResult> {
+): Promise<OracleStatsFetchResult> {
   const query = {
     leagueSlug: fixture.leagueSlug,
     eventId: fixture.id,
@@ -2847,33 +2854,35 @@ async function fetchOracleStats(
     state: fixture.state,
   };
   try {
-    return await statsAggregator.fetchWithTrace(
-      query,
-      opts?.statsPriority?.length ? { priority: opts.statsPriority } : undefined,
-    );
+    return await fetchOrchestratedStats(query, {
+      ...(opts?.statsPriority?.length ? { priority: opts.statsPriority } : {}),
+    });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    console.error(`[oracle][stats] canonical aggregation failed for ${fixture.home.name} vs ${fixture.away.name}: ${detail}`);
+    console.error(`[oracle][stats] Universal Ask failed for ${fixture.home.name} vs ${fixture.away.name}: ${detail}`);
     return {
       stats: null,
-      cacheKey: statsAggregator.cacheKey(query),
+      cacheKey: `stats:${query.leagueSlug}:${query.eventId}${query.state ? `:${query.state}` : ""}`,
       attempts: [{
-        source: "Stats aggregator",
+        source: "Oracle orchestrator",
         status: "error",
         fields: 0,
         detail,
-        reason: "handler-threw",
+        reason: "orchestrator-failed",
         http: [],
       }],
       fieldSources: { home: {}, away: {} },
+      lifecycle: {},
+      requested_fields: [],
+      version: 2,
+      initial_deadline_expired: false,
+      from_cache: false,
     };
   }
 }
 
 function oracleStatsPriority(opts?: OracleStatsOptions): string[] {
-  const registered = statsAggregator.prioritySnapshot();
-  if (!opts?.statsPriority?.length) return registered;
-  return opts.statsPriority.filter((source) => registered.includes(source));
+  return oracleSourcePriority(opts?.statsPriority);
 }
 
 function cloneStatFieldSources(fieldSources: StatsFieldSources): StatsFieldSources {
@@ -2952,7 +2961,7 @@ function hasUsableContextData(enrichment: EnrichmentOutcome | null): boolean {
 
 interface OracleSourceBundle {
   enrichment: EnrichmentOutcome | null;
-  statsTrace: StatsFetchResult;
+  statsTrace: OracleStatsFetchResult;
   marketOdds: OracleMarketOdds;
 }
 
@@ -3013,9 +3022,10 @@ export async function runOracleWithStandings(
     marketPrices: marketOdds.marketPrices,
     marketOddsAttempts: marketOdds.attempts,
     statsFieldSources: cloneStatFieldSources(statsTrace.fieldSources),
+    statsFieldLifecycle: statsTrace.lifecycle,
     statsSourcePriority: oracleStatsPriority(opts),
     statsSourceAttempts: sanitizeStatAttempts(statsTrace.attempts),
-    statsSourceCacheHit: statsTrace.stats !== null && statsTrace.attempts.length === 0,
+    statsSourceCacheHit: statsTrace.from_cache && statsTrace.stats !== null,
   });
 }
 
@@ -3063,9 +3073,10 @@ export async function runOracleAllModesWithStandings(
       marketPrices: marketOdds.marketPrices,
       marketOddsAttempts: marketOdds.attempts,
       statsFieldSources: cloneStatFieldSources(statsTrace.fieldSources),
+      statsFieldLifecycle: statsTrace.lifecycle,
       statsSourcePriority: oracleStatsPriority(opts),
       statsSourceAttempts: sanitizeStatAttempts(statsTrace.attempts),
-      statsSourceCacheHit: statsTrace.stats !== null && statsTrace.attempts.length === 0,
+      statsSourceCacheHit: statsTrace.from_cache && statsTrace.stats !== null,
     }));
   }
   return out;

@@ -20,6 +20,7 @@ import type { SourceContext } from "./sources/context";
 import type { MatchStatsQuery } from "./types";
 import {
   createOracleSourceAdapters,
+  getOracleSourceNames,
   type OracleProviderSourceName,
 } from "./oracleSourceAdapters";
 import {
@@ -138,6 +139,41 @@ afterEach(() => {
 });
 
 describe("real provider adapters through Universal Ask", () => {
+  it("registers all legacy sources, keeps priority overrides exhaustive, and exposes key gates", () => {
+    const { context } = makeContext({ http: vi.fn(async () => ({
+      status: "ok" as const,
+      httpStatus: 200,
+      data: {},
+    })) });
+    const expectedSources = [
+      "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc", "worldcup2026",
+      "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly", "GitHubDatasets",
+    ];
+    const options = {
+      fixture: FIXTURE,
+      match: API_MATCH,
+      context_for_source: () => context,
+    };
+    const adapters = createOracleSourceAdapters(options);
+    const historicalFirst = createOracleSourceAdapters({
+      ...options,
+      priority: ["GitHubDatasets"],
+    });
+    const byName = new Map(adapters.map((adapter) => [adapter.source_name, adapter]));
+
+    expect(getOracleSourceNames()).toEqual(expectedSources);
+    expect(adapters.map((adapter) => adapter.source_name)).toEqual(expectedSources);
+    expect(historicalFirst.map((adapter) => adapter.source_name)).toEqual([
+      "GitHubDatasets", ...expectedSources.filter((source) => source !== "GitHubDatasets"),
+    ]);
+    expect(new Set(historicalFirst.map((adapter) => adapter.source_name))).toEqual(new Set(expectedSources));
+    expect(byName.get("API-Football")?.credentials_available).toBe(false);
+    expect(byName.get("OpenFootAPI")?.credentials_available).toBe(false);
+    expect(byName.get("datafc")?.credentials_available).toBe(false);
+    expect(byName.get("Highlightly")?.credentials_available).toBe(false);
+    expect(byName.get("OpenLigaDB")?.supports).toEqual([]);
+  });
+
   it("passes API-Football xG, xGA, and match corners through a fully mocked HTTP boundary", async () => {
     const { context, calls } = makeContext({
       apiKey: "mock-api-key",

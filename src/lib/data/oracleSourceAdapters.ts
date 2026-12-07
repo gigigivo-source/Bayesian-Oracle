@@ -4,8 +4,11 @@
  * provide the already-resolved legacy query that corresponds to the canonical
  * fixture, and the bridge refuses reuse for a different fixture identity.
  *
- * All provider I/O still goes through the injected SourceContext.http boundary;
- * no adapter performs a direct fetch or bypasses provider access controls.
+ * All registered statistics source handlers are invoked through the same
+ * injected SourceContext HTTP boundary. Canonical observations flow through
+ * the orchestrator and lifecycle; the optional payload callback lets the
+ * compatibility mapper preserve non-canonical TeamStats fields without
+ * bypassing adapter scheduling or making a second provider request.
  */
 
 import {
@@ -21,13 +24,17 @@ import {
   type MockSourceAdapterResponse,
   type SourceSpeedTier,
 } from "./oracleOrchestrator";
-import { apiFootballSource } from "./sources/apiFootball";
+import { SOURCE_HANDLERS, REGISTERED_SOURCES } from "./sources";
 import type { SourceContext, SourceHandler } from "./sources/context";
-import { thesportsdbSource } from "./sources/thesportsdb";
-import { understatSource } from "./sources/understat";
-import type { MatchStatsQuery, PartialTeamStats, StatField } from "./types";
+import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField, StatSourceName } from "./types";
 
-export type OracleProviderSourceName = "API-Football" | "Understat" | "TheSportsDB";
+export type OracleProviderSourceName = StatSourceName;
+
+export interface OracleSourcePayloadEvent {
+  source_name: OracleProviderSourceName;
+  payload: SourcePayload;
+  measurement_basis: MeasurementBasis;
+}
 
 export interface OracleSourceAdapterFactoryOptions {
   /** Canonical identity this pre-resolved legacy match is allowed to serve. */
@@ -36,6 +43,10 @@ export interface OracleSourceAdapterFactoryOptions {
   match: MatchStatsQuery;
   /** Build the source's existing injected HTTP/env/log context. */
   context_for_source: (source_name: OracleProviderSourceName) => SourceContext;
+  /** Optional historical-first or test-specific source order. */
+  priority?: readonly string[];
+  /** Preserve legacy-only stats from the same normalized provider response. */
+  on_payload?: (event: OracleSourcePayloadEvent) => void;
   /** Injectable clock for deterministic provenance in tests. */
   now?: () => number;
   /** Per-provider request budget; every value is capped at the 3000 ms ceiling. */
@@ -49,15 +60,43 @@ interface ProviderRegistration {
   reliability: number;
 }
 
-const PROVIDERS: readonly ProviderRegistration[] = [
-  { source_name: "API-Football", handler: apiFootballSource, speed_tier: "fast", reliability: 0.9 },
-  { source_name: "Understat", handler: understatSource, speed_tier: "standard", reliability: 0.78 },
-  { source_name: "TheSportsDB", handler: thesportsdbSource, speed_tier: "slow", reliability: 0.62 },
-];
+/**
+ * The registry's default order remains the compatibility merge priority.
+ * Batches of four keep a fixture's outbound fan-out bounded; the orchestrator
+ * still applies its 3-second cap to every adapter and source HTTP call.
+ */
+const DEFAULT_PROVIDER_PROFILE: Record<OracleProviderSourceName, {
+  speed_tier: SourceSpeedTier;
+  reliability: number;
+}> = {
+  SportScore: { speed_tier: "fast", reliability: 0.82 },
+  "API-Football": { speed_tier: "fast", reliability: 0.82 },
+  OpenFootAPI: { speed_tier: "fast", reliability: 0.82 },
+  StatsBomb: { speed_tier: "standard", reliability: 0.82 },
+  datafc: { speed_tier: "standard", reliability: 0.82 },
+  worldcup2026: { speed_tier: "standard", reliability: 0.82 },
+  FBref: { speed_tier: "standard", reliability: 0.82 },
+  TheSportsDB: { speed_tier: "slow", reliability: 0.82 },
+  Understat: { speed_tier: "slow", reliability: 0.82 },
+  OpenLigaDB: { speed_tier: "slow", reliability: 0.82 },
+  Highlightly: { speed_tier: "slow", reliability: 0.82 },
+  GitHubDatasets: { speed_tier: "slow", reliability: 0.82 },
+};
 
-type LegacyNumericField = Exclude<keyof PartialTeamStats, "cleanSheet">;
+/**
+ * Each inner group is an OR (API-Football accepts either key); groups are AND.
+ * Keep this in step with the source handlers' `available()` gates.
+ */
+const REQUIRED_CREDENTIAL_GROUPS: Partial<
+  Record<OracleProviderSourceName, readonly (readonly string[])[]>
+> = {
+  "API-Football": [["API_FOOTBALL_KEY", "FOOTBALL_API_KEY"]],
+  OpenFootAPI: [["OPENFOOT_API_KEY"]],
+  datafc: [["DATAFCC_ENDPOINT"]],
+  Highlightly: [["HIGHLIGHTLY_KEY"]],
+};
 
-const LEGACY_FIELD_FOR_METRIC: Partial<Record<CanonicalMetricKey, LegacyNumericField>> = {
+const LEGACY_FIELD_FOR_METRIC: Partial<Record<CanonicalMetricKey, Exclude<keyof PartialTeamStats, "cleanSheet">>> = {
   team_xG: "xg",
   team_xGA: "xga",
   goals_scored: "goals",
@@ -73,8 +112,25 @@ function sameFixture(first: CanonicalFixtureIdentity, second: CanonicalFixtureId
     first.canonical_away_team_id === second.canonical_away_team_id;
 }
 
-function isApiFootballCredentialAvailable(context: SourceContext): boolean {
-  return Boolean(context.env("API_FOOTBALL_KEY") || context.env("FOOTBALL_API_KEY"));
+function credentialsAvailable(sourceName: OracleProviderSourceName, context: SourceContext): boolean {
+  const groups = REQUIRED_CREDENTIAL_GROUPS[sourceName] ?? [];
+  return groups.every((group) => group.some((name) => context.env(name).trim().length > 0));
+}
+
+function availabilityContext(
+  sourceName: OracleProviderSourceName,
+  context: SourceContext,
+): SourceContext {
+  const requiredNames = new Set(
+    (REQUIRED_CREDENTIAL_GROUPS[sourceName] ?? []).flatMap((group) => group),
+  );
+  return {
+    ...context,
+    // A placeholder is used only to ask the handler's no-network coverage gate
+    // whether the source applies. It is never passed to `fetch` or the HTTP
+    // boundary, and the real credential state is reported separately.
+    env: (name) => context.env(name) || (requiredNames.has(name) ? "configured-for-eligibility-check" : ""),
+  };
 }
 
 function providerSupportsMatch(
@@ -82,11 +138,11 @@ function providerSupportsMatch(
   match: MatchStatsQuery,
   context: SourceContext,
 ): boolean {
-  if (provider.source_name === "Understat") return provider.handler.available(match, context);
-  // API-Football's only availability gate is credentials; leave its fields in
-  // `supports` so the orchestrator can report credential-unavailable ineligible
-  // attempts without issuing a request. TheSportsDB has its documented free key.
-  return true;
+  try {
+    return provider.handler.available(match, availabilityContext(provider.source_name, context));
+  } catch {
+    return false;
+  }
 }
 
 function metricSupportsMatch(
@@ -119,7 +175,7 @@ function classifyHttpResult(result: Awaited<ReturnType<SourceContext["http"]>>):
     case "invalid-json":
       // The provider answered or the network failed, so this is an attempted
       // source failure—not missing credentials and never a reason to evade a
-      // 403/429. The exact HTTP outcome remains available through the source log.
+      // 403/429. The orchestrator's circuit breaker bounds repeat attempts.
       return "environment-unreachable";
   }
 }
@@ -148,14 +204,41 @@ function isBasisAllowed(metric: CanonicalMetricKey, basis: MeasurementBasis): bo
   return true;
 }
 
+function providerOrder(priority?: readonly string[]): OracleProviderSourceName[] {
+  const registered = REGISTERED_SOURCES;
+  if (!priority?.length) return [...registered];
+  const requested = priority.filter((name): name is OracleProviderSourceName =>
+    registered.includes(name as OracleProviderSourceName),
+  );
+  return [...new Set([...requested, ...registered.filter((name) => !requested.includes(name))])];
+}
+
+function providerRegistrations(priority?: readonly string[]): ProviderRegistration[] {
+  const ordered = providerOrder(priority);
+  return ordered.flatMap((source_name, index) => {
+    const handler = SOURCE_HANDLERS[source_name];
+    if (!handler) return [];
+    const profile = DEFAULT_PROVIDER_PROFILE[source_name];
+    // Priority affects the compatibility merge order. Speed tiers also keep
+    // the provider batches bounded while preserving the requested first wave.
+    const speed_tier: SourceSpeedTier = index < 4 ? "fast" : index < 8 ? "standard" : "slow";
+    return [{
+      source_name,
+      handler,
+      speed_tier,
+      reliability: profile.reliability,
+    }];
+  });
+}
+
 function createProviderAdapter(
   provider: ProviderRegistration,
   options: OracleSourceAdapterFactoryOptions,
 ): MockSourceAdapter {
   const context = options.context_for_source(provider.source_name);
-  const apiCredentialsAvailable = provider.source_name !== "API-Football" ||
-    isApiFootballCredentialAvailable(context);
-  const supports = providerSupportsMatch(provider, options.match, context)
+  const hasCredentials = credentialsAvailable(provider.source_name, context);
+  const appliesToMatch = providerSupportsMatch(provider, options.match, context);
+  const supports = appliesToMatch
     ? CANONICAL_METRIC_KEYS.filter((metric) => metricSupportsMatch(metric, provider, options.match))
     : [];
   const timeoutMs = Math.min(
@@ -168,7 +251,7 @@ function createProviderAdapter(
     supports,
     speed_tier: provider.speed_tier,
     reliability: provider.reliability,
-    credentials_available: apiCredentialsAvailable,
+    credentials_available: hasCredentials,
     timeout_ms: timeoutMs,
     fetch: async ({ fixture, fields }, { signal }): Promise<MockSourceAdapterResponse> => {
       if (!sameFixture(fixture, options.fixture)) {
@@ -186,9 +269,6 @@ function createProviderAdapter(
           "environment-unreachable": 3,
           timeout: 4,
         };
-        // Preserve the strongest observed failure across a multi-request
-        // handler. Explicit source identity reports take precedence in
-        // getFailure() below.
         if (httpFailure === undefined || priority[reason] > priority[httpFailure]) {
           httpFailure = reason;
         }
@@ -209,9 +289,9 @@ function createProviderAdapter(
             const failure = classifyHttpResult(result);
             if (failure) noteHttpFailure(failure);
             return result;
-          } catch (error) {
+          } catch {
             noteHttpFailure(signal.aborted ? "timeout" : "environment-unreachable");
-            throw error;
+            throw new Error("Provider HTTP boundary failed.");
           }
         },
         env: context.env,
@@ -245,6 +325,17 @@ function createProviderAdapter(
       }
 
       const basis = measurementBasis ?? defaultMeasurementBasis(provider.source_name, options.match);
+      try {
+        options.on_payload?.({
+          source_name: provider.source_name,
+          payload: { home: { ...payload.home }, away: { ...payload.away } },
+          measurement_basis: basis,
+        });
+      } catch {
+        // Compatibility collectors are observational only; they may not turn
+        // a successfully normalized provider result into an adapter failure.
+      }
+
       const timestamp = new Date(options.now?.() ?? context.now()).toISOString();
       const asOfDate = timestamp.slice(0, 10);
       const observations: unknown[] = [];
@@ -298,24 +389,26 @@ function createProviderAdapter(
   };
 }
 
-/**
- * Build the three existing real-provider adapters for one canonical fixture.
- * The caller is responsible for resolving the canonical fixture to its
- * existing MatchStatsQuery using its approved fixture/identity mapping.
- */
+/** Build adapters for all registered providers for one canonical fixture. */
 export function createOracleSourceAdapters(
   options: OracleSourceAdapterFactoryOptions,
 ): MockSourceAdapter[] {
-  return PROVIDERS.map((provider) => createProviderAdapter(provider, options));
+  return providerRegistrations(options.priority).map((provider) =>
+    createProviderAdapter(provider, options),
+  );
 }
 
 /** Small helper for callers/tests that need to inspect the provider mappings. */
 export function getOracleSourceMetrics(sourceName: OracleProviderSourceName): readonly CanonicalMetricKey[] {
-  const provider = PROVIDERS.find(({ source_name }) => source_name === sourceName);
-  return provider
+  const handler = SOURCE_HANDLERS[sourceName];
+  return handler
     ? CANONICAL_METRIC_KEYS.filter((metric) =>
         Boolean(LEGACY_FIELD_FOR_METRIC[metric]) &&
-        provider.handler.capabilities.includes(LEGACY_FIELD_FOR_METRIC[metric] as StatField),
+        handler.capabilities.includes(LEGACY_FIELD_FOR_METRIC[metric] as StatField),
       )
     : [];
+}
+
+export function getOracleSourceNames(): readonly OracleProviderSourceName[] {
+  return REGISTERED_SOURCES;
 }

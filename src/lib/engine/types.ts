@@ -1,4 +1,5 @@
 import type { StatsFieldSources } from "../data/aggregator";
+import type { CanonicalFixtureFieldStates } from "../data/oracleContract";
 import type { CorrectScoreGrid } from "./markets";
 
 // ĞIGI GIVØ — Shared types
@@ -339,6 +340,8 @@ export interface EngineResult {
   marketOddsAttempts?: MarketOddsAttempt[];
   /** Exact source attribution for each canonical home/away stat field. */
   fieldSources?: StatsFieldSources;
+  /** Field-level observed/conflicting/exhausted/deferred states from Universal Ask. */
+  statsFieldLifecycle?: CanonicalFixtureFieldStates;
   /** Exact provider attribution for legacy context fields, retaining home/away distinctions. */
   contextFieldSources?: Partial<Record<ContextDataField, string>>;
   /** Effective source order used by this legacy Oracle stats fetch. */
