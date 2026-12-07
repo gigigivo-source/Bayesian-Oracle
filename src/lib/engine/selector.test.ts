@@ -301,7 +301,7 @@ function lowEvidenceRegistry(): Market[] {
   return new MarketEngine(match, baseLam()).buildAll();
 }
 
-describe("full-registry ranking fallback", () => {
+describe("full-registry ranking fallback (legacy inputs without lambda lineage)", () => {
   it.each(ALL_RANKING_MODES)("ranks a populated rejected registry in mode %s", (mode) => {
     const registry = lowEvidenceRegistry();
     expect(registry).toHaveLength(285);
@@ -387,6 +387,95 @@ describe("full-registry ranking fallback", () => {
       rejectReason: "insufficient sample evidence",
       verifiable: false,
     });
+  });
+});
+
+describe("evidence-backed Rank-Only selection", () => {
+  const lambdaStatuses = {
+    homeGoals: { status: "observed" as const, reason: "Observed from mock provider." },
+    awayGoals: { status: "observed" as const, reason: "Observed from mock provider." },
+  };
+
+  function rejectedEvidenceRegistry(): Market[] {
+    return marketSet().map((entry) => ({
+      ...entry,
+      rejected: true,
+      rejectReason: "Normal market-quality gate rejected this pick.",
+      inputEvidence: {
+        status: "observed" as const,
+        lambdaFields: ["homeGoals", "awayGoals"],
+        sources: ["Mock live provider"],
+      },
+    }));
+  }
+
+  it.each(ALL_RANKING_MODES)("ranks only evidence-backed rejected markets in mode %s and preserves flags", (mode) => {
+    const registry = rejectedEvidenceRegistry();
+    const result = selectTopPicks(registry, baseLam(), HOME, AWAY, undefined, {
+      rankingMode: mode,
+      lambdaStatuses,
+    });
+
+    expect(result.registryFallback).toBe(false);
+    expect(result.rankOnlyRanking).toBe(true);
+    expect(result.noUsableEvidence).toBe(false);
+    expect(result.top1).toHaveLength(0);
+    expect(result.top10).toHaveLength(10);
+    for (const pick of result.top10) {
+      const original = registry.find((entry) => entry.id === pick.id);
+      expect(original).toBeDefined();
+      expect(pick.inputEvidence?.status).toBe("observed");
+      expect(pick.rejected).toBe(true);
+      expect(pick.rejectReason).toBe(original?.rejectReason);
+    }
+    expect(result.confidence?.action).toBe("rank-only");
+    expect(result.confidence?.summary).toContain("not betting approval");
+  });
+
+  it("produces no fabricated ranking when all built markets lack usable lineage", () => {
+    const registry = lowEvidenceRegistry().map((entry) => ({
+      ...entry,
+      inputEvidence: {
+        status: "unavailable" as const,
+        lambdaFields: ["homeGoals", "awayGoals"],
+        sources: [],
+      },
+    }));
+    const result = selectTopPicks(registry, baseLam(), HOME, AWAY, undefined, {
+      rankingMode: "B",
+      lambdaStatuses,
+    });
+
+    expect(result.noUsableEvidence).toBe(true);
+    expect(result.rankOnlyRanking).toBe(false);
+    expect(result.registryFallback).toBe(true);
+    expect(result.top1).toHaveLength(0);
+    expect(result.top10).toHaveLength(0);
+    expect(result.skipped).toMatch(/No usable observed or form-derived lambda evidence/);
+  });
+
+  it("does not surface chip-only evidence as conventional Rank-Only picks", () => {
+    const registry = lowEvidenceRegistry()
+      .filter((entry) => entry.family === "Consecutive Goals")
+      .map((entry) => ({
+        ...entry,
+        inputEvidence: {
+          status: "observed" as const,
+          lambdaFields: ["homeGoals", "awayGoals"],
+          sources: ["Mock live provider"],
+        },
+      }));
+    const result = selectTopPicks(registry, baseLam(), HOME, AWAY, undefined, {
+      rankingMode: "B",
+      lambdaStatuses,
+    });
+
+    expect(result.noUsableEvidence).toBe(false);
+    expect(result.rankOnlyRanking).toBe(true);
+    expect(result.registryFallback).toBe(false);
+    expect(result.top1).toHaveLength(0);
+    expect(result.top10).toHaveLength(0);
+    expect(result.skipped).toMatch(/chip-only markets/);
   });
 });
 

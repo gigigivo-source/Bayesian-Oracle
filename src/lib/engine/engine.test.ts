@@ -263,6 +263,10 @@ describe("runEngineFromReal — evidence-gated market assembly", () => {
     expect(result.lambdaStatuses?.["λ Home Goals"].status).toBe("insufficient_data");
     expect(result.lambdaStatuses?.["λ Home Corners"].status).toBe("insufficient_data");
     expect(result.markets).toHaveLength(0);
+    expect(result.top1).toHaveLength(0);
+    expect(result.top10).toHaveLength(0);
+    expect(result.noUsableEvidence).toBe(true);
+    expect(result.qualification?.status).toBe("no-data");
     expect(result.scoreGrid).toBeUndefined();
 
     const goalOmission = result.omittedMarketFamilies?.find((entry) => entry.family === "Goals");
@@ -294,18 +298,21 @@ describe("runEngineFromReal — evidence-gated market assembly", () => {
     expect(result.omittedMarketFamilies?.some((entry) => entry.marketGroup === "Successful Dribbles")).toBe(true);
   });
 
-  it("ranks a large generated registry when its markets are all low-evidence/rejected", () => {
+  it("returns evidence-backed Rank-Only picks instead of a full-registry fallback when confidence gates reject all conventional markets", () => {
     const result = runEngineFromReal(fixture(), null, undefined, {
       stats: statsWithRatesButNoSamples(),
     });
 
     expect(result.totalMarkets).toBeGreaterThan(248);
-    expect(result.registryFallback).toBe(true);
-    expect(result.top1).toHaveLength(1);
-    expect(result.top10.length).toBeGreaterThan(0);
+    expect(result.registryFallback).toBe(false);
+    expect(result.rankOnlyRanking).toBe(true);
+    expect(result.top1).toHaveLength(0);
+    expect(result.top10).toHaveLength(10);
     expect(result.top10.every((pick) => result.markets.some((market) => market.id === pick.id))).toBe(true);
-    expect(result.top10.some((pick) => pick.rejected)).toBe(true);
-    expect(result.calibrationNotes).toContainEqual(expect.stringContaining("Full-registry ranking fallback used"));
+    expect(result.top10.every((pick) => pick.rejected)).toBe(true);
+    expect(result.top10.every((pick) => pick.inputEvidence?.status === "observed" || pick.inputEvidence?.status === "form-derived")).toBe(true);
+    expect(result.top10.every((pick) => pick.qualification?.status === "rank-only")).toBe(true);
+    expect(result.calibrationNotes).toContainEqual(expect.stringContaining("Rank-only evidence-backed ranking used"));
   });
 
   it("keeps goal markets for an upcoming Tier 1 match when xG and corners are missing but form goals are observed", () => {

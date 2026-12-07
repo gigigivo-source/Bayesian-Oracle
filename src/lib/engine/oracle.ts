@@ -2246,9 +2246,10 @@ export function runOracle(
   // Uses the same exact run-length model as the MarketEngine registry (each
   // goal belongs to the home side with share λH/(λH+λA), Poisson-weighted
   // total). These markets are scored by the selector exactly like every other
-  // market, but normal rankings exclude the "Consecutive Goals" family. A
-  // rank-only registry fallback may promote one non-rejected entry to Top-1,
-  // with verifiability retained; the dedicated UI chip remains their usual view.
+  // market, but normal and evidence-backed Rank-Only rankings exclude the
+  // "Consecutive Goals" family. A legacy unrestricted registry fallback may
+  // expose one diagnostically with verifiability retained; the dedicated UI
+  // chip remains their usual view.
   const consecTotal   = Math.max(0.01, expHG + expAG);
   const consecShare   = clampNum(expHG / consecTotal, 0.02, 0.98);
   const consecPHome   = probRunOfAtLeast(consecShare, consecTotal, 3);

@@ -25,6 +25,7 @@ import {
   type RankingMode,
 } from "./selector";
 import { round } from "./stats";
+import { assessAdvancedMetricQualification } from "./qualification";
 import type { StatsFetchResult, StatsFieldSources } from "../data/aggregator";
 import { SOURCE_CAPABILITIES } from "../data/sources";
 import {
@@ -273,11 +274,62 @@ function assemble(
     confidenceMap[m.id] = 1 - i / Math.max(1, rankOrder.length - 1);
   });
 
-  // Pass the complete generated registry. The selector keeps its normal
-  // qualification pipeline, then ranks the whole registry as a visible fallback
-  // only if those gates would otherwise return no Top-10 picks.
+  // Normal selectors keep the market quality gates. If those gates leave no
+  // conventional Top-10 despite usable real/form evidence, the selector ranks
+  // only markets whose required lambdas carry observed or form-derived lineage
+  // and preserves their original rejection flags as Rank-Only.
   const selection = selectTopPicks(markets, lam, match.homeTeam, match.awayTeam, confidenceMap, selectionOptions);
   const { top10, top5, top3, top1 } = selection;
+  const advancedMetricQualification = assessAdvancedMetricQualification({
+    statsFieldLifecycle,
+    deepStats,
+  });
+  const primaryTop1 = top1[0];
+  const primaryTop1BettingQualified = Boolean(
+    primaryTop1 &&
+    (primaryTop1.inputEvidence?.status === "observed" || primaryTop1.inputEvidence?.status === "form-derived") &&
+    !primaryTop1.rejected &&
+    !selection.registryFallback &&
+    !selection.rankOnlyRanking &&
+    !match.fallbackMode &&
+    advancedMetricQualification.qualifies,
+  );
+  for (const pick of top10) {
+    const bettingQualified = primaryTop1BettingQualified && pick.id === primaryTop1?.id;
+    const reasons = [
+      selection.rankOnlyRanking
+        ? "Normal qualification gates returned no conventional picks; this evidence-backed list is rank-only."
+        : null,
+      selection.registryFallback
+        ? "No usable evidence remained across the registry; this is not a betting approval."
+        : null,
+      match.fallbackMode ? "The match is marked fallback/low-confidence by the real-data engine." : null,
+      pick.inputEvidence?.status !== "observed" && pick.inputEvidence?.status !== "form-derived"
+        ? "This market lacks observed or form-derived lambda lineage."
+        : null,
+      !advancedMetricQualification.qualifies
+        ? `Advanced-stat threshold not met: ${advancedMetricQualification.reason}`
+        : null,
+      pick.rejected ? `Market quality gate rejected this pick: ${pick.rejectReason ?? "insufficient confidence evidence"}.` : null,
+      pick.id !== primaryTop1?.id ? "Only the primary Top-1 can be betting-qualified." : null,
+    ].filter((reason): reason is string => reason !== null);
+    pick.qualification = {
+      status: bettingQualified ? "betting-qualified" : "rank-only",
+      reason: bettingQualified
+        ? `Primary Top-1 passed the market gate and advanced-stat threshold: ${advancedMetricQualification.reason}`
+        : reasons.join(" ") || "Rank-only display; not betting approval.",
+    };
+  }
+  const qualificationStatus = top10.length === 0
+    ? "no-data"
+    : primaryTop1BettingQualified
+      ? "betting-qualified"
+      : "rank-only";
+  const qualificationReason = qualificationStatus === "no-data"
+    ? selection.skipped ?? "No selectable market is available from the current evidence."
+    : qualificationStatus === "betting-qualified"
+      ? top10[0]?.qualification?.reason ?? "Primary Top-1 passed all qualification gates."
+      : top10[0]?.qualification?.reason ?? "Rank-only output; not betting approval.";
 
   // Chip-only families (Consecutive Goals) never occupy ranked/tiered output
   // slots either — the selector already excludes them from top1/3/5/10 and
@@ -325,14 +377,27 @@ function assemble(
     omittedMarketFamilies,
     markets, top1, top3, top5, top10,
     registryFallback: selection.registryFallback ?? false,
+    rankOnlyRanking: selection.rankOnlyRanking ?? false,
+    noUsableEvidence: selection.noUsableEvidence ?? false,
+    qualification: {
+      status: qualificationStatus,
+      reason: qualificationReason,
+      advancedMetrics: advancedMetricQualification,
+    },
     safeMode, ultraSafe, rejected, familyCounts,
     totalMarkets:    markets.length,
     qualifiedMarkets: qualified.length,
     calibrationNotes: [
       ...extraNotes,
       "Market families were evaluated only when their required lambda inputs were available.",
-      ...(selection.registryFallback
-        ? ["Full-registry ranking fallback used: normal qualification gates returned no picks. Fallback entries retain their original rejection/verifiability flags and are rank-only, not betting approval."]
+      ...(selection.rankOnlyRanking
+        ? ["Rank-only evidence-backed ranking used: normal market-quality gates returned no conventional picks, so only markets with observed/form-derived lambda lineage are shown; original rejection flags are retained."]
+        : []),
+      ...(selection.noUsableEvidence
+        ? ["No usable evidence exists across the generated registry; no ranking was fabricated."]
+        : []),
+      ...(selection.registryFallback && !selection.noUsableEvidence
+        ? ["Legacy full-registry ranking fallback used; every returned entry retains its original rejection/verifiability flags and is rank-only, not betting approval."]
         : []),
     ],
     generatedAt:     new Date().toISOString(),

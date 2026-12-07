@@ -19,7 +19,8 @@ import { LEAGUE_MAP } from "@/lib/leagues";
 import { withMonitoring } from "@/lib/monitoring";
 import { simulateMatch } from "@/lib/data/monteCarlo";
 import { getRhoForLeague } from "@/lib/data/dixonColes";
-import type { DeepStatsVector } from "@/lib/engine/types";
+import type { DeepStatsVector, PredictionQualification } from "@/lib/engine/types";
+import { assessAdvancedMetricQualification } from "@/lib/engine/qualification";
 import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
 
 export const dynamic = "force-dynamic";
@@ -193,7 +194,11 @@ async function buildPersistRows(
   const writes = emptyWrites();
   // ── Post-match: fetch real boxscore, verify Top-10 ──────────────────────────
   let boxscore: Record<string, number> | null = null;
-  if (fixture.state === "post" && fixture.home.score !== null && !prediction.registryFallback) {
+  if (
+    fixture.state === "post" && fixture.home.score !== null &&
+    !prediction.registryFallback && !prediction.rankOnlyRanking &&
+    prediction.qualification?.status === "betting-qualified"
+  ) {
     boxscore = await fetchBoxscore(fixture.leagueSlug, fixture.id);
     evaluateFinishedMatch(fixture, prediction, boxscore);
 
@@ -287,10 +292,13 @@ async function buildPersistRows(
     }
   }
 
-  // Registry fallback is visible in the live API response for diagnosis only.
-  // Do not persist it as a normal prediction row that downstream dashboards
-  // could mistake for an approved pick.
-  if (!prediction.registryFallback) {
+  // Rank-only and no-data outputs are visible for diagnosis, but must not be
+  // persisted as ordinary prediction rows that downstream consumers could
+  // mistake for betting-qualified picks.
+  if (
+    !prediction.registryFallback && !prediction.rankOnlyRanking && !prediction.noUsableEvidence &&
+    prediction.qualification?.status === "betting-qualified"
+  ) {
     writes.prediction = {
       matchLabel:       `${fixture.home.name} vs ${fixture.away.name}`,
       homeTeam:         fixture.home.name,
@@ -441,9 +449,13 @@ function computeValueBets(
   bookOdds: BookmakerOdds | null,
   fixture: FixtureLite,
 ): ValueBet[] {
-  // Registry fallback picks are ranked for visibility only, never treated as
-  // value bets even if another qualified row in the registry has a price.
-  if (!bookOdds || fixture.state !== "pre" || prediction.registryFallback) return [];
+  // Rank-only and no-data outputs are never treated as value bets, even if a
+  // rejected row elsewhere in the registry happens to match bookmaker odds.
+  if (
+    !bookOdds || fixture.state !== "pre" || prediction.registryFallback ||
+    prediction.rankOnlyRanking || prediction.noUsableEvidence ||
+    prediction.qualification?.status !== "betting-qualified"
+  ) return [];
   return findValueBets(
     prediction.markets,
     bookOdds,
@@ -880,6 +892,72 @@ function fallbackExtrasFromMarkets(
  * winner + most likely scoreline. Purely additive — the input prediction is
  * never mutated; a new object is returned.
  */
+function applyApiPickQualification<T extends EngineResult>(
+  prediction: T,
+  top10Criteria: Top10CriteriaPrediction,
+): T {
+  const advancedMetrics = prediction.qualification?.advancedMetrics ?? assessAdvancedMetricQualification({
+    statsFieldLifecycle: prediction.statsFieldLifecycle,
+    deepStats: prediction.deepStats,
+  });
+  const primaryTop1 = prediction.top1[0];
+  const primaryInputEvidenceEligible = Boolean(
+    primaryTop1 &&
+    (primaryTop1.inputEvidence?.status === "observed" || primaryTop1.inputEvidence?.status === "form-derived"),
+  );
+  const primaryBettingQualified = Boolean(
+    primaryTop1 &&
+    primaryInputEvidenceEligible &&
+    !primaryTop1.rejected &&
+    !prediction.registryFallback &&
+    !prediction.rankOnlyRanking &&
+    !prediction.match.fallbackMode &&
+    top10Criteria.dataQuality === "Real" &&
+    advancedMetrics.qualifies,
+  );
+
+  for (const pick of prediction.top10) {
+    const bettingQualified = primaryBettingQualified && pick.id === primaryTop1?.id;
+    const reasons = [
+      prediction.rankOnlyRanking
+        ? "Normal market-quality gates left no conventional picks; this list is ranked from evidence-backed markets only."
+        : null,
+      prediction.registryFallback
+        ? "Usable evidence is zero across the registry; no betting-qualified pick is available."
+        : null,
+      prediction.match.fallbackMode ? "The match is marked fallback/low-confidence by the engine." : null,
+      pick.inputEvidence?.status !== "observed" && pick.inputEvidence?.status !== "form-derived"
+        ? "This market lacks observed or form-derived lambda lineage."
+        : null,
+      top10Criteria.dataQuality !== "Real" ? "The route-level Top-10 stats-coverage gate is not Real." : null,
+      !advancedMetrics.qualifies ? `Advanced-stat threshold not met: ${advancedMetrics.reason}` : null,
+      pick.rejected ? `Market quality gate rejected this pick: ${pick.rejectReason ?? "insufficient confidence evidence"}.` : null,
+      pick.id !== primaryTop1?.id ? "Only the primary Top-1 may be betting-qualified." : null,
+    ].filter((reason): reason is string => reason !== null);
+    pick.qualification = {
+      status: bettingQualified ? "betting-qualified" : "rank-only",
+      reason: bettingQualified
+        ? `Primary Top-1 passed the route and deep-stat gates: ${advancedMetrics.reason}`
+        : reasons.join(" ") || "Rank-only display; not betting approval.",
+    };
+  }
+
+  const status = prediction.top10.length === 0
+    ? "no-data"
+    : primaryBettingQualified
+      ? "betting-qualified"
+      : "rank-only";
+  const reason = status === "no-data"
+    ? prediction.noUsableEvidence
+      ? "No usable evidence exists across the generated registry; ranking was withheld."
+      : prediction.qualification?.reason ?? "No Top-10 pick is available after qualification and safety gates."
+    : status === "betting-qualified"
+      ? prediction.top1[0]?.qualification?.reason ?? "Primary Top-1 passed all qualification gates."
+      : prediction.top10[0]?.qualification?.reason ?? "Rank-only output; not betting approval.";
+  const qualification: PredictionQualification = { status, reason, advancedMetrics };
+  return { ...prediction, qualification };
+}
+
 function enrichPredictionWithMonteCarlo(
   prediction: EngineResult,
   fixture: FixtureLite,
@@ -1031,22 +1109,35 @@ async function handlePost(req: Request): Promise<Response> {
   logTop10CriteriaGate(statsInspection);
   const statsDataQuality = statsInspection.quality;
 
-  // ── Value bet detection (per mode; markets differ per ranking) ───────────────
-  const valueBetsByMode = new Map<RankingMode, ValueBet[]>();
+  // ── Server qualification (per ranking mode) ────────────────────────────────
+  // Finalise route-level Top-10 quality and Rank-Only flags before value-bet
+  // detection or persistence can consume a pick.
+  const top10CriteriaByMode = new Map<RankingMode, Top10CriteriaPrediction>();
+  const qualifiedByMode = new Map<RankingMode, EngineResult>();
   for (const mode of modes) {
     const pred = predictions.get(mode);
+    if (!pred) continue;
+    const top10Criteria = buildTop10Criteria(pred, fixture, statsDataQuality, mode, statsInspection);
+    top10CriteriaByMode.set(mode, top10Criteria);
+    qualifiedByMode.set(mode, applyApiPickQualification(pred, top10Criteria));
+  }
+
+  // ── Value bet detection (per mode; rank-only picks are never actionable) ────
+  const valueBetsByMode = new Map<RankingMode, ValueBet[]>();
+  for (const mode of modes) {
+    const pred = qualifiedByMode.get(mode);
     if (!pred) continue;
     valueBetsByMode.set(mode, computeValueBets(pred, bookOdds, fixture));
   }
 
   // ── Side effects (post-match evaluation + DB writes) per ranking mode ──────
   // Same behaviour as before — one row per (eventId, rankingMode) — but the
-  // rows are BUILT here and written once, in a single transaction, instead of
-  // a dozen sequential inserts on the request path.
+  // rows are BUILT here and written once, in a single transaction. Only a
+  // server-qualified primary Top-1 can enter the ordinary prediction log.
   const writesByMode = new Map<RankingMode, PendingWrites>();
   const boxscores = new Map<RankingMode, Record<string, number> | null>();
   for (const mode of modes) {
-    const pred = predictions.get(mode);
+    const pred = qualifiedByMode.get(mode);
     if (!pred) continue;
     const vbs = valueBetsByMode.get(mode) ?? [];
     const { writes, boxscore } = await buildPersistRows(fixture, pred, mode, vbs);
@@ -1055,16 +1146,14 @@ async function handlePost(req: Request): Promise<Response> {
   }
   await persistBatch(writesByMode);
 
-  // ── Monte Carlo enrichment (additive, response-only) ────────────────────────
-  // Ranking + markets are already finalised + persisted above; this only
-  // attaches winningTeam / expectedScoreline derived from the same goal λ
-  // via the existing Monte Carlo simulation. The input predictions are never
-  // mutated.
+  // Monte Carlo is response-only, as before. Apply it after qualification and
+  // persistence so its presentation fields never become part of an ordinary
+  // prediction row in the database.
   const enrichedByMode = new Map<RankingMode, EngineResult & MatchPredictionExtras>();
   for (const mode of modes) {
-    const pred = predictions.get(mode);
-    if (!pred) continue;
-    const top10Criteria = buildTop10Criteria(pred, fixture, statsDataQuality, mode, statsInspection);
+    const pred = qualifiedByMode.get(mode);
+    const top10Criteria = top10CriteriaByMode.get(mode);
+    if (!pred || !top10Criteria) continue;
     enrichedByMode.set(mode, enrichPredictionWithMonteCarlo(pred, fixture, top10Criteria));
   }
 

@@ -3,6 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineResult, Market } from "@/lib/engine/types";
+import { assessAdvancedMetricQualification } from "@/lib/engine/qualification";
 import type { FixtureLite } from "@/lib/espn";
 import { MOCK_ORACLE_FIELD_LIFECYCLE } from "./__fixtures__/oracleFieldLifecycle";
 import { MatchDetail } from "./MatchDetail";
@@ -189,7 +190,7 @@ describe("MatchDetail null-safe rendering", () => {
 
     const text = container?.textContent ?? "";
     expect(text).toContain("RANKED MARKET — VERIFY STATUS");
-    expect(text).toContain("Normal qualification gates returned no conventional picks; this is a registry ranking only.");
+    expect(text).toContain("Registry fallback status is visible for diagnosis only.");
     expect(text).toContain("Total Goals Over 2.5");
     expect(text).toContain("Over 2.5");
     expect(text).toContain("Insufficient Data");
@@ -222,14 +223,31 @@ describe("MatchDetail null-safe rendering", () => {
       team_xG: observedLifecycleField("team_xG", "API-Football"),
       team_xGA: observedLifecycleField("team_xGA", "OpenFootAPI", "python_scraper"),
     } as unknown as EngineResult["statsFieldLifecycle"];
-    const secondaryPick = { ...missingDataPick, id: "secondary-goals-pick", name: "Home FC Goals Over 0.5" } as Market;
+    const primaryPick = {
+      ...missingDataPick,
+      inputEvidence: { status: "observed", lambdaFields: ["homeGoals"], sources: ["API-Football"] },
+      qualification: { status: "betting-qualified", reason: "Server-qualified primary Top-1." },
+    } as unknown as Market;
+    const secondaryPick = {
+      ...missingDataPick,
+      id: "secondary-goals-pick",
+      name: "Home FC Goals Over 0.5",
+      qualification: { status: "rank-only", reason: "Only the primary Top-1 can be betting-qualified." },
+    } as Market;
+    const advancedMetrics = assessAdvancedMetricQualification({ statsFieldLifecycle: lifecycle });
     const qualifiedPrediction = {
       ...prediction,
       match: { ...prediction.match, fallbackMode: false, dataCompletenessScore: 92 },
-      top1: [missingDataPick],
-      top10: [missingDataPick, secondaryPick],
+      top1: [primaryPick],
+      top10: [primaryPick, secondaryPick],
       registryFallback: false,
+      rankOnlyRanking: false,
       statsFieldLifecycle: lifecycle,
+      qualification: {
+        status: "betting-qualified",
+        reason: "Server-qualified primary Top-1.",
+        advancedMetrics,
+      },
       top10Criteria: {
         winner: null,
         winnerProbability: null,
@@ -258,10 +276,52 @@ describe("MatchDetail null-safe rendering", () => {
     const rankedBadges = Array.from(container?.querySelectorAll<HTMLElement>("#sec-top-10 [data-testid='pick-qualification-badge']") ?? []);
     expect(primaryBadge?.dataset.qualification).toBe("betting-qualified");
     expect(rankedBadges.map((badge) => badge.dataset.qualification)).toEqual(["betting-qualified", "rank-only"]);
-    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required: xG (API-Football [live]); xGA (OpenFootAPI [python_scraper])");
+    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required: team_xG (API-Football [live]); team_xGA (OpenFootAPI [python_scraper])");
     expect(container?.textContent).toContain("BETTING-QUALIFIED");
     expect(container?.textContent).toContain("RANK-ONLY / LOW CONFIDENCE");
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
+  it("does not promote a locally evidence-backed pick without explicit server qualification", async () => {
+    const lifecycle = {
+      ...MOCK_ORACLE_FIELD_LIFECYCLE,
+      team_xG: observedLifecycleField("team_xG", "API-Football"),
+      team_xGA: observedLifecycleField("team_xGA", "OpenFootAPI", "python_scraper"),
+    } as unknown as EngineResult["statsFieldLifecycle"];
+    const unqualifiedPick = {
+      ...missingDataPick,
+      inputEvidence: { status: "observed", lambdaFields: ["homeGoals"], sources: ["API-Football"] },
+    } as unknown as Market;
+    const payload = {
+      prediction: {
+        ...prediction,
+        match: { ...prediction.match, fallbackMode: false, dataCompletenessScore: 92 },
+        top1: [unqualifiedPick],
+        top10: [unqualifiedPick],
+        registryFallback: false,
+        rankOnlyRanking: false,
+        statsFieldLifecycle: lifecycle,
+        top10Criteria: { dataQuality: "Real" },
+      } as unknown as EngineResult,
+      boxscore: null,
+      valueBets: [],
+    };
+    rankingsCache().set(fixture.id, {
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings: { A: payload, B: payload, C: payload, D: payload },
+      timestamp: Date.now(),
+    });
+
+    await act(async () => {
+      root?.render(createElement(MatchDetail, { fixture, onClose: vi.fn() }));
+    });
+
+    const badge = container?.querySelector<HTMLElement>("#sec-top-pick [data-testid='pick-qualification-badge']");
+    expect(badge?.dataset.qualification).toBe("rank-only");
+    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required");
   });
 
   it("keeps a Real-quality Top-1 rank-only when only one eligible metric is observed", async () => {
@@ -329,14 +389,29 @@ describe("MatchDetail null-safe rendering", () => {
       },
       sources: [],
     } as unknown as EngineResult["deepStats"];
+    const primaryPick = {
+      ...missingDataPick,
+      inputEvidence: { status: "observed", lambdaFields: ["homeGoals"], sources: ["API-Football"] },
+      qualification: { status: "betting-qualified", reason: "Server-qualified primary Top-1." },
+    } as unknown as Market;
+    const advancedMetrics = assessAdvancedMetricQualification({
+      statsFieldLifecycle: lifecycle,
+      deepStats: reportedShotStats,
+    });
     const qualifiedPrediction = {
       ...prediction,
       match: { ...prediction.match, fallbackMode: false, dataCompletenessScore: 92 },
-      top1: [missingDataPick],
-      top10: [missingDataPick],
+      top1: [primaryPick],
+      top10: [primaryPick],
       registryFallback: false,
+      rankOnlyRanking: false,
       statsFieldLifecycle: lifecycle,
       deepStats: reportedShotStats,
+      qualification: {
+        status: "betting-qualified",
+        reason: "Server-qualified primary Top-1.",
+        advancedMetrics,
+      },
       top10Criteria: {
         winner: null,
         winnerProbability: null,
@@ -363,7 +438,7 @@ describe("MatchDetail null-safe rendering", () => {
 
     const badge = container?.querySelector<HTMLElement>("#sec-top-pick [data-testid='pick-qualification-badge']");
     expect(badge?.dataset.qualification).toBe("betting-qualified");
-    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required: xG (API-Football [live]); shots on target (API-Football [reported-stat])");
+    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required: team_xG (API-Football [live]); shots_on_target (API-Football [live reported-stat])");
   });
 
   it("does not display a rejected registry market as Top-1", async () => {

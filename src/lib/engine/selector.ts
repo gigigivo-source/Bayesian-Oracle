@@ -269,10 +269,10 @@ const VERIFIABLE = new Set([
 //
 // Markets in these families are scored EXACTLY like every other market (they
 // pass through the same 12-factor composite in `scoreMarket`) but are excluded
-// from normal Top-N output. If every normal market fails qualification, the
-// rank-only registry fallback may promote the best valid, non-rejected entry
-// to Top-1; its unverified status remains visible and it is not betting approval.
-// The factor breakdown and composite score remain attached for the chip view.
+// from normal Top-N output. Evidence-backed Rank-Only pools exclude these
+// chip-only markets; the legacy unrestricted fallback can still surface them
+// for diagnostics, preserving rejection/verifiability flags. The factor
+// breakdown and composite score remain attached for the dedicated chip view.
 export const RANKING_EXCLUDED_FAMILIES = ["Consecutive Goals"] as const;
 
 /** True when a market is excluded from normal ranking and penalized in fallback ranking. */
@@ -2596,8 +2596,8 @@ export interface MatchConfidence {
   level:          "HIGH" | "LOW" | "VERY_LOW";
   /** True when the score is below the configured threshold. */
   lowConfidence:  boolean;
-  /** What the gate did; registry-fallback means picks are shown for ranking only. */
-  action:         "full" | "reduced" | "skipped" | "registry-fallback";
+  /** What the gate did; registry-fallback and rank-only are never betting approval. */
+  action:         "full" | "reduced" | "skipped" | "registry-fallback" | "rank-only";
   /** Number of picks actually returned after the gate. */
   picksReturned:  number;
   threshold:      number;
@@ -2848,8 +2848,12 @@ export interface SelectionResult {
   confidence?:     MatchConfidence;
   /** Human-readable confidence lines for the per-match monitoring log. */
   confidenceLog?:  string[];
-  /** True when no normal-ranked pick survived and the full registry was surfaced. */
+  /** True for legacy unrestricted fallback or the explicit no-usable-evidence sentinel. */
   registryFallback?: boolean;
+  /** True when a separately labelled, evidence-backed rank-only list was used. */
+  rankOnlyRanking?: boolean;
+  /** Explicit no-data result; no registry ranks were fabricated. */
+  noUsableEvidence?: boolean;
 }
 
 const EMPTY_SELECTION = (reason: string, gaps: string[] = []): SelectionResult => ({
@@ -3025,6 +3029,7 @@ function selectFromFullRegistry(
   opts: SelectOptions | undefined,
   mode: RankingMode,
   originalReason: string,
+  rankOnlyEvidence = false,
 ): SelectionResult {
   const scored = scoreFullRegistry(markets, lam, homeName, awayName, confidenceMap, opts);
   const context = opts?.context ?? null;
@@ -3173,24 +3178,30 @@ function selectFromFullRegistry(
         ? averageThreeMatchConfidence(confidenceA, confidenceB, confidenceC, confidenceOptions, picks.length)
         : confidenceC;
   if (confidence) {
-    confidence.action = "registry-fallback";
+    confidence.action = rankOnlyEvidence ? "rank-only" : "registry-fallback";
     confidence.picksReturned = picks.length;
-    confidence.summary =
-      `Full-registry ranking returned ${picks.length} market(s) despite the normal qualification gates; ` +
-      `confidence ${confidence.scorePct.toFixed(1)}% (${confidence.level}) vs ` +
-      `${(confidence.threshold * 100).toFixed(0)}% threshold. This is a ranking fallback, not a betting approval.`;
-    confidence.reasons.unshift(
-      "Full-registry fallback is rank-only: rejected, unverified, and safety-filtered markets are retained with their original flags; review them before use.",
+    confidence.summary = rankOnlyEvidence
+      ? `Rank-only evidence-backed ranking returned ${picks.length} market(s); confidence ${confidence.scorePct.toFixed(1)}% (${confidence.level}). This is not betting approval.`
+      : `Full-registry ranking returned ${picks.length} market(s) despite the normal qualification gates; ` +
+        `confidence ${confidence.scorePct.toFixed(1)}% (${confidence.level}) vs ` +
+        `${(confidence.threshold * 100).toFixed(0)}% threshold. This is a ranking fallback, not a betting approval.`;
+    confidence.reasons.unshift(rankOnlyEvidence
+      ? "Rank-only evidence-backed picks retain their original rejected, unverified, and safety flags; review them before use."
+      : "Full-registry fallback is rank-only: rejected, unverified, and safety-filtered markets are retained with their original flags; review them before use.",
     );
   }
 
   const modeLabel = mode === "A" ? "Classic 11-factor" : mode === "B" ? "12-factor" : mode === "C" ? "Hybrid A+B" : "Consensus A+B+C";
-  const fallbackNote =
-    `Full-registry fallback ranked ${markets.length} market(s) with ${modeLabel}; ` +
-    "qualification, verifiability, safety, calibration and chip-only rules were retained as ranking preferences, not exclusion filters. " +
-    (bestNonRejectedTop1
-      ? "Top-1 is the highest-ranked valid, non-rejected registry market for this mode; its original verifiability status is preserved."
-      : "No valid, non-rejected registry market was available for a Top-1.");
+  const fallbackNote = rankOnlyEvidence
+    ? `Rank-only evidence-backed pool ranked ${markets.length} market(s) with ${modeLabel}; only markets carrying observed or form-derived lambda lineage were eligible. ` +
+      (bestNonRejectedTop1
+        ? "Top-1 is the highest-ranked non-rejected market in that evidence-backed pool."
+        : "No non-rejected conventional market was available for a betting-qualified Top-1.")
+    : `Full-registry fallback ranked ${markets.length} market(s) with ${modeLabel}; ` +
+      "qualification, verifiability, safety, calibration and chip-only rules were retained as ranking preferences, not exclusion filters. " +
+      (bestNonRejectedTop1
+        ? "Top-1 is the highest-ranked valid, non-rejected registry market for this mode; its original verifiability status is preserved."
+        : "No valid, non-rejected registry market was available for a Top-1.");
   const gaps = new Set<string>([
     `Normal selector returned no picks: ${originalReason}`,
     fallbackNote,
@@ -3215,7 +3226,9 @@ function selectFromFullRegistry(
       const candidate = consensusScores.find((entry) => entry.market.id === market.id);
       return candidate ? consensusNote(candidate) : `${market.name} · ${market.selection}`;
     }));
-    weightLog.push("Consensus D uses the average full-registry rank position from A, B and C; lower average rank wins.");
+    weightLog.push(rankOnlyEvidence
+      ? "Consensus D uses the average rank position from the evidence-backed A, B and C rank-only pools; lower average rank wins."
+      : "Consensus D uses the average full-registry rank position from A, B and C; lower average rank wins.");
   }
   if (confidence) {
     confidence.reasons.push(fallbackNote);
@@ -3225,8 +3238,8 @@ function selectFromFullRegistry(
     : undefined;
 
   console.warn(
-    `[selector][registry-fallback] ${homeName} vs ${awayName} — ` +
-    `${mode} returned ${picks.length}/${Math.min(10, markets.length)} picks from ${markets.length} registry markets; ${originalReason}`,
+    `[selector][${rankOnlyEvidence ? "rank-only" : "registry-fallback"}] ${homeName} vs ${awayName} — ` +
+    `${mode} returned ${picks.length}/${Math.min(10, markets.length)} picks from ${markets.length} ${rankOnlyEvidence ? "evidence-backed markets" : "registry markets"}; ${originalReason}`,
   );
 
   return {
@@ -3240,7 +3253,9 @@ function selectFromFullRegistry(
     missingFactors: [...missingFactors],
     confidence,
     confidenceLog,
-    registryFallback: true,
+    registryFallback: !rankOnlyEvidence,
+    rankOnlyRanking: rankOnlyEvidence,
+    noUsableEvidence: false,
   };
 }
 
@@ -3256,16 +3271,86 @@ export function selectTopPicks(
 ): SelectionResult {
   const rankingMode = resolveRankingMode(opts);
   console.log(rankingModeLogLine(rankingMode));
+  const hasLambdaEvidenceContract = opts?.lambdaStatuses !== undefined;
+  const evidenceBacked = hasLambdaEvidenceContract
+    ? markets.filter((market) =>
+        market.inputEvidence?.status === "observed" || market.inputEvidence?.status === "form-derived",
+      )
+    : markets;
+
+  if (hasLambdaEvidenceContract && evidenceBacked.length === 0) {
+    const reason = "No usable observed or form-derived lambda evidence remains across the generated registry; ranking withheld.";
+    return {
+      ...EMPTY_SELECTION(reason, [reason]),
+      registryFallback: true,
+      rankOnlyRanking: false,
+      noUsableEvidence: true,
+    };
+  }
+
+  // In the real-lambda path, both conventional and Rank-Only selectors operate
+  // only on markets whose required lambda inputs carry eligible lineage. A
+  // populated but unproven registry is never allowed to seed even a normal pick.
+  const rankingMarkets = hasLambdaEvidenceContract ? evidenceBacked : markets;
   const normalSelection = rankingMode === "A"
-    ? rankClassic(markets, lam, homeName, awayName, confidenceMap, opts)
+    ? rankClassic(rankingMarkets, lam, homeName, awayName, confidenceMap, opts)
     : rankingMode === "C"
-      ? rankHybrid(markets, lam, homeName, awayName, confidenceMap, opts)
+      ? rankHybrid(rankingMarkets, lam, homeName, awayName, confidenceMap, opts)
       : rankingMode === "D"
-        ? rankConsensus(markets, lam, homeName, awayName, confidenceMap, opts)
-        : rankNew(markets, lam, homeName, awayName, confidenceMap, opts);
+        ? rankConsensus(rankingMarkets, lam, homeName, awayName, confidenceMap, opts)
+        : rankNew(rankingMarkets, lam, homeName, awayName, confidenceMap, opts);
 
-  if (markets.length === 0 || normalSelection.top10.length > 0) return normalSelection;
+  if (normalSelection.top10.length > 0) {
+    return hasLambdaEvidenceContract
+      ? {
+          ...normalSelection,
+          registryFallback: false,
+          rankOnlyRanking: false,
+          noUsableEvidence: false,
+        }
+      : normalSelection;
+  }
 
+  const originalReason = normalSelection.skipped ?? "no normal-qualified ranked market remained";
+  if (hasLambdaEvidenceContract) {
+    const normalQualificationPoolEmpty =
+      /No qualified markets to rank|No ranked markets available from A, B or C for consensus/i.test(originalReason);
+    if (!normalQualificationPoolEmpty) {
+      return {
+        ...normalSelection,
+        registryFallback: false,
+        rankOnlyRanking: false,
+        noUsableEvidence: false,
+      };
+    }
+
+    const conventionalEvidenceBacked = evidenceBacked.filter((market) => !isRankingExcluded(market));
+    if (conventionalEvidenceBacked.length === 0) {
+      const reason = "Usable evidence exists only in chip-only markets; no conventional rank-only market is available.";
+      return {
+        ...normalSelection,
+        skipped: reason,
+        gaps: [...new Set([...(normalSelection.gaps ?? []), reason])],
+        registryFallback: false,
+        rankOnlyRanking: true,
+        noUsableEvidence: false,
+      };
+    }
+
+    return selectFromFullRegistry(
+      conventionalEvidenceBacked,
+      lam,
+      homeName,
+      awayName,
+      confidenceMap,
+      opts,
+      rankingMode,
+      originalReason,
+      true,
+    );
+  }
+
+  if (markets.length === 0) return normalSelection;
   return selectFromFullRegistry(
     markets,
     lam,
@@ -3274,7 +3359,7 @@ export function selectTopPicks(
     confidenceMap,
     opts,
     rankingMode,
-    normalSelection.skipped ?? "no normal-qualified ranked market remained",
+    originalReason,
   );
 }
 
