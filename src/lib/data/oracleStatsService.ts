@@ -44,6 +44,7 @@ import {
   type OracleSourcePayloadEvent,
 } from "./oracleSourceAdapters";
 import { createOracleAcademyAdapter, ORACLE_ACADEMY_SOURCE } from "./oracleAcademy";
+import { createConfiguredPythonBypassAdapters } from "./pythonScraperAdapters";
 import { SOURCE_HANDLERS, REGISTERED_SOURCES } from "./sources";
 import { fetchWithTimeout, type HttpResult } from "./http";
 import type { SourceContext } from "./sources/context";
@@ -257,7 +258,7 @@ function cloneFieldFetchMethods(fieldFetchMethods: StatsFieldFetchMethods): Stat
 }
 
 function fieldFetchMethodsFor(
-  adapters: readonly OracleStatsProviderAdapter[],
+  adapters: readonly MockSourceAdapter[],
   fieldSources: StatsFieldSources,
 ): StatsFieldFetchMethods | undefined {
   const methodBySource = new Map(
@@ -814,9 +815,12 @@ async function runOracleStatsAsk(
   options: OracleStatsFetchOptions,
 ): Promise<OracleStatsFetchResult> {
   const injectedAdapters = options.provider_adapters;
+  const pythonBypassAdapters = injectedAdapters === undefined
+    ? createConfiguredPythonBypassAdapters(match)
+    : [];
   const priority: string[] = injectedAdapters
     ? injectedAdapters.map((adapter) => adapter.source_name)
-    : resolvedPriority(options.priority);
+    : [...resolvedPriority(options.priority), ...pythonBypassAdapters.map((adapter) => adapter.source_name)];
   const identity = canonicalIdentityForStatsQuery(match);
   const runtimeBySource = new Map<string, SourceRuntimeTrace>();
   const payloads = new Map<string, OracleSourcePayloadEvent>();
@@ -845,14 +849,17 @@ async function runOracleStatsAsk(
           return response;
         },
       }))
-    : createOracleSourceAdapters({
-        fixture: identity,
-        match,
-        priority,
-        now: Date.now,
-        context_for_source: (source) => createSourceContext(source, runtimeFor(source)),
-        on_payload: (event) => payloads.set(event.source_name, event),
-      });
+    : [
+        ...createOracleSourceAdapters({
+          fixture: identity,
+          match,
+          priority,
+          now: Date.now,
+          context_for_source: (source) => createSourceContext(source, runtimeFor(source)),
+          on_payload: (event) => payloads.set(event.source_name, event),
+        }),
+        ...pythonBypassAdapters,
+      ];
   const academyAdapter = injectedAdapters ? null : createOracleAcademyAdapter({ match });
   const adapters: MockSourceAdapter[] = [
     ...providerAdapters,
@@ -866,7 +873,15 @@ async function runOracleStatsAsk(
       adapters,
       {
         global_deadline_ms: Math.max(1, options.global_deadline_ms ?? DEFAULT_INITIAL_DEADLINE_MS),
-        on_event: (event) => events.push(event),
+        on_event: (event) => {
+          events.push(event);
+          if (event.type === "fallback-triggered") {
+            console.info(
+              `[oracle][bypass] HTTP ${event.http_status} from ${event.trigger_sources.join(", ") || "primary REST source"}; ` +
+              `invoking ${event.fallback_source_name} for ${event.fields.join(", ")}.`,
+            );
+          }
+        },
       },
     );
     // Wait for every eligible bounded wave so the public/UI response never
@@ -916,7 +931,7 @@ async function runOracleStatsAsk(
   updateHealth(priority, attempts);
   recordDiagnostics(cacheKey, merged.stats, attempts);
 
-  const fieldFetchMethods = fieldFetchMethodsFor(injectedAdapters ?? [], merged.fieldSources);
+  const fieldFetchMethods = fieldFetchMethodsFor(providerAdapters, merged.fieldSources);
   const result: OracleStatsFetchResult = {
     stats: merged.stats,
     cacheKey,

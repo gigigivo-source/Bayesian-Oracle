@@ -261,6 +261,7 @@ function createProviderAdapter(
       let httpFailure: SourceFailureReason | undefined;
       let explicitFailure: SourceFailureReason | undefined;
       let measurementBasis: MeasurementBasis | undefined;
+      let lastHttpStatus: number | undefined;
       const noteHttpFailure = (reason: SourceFailureReason) => {
         const priority: Record<SourceFailureReason, number> = {
           "credential-unavailable": 0,
@@ -286,6 +287,9 @@ function createProviderAdapter(
               timeoutMs: perRequestTimeout,
               signal,
             });
+            if (result.status !== "ok" && typeof result.httpStatus === "number" && Number.isInteger(result.httpStatus)) {
+              lastHttpStatus = result.httpStatus;
+            }
             const failure = classifyHttpResult(result);
             if (failure) noteHttpFailure(failure);
             return result;
@@ -317,11 +321,19 @@ function createProviderAdapter(
       try {
         payload = await provider.handler.fetch(options.match, sourceContext);
       } catch {
-        return { kind: "failure", reason: getFailure() ?? "environment-unreachable" };
+        return {
+          kind: "failure",
+          reason: getFailure() ?? "environment-unreachable",
+          ...(lastHttpStatus !== undefined ? { http_status: lastHttpStatus } : {}),
+        };
       }
 
       if (!payload) {
-        return { kind: "failure", reason: getFailure() ?? "provider-no-data" };
+        return {
+          kind: "failure",
+          reason: getFailure() ?? "provider-no-data",
+          ...(lastHttpStatus !== undefined ? { http_status: lastHttpStatus } : {}),
+        };
       }
 
       const basis = measurementBasis ?? defaultMeasurementBasis(provider.source_name, options.match);

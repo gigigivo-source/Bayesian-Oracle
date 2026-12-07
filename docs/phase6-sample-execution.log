@@ -1,0 +1,28 @@
+# Observed integration log using local mocked HTTP endpoints (no live API keys or provider calls).
+
+> test
+> vitest run src/lib/data/pythonScraperAdapters.test.ts src/lib/data/marketWing.test.ts --reporter=verbose
+
+
+ RUN  v4.1.11 /home/user/Bayesian-Oracle
+
+ ✓ src/lib/data/pythonScraperAdapters.test.ts > Python bypass subprocess adapters > executes bypass_soccerdata.py, parses public JSON and adds python_scraper provenance 87ms
+stdout | src/lib/data/pythonScraperAdapters.test.ts > Python bypass subprocess adapters > runs the actual Python bypass only after a primary REST adapter reports HTTP 403
+[oracle][bypass] HTTP 403 from API-Football; invoking soccerdata for team_xG.
+
+ ✓ src/lib/data/pythonScraperAdapters.test.ts > Python bypass subprocess adapters > executes bypass_qiuxiaoce.py, parses public JSON and adds python_scraper provenance 78ms
+ ✓ src/lib/data/pythonScraperAdapters.test.ts > Python bypass subprocess adapters > runs the actual Python bypass only after a primary REST adapter reports HTTP 403 64ms
+ ✓ src/lib/data/pythonScraperAdapters.test.ts > Python bypass subprocess adapters > returns a structured 403 JSON failure without retrying or disguising the denial 60ms
+stdout | src/lib/data/marketWing.test.ts > Market Wing odds normalization and calculations > fetches both configured odds APIs, derives movement and preserves betting splits
+[oracle][market-wing] mock-feed sample: [{"source":"Oddsmagnet","market":"h2h/Home","openingDecimal":2.2,"currentDecimal":1.8,"oddsDropPct":18.18,"bettingSplit":{"ticketsPct":60,"moneyPct":74,"moneyTicketDeltaPct":14}},{"source":"MoviOdds","market":"h2h/Home","openingDecimal":2.2,"currentDecimal":1.9,"oddsDropPct":13.64,"bettingSplit":{"ticketsPct":60,"moneyPct":68,"moneyTicketDeltaPct":8}}]
+
+ ✓ src/lib/data/marketWing.test.ts > Market Wing odds normalization and calculations > converts American prices and calculates the signed decimal-odds drop 3ms
+ ✓ src/lib/data/marketWing.test.ts > Market Wing odds normalization and calculations > normalizes American provider prices when the feed omits an explicit format 37ms
+ ✓ src/lib/data/marketWing.test.ts > Market Wing odds normalization and calculations > calculates betting shares from reported percentages or observed counts and handle 1ms
+ ✓ src/lib/data/marketWing.test.ts > Market Wing odds normalization and calculations > fetches both configured odds APIs, derives movement and preserves betting splits 5ms
+ ✓ src/lib/data/marketWing.test.ts > Market Wing odds normalization and calculations > does not call a provider without its endpoint/key and records a graceful 403 2ms
+
+ Test Files  2 passed (2)
+      Tests  9 passed (9)
+   Start at  19:37:28
+   Duration  867ms (transform 154ms, setup 0ms, import 209ms, tests 342ms, environment 0ms)

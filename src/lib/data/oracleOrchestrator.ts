@@ -36,8 +36,10 @@ export type MockSourceAdapterResponse =
       observations: readonly unknown[];
       /** Optional per-field error context for partial provider responses. */
       field_failures?: Partial<Record<CanonicalMetricKey, SourceFailureReason>>;
+      /** HTTP status retained internally for explicit fallback routing (for example, public-source 403). */
+      http_status?: number;
     }
-  | { kind: "failure"; reason: MockAdapterFailureReason };
+  | { kind: "failure"; reason: MockAdapterFailureReason; http_status?: number };
 
 /**
  * Interface only: Phase 2 callers/tests inject mocks. No concrete adapters are
@@ -54,6 +56,10 @@ export interface MockSourceAdapter {
   timeout_ms?: number;
   /** Run only after ordinary source waves, and only for fields without evidence. */
   fallback_only?: boolean;
+  /** For a fallback-only adapter, require an ordinary source to fail with this HTTP status. */
+  fallback_on_http_status?: number;
+  /** Execution method retained for downstream per-field lineage. */
+  fetch_method?: "rest_api" | "python_scraper" | "local_dataset";
   fetch: (
     request: MockSourceAdapterRequest,
     context: { signal: AbortSignal },
@@ -184,6 +190,14 @@ export type OracleOrchestratorEvent =
       fields: readonly CanonicalMetricKey[];
       reason: SourceFailureReason;
       circuit_state: ProviderCircuitState;
+      http_status?: number;
+    }
+  | {
+      type: "fallback-triggered";
+      fallback_source_name: string;
+      http_status: number;
+      fields: readonly CanonicalMetricKey[];
+      trigger_sources: readonly string[];
     }
   | {
       type: "source-succeeded";
@@ -280,6 +294,11 @@ function validateAsk(
     }
     if (typeof source.fetch !== "function") {
       throw new Error(`Source '${source.source_name}' must provide a mocked fetch function.`);
+    }
+    if (source.fallback_on_http_status !== undefined &&
+      (!source.fallback_only || !Number.isInteger(source.fallback_on_http_status) ||
+        source.fallback_on_http_status < 100 || source.fallback_on_http_status > 599)) {
+      throw new Error(`Source '${source.source_name}' fallback_on_http_status requires a fallback-only adapter and a valid HTTP status.`);
     }
   }
   return fields;
@@ -444,6 +463,18 @@ export function createUniversalAskOrchestrator(
       const requestedFields = validateAsk(request, sources, askOptions);
       const attemptsByField = new Map<CanonicalMetricKey, SourceAttempt<CanonicalMetricKey>[]>();
       const eligibleByField = new Map<CanonicalMetricKey, string[]>();
+      const httpStatusTriggers = new Map<CanonicalMetricKey, Map<number, Set<string>>>();
+      const recordHttpTrigger = (
+        field: CanonicalMetricKey,
+        status: number,
+        sourceName: string,
+      ): void => {
+        const byStatus = httpStatusTriggers.get(field) ?? new Map<number, Set<string>>();
+        const sources = byStatus.get(status) ?? new Set<string>();
+        sources.add(sourceName);
+        byStatus.set(status, sources);
+        httpStatusTriggers.set(field, byStatus);
+      };
       for (const field of requestedFields) {
         attemptsByField.set(field, []);
         eligibleByField.set(field, []);
@@ -586,6 +617,9 @@ export function createUniversalAskOrchestrator(
           ]);
 
           if (response.kind === "failure") {
+            if (response.http_status === 403 && !adapter.fallback_only) {
+              for (const field of fields) recordHttpTrigger(field, 403, adapter.source_name);
+            }
             for (const field of fields) {
               addAdapterFailureAttempt(attemptsByField, field, adapter.source_name, response.reason);
               safeEmit(askOptions, {
@@ -604,6 +638,7 @@ export function createUniversalAskOrchestrator(
               fields,
               reason: response.reason,
               circuit_state: circuitState,
+              ...(response.http_status !== undefined ? { http_status: response.http_status } : {}),
             });
             if (circuitState.status === "open") {
               safeEmit(askOptions, {
@@ -622,6 +657,9 @@ export function createUniversalAskOrchestrator(
           const declaredFieldFailures = isRecord(response) && isRecord(response.field_failures)
             ? response.field_failures
             : {};
+          const responseHttpStatus = isRecord(response) && Number.isInteger(response.http_status)
+            ? response.http_status as number
+            : undefined;
           const validFields: CanonicalMetricKey[] = [];
           const fieldFailureReasons = new Map<CanonicalMetricKey, SourceFailureReason>();
 
@@ -634,6 +672,9 @@ export function createUniversalAskOrchestrator(
               : undefined;
             if (matching.length === 0) {
               fieldFailureReasons.set(field, declaredFailure ?? "provider-no-data");
+              if (responseHttpStatus === 403 && !adapter.fallback_only) {
+                recordHttpTrigger(field, 403, adapter.source_name);
+              }
               continue;
             }
 
@@ -704,6 +745,7 @@ export function createUniversalAskOrchestrator(
               fields,
               reason,
               circuit_state: circuitState,
+              ...(responseHttpStatus !== undefined ? { http_status: responseHttpStatus } : {}),
             });
             if (circuitState.status === "open") {
               safeEmit(askOptions, {
@@ -781,7 +823,10 @@ export function createUniversalAskOrchestrator(
           const awayObserved = observed.some((subject) =>
             subjectMatchesFixtureSide(subject, request.fixture, "away"),
           );
-          return !homeObserved || !awayObserved;
+          const evidenceMissing = !homeObserved || !awayObserved;
+          const requiredStatus = candidate.adapter.fallback_on_http_status;
+          return evidenceMissing && (requiredStatus === undefined ||
+            Boolean(httpStatusTriggers.get(field)?.get(requiredStatus)?.size));
         });
         if (fields.length === 0) return;
 
@@ -818,6 +863,19 @@ export function createUniversalAskOrchestrator(
         for (const field of fields) {
           const eligible = eligibleByField.get(field);
           if (eligible && !eligible.includes(adapter.source_name)) eligible.push(adapter.source_name);
+        }
+        const fallbackHttpStatus = adapter.fallback_on_http_status;
+        if (fallbackHttpStatus !== undefined) {
+          const triggerSources = [...new Set(fields.flatMap((field) =>
+            [...(httpStatusTriggers.get(field)?.get(fallbackHttpStatus) ?? [])],
+          ))];
+          safeEmit(askOptions, {
+            type: "fallback-triggered",
+            fallback_source_name: adapter.source_name,
+            http_status: fallbackHttpStatus,
+            fields,
+            trigger_sources: triggerSources,
+          });
         }
         await runWave({ sources: [{ adapter, fields }] }, waveNumber, true);
       };

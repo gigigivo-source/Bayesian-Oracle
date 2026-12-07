@@ -23,6 +23,16 @@ vi.mock("../footballData", () => ({ getStandings: mocks.getStandings }));
 vi.mock("../data/matchEnrichment", () => ({
   fetchRealMatchEnrichment: mocks.fetchRealMatchEnrichment,
 }));
+vi.mock("../data/marketWing", () => ({
+  fetchMarketWingOdds: async () => ({
+    quotes: [],
+    bettingSplits: [],
+    attempts: [
+      { source: "Oddsmagnet", status: "skipped", detail: "test fixture" },
+      { source: "MoviOdds", status: "skipped", detail: "test fixture" },
+    ],
+  }),
+}));
 
 import {
   clearEnrichmentCache,

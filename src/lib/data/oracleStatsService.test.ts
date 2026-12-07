@@ -1,3 +1,6 @@
+import { createServer } from "node:http";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SourceContext, SourceHandler } from "./sources/context";
 import type { PartialTeamStats } from "./types";
@@ -5,6 +8,7 @@ import type { PartialTeamStats } from "./types";
 const harness = vi.hoisted(() => ({
   calls: [] as string[],
   failAll: false,
+  failWith403: false,
   payloads: {
     SportScore: {
       home: {
@@ -89,8 +93,13 @@ beforeEach(() => {
   resetOracleStatsServiceForTests();
   harness.calls.length = 0;
   harness.failAll = false;
+  harness.failWith403 = false;
   historyMocks.loadHistoricalMatches.mockReset().mockResolvedValue({ matches: [] });
-  vi.stubGlobal("fetch", vi.fn(async () => new Response("{\"ok\":true}", { status: 200 })));
+  vi.stubEnv("SOCCERDATA_BYPASS_URL", "");
+  vi.stubEnv("QIUXIAOCE_BYPASS_URL", "");
+  vi.stubGlobal("fetch", vi.fn(async () => harness.failWith403
+    ? new Response("Forbidden", { status: 403 })
+    : new Response("{\"ok\":true}", { status: 200 })));
 });
 
 afterEach(() => {
@@ -246,5 +255,44 @@ describe("oracleStatsService production compatibility path", () => {
     }));
     // The only fetch calls above are the stubbed live-provider HTTP boundary.
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
+  });
+
+  it("launches the Soccerdata Python bypass after a REST 403 and retains python_scraper provenance", async () => {
+    harness.failWith403 = true;
+    const server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", `http://${request.headers.host}`);
+      expect(url.searchParams.get("home")).toBe("Arsenal");
+      expect(url.searchParams.get("away")).toBe("Chelsea");
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        measurement_basis: "season_average",
+        as_of_date: "2026-08-21",
+        sample_size: 8,
+        home: { team_xG: { value: 1.44, measurement_basis: "season_average", sample_size: 8 } },
+        away: { team_xG: { value: 1.18, measurement_basis: "season_average", sample_size: 8 } },
+      }));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address() as AddressInfo;
+    vi.stubEnv("SOCCERDATA_BYPASS_URL", `http://127.0.0.1:${address.port}/stats`);
+
+    try {
+      const result = await fetchOracleStats(QUERY, { force: true, global_deadline_ms: 500 });
+
+      expect(result.stats?.home.xg).toBe(1.44);
+      expect(result.stats?.away.xg).toBe(1.18);
+      expect(result.fieldSources).toMatchObject({ home: { xg: "soccerdata" }, away: { xg: "soccerdata" } });
+      expect(result.fieldFetchMethods).toMatchObject({
+        home: { xg: "python_scraper" },
+        away: { xg: "python_scraper" },
+      });
+      expect(result.attempts.some((attempt) => attempt.source === "SportScore" && attempt.http?.some((http) => http.httpStatus === 403))).toBe(true);
+      expect(result.attempts).toEqual(expect.arrayContaining([
+        expect.objectContaining({ source: "soccerdata", status: "ok", fields: 2 }),
+      ]));
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
   });
 });

@@ -1,6 +1,18 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  outputFileTracingIncludes: {
+    "/*": [
+      "./scripts/_bypass_json.py",
+      "./scripts/bypass_soccerdata.py",
+      "./scripts/bypass_qiuxiaoce.py",
+    ],
+    "/api/**/*": [
+      "./scripts/_bypass_json.py",
+      "./scripts/bypass_soccerdata.py",
+      "./scripts/bypass_qiuxiaoce.py",
+    ],
+  },
   images: {
     remotePatterns: [
       { protocol: "https", hostname: "a.espncdn.com" },
