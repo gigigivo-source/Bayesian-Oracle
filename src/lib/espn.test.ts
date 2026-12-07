@@ -12,10 +12,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
+  fetchOpenfootballFixturesInRange as FetchOpenfootballFixturesInRange,
   fetchScoreboard as FetchScoreboard,
   getCurrentMatchweek as GetCurrentMatchweek,
 } from "./espn";
 
+let fetchOpenfootballFixturesInRange: typeof FetchOpenfootballFixturesInRange;
 let fetchScoreboard: typeof FetchScoreboard;
 let getCurrentMatchweek: typeof GetCurrentMatchweek;
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -71,7 +73,7 @@ beforeEach(async () => {
   vi.resetModules();
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
-  ({ fetchScoreboard, getCurrentMatchweek } = await import("./espn"));
+  ({ fetchOpenfootballFixturesInRange, fetchScoreboard, getCurrentMatchweek } = await import("./espn"));
 });
 
 afterEach(() => {
@@ -321,6 +323,61 @@ describe("fetchScoreboard — matchweek handling", () => {
     ({ getCurrentMatchweek } = await import("./espn"));
     const unknown = await getCurrentMatchweek("eng.1", new Date("2026-11-11T12:00:00Z"));
     expect(unknown === null || unknown === 11).toBe(true);
+  });
+});
+
+describe("fetchOpenfootballFixturesInRange", () => {
+  it("returns only scheduled fixtures inside the requested future window", async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({
+        name: "English Premier League 2026/27",
+        matches: [
+          { round: "Matchday 16", date: "2026-12-05", time: "15:00", team1: "Past FC", team2: "Old FC", score: { ft: [1, 0] } },
+          { round: "Matchday 17", date: "2026-12-12", time: "15:00", team1: "Arsenal FC", team2: "Manchester City FC" },
+          { date: "2026-12-13", time: "16:30", team1: "Chelsea FC", team2: "Liverpool FC" },
+          { round: "Matchday 18", date: "2026-12-19", time: "15:00", team1: "Future FC", team2: "Later FC" },
+        ],
+      }),
+    } as unknown as Response);
+
+    const fixtures = await fetchOpenfootballFixturesInRange(
+      "eng.1",
+      new Date("2026-12-06T00:00:00Z"),
+      new Date("2026-12-14T23:59:59Z"),
+    );
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(String(fetchMock.mock.calls[0][0])).toContain("2026-27/en.1.json");
+    expect(fixtures.map((fixture) => fixture.home.name)).toEqual([
+      "Arsenal FC",
+      "Chelsea FC",
+    ]);
+    expect(fixtures[0]).toMatchObject({
+      state: "pre",
+      matchweek: 17,
+      date: "2026-12-12T15:00:00Z",
+      away: { name: "Manchester City FC", score: null },
+    });
+    expect(fixtures[1]).toMatchObject({
+      state: "pre",
+      statusDetail: "Scheduled",
+      date: "2026-12-13T16:30:00Z",
+    });
+    expect(fixtures[1].matchweek).toBeUndefined();
+  });
+
+  it("does not request a schedule for an unmapped league", async () => {
+    await expect(
+      fetchOpenfootballFixturesInRange(
+        "unmapped.1",
+        new Date("2026-12-06T00:00:00Z"),
+        new Date("2026-12-14T23:59:59Z"),
+      ),
+    ).resolves.toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

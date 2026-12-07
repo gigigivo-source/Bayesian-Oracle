@@ -354,7 +354,7 @@ function openfootballRowToFixture(
   row: OpenfootballScheduleRow,
   slug: string,
   leagueName: string,
-  week: number,
+  week?: number,
 ): FixtureLite | null {
   const home = row.team1?.trim();
   const away = row.team2?.trim();
@@ -367,14 +367,18 @@ function openfootballRowToFixture(
   const isoDate = `${date}T${hours.padStart(2, "0")}:${minutes}:00Z`;
   const ft = fullTimeScore(row.score);
   const statusText = row.status?.trim();
+  const matchweek = week ?? parseRoundNumber(row.round) ?? undefined;
+  const weekId = matchweek === undefined ? "" : `:mw${matchweek}`;
 
   return {
-    id:           `openfootball:${slug}:mw${week}:${date}:${home}-${away}`,
+    id:           `openfootball:${slug}${weekId}:${date}:${home}-${away}`,
     leagueSlug:   slug,
     leagueName,
     date:         isoDate,
     state:        ft ? "post" : "pre",
-    statusDetail: ft ? statusText || "Full Time" : statusText || row.round?.trim() || `Matchweek ${week}`,
+    statusDetail: ft
+      ? statusText || "Full Time"
+      : statusText || row.round?.trim() || (matchweek === undefined ? "Scheduled" : `Matchweek ${matchweek}`),
     venue:        null,
     neutralSite:  false,
     home: {
@@ -397,9 +401,37 @@ function openfootballRowToFixture(
       score:     ft ? String(ft[1]) : null,
       homeAway:  "away",
     },
-    odds:      null,
-    matchweek: week,
+    odds: null,
+    ...(matchweek === undefined ? {} : { matchweek }),
   };
+}
+
+/**
+ * Read scheduled fixtures from the existing GitHub-hosted OpenFootball
+ * schedule and keep only kickoffs in the caller's window. Used as a feed
+ * fallback when ESPN is unavailable; it never synthesizes match data.
+ */
+export async function fetchOpenfootballFixturesInRange(
+  slug: string,
+  from: Date,
+  to: Date,
+): Promise<FixtureLite[]> {
+  const fromMs = from.getTime();
+  const toMs = to.getTime();
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) return [];
+
+  const rows = await fetchOpenfootballSeasonRows(slug, from);
+  if (!rows) return [];
+
+  const leagueName = LEAGUE_MAP[slug]?.name ?? slug;
+  return rows
+    .map((row) => openfootballRowToFixture(row, slug, leagueName))
+    .filter((fixture): fixture is FixtureLite => {
+      if (!fixture) return false;
+      const kickoff = Date.parse(fixture.date);
+      return Number.isFinite(kickoff) && kickoff >= fromMs && kickoff <= toMs;
+    })
+    .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 }
 
 function addUtcDays(dayKey: string, deltaDays: number): string {

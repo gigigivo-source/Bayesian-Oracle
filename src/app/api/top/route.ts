@@ -1,4 +1,8 @@
-import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
+import {
+  fetchOpenfootballFixturesInRange,
+  fetchScoreboard,
+  type FixtureLite,
+} from "@/lib/espn";
 import {
   compareLeagueBlockPriority,
   compareLeaguePriority,
@@ -7,8 +11,8 @@ import {
 export const dynamic = "force-dynamic";
 
 // Featured leagues on the Top Matches home feed.
-// PROFESSIONAL RULE: Only shows TODAY's matches (±1 day window).
-// This is the live sportsbook feed — not a fixture calendar.
+// ESPN supplies the live ±1-day window; when it has no upcoming fixtures, the
+// OpenFootball fallback can show real scheduled matches up to seven days ahead.
 const FEATURED = [
   { slug: "bra.1",                 label: "Brasileirão" },
   { slug: "arg.1",                 label: "Liga Profesional" },
@@ -31,6 +35,16 @@ const FEATURED = [
   { slug: "fifa.world",            label: "FIFA World Cup" },
   { slug: "uefa.euro",             label: "UEFA Euro" },
 ];
+
+// Keep the existing restricted-egress fallback policy: the five major
+// European leagues are the supported OpenFootball fixture feeds.
+const OPENFOOTBALL_FALLBACK_SLUGS = new Set([
+  "eng.1",
+  "esp.1",
+  "ger.1",
+  "ita.1",
+  "fra.1",
+]);
 
 const EXTRA = [
   { slug: "sco.1",   label: "Scottish Premiership" },
@@ -160,10 +174,13 @@ function getSnapshot(): Promise<TopPayload> {
 async function buildTopFeed(): Promise<TopPayload> {
   const now = new Date();
 
-  // TOP FEED: professional sportsbook window = yesterday, today, tomorrow only.
-  // Do NOT show matches 7, 14, or 60 days away on the home feed.
+  // The primary ESPN window stays tight around today. The real-schedule fallback
+  // below covers upcoming top-five fixtures through the next seven days.
   const yesterday = new Date(now); yesterday.setDate(now.getDate() - 1);
   const tomorrow  = new Date(now); tomorrow.setDate(now.getDate() + 1);
+  const nextWeek  = new Date(now);
+  nextWeek.setUTCDate(now.getUTCDate() + 7);
+  nextWeek.setUTCHours(23, 59, 59, 999);
 
   // Recent results: last 7 days (for the results section below each league)
   const from7 = new Date(now); from7.setDate(now.getDate() - 7);
@@ -192,8 +209,30 @@ async function buildTopFeed(): Promise<TopPayload> {
       const todayFx  = all.filter((f) => inWindow(f, yKey, tKey));
       const recentFx = all.filter((f) => inWindow(f, rKey, nKey));
 
-      const upcoming = todayFx
-        .filter((f) => f.state === "pre" || f.state === "in")
+      const isUpcoming = (fixture: FixtureLite) => {
+        if (fixture.state === "in") return true;
+        const kickoff = Date.parse(fixture.date);
+        return fixture.state === "pre" && Number.isFinite(kickoff) && kickoff >= now.getTime();
+      };
+      const espnUpcoming = todayFx
+        .filter(isUpcoming)
+        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+
+      let fallbackUpcoming: FixtureLite[] = [];
+      if (espnUpcoming.length === 0 && OPENFOOTBALL_FALLBACK_SLUGS.has(l.slug)) {
+        const schedule = await fetchOpenfootballFixturesInRange(l.slug, now, nextWeek).catch((err) => {
+          console.warn(`[TopFeed] OpenFootball fallback failed for ${l.slug}: ${String(err)}`);
+          return [] as FixtureLite[];
+        });
+        fallbackUpcoming = schedule.filter((fixture) =>
+          (fixture.state === "pre" || fixture.state === "in") && isUpcoming(fixture),
+        );
+        console.info(
+          `[TopFeed] ${l.slug}: ESPN upcoming=${espnUpcoming.length}; ` +
+          `OpenFootball upcoming=${fallbackUpcoming.length} through ${fmt(nextWeek)}`,
+        );
+      }
+      const upcoming = [...espnUpcoming, ...fallbackUpcoming]
         .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
       const finished = recentFx
@@ -204,7 +243,7 @@ async function buildTopFeed(): Promise<TopPayload> {
       // Dedup (fetchScoreboard already dedupes, kept for shape parity)
       const seen = new Set<string>();
       const fixtures: FixtureLite[] = [];
-      for (const fx of [...todayFx, ...recentFx]) {
+      for (const fx of [...todayFx, ...recentFx, ...fallbackUpcoming]) {
         if (!seen.has(fx.id)) { seen.add(fx.id); fixtures.push(fx); }
       }
 
