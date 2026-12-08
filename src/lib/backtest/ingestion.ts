@@ -38,7 +38,7 @@ export interface HistoricalFixture {
   neutral_site: boolean;
   /** Strictly point-in-time team data; actual results are held separately. */
   pre_match_stats?: HistoricalPreMatchStats;
-  /** Canonical archived observations (e.g. Phase 6 scraper snapshots), validated against this fixture. */
+  /** Canonical archived observations (e.g. Phase 6 or Understat snapshots), validated against this fixture. */
   pre_match_observations?: CanonicalMetricObservation[];
 }
 
@@ -309,7 +309,7 @@ function parsePreMatchObservations(
     const sourceName = parsed.data.provenance.source_name;
     const fetchMethod = parsed.data.provenance.fetch_method;
     const recognizedSource = sourceName === "Oracle Academy" && fetchMethod === "local_dataset" ||
-      ["soccerdata", "qiuxiaoce"].includes(sourceName) && fetchMethod === "python_scraper";
+      ["soccerdata", "qiuxiaoce", "Understat"].includes(sourceName) && fetchMethod === "python_scraper";
     if (!recognizedSource) {
       throw new BacktestDatasetError(observationPath, "source provenance is not recognized for Phase 8 historical inputs.");
     }

@@ -1,0 +1,203 @@
+{
+  "schema_version": 1,
+  "phase": 10,
+  "generated_at": "2026-12-08T18:14:01.803Z",
+  "source": {
+    "football_data_repository_url": "https://github.com/Char2mant/futbol-veri-aynasi",
+    "football_data_repository_commit": "f163b2d94d5af620fecbfc44b1563fe43919a6e1",
+    "xg_repository_url": "https://github.com/douglasbc/scraping-understat-dataset",
+    "xg_repository_commit": "87960c218d873b63daabdd851e93adbecab77faa",
+    "xg_license_status": "The pinned source repository declares no SPDX license. Attribution is retained; this archive does not claim public-domain or open-license status."
+  },
+  "feature_policy": {
+    "window_matches": 5,
+    "minimum_prior_matches": 3,
+    "completion_buffer_hours": 3
+  },
+  "dataset": {
+    "seasons": [
+      "1920",
+      "2021"
+    ],
+    "leagues": [
+      "E0",
+      "SP1",
+      "D1",
+      "I1",
+      "F1"
+    ],
+    "fixture_count": 3551,
+    "xg_match_rows": 3551,
+    "joined_match_count": 3551,
+    "fixtures_with_prematch_xg": 3368,
+    "python_scraper_observations_used": 13472,
+    "phase8_loader": {
+      "format": "canonical-json",
+      "matches_file": "temporary Phase 8 staging JSON; deleted after loader validation",
+      "rows_seen": 3551,
+      "fixtures_loaded": 3551,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 113531,
+      "closing_odds_loaded": 113587,
+      "results_loaded": 3551,
+      "statsbomb_event_matches_used": 0,
+      "academy_observations_added": 20973,
+      "python_scraper_observations_used": 13472,
+      "python_scraper_observations_skipped": 0,
+      "skipped_rows_by_reason": {},
+      "warnings": [],
+      "provenance_note": "Input format and fields are validated locally; that does not verify who published or archived the file."
+    },
+    "coverage": [
+      {
+        "season": "1920",
+        "league": "E0",
+        "fixtures": 380,
+        "joined_xg_matches": 380,
+        "fixtures_with_prematch_xg": 350,
+        "settled_bets": 0
+      },
+      {
+        "season": "1920",
+        "league": "SP1",
+        "fixtures": 380,
+        "joined_xg_matches": 380,
+        "fixtures_with_prematch_xg": 350,
+        "settled_bets": 0
+      },
+      {
+        "season": "1920",
+        "league": "D1",
+        "fixtures": 306,
+        "joined_xg_matches": 306,
+        "fixtures_with_prematch_xg": 279,
+        "settled_bets": 0
+      },
+      {
+        "season": "1920",
+        "league": "I1",
+        "fixtures": 380,
+        "joined_xg_matches": 380,
+        "fixtures_with_prematch_xg": 350,
+        "settled_bets": 0
+      },
+      {
+        "season": "1920",
+        "league": "F1",
+        "fixtures": 279,
+        "joined_xg_matches": 279,
+        "fixtures_with_prematch_xg": 249,
+        "settled_bets": 0
+      },
+      {
+        "season": "2021",
+        "league": "E0",
+        "fixtures": 380,
+        "joined_xg_matches": 380,
+        "fixtures_with_prematch_xg": 372,
+        "settled_bets": 0
+      },
+      {
+        "season": "2021",
+        "league": "SP1",
+        "fixtures": 380,
+        "joined_xg_matches": 380,
+        "fixtures_with_prematch_xg": 372,
+        "settled_bets": 0
+      },
+      {
+        "season": "2021",
+        "league": "D1",
+        "fixtures": 306,
+        "joined_xg_matches": 306,
+        "fixtures_with_prematch_xg": 300,
+        "settled_bets": 0
+      },
+      {
+        "season": "2021",
+        "league": "I1",
+        "fixtures": 380,
+        "joined_xg_matches": 380,
+        "fixtures_with_prematch_xg": 371,
+        "settled_bets": 0
+      },
+      {
+        "season": "2021",
+        "league": "F1",
+        "fixtures": 380,
+        "joined_xg_matches": 380,
+        "fixtures_with_prematch_xg": 375,
+        "settled_bets": 0
+      }
+    ]
+  },
+  "production_qualified_oracle": {
+    "prediction_mode": "oracle",
+    "fixture_count": 3551,
+    "oracle_requests": 3551,
+    "fixtures_with_qualified_picks": 0,
+    "qualified_picks": 0,
+    "unsettled_qualified_picks": 0,
+    "unsettled_by_reason": {},
+    "financials": {
+      "settled_bets": 0,
+      "wins": 0,
+      "losses": 0,
+      "pushes": 0,
+      "total_stake_units": 0,
+      "net_profit_units": 0,
+      "roi_pct": null,
+      "yield_pct": null,
+      "average_clv_pct": null,
+      "clv_samples": 0
+    },
+    "bets": [],
+    "unsettled": []
+  },
+  "season_results": [
+    {
+      "season": "1920",
+      "fixtures": 1725,
+      "joined_xg_matches": 1725,
+      "fixtures_with_prematch_xg": 1578,
+      "qualified_picks": 0,
+      "unsettled_qualified_picks": 0,
+      "financials": {
+        "settled_bets": 0,
+        "wins": 0,
+        "losses": 0,
+        "pushes": 0,
+        "total_stake_units": 0,
+        "net_profit_units": 0,
+        "roi_pct": null,
+        "yield_pct": null,
+        "average_clv_pct": null,
+        "clv_samples": 0
+      }
+    },
+    {
+      "season": "2021",
+      "fixtures": 1826,
+      "joined_xg_matches": 1826,
+      "fixtures_with_prematch_xg": 1790,
+      "qualified_picks": 0,
+      "unsettled_qualified_picks": 0,
+      "financials": {
+        "settled_bets": 0,
+        "wins": 0,
+        "losses": 0,
+        "pushes": 0,
+        "total_stake_units": 0,
+        "net_profit_units": 0,
+        "roi_pct": null,
+        "yield_pct": null,
+        "average_clv_pct": null,
+        "clv_samples": 0
+      }
+    }
+  ],
+  "manifest_path": "data/historical/phase10/manifest.json",
+  "merged_dataset_path": "data/historical/phase10/merged-historical-xg.json.gz",
+  "json_report_path": "data/historical/phase10/backtest-report.json",
+  "markdown_report_path": "data/historical/phase10/backtest-report.md"
+}

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalIdentityForStatsQuery } from "../data/oracleStatsService";
+import { assessAdvancedMetricQualification } from "../engine/qualification";
 import { loadHistoricalBacktestFiles, parseFootballDataCsv, parseStatsBombMatchesJson } from "./historicalLoader";
 import { runBacktest, type BacktestPredictionAdapter } from "./replay";
 
@@ -65,7 +66,15 @@ function csvWithRows(...rows: string[]): string {
 
 function canonicalPythonObservation(
   fixture: { id: string; league_slug: string; kickoff_at: string; home_team: string; away_team: string },
-  options: { metric?: string; value?: number; timestamp?: string; as_of_date?: string; side?: "home" | "away" } = {},
+  options: {
+    metric?: string;
+    value?: number;
+    timestamp?: string;
+    as_of_date?: string;
+    side?: "home" | "away";
+    source_name?: string;
+    basis?: "season_average" | "rolling_average";
+  } = {},
 ) {
   const identity = canonicalIdentityForStatsQuery({
     leagueSlug: fixture.league_slug,
@@ -76,7 +85,7 @@ function canonicalPythonObservation(
     state: "pre",
   });
   const metric = options.metric ?? "team_xG";
-  const basis = "season_average";
+  const basis = options.basis ?? "season_average";
   const side = options.side ?? "home";
   return {
     metric,
@@ -93,7 +102,7 @@ function canonicalPythonObservation(
       home_away_orientation: side,
     },
     provenance: {
-      source_name: "soccerdata",
+      source_name: options.source_name ?? "soccerdata",
       timestamp: options.timestamp ?? "2025-01-15T14:00:00.000Z",
       as_of_date: options.as_of_date ?? "2025-01-14",
       measurement_basis: basis,
@@ -425,6 +434,52 @@ describe("Phase 8 local historical loader", () => {
     });
     expect(observedLifecycle).toEqual(["observed"]);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("loads Understat rolling xG/xGA as eligible Python-scraper provenance without changing the live engine", async () => {
+    const matchesFile = await tempFile("understat-match.csv", csvWithRows(
+      footballDataRow({ date: "15/01/2025", home: "Arsenal", away: "Chelsea" }),
+    ));
+    const preliminary = parseFootballDataCsv(csvWithRows(
+      footballDataRow({ date: "15/01/2025", home: "Arsenal", away: "Chelsea" }),
+    )).dataset.fixtures[0];
+    if (!preliminary) throw new Error("Test fixture was not parsed.");
+    const observations = [
+      canonicalPythonObservation(preliminary, { source_name: "Understat", basis: "rolling_average", metric: "team_xG", side: "home" }),
+      canonicalPythonObservation(preliminary, { source_name: "Understat", basis: "rolling_average", metric: "team_xGA", side: "home", value: 0.9 }),
+      canonicalPythonObservation(preliminary, { source_name: "Understat", basis: "rolling_average", metric: "team_xG", side: "away", value: 1.1 }),
+      canonicalPythonObservation(preliminary, { source_name: "Understat", basis: "rolling_average", metric: "team_xGA", side: "away", value: 1.4 }),
+    ];
+    const snapshotFile = await tempFile("understat-snapshot.json", JSON.stringify({
+      kind: "observations",
+      observations,
+    }));
+    const loaded = await loadHistoricalBacktestFiles({
+      matches: matchesFile,
+      python_scraper_snapshots: snapshotFile,
+    });
+    expect(loaded.metadata.python_scraper_observations_used).toBe(4);
+    expect(loaded.dataset.fixtures[0]?.pre_match_observations).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        metric: "team_xG",
+        measurement_basis: "rolling_average",
+        provenance: expect.objectContaining({ source_name: "Understat", fetch_method: "python_scraper" }),
+      }),
+      expect.objectContaining({
+        metric: "team_xGA",
+        measurement_basis: "rolling_average",
+        provenance: expect.objectContaining({ source_name: "Understat", fetch_method: "python_scraper" }),
+      }),
+    ]));
+
+    let qualification: ReturnType<typeof assessAdvancedMetricQualification> | null = null;
+    await runBacktest(loaded.dataset, {
+      prediction_adapter: ({ stats_lifecycle }) => {
+        qualification = assessAdvancedMetricQualification({ statsFieldLifecycle: stats_lifecycle.fields });
+        return null;
+      },
+    });
+    expect(qualification).toMatchObject({ required: 2, observedCount: 2, qualifies: true });
   });
 
   it("runs a 50-fixture mocked CSV-structure sample and separates it from verified performance", async () => {

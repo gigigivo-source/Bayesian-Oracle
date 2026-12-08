@@ -18,7 +18,9 @@
     "verify:keys": "tsx scripts/verify-keys.ts",
     "backtest:historical": "tsx scripts/backtest-historical.ts",
     "fetch:historical": "tsx scripts/fetch-historical.ts",
-    "backtest:historical:archive": "tsx scripts/backtest-historical-archive.ts"
+    "backtest:historical:archive": "tsx scripts/backtest-historical-archive.ts",
+    "fetch:historical:xg": "tsx scripts/fetchHistoricalXG.ts",
+    "backtest:historical:xg": "tsx scripts/backtest-historical-xg.ts"
   },
   "dependencies": {
     "@sindicuab/sofascore-api": "^0.1.7",

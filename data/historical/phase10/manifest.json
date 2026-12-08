@@ -1,0 +1,361 @@
+{
+  "schema_version": 1,
+  "fetched_at": "2026-12-08T17:56:11.492Z",
+  "source": {
+    "results_and_odds": {
+      "name": "football-data.co.uk",
+      "homepage": "https://www.football-data.co.uk/",
+      "mirror_url": "https://github.com/Char2mant/futbol-veri-aynasi",
+      "mirror_commit": "f163b2d94d5af620fecbfc44b1563fe43919a6e1",
+      "access": "public GitHub REST API; no API key",
+      "attribution": "football-data.co.uk match and odds data; accessed via its public GitHub mirror. Retain source attribution; no public-domain or license claim is made."
+    },
+    "xg": {
+      "name": "Understat",
+      "repository_url": "https://github.com/douglasbc/scraping-understat-dataset",
+      "repository_commit": "87960c218d873b63daabdd851e93adbecab77faa",
+      "dataset_description": "The source repository describes these CSVs as shot-level Understat xG data collected by its included Python scraping code. Match xG is the sum of shot xG; match xGA is the opponent's sum.",
+      "retrieval": "public GitHub REST API; no API key",
+      "original_pipeline": "Python scraper included in the source repository",
+      "license_status": "The pinned source repository declares no SPDX license. Attribution is retained; this archive does not claim public-domain or open-license status.",
+      "attribution": "Understat shot-level xG, as archived in douglasbc/scraping-understat-dataset; the source's included Python scraper and repository are cited."
+    },
+    "feature_policy": {
+      "xg_definition": "Sum of Understat shot-level xG for a match and team.",
+      "xga_definition": "Opponent's summed Understat shot-level xG in that match.",
+      "feature_definition": "Mean of the team's last five eligible prior-match xG and xGA values; at least three prior completed matches required.",
+      "conservative_completion_buffer_hours": 3
+    }
+  },
+  "seasons": [
+    "1920",
+    "2021"
+  ],
+  "leagues": [
+    "E0",
+    "SP1",
+    "D1",
+    "I1",
+    "F1"
+  ],
+  "football_data_files": [
+    {
+      "season": "1920",
+      "league": "E0",
+      "path": "football-data/1920/E0.csv",
+      "source_path": "data/fd/1920/E0.csv",
+      "github_blob_sha": "b523abdba102b1ef1280c3c975607967d739f22c",
+      "sha256": "100037618b94f94057400bb02bf6bac4ef74ddaa58cde4b38370839c39caee61",
+      "byte_length": 175475,
+      "timezone": "Europe/London",
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 12160,
+      "closing_odds_loaded": 12160,
+      "results_loaded": 380,
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/London; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "1920",
+      "league": "SP1",
+      "path": "football-data/1920/SP1.csv",
+      "source_path": "data/fd/1920/SP1.csv",
+      "github_blob_sha": "9b57c0b5841d275cbe3c02c450be8b80fecda2ea",
+      "sha256": "a05d5d60eee0b1414c56d6d6817f860cdc620e206234069a1886c98a8cb318da",
+      "byte_length": 171484,
+      "timezone": "Europe/Madrid",
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 12150,
+      "closing_odds_loaded": 12160,
+      "results_loaded": 380,
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Madrid; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "1920",
+      "league": "D1",
+      "path": "football-data/1920/D1.csv",
+      "source_path": "data/fd/1920/D1.csv",
+      "github_blob_sha": "31f60ce84a08c6334320c041ae5a6c13992e8ca0",
+      "sha256": "0a032b1adc75f7fa018dcfeff7fcdcc0a89014e3fe69f44534f538b6f931aef5",
+      "byte_length": 138965,
+      "timezone": "Europe/Berlin",
+      "rows_seen": 306,
+      "fixtures_loaded": 306,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 9792,
+      "closing_odds_loaded": 9764,
+      "results_loaded": 306,
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Berlin; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "1920",
+      "league": "I1",
+      "path": "football-data/1920/I1.csv",
+      "source_path": "data/fd/1920/I1.csv",
+      "github_blob_sha": "5b3cbad712bd3b81285119b371770b1b2e5a5d3b",
+      "sha256": "f33233e0c428ebe4f7cb854c4a504e0b59c4e009ee8b679269486e26afdc575b",
+      "byte_length": 170130,
+      "timezone": "Europe/Rome",
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 12160,
+      "closing_odds_loaded": 12160,
+      "results_loaded": 380,
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Rome; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "1920",
+      "league": "F1",
+      "path": "football-data/1920/F1.csv",
+      "source_path": "data/fd/1920/F1.csv",
+      "github_blob_sha": "e5b8dfb4f1b197aa180ea999a51c53bd9200be82",
+      "sha256": "bda566f6aea24bc2f08cceac8f7d6c81d7f9c64cfda9fdae7eb9be2b84dddd2a",
+      "byte_length": 125011,
+      "timezone": "Europe/Paris",
+      "rows_seen": 279,
+      "fixtures_loaded": 279,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 8926,
+      "closing_odds_loaded": 8928,
+      "results_loaded": 279,
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Paris; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2021",
+      "league": "E0",
+      "path": "football-data/2021/E0.csv",
+      "source_path": "data/fd/2021/E0.csv",
+      "github_blob_sha": "0334d43ec2329b8be3e2a2f1279e22300d22bb6e",
+      "sha256": "5afe63f69401457b8354eaacee24f9a3e520b3c3af6329564a9783e20d789c62",
+      "byte_length": 175815,
+      "timezone": "Europe/London",
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 12160,
+      "closing_odds_loaded": 12160,
+      "results_loaded": 380,
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/London; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2021",
+      "league": "SP1",
+      "path": "football-data/2021/SP1.csv",
+      "source_path": "data/fd/2021/SP1.csv",
+      "github_blob_sha": "c333c98f7db31a19dc52e6608864960e7ad7dc6a",
+      "sha256": "b4137db923101f464e8403c4973acbfaf7d71724ce93b4336fad580e894d9591",
+      "byte_length": 171721,
+      "timezone": "Europe/Madrid",
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 12158,
+      "closing_odds_loaded": 12158,
+      "results_loaded": 380,
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Madrid; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2021",
+      "league": "D1",
+      "path": "football-data/2021/D1.csv",
+      "source_path": "data/fd/2021/D1.csv",
+      "github_blob_sha": "1cdda3748b575f2fa64a5c54b3396a79c42c8c4f",
+      "sha256": "48ec5d53d2452b6ebdbc07bd78a836d6a4686f99fc020439ee3292e685315e61",
+      "byte_length": 139075,
+      "timezone": "Europe/Berlin",
+      "rows_seen": 306,
+      "fixtures_loaded": 306,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 9782,
+      "closing_odds_loaded": 9782,
+      "results_loaded": 306,
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Berlin; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2021",
+      "league": "I1",
+      "path": "football-data/2021/I1.csv",
+      "source_path": "data/fd/2021/I1.csv",
+      "github_blob_sha": "4de84db5ba126c71be4967d2a9bedf45e8e25fc2",
+      "sha256": "c09196fa18877547442807d375317299947abdd6d51a5e0df044cc6026e13f36",
+      "byte_length": 170667,
+      "timezone": "Europe/Rome",
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 12119,
+      "closing_odds_loaded": 12158,
+      "results_loaded": 380,
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Rome; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2021",
+      "league": "F1",
+      "path": "football-data/2021/F1.csv",
+      "source_path": "data/fd/2021/F1.csv",
+      "github_blob_sha": "9640c26fe38ff02df6050c8af3352da35e44c45b",
+      "sha256": "124560ab39a1c256eb6ee5ad2dd1eed250c9780d0cbb34525d9abee41fbf7f70",
+      "byte_length": 170539,
+      "timezone": "Europe/Paris",
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 12124,
+      "closing_odds_loaded": 12157,
+      "results_loaded": 380,
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Paris; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    }
+  ],
+  "understat_shot_files": [
+    {
+      "season": "1920",
+      "league": "E0",
+      "source_path": "datasets/epl/shots_epl_19-20.csv",
+      "github_blob_sha": "42088334ab4461ed77c52254e8830c7cfd3bb9bd",
+      "sha256": "f09b6304b6d3d21d6918c552cbe91d3f796da0386725b3a97861fc91d96d2a6f",
+      "byte_length": 1892145,
+      "shot_rows": 9427,
+      "match_rows": 380
+    },
+    {
+      "season": "1920",
+      "league": "SP1",
+      "source_path": "datasets/la_liga/shots_la_liga_19-20.csv",
+      "github_blob_sha": "0b41e5999fa61ed87ef880235b183cc2f69858c6",
+      "sha256": "4ca64e29cda18a61d4e65ec78152046ff44c1d844261d2d851533e3944357173",
+      "byte_length": 1683205,
+      "shot_rows": 8604,
+      "match_rows": 380
+    },
+    {
+      "season": "1920",
+      "league": "D1",
+      "source_path": "datasets/bundesliga/shots_bundesliga_19-20.csv",
+      "github_blob_sha": "39e54bc9af5a0ad63916a98578d41908fa5984a1",
+      "sha256": "bb2aa8ab0893e642a49001f4966efb1fa603237a9ee5e09d626d85d8ae2114da",
+      "byte_length": 1680699,
+      "shot_rows": 8148,
+      "match_rows": 306
+    },
+    {
+      "season": "1920",
+      "league": "I1",
+      "source_path": "datasets/serie_a/shots_serie_a_19-20.csv",
+      "github_blob_sha": "9b017ac1f1cd0835d36746cdc0326895301cefcb",
+      "sha256": "6cab8f3610f4431579ed7bf3e25b9466ce6bb5be6b4f90ebfca9e565ad62c57d",
+      "byte_length": 2136152,
+      "shot_rows": 10898,
+      "match_rows": 380
+    },
+    {
+      "season": "1920",
+      "league": "F1",
+      "source_path": "datasets/ligue_1/shots_ligue_1_19-20.csv",
+      "github_blob_sha": "62a92cc88d42edde1aa0cfab40eb3cc286377f27",
+      "sha256": "957b6ba3bc0092492afaef4b5f495c510b2037abf06da855fedcb5fb2d77d4de",
+      "byte_length": 1326239,
+      "shot_rows": 6812,
+      "match_rows": 279
+    },
+    {
+      "season": "2021",
+      "league": "E0",
+      "source_path": "datasets/epl/shots_epl_20-21.csv",
+      "github_blob_sha": "5b6e9b27c631a5a414cd35e213a311c8dcc9a3d4",
+      "sha256": "f091517aaf2624ea4efe925996fe4990a109e3769c3e6ed759e6efd1bff17fd2",
+      "byte_length": 1862743,
+      "shot_rows": 9235,
+      "match_rows": 380
+    },
+    {
+      "season": "2021",
+      "league": "SP1",
+      "source_path": "datasets/la_liga/shots_la_liga_20-21.csv",
+      "github_blob_sha": "d77b1215a61e56980d82cee947ff2d1c482a15b1",
+      "sha256": "655f3ab842fcbf2fe21b183a0f027594190fb1cd850f84148b94a89e12e62648",
+      "byte_length": 1586581,
+      "shot_rows": 8132,
+      "match_rows": 380
+    },
+    {
+      "season": "2021",
+      "league": "D1",
+      "source_path": "datasets/bundesliga/shots_bundesliga_20-21.csv",
+      "github_blob_sha": "0b6779d3972dd3a8b1e43cfaf1ae0236500ff485",
+      "sha256": "3e877f5fae4ae1dc6f7712f200d9df515938b159490ed082cc11ff9699557134",
+      "byte_length": 1567873,
+      "shot_rows": 7590,
+      "match_rows": 306
+    },
+    {
+      "season": "2021",
+      "league": "I1",
+      "source_path": "datasets/serie_a/shots_serie_a_20-21.csv",
+      "github_blob_sha": "ff2281efc4b78473cb8700e897fac616b2af5667",
+      "sha256": "3d5b74c59f247f4a9ca684456768b1c8f95ba2de45738d8405a99f3920aec6b2",
+      "byte_length": 1863825,
+      "shot_rows": 9517,
+      "match_rows": 380
+    },
+    {
+      "season": "2021",
+      "league": "F1",
+      "source_path": "datasets/ligue_1/shots_ligue_1_20-21.csv",
+      "github_blob_sha": "42a5ece788eabbcb8a1e92b0b5430fc1e4c531a5",
+      "sha256": "afdf9c42b52972ebfc47c0f6da8ce2b3cc0921632c6085e53e685e95bdbde956",
+      "byte_length": 1736432,
+      "shot_rows": 8921,
+      "match_rows": 380
+    }
+  ],
+  "aggregated_xg": {
+    "path": "xg-matches.csv",
+    "sha256": "052ca5fd527ed5272de5cf86c0363bf245576ed9e514c5dcb4103dc2f5a7135f",
+    "byte_length": 402358,
+    "rows": 3551
+  }
+}

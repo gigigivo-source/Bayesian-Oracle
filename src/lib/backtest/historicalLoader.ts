@@ -39,7 +39,7 @@ export interface HistoricalLoaderPaths {
   statsbomb_events?: string;
   /** Optional Phase 4 Academy history JSON (records or HistoricalMatch rows). */
   academy_history?: string;
-  /** Optional archived Phase 6 Python-scraper observation JSON. */
+  /** Optional archived Python-scraper observations (Phase 6 or Phase 10 Understat). */
   python_scraper_snapshots?: string;
 }
 
@@ -1113,7 +1113,7 @@ interface SnapshotRecord {
   observations: unknown[];
 }
 
-function phase6SnapshotRecords(value: unknown): SnapshotRecord[] {
+function pythonScraperSnapshotRecords(value: unknown): SnapshotRecord[] {
   if (Array.isArray(value)) {
     return value.flatMap((snapshot) => {
       if (!isRecord(snapshot)) return [];
@@ -1129,9 +1129,9 @@ function phase6SnapshotRecords(value: unknown): SnapshotRecord[] {
       }];
     });
   }
-  if (!isRecord(value)) throw new BacktestDatasetError("python_scraper_snapshots", "expected a Phase 6 JSON response or snapshot array.");
+  if (!isRecord(value)) throw new BacktestDatasetError("python_scraper_snapshots", "expected a Python-scraper JSON response or snapshot array.");
   if (value.kind === "failure") return [{ kind: "failure", observations: [] }];
-  if (Array.isArray(value.snapshots)) return phase6SnapshotRecords(value.snapshots);
+  if (Array.isArray(value.snapshots)) return pythonScraperSnapshotRecords(value.snapshots);
   if (Array.isArray(value.observations)) {
     return [{
       ...(isNonEmptyString(value.fixture_id) ? { fixture_id: value.fixture_id.trim() } : {}),
@@ -1147,7 +1147,7 @@ function addPythonScraperObservations(
   dataset: HistoricalBacktestDataset,
   input: unknown,
 ): { dataset: HistoricalBacktestDataset; used: number; skipped: number; warnings: string[] } {
-  const snapshots = phase6SnapshotRecords(input);
+  const snapshots = pythonScraperSnapshotRecords(input);
   const warnings = new Set<string>();
   const fixturesById = new Map(dataset.fixtures.map((fixture) => [fixture.id, fixture]));
   const fixturesByEvent = new Map(dataset.fixtures.map((fixture) => {
@@ -1160,7 +1160,7 @@ function addPythonScraperObservations(
 
   for (const snapshot of snapshots) {
     if (snapshot.kind === "failure") {
-      warnings.add("A Phase 6 snapshot file contained a failure response; it contributed no observations.");
+      warnings.add("A Python-scraper snapshot contained a failure response; it contributed no observations.");
       continue;
     }
     for (const raw of snapshot.observations) {
@@ -1185,7 +1185,7 @@ function addPythonScraperObservations(
         continue;
       }
       if (!isSubjectForFixture(observation.subject, identity) ||
-        !["soccerdata", "qiuxiaoce"].includes(observation.provenance.source_name) ||
+        !["soccerdata", "qiuxiaoce", "Understat"].includes(observation.provenance.source_name) ||
         observation.provenance.fetch_method !== "python_scraper" ||
         !PREMATCH_KEYS.has(observation.metric)) {
         skipped += 1;
@@ -1196,7 +1196,7 @@ function addPythonScraperObservations(
       if (Date.parse(observation.provenance.timestamp) > predictionMs ||
         observation.provenance.as_of_date > predictionDate) {
         skipped += 1;
-        warnings.add("Phase 6 observations dated after a fixture's replay cutoff were excluded to prevent look-ahead.");
+        warnings.add("Python-scraper observations dated after a fixture's replay cutoff were excluded to prevent look-ahead.");
         continue;
       }
       const values = observationsByFixture.get(fixture.id) ?? [];
@@ -1329,7 +1329,7 @@ function detectFormat(filePath: string, options: HistoricalLoaderOptions, text: 
 
 /**
  * Read one or more local historical files, normalize their source structures,
- * add point-in-time Oracle Academy and archived Phase 6 observations, then
+ * add point-in-time Oracle Academy and archived Python-scraper observations, then
  * strictly validate the combined backtest dataset. This function does no fetch
  * or other network I/O.
  */
