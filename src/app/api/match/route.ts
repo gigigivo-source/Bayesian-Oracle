@@ -111,7 +111,8 @@ async function fetchBoxscore(
       homeRedCards:      home.redCards              ?? 0, awayRedCards:      away.redCards              ?? 0,
       homePenaltyGoals:  home.penaltyKickGoals      ?? 0, awayPenaltyGoals:  away.penaltyKickGoals      ?? 0,
     };
-  } catch {
+  } catch (error) {
+    console.error("[DIAGNOSTIC] /api/match fetchBoxscore failed", { slug, eventId, error });
     return null;
   }
 }
@@ -344,7 +345,7 @@ async function persistBatch(perMode: Map<RankingMode, PendingWrites>): Promise<v
       }
     });
   } catch (e) {
-    console.error("persist batch failed", e);
+    console.error("[DIAGNOSTIC] /api/match persistBatch failed", e);
   }
 }
 
@@ -402,7 +403,12 @@ async function enrichBookmakerOdds(
         };
       }
     }
-  } catch {
+  } catch (error) {
+    console.error("[DIAGNOSTIC] /api/match ESPN pickcenter fetch failed", {
+      eventId: fixture.id,
+      leagueSlug: fixture.leagueSlug,
+      error,
+    });
     // keep whatever odds we already have
   }
 
@@ -435,7 +441,11 @@ async function enrichBookmakerOdds(
           }
         }
       }
-    } catch {
+    } catch (error) {
+      console.error("[DIAGNOSTIC] /api/match API-Football odds enrichment failed", {
+        eventId: fixture.id,
+        error,
+      });
       // API-Football is optional enrichment — never fail the request
     }
   }
@@ -1052,41 +1062,91 @@ async function handlePost(req: Request): Promise<Response> {
   const rankingRequest = parseRankingMode(req);
   const isAll = rankingRequest === 'all';
   const rankingMode: RankingMode = isAll ? 'B' : rankingRequest;
+  console.log("[DIAGNOSTIC] /api/match handler started", {
+    rankingRequest,
+    rankingModes: isAll ? ["A", "B", "C", "D"] : [rankingMode],
+  });
 
   let fixture: FixtureLite;
   try {
     const body = await req.json() as { fixture?: FixtureLite };
     fixture = body.fixture as FixtureLite;
-  } catch {
+  } catch (error) {
+    console.error("[DIAGNOSTIC] /api/match could not parse request JSON", error);
     return Response.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
   if (!fixture?.id || !fixture?.leagueSlug || !fixture?.home || !fixture?.away) {
+    console.error("[DIAGNOSTIC] /api/match rejected missing fixture data", {
+      hasFixture: Boolean(fixture),
+      hasId: Boolean(fixture?.id),
+      hasLeagueSlug: Boolean(fixture?.leagueSlug),
+      hasHome: Boolean(fixture?.home),
+      hasAway: Boolean(fixture?.away),
+    });
     return Response.json({ error: "Missing fixture data." }, { status: 400 });
   }
+  console.log("[DIAGNOSTIC] /api/match fixture accepted", {
+    eventId: fixture.id,
+    leagueSlug: fixture.leagueSlug,
+    state: fixture.state,
+  });
   // Fixtures discovered through ESPN's comprehensive global scoreboard carry
   // the special `all` slug. ESPN supports it for summary/boxscore requests, so
   // accept it even though it is not a browsable league in our local catalog.
   if (fixture.leagueSlug !== "all" && !LEAGUE_MAP[fixture.leagueSlug]) {
+    console.error("[DIAGNOSTIC] /api/match rejected unknown league", {
+      eventId: fixture.id,
+      leagueSlug: fixture.leagueSlug,
+    });
     return Response.json({ error: "Unknown league." }, { status: 400 });
   }
 
+  const summaryStartedAt = Date.now();
+  console.log("[DIAGNOSTIC] /api/match fetching ESPN summary", { eventId: fixture.id, leagueSlug: fixture.leagueSlug });
   const fetchedSummary = await fetchSummary(fixture.leagueSlug, fixture.id);
+  console.log("[DIAGNOSTIC] /api/match ESPN summary fetch completed", {
+    eventId: fixture.id,
+    found: Boolean(fetchedSummary),
+    durationMs: Date.now() - summaryStartedAt,
+  });
   // ESPN summary can be unavailable for a scheduled fixture. Use only actual,
   // completed current-season scores from OpenFootball to fill missing form;
   // if fewer than the minimum number of results exist for either side, keep
   // the form/lambdas absent rather than inventing a baseline.
+  const formStartedAt = Date.now();
+  console.log("[DIAGNOSTIC] /api/match loading recent form", { eventId: fixture.id, leagueSlug: fixture.leagueSlug });
   const summary = await loadOpenFootballRecentForm(fixture, fetchedSummary);
+  console.log("[DIAGNOSTIC] /api/match recent form completed", {
+    eventId: fixture.id,
+    foundSummary: Boolean(summary),
+    durationMs: Date.now() - formStartedAt,
+  });
 
   // For LIVE matches, fetch current in-play stats so the engine can calibrate
   // against live reality
   let liveStats: Record<string, number> | null = null;
   if (fixture.state === "in") {
+    const liveStatsStartedAt = Date.now();
+    console.log("[DIAGNOSTIC] /api/match fetching live boxscore", { eventId: fixture.id, leagueSlug: fixture.leagueSlug });
     liveStats = await fetchBoxscore(fixture.leagueSlug, fixture.id);
+    console.log("[DIAGNOSTIC] /api/match live boxscore fetch completed", {
+      eventId: fixture.id,
+      found: Boolean(liveStats),
+      durationMs: Date.now() - liveStatsStartedAt,
+    });
   }
 
   // Bookmaker odds are ranking-independent — fetched once and shared.
+  const oddsStartedAt = Date.now();
+  console.log("[DIAGNOSTIC] /api/match enriching bookmaker odds", { eventId: fixture.id, leagueSlug: fixture.leagueSlug });
   const { bookOdds, multiBookOdds } = await enrichBookmakerOdds(fixture, summary);
+  console.log("[DIAGNOSTIC] /api/match bookmaker odds enrichment completed", {
+    eventId: fixture.id,
+    hasBookOdds: Boolean(bookOdds),
+    multiBookCount: multiBookOdds.length,
+    durationMs: Date.now() - oddsStartedAt,
+  });
 
   // ── Run the engine for one (single mode) or four (all) ranking modes ────────
   // The four modes differ only in ranking, so they are independent: run them
@@ -1095,10 +1155,41 @@ async function handlePost(req: Request): Promise<Response> {
   // and no mode reads process-wide state any more.
   const modes: RankingMode[] = isAll ? ['A', 'B', 'C', 'D'] : [rankingMode];
   const predictions = new Map<RankingMode, EngineResult>();
+  console.log("[DIAGNOSTIC] /api/match starting engine modes", {
+    eventId: fixture.id,
+    modes,
+  });
   const modeResults = await Promise.all(
-    modes.map((mode) => runEngineForMode(fixture, summary, liveStats, mode)),
+    modes.map(async (mode) => {
+      const modeStartedAt = Date.now();
+      console.log("[DIAGNOSTIC] /api/match engine mode started", { eventId: fixture.id, mode });
+      try {
+        const result = await runEngineForMode(fixture, summary, liveStats, mode);
+        console.log("[DIAGNOSTIC] /api/match engine mode completed", {
+          eventId: fixture.id,
+          mode,
+          durationMs: Date.now() - modeStartedAt,
+          marketCount: result.markets.length,
+          top10Count: result.top10.length,
+          hasDeepStats: Boolean(result.deepStats),
+        });
+        return result;
+      } catch (error) {
+        console.error("[DIAGNOSTIC] /api/match engine mode failed", {
+          eventId: fixture.id,
+          mode,
+          durationMs: Date.now() - modeStartedAt,
+          error,
+        });
+        throw error;
+      }
+    }),
   );
   modes.forEach((mode, i) => predictions.set(mode, modeResults[i]));
+  console.log("[DIAGNOSTIC] /api/match all requested engine modes completed", {
+    eventId: fixture.id,
+    completedModes: [...predictions.keys()],
+  });
 
   // The Deep Statistics dashboard renders `prediction.deepStats` directly.
   // Gate the Top-10 banner from that same object; a separate aggregator-cache
@@ -1116,10 +1207,22 @@ async function handlePost(req: Request): Promise<Response> {
   const qualifiedByMode = new Map<RankingMode, EngineResult>();
   for (const mode of modes) {
     const pred = predictions.get(mode);
-    if (!pred) continue;
+    if (!pred) {
+      console.error("[DIAGNOSTIC] /api/match prediction missing during qualification", { eventId: fixture.id, mode });
+      continue;
+    }
     const top10Criteria = buildTop10Criteria(pred, fixture, statsDataQuality, mode, statsInspection);
     top10CriteriaByMode.set(mode, top10Criteria);
-    qualifiedByMode.set(mode, applyApiPickQualification(pred, top10Criteria));
+    const qualified = applyApiPickQualification(pred, top10Criteria);
+    qualifiedByMode.set(mode, qualified);
+    console.log("[DIAGNOSTIC] /api/match mode qualification completed", {
+      eventId: fixture.id,
+      mode,
+      dataQuality: top10Criteria.dataQuality,
+      predictionStatus: qualified.qualification?.status,
+      top1Count: qualified.top1.length,
+      top10Count: qualified.top10.length,
+    });
   }
 
   // ── Value bet detection (per mode; rank-only picks are never actionable) ────
@@ -1127,7 +1230,13 @@ async function handlePost(req: Request): Promise<Response> {
   for (const mode of modes) {
     const pred = qualifiedByMode.get(mode);
     if (!pred) continue;
-    valueBetsByMode.set(mode, computeValueBets(pred, bookOdds, fixture));
+    const valueBets = computeValueBets(pred, bookOdds, fixture);
+    valueBetsByMode.set(mode, valueBets);
+    console.log("[DIAGNOSTIC] /api/match value-bet calculation completed", {
+      eventId: fixture.id,
+      mode,
+      valueBetCount: valueBets.length,
+    });
   }
 
   // ── Side effects (post-match evaluation + DB writes) per ranking mode ──────
@@ -1139,12 +1248,23 @@ async function handlePost(req: Request): Promise<Response> {
   for (const mode of modes) {
     const pred = qualifiedByMode.get(mode);
     if (!pred) continue;
+    console.log("[DIAGNOSTIC] /api/match building persistence rows", { eventId: fixture.id, mode });
     const vbs = valueBetsByMode.get(mode) ?? [];
     const { writes, boxscore } = await buildPersistRows(fixture, pred, mode, vbs);
     writesByMode.set(mode, writes);
     boxscores.set(mode, boxscore);
+    console.log("[DIAGNOSTIC] /api/match persistence rows built", {
+      eventId: fixture.id,
+      mode,
+      valueBetRows: writes.valueBets.length,
+      hasPredictionRow: Boolean(writes.prediction),
+      hasPerformanceRow: Boolean(writes.performance),
+      hasBoxscore: Boolean(boxscore),
+    });
   }
+  console.log("[DIAGNOSTIC] /api/match persisting batch", { eventId: fixture.id, modes: [...writesByMode.keys()] });
   await persistBatch(writesByMode);
+  console.log("[DIAGNOSTIC] /api/match persistence batch returned", { eventId: fixture.id });
 
   // Monte Carlo is response-only, as before. Apply it after qualification and
   // persistence so its presentation fields never become part of an ordinary
@@ -1208,4 +1328,36 @@ async function handlePost(req: Request): Promise<Response> {
   });
 }
 
-export const POST = withMonitoring("api/match", handlePost);
+const monitoredHandlePost = withMonitoring("api/match", handlePost);
+
+export async function POST(req: Request): Promise<Response> {
+  const requestStartedAt = Date.now();
+  const ranking = new URL(req.url).searchParams.get("ranking") ?? "default";
+  console.log("[DIAGNOSTIC] /api/match request received", {
+    method: req.method,
+    ranking,
+  });
+
+  try {
+    const response = await monitoredHandlePost(req);
+    const responseDetails = {
+      status: response.status,
+      ok: response.ok,
+      ranking,
+      durationMs: Date.now() - requestStartedAt,
+    };
+    if (!response.ok) {
+      console.error("[DIAGNOSTIC] /api/match returned non-success response", responseDetails);
+    } else {
+      console.log("[DIAGNOSTIC] /api/match response returned", responseDetails);
+    }
+    return response;
+  } catch (error) {
+    console.error("[DIAGNOSTIC] /api/match POST wrapper threw", {
+      ranking,
+      durationMs: Date.now() - requestStartedAt,
+      error,
+    });
+    throw error;
+  }
+}

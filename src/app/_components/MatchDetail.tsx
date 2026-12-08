@@ -697,6 +697,10 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const loadRankings = useCallback((fx: FixtureLite, forceRefresh = false) => {
     const existing = forceRefresh ? null : getCachedRankings(fx.id);
     if (existing) {
+      console.log("[DIAGNOSTIC] MatchDetail rankings cache hit", {
+        eventId: fx.id,
+        cacheAgeMs: Date.now() - existing.timestamp,
+      });
       setCached(existing);
       setLoading(false);
       setError(null);
@@ -704,16 +708,54 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
       return;
     }
 
+    console.log("[DIAGNOSTIC] MatchDetail rankings cache miss; preparing request", {
+      eventId: fx.id,
+      leagueSlug: fx.leagueSlug,
+      forceRefresh,
+    });
     setLoading(true);
     setError(null);
+    const requestStartedAt = Date.now();
+    console.log("[DIAGNOSTIC] MatchDetail request sent", {
+      eventId: fx.id,
+      leagueSlug: fx.leagueSlug,
+      endpoint: "/api/match?ranking=all",
+      method: "POST",
+    });
     fetch(`/api/match?ranking=all`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fixture: fx }),
     })
-      .then((r) => r.json())
+      .then((response) => {
+        console.log("[DIAGNOSTIC] MatchDetail HTTP response received", {
+          eventId: fx.id,
+          status: response.status,
+          ok: response.ok,
+          durationMs: Date.now() - requestStartedAt,
+        });
+        if (!response.ok) {
+          console.error("[DIAGNOSTIC] MatchDetail received non-2xx response", {
+            eventId: fx.id,
+            status: response.status,
+          });
+        }
+        return response.json();
+      })
       .then((d: MatchAllRankingsResponse & { error?: string }) => {
+        console.log("[DIAGNOSTIC] MatchDetail response body parsed", {
+          eventId: fx.id,
+          hasRankings: Boolean(d.rankings),
+          rankingModes: Object.keys(d.rankings ?? {}),
+          error: d.error ?? null,
+          durationMs: Date.now() - requestStartedAt,
+        });
         if (d.error || !d.rankings) {
+          console.error("[DIAGNOSTIC] MatchDetail API payload rejected", {
+            eventId: fx.id,
+            error: d.error ?? "Oracle returned no rankings.",
+            hasRankings: Boolean(d.rankings),
+          });
           setError(d.error ?? "Oracle returned no rankings.");
           setLoading(false);
           return;
@@ -730,8 +772,18 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
         setCached(entry);
         setDataSource("api");
         setLoading(false);
+        console.log("[DIAGNOSTIC] MatchDetail rankings loaded and cached", {
+          eventId: fx.id,
+          rankingModes: Object.keys(d.rankings),
+          durationMs: Date.now() - requestStartedAt,
+        });
       })
-      .catch(() => {
+      .catch((error: unknown) => {
+        console.error("[DIAGNOSTIC] MatchDetail request or JSON parsing failed", {
+          eventId: fx.id,
+          durationMs: Date.now() - requestStartedAt,
+          error,
+        });
         setError("Failed to reach oracle.");
         setLoading(false);
       });

@@ -867,6 +867,13 @@ async function runOracleStatsAsk(
   ];
 
   let versioned: OracleVersionedResult;
+  const orchestratorStartedAt = Date.now();
+  console.log("[DIAGNOSTIC] oracleOrchestrator.ask starting", {
+    eventId: identity.canonical_event_id,
+    requestedFields: ORACLE_TEAM_METRIC_FIELDS,
+    sources: adapters.map((adapter) => adapter.source_name),
+    initialDeadlineMs: Math.max(1, options.global_deadline_ms ?? DEFAULT_INITIAL_DEADLINE_MS),
+  });
   try {
     const handle = oracleOrchestrator.ask(
       { fixture: identity, requested_fields: ORACLE_TEAM_METRIC_FIELDS },
@@ -875,6 +882,7 @@ async function runOracleStatsAsk(
         global_deadline_ms: Math.max(1, options.global_deadline_ms ?? DEFAULT_INITIAL_DEADLINE_MS),
         on_event: (event) => {
           events.push(event);
+          console.log("[DIAGNOSTIC] oracleOrchestrator event", event);
           if (event.type === "fallback-triggered") {
             console.info(
               `[oracle][bypass] HTTP ${event.http_status} from ${event.trigger_sources.join(", ") || "primary REST source"}; ` +
@@ -884,11 +892,27 @@ async function runOracleStatsAsk(
         },
       },
     );
+    console.log("[DIAGNOSTIC] oracleOrchestrator.ask returned handle", {
+      eventId: identity.canonical_event_id,
+      durationMs: Date.now() - orchestratorStartedAt,
+    });
     // Wait for every eligible bounded wave so the public/UI response never
     // confuses an interim Deferred state with exhausted/N/A. `initial` remains
     // available for future streaming endpoints that can publish v1 immediately.
     versioned = await handle.completion;
+    console.log("[DIAGNOSTIC] oracleOrchestrator completion resolved", {
+      eventId: identity.canonical_event_id,
+      version: versioned.version,
+      initialDeadlineExpired: versioned.initial_deadline_expired,
+      requestedFields: versioned.requested_fields,
+      durationMs: Date.now() - orchestratorStartedAt,
+    });
   } catch (error) {
+    console.error("[DIAGNOSTIC] oracleOrchestrator call/completion failed", {
+      eventId: identity.canonical_event_id,
+      durationMs: Date.now() - orchestratorStartedAt,
+      error,
+    });
     const detail = error instanceof Error ? error.message : String(error);
     const emptyFields: CanonicalFixtureFieldStates = {};
     const attempts: LegacyStatsAttempt[] = [{
