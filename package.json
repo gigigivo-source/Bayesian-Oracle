@@ -16,7 +16,9 @@
     "db:push": "drizzle-kit push --config=drizzle.config.json",
     "db:studio": "drizzle-kit studio --config=drizzle.config.json",
     "verify:keys": "tsx scripts/verify-keys.ts",
-    "backtest:historical": "tsx scripts/backtest-historical.ts"
+    "backtest:historical": "tsx scripts/backtest-historical.ts",
+    "fetch:historical": "tsx scripts/fetch-historical.ts",
+    "backtest:historical:archive": "tsx scripts/backtest-historical-archive.ts"
   },
   "dependencies": {
     "@sindicuab/sofascore-api": "^0.1.7",

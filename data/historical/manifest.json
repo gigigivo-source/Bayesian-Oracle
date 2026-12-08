@@ -1,0 +1,423 @@
+{
+  "schema_version": 1,
+  "fetched_at": "2026-12-08T17:33:41.307Z",
+  "source": {
+    "name": "football-data.co.uk",
+    "homepage": "https://www.football-data.co.uk/",
+    "mirror_url": "https://github.com/Char2mant/futbol-veri-aynasi",
+    "mirror_commit": "2045659b042b705b79f7e05040421ee8c5929906",
+    "access": "public GitHub REST API; no API key",
+    "attribution": "football-data.co.uk match and odds data, accessed through its public GitHub mirror; retain the source attribution and original CSV files."
+  },
+  "seasons": [
+    "2324",
+    "2425",
+    "2526"
+  ],
+  "leagues": [
+    "E0",
+    "E1",
+    "SP1",
+    "I1",
+    "D1",
+    "F1"
+  ],
+  "files": [
+    {
+      "season": "2324",
+      "league": "E0",
+      "path": "football-data/2324/E0.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2324/E0.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2324/E0.csv",
+      "github_blob_sha": "b63e81bda5df287c88a082063c105a1b84896093",
+      "sha256": "b2e057b0ed959f198b0f63d2391c01239f3608e6de5db68edab3f88e04d07ff3",
+      "byte_length": 172196,
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 11592,
+      "closing_odds_loaded": 11564,
+      "results_loaded": 380,
+      "timezone": "Europe/London",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/London; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2324",
+      "league": "E1",
+      "path": "football-data/2324/E1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2324/E1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2324/E1.csv",
+      "github_blob_sha": "4c599118a632b3a8951e44315b48d678801cadc7",
+      "sha256": "5737f6cc95c95092b28317f41d3123e2fb09345434efc1c84bbdf15830849ab3",
+      "byte_length": 251182,
+      "rows_seen": 552,
+      "fixtures_loaded": 552,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 16938,
+      "closing_odds_loaded": 16902,
+      "results_loaded": 552,
+      "timezone": "Europe/London",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/London; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2324",
+      "league": "SP1",
+      "path": "football-data/2324/SP1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2324/SP1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2324/SP1.csv",
+      "github_blob_sha": "35059823f52a385f0d31469839376add9e6630c6",
+      "sha256": "5323f596c7ed318e4bce95557a369d809d98501fa499ea5f41350cd45cf3c7d9",
+      "byte_length": 168164,
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 11558,
+      "closing_odds_loaded": 11557,
+      "results_loaded": 380,
+      "timezone": "Europe/Madrid",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Madrid; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2324",
+      "league": "I1",
+      "path": "football-data/2324/I1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2324/I1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2324/I1.csv",
+      "github_blob_sha": "835872706649f973a47425891bad809668d92140",
+      "sha256": "343a89db026fe4204ebeabd663cdfee8d02a45457828fc1cb63fa630ca170723",
+      "byte_length": 167015,
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 11530,
+      "closing_odds_loaded": 11536,
+      "results_loaded": 380,
+      "timezone": "Europe/Rome",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Rome; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2324",
+      "league": "D1",
+      "path": "football-data/2324/D1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2324/D1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2324/D1.csv",
+      "github_blob_sha": "4d6bd669f9a9a6e8fc404bbdd68d9bcc2690b6b9",
+      "sha256": "1de8bc12a133dbbf71bc6ffda62082642f087f61b1b7c15ae9f2d320876fb07e",
+      "byte_length": 135825,
+      "rows_seen": 306,
+      "fixtures_loaded": 306,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 9248,
+      "closing_odds_loaded": 9250,
+      "results_loaded": 306,
+      "timezone": "Europe/Berlin",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Berlin; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2324",
+      "league": "F1",
+      "path": "football-data/2324/F1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2324/F1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2324/F1.csv",
+      "github_blob_sha": "ff7923fbe84dc8e5635fb6e57bc975823c620ac1",
+      "sha256": "ca0a4bf51d5b1ccfd0e1558ea41de6bb829df6c96c759888a87248d296d5adb7",
+      "byte_length": 135000,
+      "rows_seen": 306,
+      "fixtures_loaded": 306,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 9306,
+      "closing_odds_loaded": 9306,
+      "results_loaded": 306,
+      "timezone": "Europe/Paris",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Paris; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2425",
+      "league": "E0",
+      "path": "football-data/2425/E0.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2425/E0.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2425/E0.csv",
+      "github_blob_sha": "6beb421e836fc351e304e659db850fb329829b17",
+      "sha256": "d0c8ce4a96d886cf60cf101f570f4a3893844226f91c7bd769eb568c49edbfa4",
+      "byte_length": 197110,
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 9932,
+      "closing_odds_loaded": 9938,
+      "results_loaded": 380,
+      "timezone": "Europe/London",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/London; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2425",
+      "league": "E1",
+      "path": "football-data/2425/E1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2425/E1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2425/E1.csv",
+      "github_blob_sha": "b803a72a40573c35bb596eb81a924b0d96bd6f8b",
+      "sha256": "f34c340446c916374be66bdc2fb25b87ee7f2662712ca009653d03ac705535f9",
+      "byte_length": 286983,
+      "rows_seen": 552,
+      "fixtures_loaded": 552,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 14601,
+      "closing_odds_loaded": 14616,
+      "results_loaded": 552,
+      "timezone": "Europe/London",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/London; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2425",
+      "league": "SP1",
+      "path": "football-data/2425/SP1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2425/SP1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2425/SP1.csv",
+      "github_blob_sha": "0d7430604b1f271b4ee18de9fffa9aa3a2f979c0",
+      "sha256": "c086e96d6a53f6e6c0fce4e35db0d1728c773b4362323da0161a34769e315a36",
+      "byte_length": 192863,
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 9869,
+      "closing_odds_loaded": 9877,
+      "results_loaded": 380,
+      "timezone": "Europe/Madrid",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Madrid; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2425",
+      "league": "I1",
+      "path": "football-data/2425/I1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2425/I1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2425/I1.csv",
+      "github_blob_sha": "2f2083cb740067e0125817301478ffcc2142a992",
+      "sha256": "79d87a5b18771e066ac7419b7876bfd9771a68ca117a9712375d6bc9685abee3",
+      "byte_length": 191722,
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 9935,
+      "closing_odds_loaded": 9944,
+      "results_loaded": 380,
+      "timezone": "Europe/Rome",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Rome; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2425",
+      "league": "D1",
+      "path": "football-data/2425/D1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2425/D1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2425/D1.csv",
+      "github_blob_sha": "d1c1aabba0e7dc109428050978cc73bd73770a8b",
+      "sha256": "a295c58033cfe6393cbbc28f7db85671839b960c5f1153fd3678e20ad2adb92e",
+      "byte_length": 156414,
+      "rows_seen": 306,
+      "fixtures_loaded": 306,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 7971,
+      "closing_odds_loaded": 7981,
+      "results_loaded": 306,
+      "timezone": "Europe/Berlin",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Berlin; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2425",
+      "league": "F1",
+      "path": "football-data/2425/F1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2425/F1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2425/F1.csv",
+      "github_blob_sha": "4e7b870fb0a83868c083daf4027e6a2d0118db51",
+      "sha256": "fe6ae6a0c30d05f0ac88e0fc4a31452c7203e2b444703dfa941e22f38f20ab63",
+      "byte_length": 154703,
+      "rows_seen": 306,
+      "fixtures_loaded": 306,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 7985,
+      "closing_odds_loaded": 7995,
+      "results_loaded": 306,
+      "timezone": "Europe/Paris",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Paris; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2526",
+      "league": "E0",
+      "path": "football-data/2526/E0.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2526/E0.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2526/E0.csv",
+      "github_blob_sha": "9744b8b98d1fc62a6aacda883b9e8b337bfc13bc",
+      "sha256": "3e3a8352f9ada6789c508d6ca184424421fed56a30400904a4a327c583407e62",
+      "byte_length": 203438,
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 9468,
+      "closing_odds_loaded": 9449,
+      "results_loaded": 380,
+      "timezone": "Europe/London",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/London; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2526",
+      "league": "E1",
+      "path": "football-data/2526/E1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2526/E1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2526/E1.csv",
+      "github_blob_sha": "5379c8d30f7c894f4e55893eb773806b81ea2661",
+      "sha256": "98954c319950f19158624b17a154ef1c56eb7b8d169ef317f28f06d11d0b9a74",
+      "byte_length": 294390,
+      "rows_seen": 552,
+      "fixtures_loaded": 552,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 13521,
+      "closing_odds_loaded": 13583,
+      "results_loaded": 552,
+      "timezone": "Europe/London",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/London; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2526",
+      "league": "SP1",
+      "path": "football-data/2526/SP1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2526/SP1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2526/SP1.csv",
+      "github_blob_sha": "77815b907bd60b82adda6501070532cb7a16aee7",
+      "sha256": "4ca2e285f3ee0702f6bc55fcaa4f5a15cb3aef6220735a1d15398131e21d63f5",
+      "byte_length": 197653,
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 9353,
+      "closing_odds_loaded": 9366,
+      "results_loaded": 380,
+      "timezone": "Europe/Madrid",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Madrid; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2526",
+      "league": "I1",
+      "path": "football-data/2526/I1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2526/I1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2526/I1.csv",
+      "github_blob_sha": "7383eb1e6e506742fa8e16e8795a761d444cfcd7",
+      "sha256": "709ae279617d16af226312bcceac941e71241745ddaf950bdac2b83afad4fcbb",
+      "byte_length": 196217,
+      "rows_seen": 380,
+      "fixtures_loaded": 380,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 9401,
+      "closing_odds_loaded": 9400,
+      "results_loaded": 380,
+      "timezone": "Europe/Rome",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Rome; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2526",
+      "league": "D1",
+      "path": "football-data/2526/D1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2526/D1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2526/D1.csv",
+      "github_blob_sha": "9b49076253f9f35da3a055d69bfc84c46f44e941",
+      "sha256": "618301a4b39918225a8ccc57f0f839d675e1abd92fa3a3ccd9a67acd7c79dd7f",
+      "byte_length": 159944,
+      "rows_seen": 306,
+      "fixtures_loaded": 306,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 7499,
+      "closing_odds_loaded": 7490,
+      "results_loaded": 306,
+      "timezone": "Europe/Berlin",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Berlin; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    },
+    {
+      "season": "2526",
+      "league": "F1",
+      "path": "football-data/2526/F1.csv",
+      "official_source_url": "https://www.football-data.co.uk/mmz4281/2526/F1.csv",
+      "mirror_file_url": "https://github.com/Char2mant/futbol-veri-aynasi/blob/2045659b042b705b79f7e05040421ee8c5929906/data/fd/2526/F1.csv",
+      "github_blob_sha": "8fb4fe2e4ed188e271332b7da5ebedf54d412969",
+      "sha256": "898b7ddcd373cfe955ae353b1a98cf7f1c8757ca10b69d53039f4e098e88f192",
+      "byte_length": 158471,
+      "rows_seen": 306,
+      "fixtures_loaded": 306,
+      "fixtures_skipped": 0,
+      "decision_odds_loaded": 7517,
+      "closing_odds_loaded": 7514,
+      "results_loaded": 306,
+      "timezone": "Europe/Paris",
+      "warnings": [
+        "Source kickoff clocks are interpreted in Europe/Paris; the file does not carry a timezone offset.",
+        "The football-data CSV structure has no neutral-site flag; imported fixtures default to neutral_site=false.",
+        "CSV price columns do not carry quote timestamps. Paired non-C columns are replayed at the configured decision cutoff; C-suffixed columns are timestamped one millisecond before kickoff. See timestamp_basis on each quote."
+      ]
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+# Preserve publisher CSV bytes (including their original CRLF line endings).
+data/historical/football-data/** -text -diff
