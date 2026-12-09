@@ -26,7 +26,7 @@ import { buildRankingContext, runEngineFromReal } from "@/lib/engine/engine";
 const routeMocks = vi.hoisted(() => ({
   runEngineFromRealWithProfiles: vi.fn(),
   evaluateFinishedMatch: vi.fn(),
-  fetchSummary: vi.fn(async () => null as MatchSummary | null),
+  fetchSummary: vi.fn(async (_leagueSlug?: string, _eventId?: string, _options?: { signal?: AbortSignal }): Promise<MatchSummary | null> => null),
   loadOpenFootballRecentForm: vi.fn(async (_fixture: unknown, summary: unknown) => summary),
   searchFixture: vi.fn(async () => null),
   getMultiBookOdds: vi.fn(async () => null),
@@ -854,6 +854,9 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     expect(response.status).toBe(200);
     expect(body.bookOdds?.provider).toBe("Mock Sportsbook");
     expect(Object.keys(body.rankings).sort()).toEqual(modes.slice().sort());
+    expect(routeMocks.runEngineFromRealWithProfiles).toHaveBeenCalledTimes(4);
+    const engineOptions = routeMocks.runEngineFromRealWithProfiles.mock.calls.map((call) => call[5]);
+    expect(engineOptions.every((options) => options?.enrichment === engineOptions[0]?.enrichment)).toBe(true);
     for (const mode of modes) {
       const prediction = body.rankings[mode].prediction;
       expect(prediction.top10).toHaveLength(10);
@@ -1141,6 +1144,63 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     console.log(`MATCH_METRIC_PROVENANCE=${metricProvenanceLog}`);
     console.log(`RANKING_ALL_SOURCE_INGEST_PROOF=${JSON.stringify(richTrace.sourceEvidence, null, 2)}`);
     console.log(`RANKING_ALL_POSITIVE_HANDLER_PROOF=${JSON.stringify(proof, null, 2)}`);
+  });
+
+  it("returns a lifecycle-labelled partial response when the 15-second route deadline expires", async () => {
+    vi.useFakeTimers();
+    let requestSignal: AbortSignal | undefined;
+    routeMocks.fetchSummary.mockImplementation((_leagueSlug, _eventId, options) => {
+      requestSignal = options?.signal;
+      return new Promise<null>(() => {});
+    });
+
+    try {
+      const fixture = mockFixture();
+      const responsePromise = POST(new Request("http://localhost:3000/api/match?ranking=all", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ fixture }),
+      }));
+      await vi.advanceTimersByTimeAsync(15_000);
+      const response = await responsePromise;
+      const body = await response.json() as {
+        partial: boolean;
+        rankings: Record<string, unknown>;
+        lifecycle: {
+          deadline_ms: number;
+          deadline_expired: boolean;
+          fields: Record<string, unknown> & {
+            live_stats: { status: string; label: string };
+            summary: { status: string; label: string; reason?: string };
+            ranking_modes: Record<string, { status: string; label: string; reason?: string }>;
+          };
+        };
+      };
+      const pending = {
+        status: "deferred",
+        label: "Pending",
+        reason: "global-deadline-expired",
+      };
+
+      expect(response.status).toBe(200);
+      expect(body.partial).toBe(true);
+      expect(body.rankings).toEqual({});
+      expect(body.lifecycle.deadline_ms).toBe(15_000);
+      expect(body.lifecycle.deadline_expired).toBe(true);
+      expect(body.lifecycle.fields).toMatchObject({
+        summary: pending,
+        recent_form: pending,
+        bookmaker_odds: pending,
+        real_match_enrichment: pending,
+        ranking_modes: { A: pending, B: pending, C: pending, D: pending },
+        persistence: pending,
+      });
+      expect(body.lifecycle.fields.live_stats).toMatchObject({ status: "complete", label: "Complete" });
+      expect(requestSignal?.aborted).toBe(true);
+      expect(routeMocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not log post-match performance for Rank-Only output", async () => {

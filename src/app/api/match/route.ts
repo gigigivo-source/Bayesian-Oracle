@@ -22,15 +22,87 @@ import { getRhoForLeague } from "@/lib/data/dixonColes";
 import type { DeepStatsVector, PredictionQualification } from "@/lib/engine/types";
 import { assessAdvancedMetricQualification } from "@/lib/engine/qualification";
 import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
+import { fetchRealMatchEnrichment, mergeMarketOdds, missingOddsSides, type RealMatchEnrichment } from "@/lib/data/matchEnrichment";
 
 export const dynamic = "force-dynamic";
-/**
- * The route's worst case is now bounded: external calls carry a 3000 ms
- * ceiling (constitution), the aggregator walks priority levels in parallel, the
- * four ranking modes run concurrently over one shared market build, and DB
- * writes are one transaction. 60 s leaves headroom without hiding a stall.
- */
+/** Application-level cutoff returns partial data at 15 seconds; this is the platform hard ceiling. */
 export const maxDuration = 60;
+
+const MATCH_ROUTE_DEADLINE_MS = 15_000;
+
+type RouteFieldStatus = "complete" | "deferred" | "failed";
+interface RouteFieldLifecycle {
+  status: RouteFieldStatus;
+  label: "Complete" | "Pending" | "Failed";
+  reason?: "global-deadline-expired";
+}
+
+interface MatchRouteLifecycle {
+  deadline_ms: number;
+  elapsed_ms: number;
+  deadline_expired: boolean;
+  fields: {
+    summary: RouteFieldLifecycle;
+    recent_form: RouteFieldLifecycle;
+    live_stats: RouteFieldLifecycle;
+    bookmaker_odds: RouteFieldLifecycle;
+    real_match_enrichment: RouteFieldLifecycle;
+    ranking_modes: Partial<Record<RankingMode, RouteFieldLifecycle>>;
+    persistence: RouteFieldLifecycle;
+  };
+}
+
+interface RouteDeadline {
+  readonly signal: AbortSignal;
+  readonly startedAt: number;
+  remainingMs(): number;
+  run<T>(work: (signal: AbortSignal) => Promise<T>, fallback: T): Promise<{
+    value: T;
+    status: RouteFieldStatus;
+  }>;
+  dispose(): void;
+}
+
+function createRouteDeadline(deadlineMs = MATCH_ROUTE_DEADLINE_MS): RouteDeadline {
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  const timer = setTimeout(() => controller.abort(), deadlineMs);
+  return {
+    signal: controller.signal,
+    startedAt,
+    remainingMs: () => Math.max(0, deadlineMs - (Date.now() - startedAt)),
+    async run<T>(work: (signal: AbortSignal) => Promise<T>, fallback: T) {
+      if (controller.signal.aborted) return { value: fallback, status: "deferred" as const };
+      let removeAbortListener = () => {};
+      const deadline = new Promise<{ value: T; status: "deferred" }>((resolve) => {
+        const onAbort = () => resolve({ value: fallback, status: "deferred" });
+        removeAbortListener = () => controller.signal.removeEventListener("abort", onAbort);
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        if (controller.signal.aborted) onAbort();
+      });
+      const task = Promise.resolve()
+        .then(() => work(controller.signal))
+        .then((value) => ({ value, status: "complete" as const }))
+        .catch((error: unknown) => {
+          if (controller.signal.aborted) return { value: fallback, status: "deferred" as const };
+          console.error("[DIAGNOSTIC] /api/match bounded stage failed", error);
+          return { value: fallback, status: "failed" as const };
+        });
+      try {
+        return await Promise.race([task, deadline]);
+      } finally {
+        removeAbortListener();
+      }
+    },
+    dispose: () => clearTimeout(timer),
+  };
+}
+
+function routeFieldLifecycle(status: RouteFieldStatus): RouteFieldLifecycle {
+  return status === "deferred"
+    ? { status, label: "Pending", reason: "global-deadline-expired" }
+    : { status, label: status === "failed" ? "Failed" : "Complete" };
+}
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 
@@ -76,13 +148,17 @@ interface EspnSummaryWithPickcenter {
 async function fetchBoxscore(
   slug: string,
   eventId: string,
+  signal?: AbortSignal,
 ): Promise<Record<string, number> | null> {
+  if (signal?.aborted) return null;
   try {
     const res = await fetch(`${ESPN_BASE}/${slug}/summary?event=${eventId}`, {
       next: { revalidate: 300 },
+      signal,
     });
-    if (!res.ok) return null;
+    if (!res.ok || signal?.aborted) return null;
     const data = await res.json() as EspnBoxscoreResponse;
+    if (signal?.aborted) return null;
     const teams = data.boxscore?.teams;
     if (!teams || teams.length < 2) return null;
 
@@ -159,8 +235,17 @@ async function runEngineForMode(
   summary: MatchSummaryLite,
   liveStats: Record<string, number> | null,
   rankingMode: RankingMode,
+  enrichment: RealMatchEnrichment,
+  signal?: AbortSignal,
 ): Promise<EngineResult> {
-  return runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode);
+  return runEngineFromRealWithProfiles(
+    fixture,
+    summary,
+    liveStats,
+    rankingMode,
+    undefined,
+    { signal, enrichment },
+  );
 }
 
 /**
@@ -191,6 +276,7 @@ async function buildPersistRows(
   prediction: EngineResult,
   rankingMode: RankingMode,
   valueBets: ValueBet[] = [],
+  signal?: AbortSignal,
 ): Promise<{ writes: PendingWrites; boxscore: Record<string, number> | null }> {
   const writes = emptyWrites();
   // ── Post-match: fetch real boxscore, verify Top-10 ──────────────────────────
@@ -200,7 +286,8 @@ async function buildPersistRows(
     !prediction.registryFallback && !prediction.rankOnlyRanking &&
     prediction.qualification?.status === "betting-qualified"
   ) {
-    boxscore = await fetchBoxscore(fixture.leagueSlug, fixture.id);
+    boxscore = await fetchBoxscore(fixture.leagueSlug, fixture.id, signal);
+    if (signal?.aborted) return { writes, boxscore: null };
     evaluateFinishedMatch(fixture, prediction, boxscore);
 
     const h     = prediction.hitCount ?? 0;
@@ -325,27 +412,37 @@ async function buildPersistRows(
  * Write every mode's rows in ONE transaction (3 statements total, not 3 × modes).
  * Failures are logged and swallowed — a write must never fail the request.
  */
-async function persistBatch(perMode: Map<RankingMode, PendingWrites>): Promise<void> {
+async function persistBatch(perMode: Map<RankingMode, PendingWrites>, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false;
   const performance = [...perMode.values()].map((w) => w.performance).filter((r): r is NewPerformance => r !== null);
   const valueBets   = [...perMode.values()].flatMap((w) => w.valueBets);
   const prediction  = [...perMode.values()].map((w) => w.prediction).filter((r): r is NewPrediction => r !== null);
 
-  if (!performance.length && !valueBets.length && !prediction.length) return;
+  if (!performance.length && !valueBets.length && !prediction.length) return true;
 
+  const assertActive = () => {
+    if (signal?.aborted) throw new Error("Match route deadline expired during persistence.");
+  };
   try {
     await db.transaction(async (tx) => {
+      assertActive();
       if (performance.length) {
         await tx.insert(performanceLog).values(performance).onConflictDoNothing();
+        assertActive();
       }
       if (valueBets.length) {
         await tx.insert(valueBetLog).values(valueBets);
+        assertActive();
       }
       if (prediction.length) {
         await tx.insert(predictions).values(prediction);
+        assertActive();
       }
     });
+    return !signal?.aborted;
   } catch (e) {
-    console.error("[DIAGNOSTIC] /api/match persistBatch failed", e);
+    if (!signal?.aborted) console.error("[DIAGNOSTIC] /api/match persistBatch failed", e);
+    return false;
   }
 }
 
@@ -357,6 +454,7 @@ async function persistBatch(perMode: Map<RankingMode, PendingWrites>): Promise<v
 async function enrichBookmakerOdds(
   fixture: FixtureLite,
   summary: MatchSummaryLite,
+  signal?: AbortSignal,
 ): Promise<{
   bookOdds: BookmakerOdds | null;
   multiBookOdds: Array<{ bookmaker: string; homeOdds: number; drawOdds: number; awayOdds: number }>;
@@ -376,11 +474,11 @@ async function enrichBookmakerOdds(
 
   // ── Bookmaker odds — layer 2: ESPN pickcenter (richer, line history) ─────────
   try {
-    const summaryRes = await fetch(
+    const summaryRes = signal?.aborted ? null : await fetch(
       `${ESPN_BASE}/${fixture.leagueSlug}/summary?event=${fixture.id}`,
-      { next: { revalidate: 300 } },
+      { next: { revalidate: 300 }, signal },
     );
-    if (summaryRes.ok) {
+    if (summaryRes?.ok) {
       const raw = await summaryRes.json() as EspnSummaryWithPickcenter;
       const pc  = raw.pickcenter?.[0];
       if (pc) {
@@ -420,9 +518,10 @@ async function enrichBookmakerOdds(
         fixture.home.name,
         fixture.away.name,
         fixture.date.slice(0, 10),
+        signal,
       );
       if (apiFootballId) {
-        const multiOdds = await getMultiBookOdds(apiFootballId);
+        const multiOdds = await getMultiBookOdds(apiFootballId, signal);
         if (multiOdds) {
           multiBookOdds.push(...multiOdds.bookmakers);
           // Prefer Pinnacle (sharpest market); fall back to first bookmaker
@@ -1056,7 +1155,7 @@ function enrichPredictionWithMonteCarlo(
   }
 }
 
-async function handlePost(req: Request): Promise<Response> {
+async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Promise<Response> {
   // Ranking mode: ?ranking=A|B|C|D|all — A = Classic 11-factor, B = 12-Factor,
   // C = Hybrid (A+B averaged), D = Consensus, "all" returns every mode in a single response.
   const rankingRequest = parseRankingMode(req);
@@ -1102,69 +1201,118 @@ async function handlePost(req: Request): Promise<Response> {
     return Response.json({ error: "Unknown league." }, { status: 400 });
   }
 
+  const fields: MatchRouteLifecycle["fields"] = {
+    summary: routeFieldLifecycle("complete"),
+    recent_form: routeFieldLifecycle("complete"),
+    live_stats: routeFieldLifecycle("complete"),
+    bookmaker_odds: routeFieldLifecycle("complete"),
+    real_match_enrichment: routeFieldLifecycle("complete"),
+    ranking_modes: {},
+    persistence: routeFieldLifecycle("complete"),
+  };
+  const lifecycle = (): MatchRouteLifecycle => ({
+    deadline_ms: MATCH_ROUTE_DEADLINE_MS,
+    elapsed_ms: Date.now() - budget.startedAt,
+    deadline_expired: budget.signal.aborted,
+    fields,
+  });
+
   const summaryStartedAt = Date.now();
   console.log("[DIAGNOSTIC] /api/match fetching ESPN summary", { eventId: fixture.id, leagueSlug: fixture.leagueSlug });
-  const fetchedSummary = await fetchSummary(fixture.leagueSlug, fixture.id);
+  const summaryOutcome = await budget.run(
+    (signal) => fetchSummary(fixture.leagueSlug, fixture.id, { signal }),
+    null,
+  );
+  const fetchedSummary = summaryOutcome.value;
+  if (summaryOutcome.status !== "complete") fields.summary = routeFieldLifecycle(summaryOutcome.status);
   console.log("[DIAGNOSTIC] /api/match ESPN summary fetch completed", {
     eventId: fixture.id,
     found: Boolean(fetchedSummary),
+    status: summaryOutcome.status,
     durationMs: Date.now() - summaryStartedAt,
   });
-  // ESPN summary can be unavailable for a scheduled fixture. Use only actual,
-  // completed current-season scores from OpenFootball to fill missing form;
-  // if fewer than the minimum number of results exist for either side, keep
-  // the form/lambdas absent rather than inventing a baseline.
+
+  const initialOdds = mergeMarketOdds(fetchedSummary?.odds ?? null, fixture.odds ?? null);
+  const deferredEnrichment: RealMatchEnrichment = {
+    odds: initialOdds,
+    xg: null,
+    marketPrices: [],
+    attempts: [],
+  };
   const formStartedAt = Date.now();
-  console.log("[DIAGNOSTIC] /api/match loading recent form", { eventId: fixture.id, leagueSlug: fixture.leagueSlug });
-  const summary = await loadOpenFootballRecentForm(fixture, fetchedSummary);
-  console.log("[DIAGNOSTIC] /api/match recent form completed", {
+  console.log("[DIAGNOSTIC] /api/match starting form, live-stat, odds, and shared match enrichment", {
+    eventId: fixture.id,
+    leagueSlug: fixture.leagueSlug,
+  });
+
+  // These fixture-level enrichments can progress independently after summary.
+  // Each races the same request deadline, so completed values are retained while
+  // unfinished work is explicitly returned as Deferred/Pending.
+  const [formOutcome, liveStatsOutcome, oddsOutcome, enrichmentOutcome] = await Promise.all([
+    budget.run(
+      (signal) => loadOpenFootballRecentForm(fixture, fetchedSummary, fixture.date, { signal }),
+      fetchedSummary,
+    ),
+    fixture.state === "in"
+      ? budget.run((signal) => fetchBoxscore(fixture.leagueSlug, fixture.id, signal), null)
+      : Promise.resolve({ value: null, status: "complete" as const }),
+    budget.run(
+      (signal) => enrichBookmakerOdds(fixture, fetchedSummary, signal),
+      { bookOdds: null, multiBookOdds: [] },
+    ),
+    budget.run(
+      (signal) => fetchRealMatchEnrichment(fixture, initialOdds, {
+        needXg: true,
+        needOdds: missingOddsSides(initialOdds).length > 0,
+        pointInTime: false,
+        signal,
+      }),
+      deferredEnrichment,
+    ),
+  ]);
+
+  const summary = formOutcome.value;
+  const liveStats = liveStatsOutcome.value;
+  const { bookOdds, multiBookOdds } = oddsOutcome.value;
+  const sharedEnrichment = enrichmentOutcome.value;
+  if (formOutcome.status !== "complete") fields.recent_form = routeFieldLifecycle(formOutcome.status);
+  if (liveStatsOutcome.status !== "complete") fields.live_stats = routeFieldLifecycle(liveStatsOutcome.status);
+  if (oddsOutcome.status !== "complete") fields.bookmaker_odds = routeFieldLifecycle(oddsOutcome.status);
+  if (enrichmentOutcome.status !== "complete") fields.real_match_enrichment = routeFieldLifecycle(enrichmentOutcome.status);
+  console.log("[DIAGNOSTIC] /api/match fixture enrichment completed", {
     eventId: fixture.id,
     foundSummary: Boolean(summary),
+    foundLiveStats: Boolean(liveStats),
+    hasBookOdds: Boolean(bookOdds),
+    multiBookCount: multiBookOdds.length,
+    enrichmentAttempts: sharedEnrichment.attempts.length,
+    statuses: {
+      form: formOutcome.status,
+      liveStats: liveStatsOutcome.status,
+      odds: oddsOutcome.status,
+      matchEnrichment: enrichmentOutcome.status,
+    },
     durationMs: Date.now() - formStartedAt,
   });
 
-  // For LIVE matches, fetch current in-play stats so the engine can calibrate
-  // against live reality
-  let liveStats: Record<string, number> | null = null;
-  if (fixture.state === "in") {
-    const liveStatsStartedAt = Date.now();
-    console.log("[DIAGNOSTIC] /api/match fetching live boxscore", { eventId: fixture.id, leagueSlug: fixture.leagueSlug });
-    liveStats = await fetchBoxscore(fixture.leagueSlug, fixture.id);
-    console.log("[DIAGNOSTIC] /api/match live boxscore fetch completed", {
-      eventId: fixture.id,
-      found: Boolean(liveStats),
-      durationMs: Date.now() - liveStatsStartedAt,
-    });
-  }
-
-  // Bookmaker odds are ranking-independent — fetched once and shared.
-  const oddsStartedAt = Date.now();
-  console.log("[DIAGNOSTIC] /api/match enriching bookmaker odds", { eventId: fixture.id, leagueSlug: fixture.leagueSlug });
-  const { bookOdds, multiBookOdds } = await enrichBookmakerOdds(fixture, summary);
-  console.log("[DIAGNOSTIC] /api/match bookmaker odds enrichment completed", {
-    eventId: fixture.id,
-    hasBookOdds: Boolean(bookOdds),
-    multiBookCount: multiBookOdds.length,
-    durationMs: Date.now() - oddsStartedAt,
-  });
-
   // ── Run the engine for one (single mode) or four (all) ranking modes ────────
-  // The four modes differ only in ranking, so they are independent: run them
-  // concurrently. The shared market build is computed once (see
-  // engine.buildMarketsOnce), the mesh/aggregator fetch is cached per fixture,
-  // and no mode reads process-wide state any more.
+  // One fixture-scoped enrichment object is ready before any selector mode starts.
   const modes: RankingMode[] = isAll ? ['A', 'B', 'C', 'D'] : [rankingMode];
   const predictions = new Map<RankingMode, EngineResult>();
+  const failedModes = new Set<RankingMode>();
   console.log("[DIAGNOSTIC] /api/match starting engine modes", {
     eventId: fixture.id,
     modes,
+    sharedEnrichmentAttempts: sharedEnrichment.attempts.length,
   });
-  const modeResults = await Promise.all(
-    modes.map(async (mode) => {
+  const modesOutcome = await budget.run(async (signal) => {
+    await Promise.all(modes.map(async (mode) => {
       const modeStartedAt = Date.now();
       console.log("[DIAGNOSTIC] /api/match engine mode started", { eventId: fixture.id, mode });
       try {
-        const result = await runEngineForMode(fixture, summary, liveStats, mode);
+        const result = await runEngineForMode(fixture, summary, liveStats, mode, sharedEnrichment, signal);
+        if (signal.aborted) return;
+        predictions.set(mode, result);
         console.log("[DIAGNOSTIC] /api/match engine mode completed", {
           eventId: fixture.id,
           mode,
@@ -1173,22 +1321,30 @@ async function handlePost(req: Request): Promise<Response> {
           top10Count: result.top10.length,
           hasDeepStats: Boolean(result.deepStats),
         });
-        return result;
       } catch (error) {
+        if (!signal.aborted) failedModes.add(mode);
         console.error("[DIAGNOSTIC] /api/match engine mode failed", {
           eventId: fixture.id,
           mode,
           durationMs: Date.now() - modeStartedAt,
           error,
         });
-        throw error;
       }
-    }),
-  );
-  modes.forEach((mode, i) => predictions.set(mode, modeResults[i]));
-  console.log("[DIAGNOSTIC] /api/match all requested engine modes completed", {
+    }));
+    return true;
+  }, false);
+  for (const mode of modes) {
+    fields.ranking_modes[mode] = predictions.has(mode)
+      ? routeFieldLifecycle("complete")
+      : modesOutcome.status === "deferred"
+        ? routeFieldLifecycle("deferred")
+        : routeFieldLifecycle("failed");
+  }
+  console.log("[DIAGNOSTIC] /api/match engine mode stage returned", {
     eventId: fixture.id,
     completedModes: [...predictions.keys()],
+    deferredModes: modes.filter((mode) => fields.ranking_modes[mode]?.status === "deferred"),
+    failedModes: [...failedModes],
   });
 
   // The Deep Statistics dashboard renders `prediction.deepStats` directly.
@@ -1250,7 +1406,15 @@ async function handlePost(req: Request): Promise<Response> {
     if (!pred) continue;
     console.log("[DIAGNOSTIC] /api/match building persistence rows", { eventId: fixture.id, mode });
     const vbs = valueBetsByMode.get(mode) ?? [];
-    const { writes, boxscore } = await buildPersistRows(fixture, pred, mode, vbs);
+    const rowsOutcome = await budget.run(
+      (signal) => buildPersistRows(fixture, pred, mode, vbs, signal),
+      { writes: emptyWrites(), boxscore: null },
+    );
+    if (rowsOutcome.status !== "complete") {
+      fields.persistence = routeFieldLifecycle(rowsOutcome.status);
+      break;
+    }
+    const { writes, boxscore } = rowsOutcome.value;
     writesByMode.set(mode, writes);
     boxscores.set(mode, boxscore);
     console.log("[DIAGNOSTIC] /api/match persistence rows built", {
@@ -1262,9 +1426,21 @@ async function handlePost(req: Request): Promise<Response> {
       hasBoxscore: Boolean(boxscore),
     });
   }
-  console.log("[DIAGNOSTIC] /api/match persisting batch", { eventId: fixture.id, modes: [...writesByMode.keys()] });
-  await persistBatch(writesByMode);
-  console.log("[DIAGNOSTIC] /api/match persistence batch returned", { eventId: fixture.id });
+  if (!budget.signal.aborted && fields.persistence.status === "complete") {
+    console.log("[DIAGNOSTIC] /api/match persisting batch", { eventId: fixture.id, modes: [...writesByMode.keys()] });
+    const persistenceOutcome = await budget.run(
+      (signal) => persistBatch(writesByMode, signal),
+      false,
+    );
+    if (persistenceOutcome.status !== "complete") fields.persistence = routeFieldLifecycle(persistenceOutcome.status);
+    else if (!persistenceOutcome.value) fields.persistence = routeFieldLifecycle("failed");
+    console.log("[DIAGNOSTIC] /api/match persistence batch returned", {
+      eventId: fixture.id,
+      status: persistenceOutcome.status,
+    });
+  } else if (budget.signal.aborted) {
+    fields.persistence = routeFieldLifecycle("deferred");
+  }
 
   // Monte Carlo is response-only, as before. Apply it after qualification and
   // persistence so its presentation fields never become part of an ordinary
@@ -1277,17 +1453,30 @@ async function handlePost(req: Request): Promise<Response> {
     enrichedByMode.set(mode, enrichPredictionWithMonteCarlo(pred, fixture, top10Criteria));
   }
 
-  // ── ?ranking=all — return every mode in a single payload ────────────────────
+  // ── ?ranking=all — completed modes are returned; unfinished modes stay Pending. ──
+  const responseLifecycle = lifecycle();
+  const partial = responseLifecycle.deadline_expired || [
+    fields.summary,
+    fields.recent_form,
+    fields.live_stats,
+    fields.bookmaker_odds,
+    fields.real_match_enrichment,
+    fields.persistence,
+    ...Object.values(fields.ranking_modes),
+  ].some((field) => field?.status !== "complete");
+
   if (isAll) {
-    const rankings = {} as Record<RankingMode, {
+    const rankings: Partial<Record<RankingMode, {
       prediction: EngineResult & Partial<MatchPredictionExtras>;
       boxscore: Record<string, number> | null;
       valueBets: ValueBet[];
       rankingMode: RankingMode;
-    }>;
+    }>> = {};
     for (const mode of modes) {
+      const prediction = enrichedByMode.get(mode) ?? predictions.get(mode);
+      if (!prediction) continue;
       rankings[mode] = {
-        prediction:  enrichedByMode.get(mode) ?? predictions.get(mode)!,
+        prediction,
         boxscore:    boxscores.get(mode) ?? null,
         valueBets:   valueBetsByMode.get(mode) ?? [],
         rankingMode: mode,
@@ -1300,6 +1489,8 @@ async function handlePost(req: Request): Promise<Response> {
       bookOdds,
       multiBookOdds,
       rankings,
+      lifecycle: responseLifecycle,
+      partial,
       // The UI consumes the per-mode copies above. These default-B aliases keep
       // the response contract convenient for non-mode-aware API consumers.
       top10Criteria: defaultPrediction && "top10Criteria" in defaultPrediction
@@ -1317,7 +1508,7 @@ async function handlePost(req: Request): Promise<Response> {
   return Response.json({
     fixture,
     summary,
-    prediction: singlePrediction,
+    prediction: singlePrediction ?? null,
     top10Criteria: enrichedByMode.get(singleMode)?.top10Criteria ?? null,
     monteCarlo: enrichedByMode.get(singleMode)?.monteCarlo ?? null,
     boxscore:   boxscores.get(singleMode) ?? null,
@@ -1325,7 +1516,18 @@ async function handlePost(req: Request): Promise<Response> {
     valueBets:  valueBetsByMode.get(singleMode) ?? [],
     multiBookOdds,
     rankingMode: singleMode,
+    lifecycle: responseLifecycle,
+    partial,
   });
+}
+
+async function handlePost(req: Request): Promise<Response> {
+  const budget = createRouteDeadline();
+  try {
+    return await handlePostWithDeadline(req, budget);
+  } finally {
+    budget.dispose();
+  }
 }
 
 const monitoredHandlePost = withMonitoring("api/match", handlePost);

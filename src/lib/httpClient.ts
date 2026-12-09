@@ -277,6 +277,8 @@ interface FetchOpts {
   timeoutMs?:     number;
   /** Whole-call timeout override (ms). */
   totalTimeoutMs?: number;
+  /** Route/source deadline that aborts the underlying fetch and body read. */
+  signal?: AbortSignal;
 }
 
 function pruneCache(): void {
@@ -301,6 +303,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
   const totalMs  = opts.totalTimeoutMs ?? TOTAL_TIMEOUT_MS;
   const deadline = Date.now() + totalMs;
   const host     = hostOf(url);
+  if (opts.signal?.aborted) return null;
 
   // Short-circuit a host that is already known dead or known too slow.
   // Returning null is exactly what a failed request returns, so every caller's
@@ -316,7 +319,9 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
 
   await acquire();
   try {
+    if (opts.signal?.aborted) return null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (opts.signal?.aborted) return null;
       // Out of clock before this attempt can even start. The host consumed the
       // whole budget and answered nothing — that is precisely what the breaker
       // exists to remember, so record it before leaving.
@@ -336,6 +341,9 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
       // deadline real instead of advisory. Aborting during the body makes
       // res.json() reject, which the catch below sees as a timeout.
       const controller = new AbortController();
+      const abortFromCaller = () => controller.abort();
+      opts.signal?.addEventListener("abort", abortFromCaller, { once: true });
+      if (opts.signal?.aborted) abortFromCaller();
       const timeoutId = setTimeout(() => controller.abort(), attemptMs);
 
       let shouldRetry = false;
@@ -367,6 +375,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
         if (!res.ok) return null;
 
         const data = (await res.json()) as T;
+        if (opts.signal?.aborted) return null;
         const elapsed = Date.now() - attemptStartedAt;
 
         // THE FIX. This used to be an unconditional success. A 10-second reply
@@ -388,6 +397,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
         pruneCache();
         return data;
       } catch (error) {
+        if (opts.signal?.aborted) return null;
         const timedOut =
           error instanceof Error &&
           (error.name === "TimeoutError" || error.name === "AbortError");
@@ -408,6 +418,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
         }
       } finally {
         clearTimeout(timeoutId);
+        opts.signal?.removeEventListener("abort", abortFromCaller);
       }
 
       if (shouldRetry) {
@@ -434,6 +445,7 @@ export async function resilientJson<T>(
   url:  string,
   opts: FetchOpts = {},
 ): Promise<T | null> {
+  if (opts.signal?.aborted) return null;
   const ttl    = opts.cacheTtlMs ?? MEM_TTL_MS;
   const cached = memCache.get(url);
   if (cached) {
@@ -448,22 +460,24 @@ export async function resilientJson<T>(
     }
   }
 
-  // Single-flight: if the same URL is already being fetched, await that one.
-  const existing = inFlightByUrl.get(url);
+  // Caller-scoped deadlines bypass single-flight so one request cannot abort a
+  // different request's shared fetch. Ordinary callers retain URL coalescing.
+  const useSingleFlight = opts.signal === undefined;
+  const existing = useSingleFlight ? inFlightByUrl.get(url) : undefined;
   if (existing) return (await existing) as T | null;
 
   const promise = performRequest<T>(url, opts)
     .then((data) => {
-      if (data === null) {
+      if (data === null && !opts.signal?.aborted) {
         memCache.set(url, { at: Date.now(), data: null, ok: false });
         pruneCache();
       }
       return data;
     })
     .finally(() => {
-      inFlightByUrl.delete(url);
+      if (useSingleFlight) inFlightByUrl.delete(url);
     });
 
-  inFlightByUrl.set(url, promise);
+  if (useSingleFlight) inFlightByUrl.set(url, promise);
   return promise;
 }

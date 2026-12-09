@@ -10,6 +10,7 @@ import {
   createUniversalAskOrchestrator,
   type MockSourceAdapter,
   type MockSourceAdapterResponse,
+  type OracleOrchestratorEvent,
 } from "./oracleOrchestrator";
 import {
   clearFixtureIdCache,
@@ -511,6 +512,71 @@ describe("real provider adapters through Universal Ask", () => {
     expect(failureReasons(result, "goals_scored")).toContain("environment-unreachable");
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("lookupevent.php");
+  });
+
+  it("opens the circuit after two actual TheSportsDB HTTP 403 attempts in one orchestrator", async () => {
+    const { context, calls } = makeContext({
+      http: async () => ({
+        status: "http-error",
+        httpStatus: 403,
+        body: "Access denied",
+      }),
+    });
+    const adapter = adapterFor("TheSportsDB", THESPORTSDB_MATCH, context);
+    let now = NOW;
+    const orchestrator = createUniversalAskOrchestrator({
+      now: () => now,
+      cooldown_ms: 30_000,
+    });
+    const firstEvents: OracleOrchestratorEvent[] = [];
+    const secondEvents: OracleOrchestratorEvent[] = [];
+    const askOnce = (on_event: (event: OracleOrchestratorEvent) => void) =>
+      orchestrator.ask({ fixture: FIXTURE, requested_fields: ["goals_scored"] }, [adapter], {
+        global_deadline_ms: 1_000,
+        on_event,
+      }).completion;
+
+    const first = await askOnce((event) => firstEvents.push(event));
+    expect(first.fields.goals_scored?.status).toBe("exhausted");
+    expect(orchestrator.circuit_breakers.getState("TheSportsDB")).toEqual({
+      status: "closed",
+      consecutive_failures: 1,
+    });
+    expect(firstEvents.some((event) => event.type === "circuit-opened")).toBe(false);
+
+    now += 1;
+    const second = await askOnce((event) => secondEvents.push(event));
+    expect(second.fields.goals_scored?.failures.map(({ reason }) => reason))
+      .toContain("environment-unreachable");
+    expect(calls).toHaveLength(2);
+    expect(calls.every(({ url }) => url.includes("/lookupevent.php?id=88003"))).toBe(true);
+    expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+    expect(orchestrator.circuit_breakers.getState("TheSportsDB")).toEqual({
+      status: "open",
+      consecutive_failures: 2,
+      cooldown_until_ms: now + 30_000,
+    });
+
+    const sourceEventSequence = secondEvents
+      .filter((event) => "source_name" in event && event.source_name === "TheSportsDB")
+      .map((event) => event.type);
+    expect(sourceEventSequence).toEqual([
+      "source-started",
+      "field-failed",
+      "source-failed",
+      "circuit-opened",
+    ]);
+
+    const failedIndex = secondEvents.findIndex((event) =>
+      event.type === "source-failed" && event.source_name === "TheSportsDB" &&
+      event.http_status === 403,
+    );
+    const openedIndex = secondEvents.findIndex((event) =>
+      event.type === "circuit-opened" && event.source_name === "TheSportsDB" &&
+      event.consecutive_failures === 2,
+    );
+    expect(failedIndex).toBeGreaterThanOrEqual(0);
+    expect(openedIndex).toBeGreaterThan(failedIndex);
   });
 
   it("enforces TheSportsDB's 30-request rolling window before making the 31st request", async () => {

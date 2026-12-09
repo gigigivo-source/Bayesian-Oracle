@@ -268,9 +268,13 @@ interface OddsFetchOutcome {
 }
 
 /** GET with an 8s timeout. Never throws — returns null on any transport error. */
-async function oddsGet(path: string): Promise<OddsFetchOutcome | null> {
+async function oddsGet(path: string, signal?: AbortSignal): Promise<OddsFetchOutcome | null> {
+  if (signal?.aborted) return null;
   const url = `${ODDS_API_BASE}${path}`;
   const controller = new AbortController();
+  const abortFromCaller = () => controller.abort();
+  signal?.addEventListener("abort", abortFromCaller, { once: true });
+  if (signal?.aborted) abortFromCaller();
   const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
     const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
@@ -297,6 +301,7 @@ async function oddsGet(path: string): Promise<OddsFetchOutcome | null> {
     return null;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", abortFromCaller);
   }
 }
 
@@ -422,6 +427,8 @@ async function writeCache(
  * body is unparseable. The caller must fall back to Bzzoiro Consensus.
  */
 export interface FetchLeagueRealOddsOptions {
+  /** Abort this provider request when the owning match deadline expires. */
+  signal?: AbortSignal;
   /**
    * Skip the VA persistent cache when a caller (e.g. the match engine) is not
    * configured with a database. The provider request remains quota-cached by
@@ -480,7 +487,7 @@ export async function fetchLeagueRealOdds(
     `&oddsFormat=decimal` +
     `&dateFormat=iso`;
 
-  const outcome = await oddsGet(path);
+  const outcome = await oddsGet(path, options.signal);
   if (!outcome || !outcome.ok || outcome.rows === null) {
     console.log(
       `[VA][odds-api] ${leagueSlug} fetch failed (${outcome ? `HTTP ${outcome.status}` : "network error/timeout"})` +

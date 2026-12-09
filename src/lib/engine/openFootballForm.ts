@@ -119,32 +119,44 @@ export function withOpenFootballRecentForm(
   };
 }
 
-async function loadSeasonMatches(leagueSlug: string, season: string): Promise<HistoricalMatch[]> {
+async function loadSeasonMatches(
+  leagueSlug: string,
+  season: string,
+  signal?: AbortSignal,
+): Promise<HistoricalMatch[]> {
+  if (signal?.aborted) return [];
   const key = `${leagueSlug}|${season}`;
   const now = Date.now();
   const cached = seasonMatchCache.get(key);
   if (cached && cached.expiresAt > now) return cached.matches;
 
-  const active = seasonMatchInFlight.get(key);
+  // Do not let one request's deadline cancel another request's shared fetch.
+  const active = signal ? undefined : seasonMatchInFlight.get(key);
   if (active) return active;
 
-  const request = loadMatchesFromOpenfootball(leagueSlug, [season])
+  const request = loadMatchesFromOpenfootball(leagueSlug, [season], signal)
     .then(({ matches, notes }) => {
-      seasonMatchCache.set(key, {
-        matches,
-        expiresAt: Date.now() + OPENFOOTBALL_FORM_TTL_MS,
-      });
-      if (matches.length === 0 && notes.length > 0) {
+      if (!signal?.aborted) {
+        seasonMatchCache.set(key, {
+          matches,
+          expiresAt: Date.now() + OPENFOOTBALL_FORM_TTL_MS,
+        });
+      }
+      if (!signal?.aborted && matches.length === 0 && notes.length > 0) {
         console.warn(`[engine][form] OpenFootball returned no completed ${leagueSlug} ${season} results: ${notes.join("; ")}`);
       }
       return matches;
     })
     .catch((error: unknown) => {
-      console.warn(`[engine][form] OpenFootball history unavailable for ${leagueSlug} ${season}: ${String(error)}`);
+      if (!signal?.aborted) {
+        console.warn(`[engine][form] OpenFootball history unavailable for ${leagueSlug} ${season}: ${String(error)}`);
+      }
       return [];
     })
-    .finally(() => seasonMatchInFlight.delete(key));
-  seasonMatchInFlight.set(key, request);
+    .finally(() => {
+      if (!signal) seasonMatchInFlight.delete(key);
+    });
+  if (!signal) seasonMatchInFlight.set(key, request);
   return request;
 }
 
@@ -157,8 +169,9 @@ export async function loadOpenFootballRecentForm(
   fixture: FixtureLite,
   summary: MatchSummary | null,
   cutoffDate = fixture.date,
+  options: { signal?: AbortSignal } = {},
 ): Promise<MatchSummary | null> {
-  if (fixture.state !== "pre" || (isUsableForm(summary?.homeForm) && isUsableForm(summary?.awayForm))) {
+  if (options.signal?.aborted || fixture.state !== "pre" || (isUsableForm(summary?.homeForm) && isUsableForm(summary?.awayForm))) {
     return summary;
   }
   if (!OPENFOOTBALL_CODES[fixture.leagueSlug]) return summary;
@@ -166,6 +179,6 @@ export async function loadOpenFootballRecentForm(
   const cutoff = new Date(cutoffDate);
   if (Number.isNaN(cutoff.getTime())) return summary;
   const season = seasonCodes(cutoff, 1)[0];
-  const matches = await loadSeasonMatches(fixture.leagueSlug, season);
+  const matches = await loadSeasonMatches(fixture.leagueSlug, season, options.signal);
   return withOpenFootballRecentForm(fixture, summary, matches, cutoffDate);
 }

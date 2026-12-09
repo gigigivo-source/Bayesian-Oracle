@@ -146,6 +146,8 @@ export interface OracleVersionedResult {
 export interface OracleAskOptions {
   /** Initial-response budget in milliseconds; background enrichment continues. */
   global_deadline_ms: number;
+  /** Optional owning request deadline; aborts active adapters and defers unresolved fields. */
+  signal?: AbortSignal;
   on_event?: (event: OracleOrchestratorEvent) => void;
   on_version?: (result: OracleVersionedResult) => void;
 }
@@ -589,6 +591,7 @@ export function createUniversalAskOrchestrator(
         scheduled: ScheduledSource,
         waveNumber: number,
       ): Promise<void> => {
+        if (askOptions.signal?.aborted) return;
         const { adapter, fields } = scheduled;
         safeEmit(askOptions, {
           type: "source-started",
@@ -598,6 +601,20 @@ export function createUniversalAskOrchestrator(
         });
 
         const controller = new AbortController();
+        const globalAbortToken = Symbol("global-deadline-abort");
+        const requestSignal = askOptions.signal;
+        let removeGlobalAbortListener = () => {};
+        const globalAbort = requestSignal
+          ? new Promise<typeof globalAbortToken>((resolve) => {
+              const onAbort = () => {
+                controller.abort();
+                resolve(globalAbortToken);
+              };
+              removeGlobalAbortListener = () => requestSignal.removeEventListener("abort", onAbort);
+              requestSignal.addEventListener("abort", onAbort, { once: true });
+              if (requestSignal.aborted) onAbort();
+            })
+          : new Promise<typeof globalAbortToken>(() => {});
         let timeoutExpired = false;
         let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
         const timeout = new Promise<never>((_resolve, reject) => {
@@ -609,12 +626,15 @@ export function createUniversalAskOrchestrator(
         });
 
         try {
-          const response = await Promise.race([
-            Promise.resolve().then(() => adapter.fetch({ fixture: request.fixture, fields }, {
+          const responsePromise: Promise<MockSourceAdapterResponse | typeof globalAbortToken> = (async () => {
+            if (requestSignal?.aborted) return globalAbortToken;
+            return adapter.fetch({ fixture: request.fixture, fields }, {
               signal: controller.signal,
-            })),
-            timeout,
-          ]);
+            });
+          })();
+          const responseOrAbort = await Promise.race([responsePromise, timeout, globalAbort]);
+          if (responseOrAbort === globalAbortToken || requestSignal?.aborted) return;
+          const response = responseOrAbort;
 
           if (response.kind === "failure") {
             if (response.http_status === 403 && !adapter.fallback_only) {
@@ -757,6 +777,7 @@ export function createUniversalAskOrchestrator(
             }
           }
         } catch {
+          if (askOptions.signal?.aborted) return;
           const reason: EligibleSourceFailureReason = timeoutExpired
             ? "timeout"
             : "environment-unreachable";
@@ -789,6 +810,7 @@ export function createUniversalAskOrchestrator(
           }
         } finally {
           if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+          removeGlobalAbortListener();
         }
       };
 
@@ -881,21 +903,33 @@ export function createUniversalAskOrchestrator(
       };
 
       const execute = async (): Promise<void> => {
+        const requestSignal = askOptions.signal;
         let deadlineExpired = false;
         let firstWavePromise: Promise<void> = Promise.resolve();
 
         if (waves.length > 0) {
           firstWavePromise = runWave(waves[0], 1);
           let deadlineHandle: ReturnType<typeof setTimeout> | undefined;
-          const deadline = new Promise<"deadline">((resolve) => {
+          let removeGlobalDeadlineListener = () => {};
+          const configuredDeadline = new Promise<"deadline">((resolve) => {
             deadlineHandle = setTimeout(() => resolve("deadline"), askOptions.global_deadline_ms);
           });
+          const globalDeadline = requestSignal
+            ? new Promise<"deadline">((resolve) => {
+                const onAbort = () => resolve("deadline");
+                removeGlobalDeadlineListener = () => requestSignal.removeEventListener("abort", onAbort);
+                requestSignal.addEventListener("abort", onAbort, { once: true });
+                if (requestSignal.aborted) onAbort();
+              })
+            : new Promise<never>(() => {});
           const firstWaveFinished = firstWavePromise.then(() => "wave-finished" as const);
-          const winner = await Promise.race([firstWaveFinished, deadline]);
-          deadlineExpired = winner === "deadline";
+          const winner = await Promise.race([firstWaveFinished, configuredDeadline, globalDeadline]);
+          deadlineExpired = winner === "deadline" || Boolean(requestSignal?.aborted);
           if (deadlineHandle !== undefined) clearTimeout(deadlineHandle);
+          removeGlobalDeadlineListener();
         }
 
+        deadlineExpired = deadlineExpired || Boolean(askOptions.signal?.aborted);
         const initialResult = buildSnapshot(1, deadlineExpired);
         safeEmit(askOptions, {
           type: "initial-result",
@@ -906,17 +940,21 @@ export function createUniversalAskOrchestrator(
         safePublish(askOptions, initialResult);
         resolveInitial(initialResult);
 
-        // A deadline only gates the initial response. Timed/circuit-bounded
-        // background waves continue so usable evidence can produce v2.
+        // The orchestrator's initial-response budget may allow later bounded
+        // waves, but an owning route abort stops all outstanding provider work.
         await firstWavePromise;
         for (let index = 1; index < waves.length; index += 1) {
+          if (askOptions.signal?.aborted) break;
           await runWave(waves[index], index + 1);
         }
-        for (let index = 0; index < fallbackSources.length; index += 1) {
-          await runFallback(fallbackSources[index], waves.length + index + 1);
+        if (!askOptions.signal?.aborted) {
+          for (let index = 0; index < fallbackSources.length; index += 1) {
+            if (askOptions.signal?.aborted) break;
+            await runFallback(fallbackSources[index], waves.length + index + 1);
+          }
         }
 
-        const finalState = buildSnapshot(2, deadlineExpired);
+        const finalState = buildSnapshot(2, deadlineExpired || Boolean(askOptions.signal?.aborted));
         if (!statesDiffer(initialResult, finalState)) {
           resolveCompletion(initialResult);
           return;

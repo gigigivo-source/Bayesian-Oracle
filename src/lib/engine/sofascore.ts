@@ -14,8 +14,8 @@ import type { FormGame, TeamForm } from "../espn";
 const ESPN = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 const CORE = "https://sports.core.api.espn.com/v2/sports/soccer";
 
-async function ej<T>(url: string): Promise<T | null> {
-  return resilientJson<T>(url, { revalidate: 3600, cacheTtlMs: 3600 * 1000 });
+async function ej<T>(url: string, signal?: AbortSignal): Promise<T | null> {
+  return resilientJson<T>(url, { revalidate: 3600, cacheTtlMs: 3600 * 1000, signal });
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -144,6 +144,7 @@ interface OneMatch {
 export async function findTeamId(
   teamName:    string,
   preferSlug?: string,
+  signal?: AbortSignal,
 ): Promise<{ id: string; slug: string } | null> {
   const target = teamName.toLowerCase();
   const slugs  = [
@@ -156,7 +157,8 @@ export async function findTeamId(
   for (const slug of slugs) {
     if (tried.has(slug)) continue;
     tried.add(slug);
-    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${slug}/teams`);
+    if (signal?.aborted) return null;
+    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${slug}/teams`, signal);
     const teams = data?.sports?.[0]?.leagues?.[0]?.teams ?? [];
     for (const t of teams) {
       const names = [t.team?.displayName, t.team?.shortDisplayName, t.team?.abbreviation]
@@ -183,7 +185,8 @@ export async function findTeamId(
   for (const lg of LEAGUES) {
     if (tried.has(lg.slug)) continue;
     tried.add(lg.slug);
-    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${lg.slug}/teams`);
+    if (signal?.aborted) return null;
+    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${lg.slug}/teams`, signal);
     const teams = data?.sports?.[0]?.leagues?.[0]?.teams ?? [];
     for (const t of teams) {
       const names = [t.team?.displayName, t.team?.shortDisplayName]
@@ -212,8 +215,9 @@ async function matchStatsForTeam(
   slug:    string,
   eventId: string,
   teamId:  string,
+  signal?: AbortSignal,
 ): Promise<OneMatch | null> {
-  const data  = await ej<EspnSummaryBox>(`${ESPN}/${slug}/summary?event=${eventId}`);
+  const data  = await ej<EspnSummaryBox>(`${ESPN}/${slug}/summary?event=${eventId}`, signal);
   const teams = data?.boxscore?.teams;
   if (!teams || teams.length < 2) return null;
 
@@ -264,11 +268,12 @@ export async function buildTeamStatProfile(
   teamName:    string,
   preferSlug?: string,
   beforeDate?: string,
+  signal?: AbortSignal,
 ): Promise<TeamStatProfile | null> {
   const lastN = 20;
   const cutoff = beforeDate === undefined ? null : Date.parse(beforeDate);
-  if (cutoff !== null && !Number.isFinite(cutoff)) return null;
-  const resolved = await findTeamId(teamName, preferSlug);
+  if (signal?.aborted || (cutoff !== null && !Number.isFinite(cutoff))) return null;
+  const resolved = await findTeamId(teamName, preferSlug, signal);
   if (!resolved) return null;
   const { id, slug } = resolved;
 
@@ -276,8 +281,10 @@ export async function buildTeamStatProfile(
   const yr = cutoff === null ? new Date().getFullYear() : new Date(cutoff).getUTCFullYear();
   let events: NonNullable<EspnScheduleResponse["events"]> = [];
   for (const season of [yr, yr - 1]) {
+    if (signal?.aborted) return null;
     const sched = await ej<EspnScheduleResponse>(
       `${ESPN}/${slug}/teams/${id}/schedule?season=${season}`,
+      signal,
     );
     const seasonEvents = sched?.events ?? [];
     if (cutoff === null) {
@@ -310,9 +317,10 @@ export async function buildTeamStatProfile(
   const CONCURRENCY = 8;
   const rows: OneMatch[] = [];
   for (let i = 0; i < finished.length; i += CONCURRENCY) {
+    if (signal?.aborted) return null;
     const batch = finished.slice(i, i + CONCURRENCY);
     const results = await Promise.all(
-      batch.map((e) => matchStatsForTeam(slug, e.id!, id).catch(() => null)),
+      batch.map((e) => matchStatsForTeam(slug, e.id!, id, signal).catch(() => null)),
     );
     for (const st of results) {
       if (st && Object.values(st).some((value) => value !== null)) rows.push(st);
@@ -373,19 +381,22 @@ export async function buildHistoricalTeamForm(
   preferSlug: string | undefined,
   beforeDate: string,
   lastN = 5,
+  signal?: AbortSignal,
 ): Promise<TeamForm | null> {
   const cutoff = Date.parse(beforeDate);
-  if (!Number.isFinite(cutoff)) return null;
+  if (signal?.aborted || !Number.isFinite(cutoff)) return null;
 
-  const resolved = await findTeamId(teamName, preferSlug);
+  const resolved = await findTeamId(teamName, preferSlug, signal);
   if (!resolved) return null;
   const { id, slug } = resolved;
 
   const yr = new Date(cutoff).getUTCFullYear();
   const events: NonNullable<EspnScheduleResponse["events"]> = [];
   for (const season of [yr, yr - 1]) {
+    if (signal?.aborted) return null;
     const sched = await ej<EspnScheduleResponse>(
       `${ESPN}/${slug}/teams/${id}/schedule?season=${season}`,
+      signal,
     );
     events.push(...(sched?.events ?? []));
   }

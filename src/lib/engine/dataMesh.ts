@@ -31,8 +31,8 @@ function fdKey(): string {
   return process.env.FOOTBALL_DATA_KEY ?? "";
 }
 
-async function j<T>(url: string, headers: Record<string, string> = {}): Promise<T | null> {
-  return resilientJson<T>(url, { headers, revalidate: 3600, cacheTtlMs: 3600 * 1000 });
+async function j<T>(url: string, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<T | null> {
+  return resilientJson<T>(url, { headers, revalidate: 3600, cacheTtlMs: 3600 * 1000, signal });
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -75,11 +75,15 @@ interface EspnCoreStats {
 async function espnCoreSeasonStats(
   leagueSlug: string,
   teamId: string,
+  signal?: AbortSignal,
 ): Promise<ProviderStat | null> {
   const yr = new Date().getFullYear();
   for (const season of [yr, yr - 1]) {
+    if (signal?.aborted) return null;
     const d = await j<EspnCoreStats>(
       `${ESPN_CORE}/leagues/${leagueSlug}/seasons/${season}/types/1/teams/${teamId}/statistics/0`,
+      {},
+      signal,
     );
     const cats = d?.splits?.categories;
     if (!cats) continue;
@@ -110,9 +114,13 @@ interface TsdbTeam {
 
 async function tsdbResolve(
   teamName: string,
+  signal?: AbortSignal,
 ): Promise<{ tsdbId?: string; espnId?: string } | null> {
+  if (signal?.aborted) return null;
   const d = await j<TsdbTeam>(
     `${TSDB}/searchteams.php?t=${encodeURIComponent(teamName)}`,
+    {},
+    signal,
   );
   const t = d?.teams?.[0];
   if (!t) return null;
@@ -149,24 +157,29 @@ export async function buildMeshProfile(
   teamName:   string,
   leagueSlug: string,
   beforeDate?: string,
+  signal?: AbortSignal,
 ): Promise<MeshProfile | null> {
   const providers: string[] = [];
+  if (signal?.aborted) return null;
 
   // Provider 1: ESPN per-match boxscore distributions (primary).
-  const base = await buildTeamStatProfile(teamName, leagueSlug, beforeDate).catch(() => null);
+  const base = await buildTeamStatProfile(teamName, leagueSlug, beforeDate, signal).catch(() => null);
+  if (signal?.aborted) return null;
   if (base) providers.push("ESPN Boxscore");
 
   // Provider 4: resolve cross-provider IDs via TheSportsDB. Resolution alone
   // does not contribute match statistics, so it is deliberately not listed in
   // `providers` (which is reserved for sources that supplied profile data).
-  const ids = await tsdbResolve(teamName).catch(() => null);
+  const ids = await tsdbResolve(teamName, signal).catch(() => null);
+  if (signal?.aborted) return null;
 
   // Provider 2: ESPN Core season aggregates (second independent ESPN signal).
   const espnId = base?.teamId ?? ids?.espnId;
   let core: ProviderStat | null = null;
   // Current season aggregates cannot be reconstructed as of a past cutoff.
   if (espnId && beforeDate === undefined) {
-    core = await espnCoreSeasonStats(leagueSlug, espnId).catch(() => null);
+    core = await espnCoreSeasonStats(leagueSlug, espnId, signal).catch(() => null);
+    if (signal?.aborted) return null;
     if (core) providers.push(core.provider);
   }
 
@@ -248,7 +261,9 @@ export async function getCachedMeshProfile(
   teamName:   string,
   leagueSlug: string,
   beforeDate?: string,
+  signal?: AbortSignal,
 ): Promise<MeshProfile | null> {
+  if (signal?.aborted) return null;
   // The persistent profile cache is optional. Without DATABASE_URL the old
   // module-level connection throw made this whole module fail to load; keep the
   // same fail-soft behaviour now that `@/db` is lazy. The provider walk still
@@ -260,13 +275,13 @@ export async function getCachedMeshProfile(
 
   // Current cache entries are not point-in-time snapshots. Never read or
   // overwrite them for a cutoff request.
-  if (beforeDate !== undefined) return buildMeshProfile(teamName, leagueSlug, beforeDate);
+  if (beforeDate !== undefined) return buildMeshProfile(teamName, leagueSlug, beforeDate, signal);
 
   if (!process.env.DATABASE_URL) {
     const hit = memoryCache.get(key);
     if (hit && Date.now() < hit.expires) return hit.profile;
-    const fresh = await buildMeshProfile(teamName, leagueSlug);
-    if (fresh) memoryCache.set(key, { profile: fresh, expires: Date.now() + PROFILE_TTL_MS });
+    const fresh = await buildMeshProfile(teamName, leagueSlug, undefined, signal);
+    if (fresh && !signal?.aborted) memoryCache.set(key, { profile: fresh, expires: Date.now() + PROFILE_TTL_MS });
     return fresh;
   }
 
@@ -278,6 +293,7 @@ export async function getCachedMeshProfile(
       .where(eq(teamProfiles.teamKey, key))
       .orderBy(desc(teamProfiles.updatedAt))
       .limit(1);
+    if (signal?.aborted) return null;
     const row = rows[0];
     if (row && Date.now() - new Date(row.updatedAt).getTime() < PROFILE_TTL_MS) {
       return row.profile as MeshProfile;
@@ -287,8 +303,9 @@ export async function getCachedMeshProfile(
   }
 
   // 2. Fetch fresh from the provider mesh.
-  const fresh = await buildMeshProfile(teamName, leagueSlug);
-  if (!fresh) return null;
+  if (signal?.aborted) return null;
+  const fresh = await buildMeshProfile(teamName, leagueSlug, undefined, signal);
+  if (!fresh || signal?.aborted) return null;
 
   // 3. Persist — best-effort upsert by team key.
   try {
@@ -297,6 +314,7 @@ export async function getCachedMeshProfile(
       .from(teamProfiles)
       .where(eq(teamProfiles.teamKey, key))
       .limit(1);
+    if (signal?.aborted) return null;
 
     if (existing[0]) {
       await db

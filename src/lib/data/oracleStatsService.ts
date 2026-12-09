@@ -128,6 +128,8 @@ export interface OracleStatsFetchOptions {
   global_deadline_ms?: number;
   /** Offline/test source mesh; when present, no registered provider or Academy adapter is constructed. */
   provider_adapters?: readonly OracleStatsProviderAdapter[];
+  /** Owning route deadline; aborts active provider HTTP calls and preserves deferred lifecycle. */
+  signal?: AbortSignal;
 }
 
 export interface OracleSourceReadiness {
@@ -336,12 +338,17 @@ function sanitizedUrl(url: string): string {
 function createSourceContext(
   sourceName: OracleProviderSourceName,
   runtime: SourceRuntimeTrace,
+  signal?: AbortSignal,
 ): SourceContext {
   return {
     http: async (url, options) => {
       const started = Date.now();
       const timeoutMs = Math.min(options?.timeoutMs ?? MAX_SOURCE_TIMEOUT_MS, MAX_SOURCE_TIMEOUT_MS);
-      const result = await fetchWithTimeout(url, { ...options, timeoutMs });
+      const result = await fetchWithTimeout(url, {
+        ...options,
+        timeoutMs,
+        signal: options?.signal ?? signal,
+      });
       runtime.http.push({
         url: sanitizedUrl(url),
         status: result.status,
@@ -794,7 +801,7 @@ export async function fetchOracleStats(
   options: OracleStatsFetchOptions = {},
 ): Promise<OracleStatsFetchResult> {
   const cacheKey = oracleStatsCacheKey(match, options);
-  const cacheEnabled = options.provider_adapters === undefined;
+  const cacheEnabled = options.provider_adapters === undefined && options.signal === undefined;
   if (cacheEnabled && !options.force) {
     const cached = peekOracleStats(match, options);
     if (cached) return cached;
@@ -855,7 +862,7 @@ async function runOracleStatsAsk(
           match,
           priority,
           now: Date.now,
-          context_for_source: (source) => createSourceContext(source, runtimeFor(source)),
+          context_for_source: (source) => createSourceContext(source, runtimeFor(source), options.signal),
           on_payload: (event) => payloads.set(event.source_name, event),
         }),
         ...pythonBypassAdapters,
@@ -880,6 +887,7 @@ async function runOracleStatsAsk(
       adapters,
       {
         global_deadline_ms: Math.max(1, options.global_deadline_ms ?? DEFAULT_INITIAL_DEADLINE_MS),
+        signal: options.signal,
         on_event: (event) => {
           events.push(event);
           console.log("[DIAGNOSTIC] oracleOrchestrator event", event);
@@ -969,7 +977,7 @@ async function runOracleStatsAsk(
     from_cache: false,
   };
 
-  if (result.stats && injectedAdapters === undefined) {
+  if (result.stats && injectedAdapters === undefined && options.signal === undefined) {
     resultCache.set(cacheKey, {
       result: cloneResult(result, false),
       expires_at: Date.now() + CACHE_TTL_MS,

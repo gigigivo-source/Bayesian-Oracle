@@ -594,12 +594,37 @@ interface RankingPayload {
  * (fixture, summary, bookOdds, multiBookOdds) live at the top level; the
  * per-mode prediction / boxscore / valueBets live under `rankings`.
  */
+interface RouteFieldLifecycle {
+  status: "complete" | "deferred" | "failed";
+  label: "Complete" | "Pending" | "Failed";
+  reason?: "global-deadline-expired";
+}
+
+interface MatchRouteLifecycle {
+  deadline_ms: number;
+  elapsed_ms: number;
+  deadline_expired: boolean;
+  fields: {
+    summary: RouteFieldLifecycle;
+    recent_form: RouteFieldLifecycle;
+    live_stats: RouteFieldLifecycle;
+    bookmaker_odds: RouteFieldLifecycle;
+    real_match_enrichment: RouteFieldLifecycle;
+    ranking_modes: Partial<Record<RankingMode, RouteFieldLifecycle>>;
+    persistence: RouteFieldLifecycle;
+  };
+}
+
+const MATCH_DETAIL_RANKING_MODES: readonly RankingMode[] = ["A", "B", "C", "D"];
+
 interface MatchAllRankingsResponse {
   fixture: FixtureLite;
   summary: MatchSummary | null;
   bookOdds: BookmakerOdds | null;
   multiBookOdds: Array<{ bookmaker: string; homeOdds: number; drawOdds: number; awayOdds: number }>;
-  rankings: Record<RankingMode, RankingPayload>;
+  rankings: Partial<Record<RankingMode, RankingPayload>>;
+  lifecycle?: MatchRouteLifecycle;
+  partial?: boolean;
 }
 
 // ─── In-memory cache (per-eventId, 30-minute TTL) ────────────────────────────
@@ -612,7 +637,9 @@ interface CachedRankings {
   summary: MatchSummary | null;
   bookOdds: BookmakerOdds | null;
   multiBookOdds: MatchAllRankingsResponse["multiBookOdds"];
-  rankings: Record<RankingMode, RankingPayload>;
+  rankings: Partial<Record<RankingMode, RankingPayload>>;
+  lifecycle?: MatchRouteLifecycle;
+  partial?: boolean;
   /** Epoch ms when this entry was last (re)hydrated from the API. */
   timestamp: number;
 }
@@ -750,11 +777,15 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           error: d.error ?? null,
           durationMs: Date.now() - requestStartedAt,
         });
-        if (d.error || !d.rankings) {
+        const receivedModes = MATCH_DETAIL_RANKING_MODES.filter((mode) => Boolean(d.rankings?.[mode]));
+        const partial = d.partial ?? d.lifecycle?.deadline_expired ?? false;
+        if (d.error || !d.rankings || (receivedModes.length === 0 && !partial)) {
           console.error("[DIAGNOSTIC] MatchDetail API payload rejected", {
             eventId: fx.id,
             error: d.error ?? "Oracle returned no rankings.",
             hasRankings: Boolean(d.rankings),
+            receivedModes,
+            partial,
           });
           setError(d.error ?? "Oracle returned no rankings.");
           setLoading(false);
@@ -766,9 +797,13 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           bookOdds: d.bookOdds ?? null,
           multiBookOdds: d.multiBookOdds ?? [],
           rankings: d.rankings,
+          lifecycle: d.lifecycle,
+          partial,
           timestamp: Date.now(),
         };
-        setCachedRankings(entry);
+        // A deferred response is useful to render but should not poison the
+        // 30-minute cache; the user can retry the unfinished ranking modes.
+        if (!partial) setCachedRankings(entry);
         setCached(entry);
         setDataSource("api");
         setLoading(false);
@@ -796,6 +831,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
 
   // Derived view for the currently-selected ranking mode — purely client-side.
   const activePayload: RankingPayload | null = cached?.rankings[selectedMode] ?? null;
+  const selectedModeLifecycle = cached?.lifecycle?.fields.ranking_modes[selectedMode];
   const result = activePayload?.prediction ?? null;
   // Keep the display Top-1 populated from the ranked list if an older or
   // partial response omitted the dedicated top1 array.
@@ -1025,6 +1061,10 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             </div>
           ) : null}
         </div>
+
+        {!loading && cached?.partial ? (
+          <RouteLifecyclePanel lifecycle={cached.lifecycle} />
+        ) : null}
 
         {loading ? (
           <div className="rounded-lg bg-slate-900 p-10 text-center text-slate-200">
@@ -1513,6 +1553,26 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               </Section>
             </div>
           </div>
+        ) : cached?.partial ? (
+          <div role="status" className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-6 text-sm text-amber-100">
+            <div className="mb-2 font-mono font-bold">
+              {selectedModeLifecycle?.label ?? "Pending"} — ranking {selectedMode}
+            </div>
+            <p className="text-amber-100/80">
+              {selectedModeLifecycle?.reason === "global-deadline-expired"
+                ? "The 15-second match deadline was reached before this ranking mode finished. Completed modes and shared data are still available above."
+                : selectedModeLifecycle?.status === "failed"
+                  ? "This ranking mode did not finish successfully. Other completed modes remain available; refresh to retry."
+                  : "No prediction for this ranking mode was returned yet. Refresh to retry the unfinished work."}
+            </p>
+            <button
+              type="button"
+              onClick={() => loadRankings(fixture, true)}
+              className={`${IX_BASE} mt-3 rounded-full border border-amber-400/40 bg-amber-400/10 px-3 py-1.5 font-mono text-xs font-bold text-amber-100 hover:bg-amber-400/20`}
+            >
+              Retry pending analysis
+            </button>
+          </div>
         ) : null}
       </div>
     </div>
@@ -1527,6 +1587,52 @@ const MODE_LABEL: Record<RankingMode, string> = {
   C: "C (Hybrid)",
   D: "D (Consensus)",
 };
+
+function RouteLifecyclePanel({ lifecycle }: { lifecycle?: MatchRouteLifecycle }) {
+  if (!lifecycle) {
+    return (
+      <div role="status" className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">
+        Partial response received. Some match enrichment or ranking work is still pending; use Refresh All to retry.
+      </div>
+    );
+  }
+
+  const sharedFields: Array<[string, RouteFieldLifecycle]> = [
+    ["Summary", lifecycle.fields.summary],
+    ["Recent form", lifecycle.fields.recent_form],
+    ["Live stats", lifecycle.fields.live_stats],
+    ["Bookmaker odds", lifecycle.fields.bookmaker_odds],
+    ["Match enrichment", lifecycle.fields.real_match_enrichment],
+    ["Persistence", lifecycle.fields.persistence],
+  ];
+  const statusClass = (field?: RouteFieldLifecycle) => field?.status === "complete"
+    ? "text-emerald-300"
+    : field?.status === "failed"
+      ? "text-rose-300"
+      : "text-amber-200";
+
+  return (
+    <div role="status" className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-mono">
+        <strong>Partial match response · {lifecycle.deadline_expired ? "deadline reached" : "some work incomplete"}</strong>
+        <span className="text-amber-100/70">{lifecycle.elapsed_ms} ms / {lifecycle.deadline_ms} ms</span>
+      </div>
+      <div className="flex flex-wrap gap-x-3 gap-y-1">
+        {sharedFields.map(([label, field]) => (
+          <span key={label} className={statusClass(field)}>{label}: {field.label}</span>
+        ))}
+        {MATCH_DETAIL_RANKING_MODES.map((mode) => {
+          const field = lifecycle.fields.ranking_modes[mode];
+          return (
+            <span key={mode} className={statusClass(field)}>
+              Ranking {mode}: {field?.label ?? "Not reported"}
+            </span>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 function isRenderableTopPick(market: Market | undefined): market is Market {
   return !!market && (

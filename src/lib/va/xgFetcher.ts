@@ -96,7 +96,8 @@ function getApiKey(): string {
 }
 
 /** Shared GET with 8s timeout. Returns parsed JSON or null on any failure (fail soft). */
-async function bzGet<T>(path: string): Promise<T | null> {
+async function bzGet<T>(path: string, signal?: AbortSignal): Promise<T | null> {
+  if (signal?.aborted) return null;
   const key = getApiKey();
   if (!key) {
     if (!warnedNoKey) {
@@ -107,6 +108,9 @@ async function bzGet<T>(path: string): Promise<T | null> {
   }
   const url = `${BZOOIRO_BASE}${path}`;
   const controller = new AbortController();
+  const abortFromCaller = () => controller.abort();
+  signal?.addEventListener("abort", abortFromCaller, { once: true });
+  if (signal?.aborted) abortFromCaller();
   const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
     const res = await fetch(url, {
@@ -125,6 +129,7 @@ async function bzGet<T>(path: string): Promise<T | null> {
     return null;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", abortFromCaller);
   }
 }
 
@@ -204,7 +209,8 @@ function sideXg(side: BzStatsSide | undefined): number | null {
  * sides are null. A one-sided result returns that side as null and the other
  * as-is. Successful responses are cached in memory for CACHE_TTL_MS.
  */
-export async function fetchMatchXg(eventId: string): Promise<XgResult | null> {
+export async function fetchMatchXg(eventId: string, signal?: AbortSignal): Promise<XgResult | null> {
+  if (signal?.aborted) return null;
   const idTrim = eventId.trim();
   if (!idTrim || !/^\d+$/.test(idTrim)) return null;
   if (!getApiKey()) {
@@ -219,7 +225,8 @@ export async function fetchMatchXg(eventId: string): Promise<XgResult | null> {
   if (hit) return hit;
 
   const path = `/events/${encodeURIComponent(idTrim)}/stats/`;
-  const data = await bzGet<BzStatsResponse>(path);
+  const data = await bzGet<BzStatsResponse>(path, signal);
+  if (signal?.aborted) return null;
   const home = sideXg(data?.stats?.home);
   const away = sideXg(data?.stats?.away);
   if (home === null && away === null) {
@@ -245,8 +252,9 @@ export async function fetchMatchXg(eventId: string): Promise<XgResult | null> {
 export async function fetchTeamXgAverage(
   teamId: number,
   lastN: number = 5,
+  signal?: AbortSignal,
 ): Promise<TeamXgAverage | null> {
-  if (!getApiKey()) return null;
+  if (signal?.aborted || !getApiKey()) return null;
   if (!Number.isFinite(teamId) || teamId <= 0) return null;
   const limit = Math.min(Math.max(Math.floor(lastN) || 5, 1), 20);
 
@@ -255,13 +263,15 @@ export async function fetchTeamXgAverage(
   if (hit) return hit;
 
   const path = `/events/?team_id=${encodeURIComponent(String(teamId))}&status=finished&limit=${limit}`;
-  const data = await bzGet<BzPage<BzTeamEventRow> | BzTeamEventRow[]>(path);
+  const data = await bzGet<BzPage<BzTeamEventRow> | BzTeamEventRow[]>(path, signal);
+  if (signal?.aborted) return null;
   const rows: BzTeamEventRow[] = Array.isArray(data) ? data : (data?.results ?? []);
 
   let forSum = 0;
   let againstSum = 0;
   let samples = 0;
   for (const e of rows.slice(0, limit)) {
+    if (signal?.aborted) return null;
     const id = asNum(e.id);
     if (id === null) continue;
     const homeId = asNum(e.home_team_id);
@@ -269,7 +279,7 @@ export async function fetchTeamXgAverage(
     const side = homeId === teamId ? "home" : awayId === teamId ? "away" : null;
     if (side === null) continue; // not this team's match — never guess the side
 
-    const xg = await fetchMatchXg(String(id));
+    const xg = await fetchMatchXg(String(id), signal);
     if (!xg) continue; // no xG data for that match (not finished / uncovered)
     const xgFor = side === "home" ? xg.homeXg : xg.awayXg;
     const xgAgainst = side === "home" ? xg.awayXg : xg.homeXg;
@@ -279,6 +289,7 @@ export async function fetchTeamXgAverage(
     samples++;
   }
 
+  if (signal?.aborted) return null;
   if (samples === 0) {
     console.log(`[VA][Bzzoiro] team ${teamId}: no finished matches with xG in last ${limit}`);
     return null;
@@ -305,10 +316,11 @@ export async function fetchMatchTeamXg(
   homeTeamId: number,
   awayTeamId: number,
   lastN: number = 5,
+  signal?: AbortSignal,
 ): Promise<{ home: TeamXgAverage | null; away: TeamXgAverage | null }> {
   const [home, away] = await Promise.all([
-    fetchTeamXgAverage(homeTeamId, lastN),
-    fetchTeamXgAverage(awayTeamId, lastN),
+    fetchTeamXgAverage(homeTeamId, lastN, signal),
+    fetchTeamXgAverage(awayTeamId, lastN, signal),
   ]);
   return { home, away };
 }
@@ -319,7 +331,8 @@ export async function fetchMatchTeamXg(
  * unusable, the request fails, or neither team id is present. Cached per
  * event id for CACHE_TTL_MS.
  */
-export async function fetchEventDetail(eventId: string): Promise<BzEventDetail | null> {
+export async function fetchEventDetail(eventId: string, signal?: AbortSignal): Promise<BzEventDetail | null> {
+  if (signal?.aborted) return null;
   const idTrim = eventId.trim();
   if (!idTrim || !/^\d+$/.test(idTrim)) return null;
   if (!getApiKey()) return null;
@@ -327,7 +340,8 @@ export async function fetchEventDetail(eventId: string): Promise<BzEventDetail |
   const hit = cached(eventDetailByEvent, idTrim);
   if (hit) return hit;
 
-  const data = await bzGet<BzEventDetailResponse>(`/events/${encodeURIComponent(idTrim)}/`);
+  const data = await bzGet<BzEventDetailResponse>(`/events/${encodeURIComponent(idTrim)}/`, signal);
+  if (signal?.aborted) return null;
   const homeTeamId = asNum(data?.home_team_id);
   const awayTeamId = asNum(data?.away_team_id);
   if (homeTeamId === null && awayTeamId === null) return null;

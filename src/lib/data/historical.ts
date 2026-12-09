@@ -811,6 +811,7 @@ export function fullTimeScore(score: unknown): [number, number] | null {
 export async function loadMatchesFromOpenfootball(
   leagueSlug: string | null,
   seasons: string[],
+  signal?: AbortSignal,
 ): Promise<{ matches: HistoricalMatch[]; notes: string[] }> {
   const repo = process.env.HISTORICAL_OPENFOOTBALL_REPO ?? OPENFOOTBALL_REPO;
   const code = leagueSlug ? OPENFOOTBALL_CODES[leagueSlug] : undefined;
@@ -821,11 +822,13 @@ export async function loadMatchesFromOpenfootball(
   const matches: HistoricalMatch[] = [];
   const notes: string[] = [];
   for (const season of seasons) {
+    if (signal?.aborted) break;
     const url = `https://api.github.com/repos/${repo}/contents/${season}/${code}.json`;
     const response = await fetchWithTimeout(url, {
       text: true,
       timeoutMs: GITHUB_TIMEOUT_MS,
       headers: { Accept: "application/vnd.github.raw+json" },
+      signal,
     });
     if (response.status !== "ok" || typeof response.data !== "string") {
       notes.push(`${season}: ${response.status}`);
