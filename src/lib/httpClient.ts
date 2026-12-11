@@ -34,10 +34,13 @@ const TOTAL_TIMEOUT_MS = Number(process.env.HTTP_TOTAL_TIMEOUT_MS ?? 12000);
 //      as a FAILURE and discarded, so it trips the breaker instead of being
 //      treated as a win.
 //
-// 3000ms: past that a mobile user has noticed. Callers may pass a lower
-// timeoutMs; raising it above the ceiling requires an explicit number, which
-// keeps the exception visible in review instead of buried in a default.
-const HARD_REQUEST_TIMEOUT_MS = Number(process.env.HTTP_HARD_TIMEOUT_MS ?? 3000);
+// The shared request path may run for up to 60 seconds, but its whole-call
+// deadline and the Oracle's per-source deadline still apply. Callers may pass
+// a lower timeoutMs; this cap is never raised above the source budget.
+const HARD_REQUEST_TIMEOUT_MS = Math.min(
+  Math.max(1, Number(process.env.HTTP_HARD_TIMEOUT_MS ?? 60_000)),
+  60_000,
+);
 
 /**
  * The timeout actually applied to one fetch attempt.
@@ -307,8 +310,8 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
 
   // Short-circuit a host that is already known dead or known too slow.
   // Returning null is exactly what a failed request returns, so every caller's
-  // `.catch(() => [])` path keeps working — it just no longer costs 3 seconds
-  // to find out. This is the breaker doing its job on the request path.
+  // `.catch(() => [])` path keeps working — the breaker no longer waits for a
+  // per-request timeout before short-circuiting a known-dead upstream.
   if (hostIsOpen(host) || slowHostIsOpen(host)) return null;
 
   // A timeout earns exactly ONE retry; anything else earns the caller's budget.

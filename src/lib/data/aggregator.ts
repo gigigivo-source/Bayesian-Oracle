@@ -111,11 +111,14 @@ const SOURCE_ENV_REQUIREMENTS: Partial<Record<StatSourceName, string[]>> = {
 };
 
 /**
- * Per-source fetch budget. The repository constitution sets a hard 3000 ms
- * ceiling on external calls; a source that cannot answer inside it is treated
- * as unavailable (the walk moves on), never allowed to stall the fixture.
+ * Per-source fetch budget. Every provider is capped at the shared 60-second
+ * request bound; a timeout is recorded and the walk continues to the next feed.
  */
-const DEFAULT_SOURCE_TIMEOUT_MS = Number(process.env.STATS_SOURCE_TIMEOUT_MS) || 3_000;
+const MAX_SOURCE_TIMEOUT_MS = 60_000;
+const DEFAULT_SOURCE_TIMEOUT_MS = Math.min(
+  Math.max(1, Number(process.env.STATS_SOURCE_TIMEOUT_MS) || MAX_SOURCE_TIMEOUT_MS),
+  MAX_SOURCE_TIMEOUT_MS,
+);
 const DEFAULT_COOLDOWN_MS = 5 * 60_000;
 /** Max sources fetched concurrently inside one priority level. */
 const PARALLEL_LEVEL_CAP = 4;
@@ -504,7 +507,10 @@ export class StatsAggregator {
     // When handlers are injected (tests) they REPLACE the registry entirely, so
     // a unit test never touches the network through an unlisted real source.
     this.handlers = opts.handlers ? opts.handlers : SOURCE_HANDLERS;
-    this.sourceTimeoutMs = opts.sourceTimeoutMs ?? DEFAULT_SOURCE_TIMEOUT_MS;
+    this.sourceTimeoutMs = Math.min(
+      Math.max(1, opts.sourceTimeoutMs ?? DEFAULT_SOURCE_TIMEOUT_MS),
+      MAX_SOURCE_TIMEOUT_MS,
+    );
     this.cooldownMs = opts.rateLimitCooldownMs ?? DEFAULT_COOLDOWN_MS;
     this.cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.logSink = opts.log ?? ((m) => console.log(m));

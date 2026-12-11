@@ -642,11 +642,11 @@ describe("StatsAggregator priority and readiness", () => {
   });
 });
 
-// ─── Parallel walk + 3000 ms ceiling ─────────────────────────────────────────
+// ─── Parallel walk + 60-second source bound ──────────────────────────────────
 //
 // The serial chain cost up to (sources × timeout) per fixture. The walk is now
-// priority-batched and fetches each level concurrently, and the per-source
-// budget is the constitution's 3000 ms ceiling.
+// priority-batched and fetches each level concurrently, with a bounded 60-second
+// per-source timeout recorded before continuing to the next provider.
 
 describe("StatsAggregator parallel walk", () => {
   it("fetches sources at the same priority level concurrently", async () => {
@@ -696,9 +696,10 @@ describe("StatsAggregator parallel walk", () => {
     expect(order).toEqual(["SportScore", "FBref"]);
   });
 
-  it("defaults the per-source budget to the 3000 ms constitution ceiling", async () => {
+  it("caps the per-source budget at the 60-second request bound", async () => {
     const src = readFileSync(join(process.cwd(), "src/lib/data/aggregator.ts"), "utf8");
-    expect(src).toMatch(/STATS_SOURCE_TIMEOUT_MS\)\s*\|\|\s*3_000/);
-    expect(src).not.toMatch(/12_000/);
+    expect(src).toContain("const MAX_SOURCE_TIMEOUT_MS = 60_000");
+    expect(src).toContain("MAX_SOURCE_TIMEOUT_MS");
+    expect(src).not.toMatch(/\|\|\s*3_000/);
   });
 });

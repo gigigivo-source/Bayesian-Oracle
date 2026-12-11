@@ -204,7 +204,7 @@ describe("Universal Ask orchestration", () => {
     expect(initialIndex).toBeLessThan(secondWaveIndex);
   });
 
-  it("enforces the 3000 ms source ceiling and aborts the timed-out mock", async () => {
+  it("enforces the 60000 ms source ceiling and aborts the timed-out mock", async () => {
     vi.useFakeTimers();
     let observedSignal: AbortSignal | undefined;
     let completionSettled = false;
@@ -212,7 +212,7 @@ describe("Universal Ask orchestration", () => {
     const source = mockSource({
       source_name: "SlowMock",
       supports: ["team_xG"],
-      timeout_ms: 20_000,
+      timeout_ms: 60_000,
       fetch: async (_request, context) => {
         observedSignal = context.signal;
         return neverCompletes;
@@ -227,7 +227,7 @@ describe("Universal Ask orchestration", () => {
       completionSettled = true;
     });
 
-    expect(MAX_SOURCE_TIMEOUT_MS).toBe(3_000);
+    expect(MAX_SOURCE_TIMEOUT_MS).toBe(60_000);
     await vi.advanceTimersByTimeAsync(MAX_SOURCE_TIMEOUT_MS - 1);
     expect(completionSettled).toBe(false);
     await vi.advanceTimersByTimeAsync(1);

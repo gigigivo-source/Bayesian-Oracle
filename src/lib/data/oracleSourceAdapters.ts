@@ -49,7 +49,7 @@ export interface OracleSourceAdapterFactoryOptions {
   on_payload?: (event: OracleSourcePayloadEvent) => void;
   /** Injectable clock for deterministic provenance in tests. */
   now?: () => number;
-  /** Per-provider request budget; every value is capped at the 3000 ms ceiling. */
+  /** Per-provider request budget; every value is capped at the 60-second ceiling. */
   timeout_ms?: Partial<Record<OracleProviderSourceName, number>>;
 }
 
@@ -63,7 +63,7 @@ interface ProviderRegistration {
 /**
  * The registry's default order remains the compatibility merge priority.
  * Batches of four keep a fixture's outbound fan-out bounded; the orchestrator
- * still applies its 3-second cap to every adapter and source HTTP call.
+ * applies the explicit 60-second cap to each adapter and source HTTP call.
  */
 const DEFAULT_PROVIDER_PROFILE: Record<OracleProviderSourceName, {
   speed_tier: SourceSpeedTier;
@@ -219,8 +219,8 @@ function providerRegistrations(priority?: readonly string[]): ProviderRegistrati
     const handler = SOURCE_HANDLERS[source_name];
     if (!handler) return [];
     const profile = DEFAULT_PROVIDER_PROFILE[source_name];
-    // Priority affects the compatibility merge order. Speed tiers also keep
-    // the provider batches bounded while preserving the requested first wave.
+    // Priority affects the compatibility merge order. Speed tiers control
+    // bounded waves; reliability breaks ties within each tier.
     const speed_tier: SourceSpeedTier = index < 4 ? "fast" : index < 8 ? "standard" : "slow";
     return [{
       source_name,

@@ -23,12 +23,16 @@ import type { DeepStatsVector, PredictionQualification } from "@/lib/engine/type
 import { assessAdvancedMetricQualification } from "@/lib/engine/qualification";
 import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
 import { fetchRealMatchEnrichment, mergeMarketOdds, missingOddsSides, type RealMatchEnrichment } from "@/lib/data/matchEnrichment";
+import { fetchLiveContextSources, type LiveContextSourceEvent } from "@/lib/data/liveContextAdapters";
+import type { OracleOrchestratorEvent } from "@/lib/data/oracleOrchestrator";
+import { getOracleSourceManifestSnapshot } from "@/lib/data/sources/oracleManifest";
 
 export const dynamic = "force-dynamic";
-/** Application-level cutoff returns partial data at 15 seconds; this is the platform hard ceiling. */
-export const maxDuration = 60;
+/** Maximum runtime required by the opt-in bounded SSE source walk. */
+export const maxDuration = 300;
 
-const MATCH_ROUTE_DEADLINE_MS = 15_000;
+const MATCH_JSON_ROUTE_DEADLINE_MS = 15_000;
+const MATCH_STREAM_ROUTE_DEADLINE_MS = 300_000;
 
 type RouteFieldStatus = "complete" | "deferred" | "failed";
 interface RouteFieldLifecycle {
@@ -52,9 +56,13 @@ interface MatchRouteLifecycle {
   };
 }
 
+type MatchProgressEvent = Record<string, unknown> & { type: string };
+type MatchProgressSink = (event: MatchProgressEvent) => void;
+
 interface RouteDeadline {
   readonly signal: AbortSignal;
   readonly startedAt: number;
+  readonly deadlineMs: number;
   remainingMs(): number;
   run<T>(work: (signal: AbortSignal) => Promise<T>, fallback: T): Promise<{
     value: T;
@@ -63,13 +71,23 @@ interface RouteDeadline {
   dispose(): void;
 }
 
-function createRouteDeadline(deadlineMs = MATCH_ROUTE_DEADLINE_MS): RouteDeadline {
+function createRouteDeadline(
+  deadlineMs = MATCH_JSON_ROUTE_DEADLINE_MS,
+  parentSignals: readonly AbortSignal[] = [],
+): RouteDeadline {
   const controller = new AbortController();
   const startedAt = Date.now();
   const timer = setTimeout(() => controller.abort(), deadlineMs);
+  const parentAbortHandlers = parentSignals.map((signal) => {
+    const abort = () => controller.abort();
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    return { signal, abort };
+  });
   return {
     signal: controller.signal,
     startedAt,
+    deadlineMs,
     remainingMs: () => Math.max(0, deadlineMs - (Date.now() - startedAt)),
     async run<T>(work: (signal: AbortSignal) => Promise<T>, fallback: T) {
       if (controller.signal.aborted) return { value: fallback, status: "deferred" as const };
@@ -94,7 +112,10 @@ function createRouteDeadline(deadlineMs = MATCH_ROUTE_DEADLINE_MS): RouteDeadlin
         removeAbortListener();
       }
     },
-    dispose: () => clearTimeout(timer),
+    dispose: () => {
+      clearTimeout(timer);
+      for (const { signal, abort } of parentAbortHandlers) signal.removeEventListener("abort", abort);
+    },
   };
 }
 
@@ -102,6 +123,14 @@ function routeFieldLifecycle(status: RouteFieldStatus): RouteFieldLifecycle {
   return status === "deferred"
     ? { status, label: "Pending", reason: "global-deadline-expired" }
     : { status, label: status === "failed" ? "Failed" : "Complete" };
+}
+
+function emitProgress(sink: MatchProgressSink | undefined, event: MatchProgressEvent): void {
+  try {
+    sink?.(event);
+  } catch {
+    // Client disconnects and UI observers must not affect match processing.
+  }
 }
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
@@ -237,6 +266,7 @@ async function runEngineForMode(
   rankingMode: RankingMode,
   enrichment: RealMatchEnrichment,
   signal?: AbortSignal,
+  onSourceEvent?: (event: OracleOrchestratorEvent) => void,
 ): Promise<EngineResult> {
   return runEngineFromRealWithProfiles(
     fixture,
@@ -244,7 +274,7 @@ async function runEngineForMode(
     liveStats,
     rankingMode,
     undefined,
-    { signal, enrichment },
+    { signal, enrichment, onSourceEvent },
   );
 }
 
@@ -1155,7 +1185,11 @@ function enrichPredictionWithMonteCarlo(
   }
 }
 
-async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Promise<Response> {
+async function handlePostWithDeadline(
+  req: Request,
+  budget: RouteDeadline,
+  onProgress?: MatchProgressSink,
+): Promise<Response> {
   // Ranking mode: ?ranking=A|B|C|D|all — A = Classic 11-factor, B = 12-Factor,
   // C = Hybrid (A+B averaged), D = Consensus, "all" returns every mode in a single response.
   const rankingRequest = parseRankingMode(req);
@@ -1211,13 +1245,15 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
     persistence: routeFieldLifecycle("complete"),
   };
   const lifecycle = (): MatchRouteLifecycle => ({
-    deadline_ms: MATCH_ROUTE_DEADLINE_MS,
+    deadline_ms: budget.deadlineMs,
     elapsed_ms: Date.now() - budget.startedAt,
     deadline_expired: budget.signal.aborted,
     fields,
   });
 
   const summaryStartedAt = Date.now();
+  emitProgress(onProgress, { type: "phase", phase: "summary", status: "fetching" });
+  emitProgress(onProgress, { type: "source-started", source_name: "ESPN" });
   console.log("[DIAGNOSTIC] /api/match fetching ESPN summary", { eventId: fixture.id, leagueSlug: fixture.leagueSlug });
   const summaryOutcome = await budget.run(
     (signal) => fetchSummary(fixture.leagueSlug, fixture.id, { signal }),
@@ -1230,6 +1266,23 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
     found: Boolean(fetchedSummary),
     status: summaryOutcome.status,
     durationMs: Date.now() - summaryStartedAt,
+  });
+  emitProgress(onProgress, {
+    type: "source-result",
+    source_name: "ESPN",
+    status: fetchedSummary ? "succeeded"
+      : summaryOutcome.status === "deferred" ? "skipped"
+        : summaryOutcome.status === "failed" ? "failed" : "no-data",
+    detail: fetchedSummary ? "ESPN fixture summary returned."
+      : summaryOutcome.status === "deferred" ? "ESPN summary was deferred by the request deadline."
+        : summaryOutcome.status === "failed" ? "ESPN summary request failed."
+          : "ESPN summary returned no data.",
+    data_points: fetchedSummary ? 1 : 0,
+  });
+  emitProgress(onProgress, {
+    type: "phase",
+    phase: "summary",
+    status: fetchedSummary ? "complete" : summaryOutcome.status === "complete" ? "no-data" : summaryOutcome.status,
   });
 
   const initialOdds = mergeMarketOdds(fetchedSummary?.odds ?? null, fixture.odds ?? null);
@@ -1248,7 +1301,8 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
   // These fixture-level enrichments can progress independently after summary.
   // Each races the same request deadline, so completed values are retained while
   // unfinished work is explicitly returned as Deferred/Pending.
-  const [formOutcome, liveStatsOutcome, oddsOutcome, enrichmentOutcome] = await Promise.all([
+  emitProgress(onProgress, { type: "phase", phase: "context", status: "fetching" });
+  const [formOutcome, liveStatsOutcome, oddsOutcome, enrichmentOutcome, contextOutcome] = await Promise.all([
     budget.run(
       (signal) => loadOpenFootballRecentForm(fixture, fetchedSummary, fixture.date, { signal }),
       fetchedSummary,
@@ -1269,16 +1323,42 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
       }),
       deferredEnrichment,
     ),
+    budget.run(
+      (signal) => fetchLiveContextSources(fixture, signal, (event: LiveContextSourceEvent) => {
+        emitProgress(onProgress, { type: "source-event", sourceEvent: event });
+      }),
+      { fpl: null, weather: null, attempts: [] },
+    ),
   ]);
 
   const summary = formOutcome.value;
   const liveStats = liveStatsOutcome.value;
   const { bookOdds, multiBookOdds } = oddsOutcome.value;
   const sharedEnrichment = enrichmentOutcome.value;
+  const contextSources = contextOutcome.value;
   if (formOutcome.status !== "complete") fields.recent_form = routeFieldLifecycle(formOutcome.status);
   if (liveStatsOutcome.status !== "complete") fields.live_stats = routeFieldLifecycle(liveStatsOutcome.status);
   if (oddsOutcome.status !== "complete") fields.bookmaker_odds = routeFieldLifecycle(oddsOutcome.status);
   if (enrichmentOutcome.status !== "complete") fields.real_match_enrichment = routeFieldLifecycle(enrichmentOutcome.status);
+  for (const attempt of sharedEnrichment.attempts) {
+    emitProgress(onProgress, {
+      type: "source-result",
+      source_name: attempt.source,
+      status: attempt.status === "used" ? "succeeded"
+        : attempt.status === "error" ? "failed"
+          : attempt.status === "skipped" ? "skipped" : "no-data",
+      detail: attempt.detail,
+      data_points: attempt.status === "used" ? 1 : 0,
+    });
+  }
+  for (const attempt of contextSources.attempts) {
+    console.log(`[DIAGNOSTIC] /api/match context source ${attempt.source}: ${attempt.status} — ${attempt.detail}`);
+  }
+  emitProgress(onProgress, {
+    type: "phase",
+    phase: "context",
+    status: contextOutcome.status === "complete" ? "complete" : contextOutcome.status,
+  });
   console.log("[DIAGNOSTIC] /api/match fixture enrichment completed", {
     eventId: fixture.id,
     foundSummary: Boolean(summary),
@@ -1305,12 +1385,21 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
     modes,
     sharedEnrichmentAttempts: sharedEnrichment.attempts.length,
   });
+  emitProgress(onProgress, { type: "phase", phase: "oracle-sources", status: "fetching" });
   const modesOutcome = await budget.run(async (signal) => {
     await Promise.all(modes.map(async (mode) => {
       const modeStartedAt = Date.now();
       console.log("[DIAGNOSTIC] /api/match engine mode started", { eventId: fixture.id, mode });
       try {
-        const result = await runEngineForMode(fixture, summary, liveStats, mode, sharedEnrichment, signal);
+        const result = await runEngineForMode(
+          fixture,
+          summary,
+          liveStats,
+          mode,
+          sharedEnrichment,
+          signal,
+          (event) => emitProgress(onProgress, { type: "oracle-source-event", sourceEvent: event }),
+        );
         if (signal.aborted) return;
         predictions.set(mode, result);
         console.log("[DIAGNOSTIC] /api/match engine mode completed", {
@@ -1340,6 +1429,11 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
         ? routeFieldLifecycle("deferred")
         : routeFieldLifecycle("failed");
   }
+  emitProgress(onProgress, {
+    type: "phase",
+    phase: "oracle-sources",
+    status: modesOutcome.status === "complete" ? "complete" : modesOutcome.status,
+  });
   console.log("[DIAGNOSTIC] /api/match engine mode stage returned", {
     eventId: fixture.id,
     completedModes: [...predictions.keys()],
@@ -1521,10 +1615,15 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
   });
 }
 
-async function handlePost(req: Request): Promise<Response> {
-  const budget = createRouteDeadline();
+async function handlePost(
+  req: Request,
+  onProgress?: MatchProgressSink,
+  deadlineMs = MATCH_JSON_ROUTE_DEADLINE_MS,
+  disconnectSignal?: AbortSignal,
+): Promise<Response> {
+  const budget = createRouteDeadline(deadlineMs, [req.signal, ...(disconnectSignal ? [disconnectSignal] : [])]);
   try {
-    return await handlePostWithDeadline(req, budget);
+    return await handlePostWithDeadline(req, budget, onProgress);
   } finally {
     budget.dispose();
   }
@@ -1532,13 +1631,112 @@ async function handlePost(req: Request): Promise<Response> {
 
 const monitoredHandlePost = withMonitoring("api/match", handlePost);
 
+function wantsEventStream(req: Request): boolean {
+  const url = new URL(req.url);
+  return url.searchParams.get("stream") === "1" ||
+    (req.headers.get("accept") ?? "").split(",").some((value) => value.trim().toLowerCase().startsWith("text/event-stream"));
+}
+
+function matchEventStream(req: Request, ranking: string): Response {
+  const encoder = new TextEncoder();
+  const disconnect = new AbortController();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let closed = false;
+      const send = (event: string, data: unknown): void => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        } catch {
+          closed = true;
+          disconnect.abort();
+        }
+      };
+      const heartbeat = setInterval(() => {
+        if (!closed) {
+          try {
+            controller.enqueue(encoder.encode(": keep-alive\n\n"));
+          } catch {
+            closed = true;
+            disconnect.abort();
+          }
+        }
+      }, 15_000);
+
+      send("manifest", {
+        budget_ms: MATCH_STREAM_ROUTE_DEADLINE_MS,
+        per_source_timeout_ms: 60_000,
+        sources: getOracleSourceManifestSnapshot(),
+      });
+      send("progress", { type: "phase", phase: "request", status: "starting" });
+
+      void monitoredHandlePost(
+        req,
+        (event: MatchProgressEvent) => send("progress", event),
+        MATCH_STREAM_ROUTE_DEADLINE_MS,
+        disconnect.signal,
+      ).then(async (response) => {
+        let payload: unknown;
+        const text = await response.text();
+        try {
+          payload = text ? JSON.parse(text) as unknown : null;
+        } catch {
+          payload = { error: "The match route returned a non-JSON response." };
+        }
+        const payloadRecord = typeof payload === "object" && payload !== null
+          ? payload as Record<string, unknown>
+          : {};
+        if (!response.ok || typeof payloadRecord.error === "string") {
+          send("error", { status: response.status, ...payloadRecord });
+          return;
+        }
+        send("rankings", payload);
+        send("complete", {
+          status: response.status,
+          partial: payloadRecord.partial ?? false,
+          lifecycle: payloadRecord.lifecycle ?? null,
+          ranking,
+        });
+      }).catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : "The match stream failed unexpectedly.";
+        send("error", { status: 500, error: detail });
+      }).finally(() => {
+        clearInterval(heartbeat);
+        if (!closed) {
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            // The client may have cancelled while the final event was queued.
+          }
+        }
+      });
+    },
+    cancel() {
+      disconnect.abort();
+    },
+  });
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    },
+  });
+}
+
 export async function POST(req: Request): Promise<Response> {
   const requestStartedAt = Date.now();
   const ranking = new URL(req.url).searchParams.get("ranking") ?? "default";
   console.log("[DIAGNOSTIC] /api/match request received", {
     method: req.method,
     ranking,
+    stream: wantsEventStream(req),
   });
+
+  if (wantsEventStream(req)) return matchEventStream(req, ranking);
 
   try {
     const response = await monitoredHandlePost(req);

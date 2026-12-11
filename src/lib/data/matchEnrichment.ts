@@ -320,7 +320,10 @@ async function fetchTheOddsLeagueRows(fixture: FixtureLite, signal?: AbortSignal
 }
 
 function apiFootballContext(signal?: AbortSignal): SourceContext {
-  const timeoutMs = Number(process.env.STATS_SOURCE_TIMEOUT_MS) || 3_000;
+  const timeoutMs = Math.min(
+    Math.max(1, Number(process.env.STATS_SOURCE_TIMEOUT_MS) || 60_000),
+    60_000,
+  );
   return {
     http: (url, options) => fetchWithTimeout(url, {
       ...options,

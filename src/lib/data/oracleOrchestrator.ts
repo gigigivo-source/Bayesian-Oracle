@@ -18,7 +18,8 @@ import {
   type EligibleSourceFailureReason,
 } from "./oracleContract";
 
-export const MAX_SOURCE_TIMEOUT_MS = 3_000;
+export const MAX_SOURCE_TIMEOUT_MS = 60_000;
+export const MAX_ORACLE_GLOBAL_BUDGET_MS = 300_000;
 export const CIRCUIT_BREAKER_FAILURE_THRESHOLD = 2;
 
 export type SourceSpeedTier = "fast" | "standard" | "slow";
@@ -42,9 +43,9 @@ export type MockSourceAdapterResponse =
   | { kind: "failure"; reason: MockAdapterFailureReason; http_status?: number };
 
 /**
- * Interface only: Phase 2 callers/tests inject mocks. No concrete adapters are
- * implemented here. A configured timeout may be shorter than, never greater
- * than, the global 3000 ms ceiling.
+ * Interface for concrete provider adapters and deterministic test doubles.
+ * A configured per-source timeout may be shorter than, never greater than,
+ * the 60-second source ceiling.
  */
 export interface MockSourceAdapter {
   source_name: string;
@@ -60,6 +61,12 @@ export interface MockSourceAdapter {
   fallback_on_http_status?: number;
   /** Execution method retained for downstream per-field lineage. */
   fetch_method?: "rest_api" | "python_scraper" | "local_dataset";
+  /** A no-network catalog adapter for a feed outside the canonical stat mesh. */
+  catalog_status?: {
+    catalog_id: string;
+    status: "pending" | "credential-unavailable" | "requires-scraping-infrastructure" | "integration-unavailable" | "not-attempted";
+    message: string;
+  };
   fetch: (
     request: MockSourceAdapterRequest,
     context: { signal: AbortSignal },
@@ -144,7 +151,7 @@ export interface OracleVersionedResult {
 }
 
 export interface OracleAskOptions {
-  /** Initial-response budget in milliseconds; background enrichment continues. */
+  /** Initial-response budget in milliseconds; production uses the 300-second route budget. */
   global_deadline_ms: number;
   /** Optional owning request deadline; aborts active adapters and defers unresolved fields. */
   signal?: AbortSignal;
@@ -160,6 +167,13 @@ export interface OracleAskHandle {
 }
 
 export type OracleOrchestratorEvent =
+  | {
+      type: "source-catalog-status";
+      source_name: string;
+      catalog_id: string;
+      status: "pending" | "credential-unavailable" | "requires-scraping-infrastructure" | "integration-unavailable" | "not-attempted";
+      message: string;
+    }
   | {
       type: "source-skipped";
       source_name: string;
@@ -205,6 +219,8 @@ export type OracleOrchestratorEvent =
       type: "source-succeeded";
       source_name: string;
       fields: readonly CanonicalMetricKey[];
+      /** Count of validated observations actually accepted from this source. */
+      data_points: number;
     }
   | {
       type: "circuit-opened";
@@ -256,17 +272,6 @@ function isCanonicalMetric(value: unknown): value is CanonicalMetricKey {
     value === "raw_corner_count" || value === "player_xG";
 }
 
-function reliabilityBand(reliability: number): number {
-  if (reliability >= 0.9) return 0;
-  if (reliability >= 0.7) return 1;
-  return 2;
-}
-
-/** Speed is the primary wave order; reliability selects an earlier sub-wave. */
-function sourceWaveRank(source: MockSourceAdapter): number {
-  return SPEED_RANK[source.speed_tier] * 3 + reliabilityBand(source.reliability);
-}
-
 function validateAsk(
   request: UniversalAskRequest,
   sources: readonly MockSourceAdapter[],
@@ -304,6 +309,17 @@ function validateAsk(
     }
   }
   return fields;
+}
+
+function reliabilityBand(reliability: number): number {
+  if (reliability >= 0.9) return 0;
+  if (reliability >= 0.7) return 1;
+  return 2;
+}
+
+/** Speed is the primary wave order; reliability selects an earlier sub-wave. */
+function sourceWaveRank(source: MockSourceAdapter): number {
+  return SPEED_RANK[source.speed_tier] * 3 + reliabilityBand(source.reliability);
 }
 
 function safeEmit(
@@ -480,6 +496,14 @@ export function createUniversalAskOrchestrator(
       for (const field of requestedFields) {
         attemptsByField.set(field, []);
         eligibleByField.set(field, []);
+      }
+      for (const adapter of sources) {
+        if (!adapter.catalog_status) continue;
+        safeEmit(askOptions, {
+          type: "source-catalog-status",
+          source_name: adapter.source_name,
+          ...adapter.catalog_status,
+        });
       }
 
       const relevantSources = sources
@@ -681,6 +705,7 @@ export function createUniversalAskOrchestrator(
             ? response.http_status as number
             : undefined;
           const validFields: CanonicalMetricKey[] = [];
+          let acceptedObservationCount = 0;
           const fieldFailureReasons = new Map<CanonicalMetricKey, SourceFailureReason>();
 
           for (const field of fields) {
@@ -726,6 +751,7 @@ export function createUniversalAskOrchestrator(
             }
 
             if (validCount > 0) {
+              acceptedObservationCount += validCount;
               validFields.push(field);
               if (identityMismatch) fieldFailureReasons.set(field, "identity-mismatch");
               else if (declaredFailure) fieldFailureReasons.set(field, declaredFailure);
@@ -752,6 +778,7 @@ export function createUniversalAskOrchestrator(
               type: "source-succeeded",
               source_name: adapter.source_name,
               fields: validFields,
+              data_points: acceptedObservationCount,
             });
           } else {
             const uniqueReasons = [...new Set(fieldFailureReasons.values())];

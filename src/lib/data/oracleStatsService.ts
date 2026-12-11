@@ -21,6 +21,7 @@ import {
 } from "./types";
 import {
   createUniversalAskOrchestrator,
+  MAX_ORACLE_GLOBAL_BUDGET_MS,
   MAX_SOURCE_TIMEOUT_MS,
   type MockSourceAdapter,
   type OracleVersionedResult,
@@ -46,6 +47,10 @@ import {
 import { createOracleAcademyAdapter, ORACLE_ACADEMY_SOURCE } from "./oracleAcademy";
 import { createConfiguredPythonBypassAdapters } from "./pythonScraperAdapters";
 import { SOURCE_HANDLERS, REGISTERED_SOURCES } from "./sources";
+import {
+  createOracleCatalogStatusAdapters,
+  ORACLE_LIVE_PROVIDER_NAMES,
+} from "./sources/oracleManifest";
 import { fetchWithTimeout, type HttpResult } from "./http";
 import type { SourceContext } from "./sources/context";
 import type {
@@ -69,7 +74,9 @@ export const ORACLE_TEAM_METRIC_FIELDS = [
 ] as const satisfies readonly CanonicalMetricKey[];
 
 const CACHE_TTL_MS = 2 * 60 * 60_000;
-const DEFAULT_INITIAL_DEADLINE_MS = 3_000;
+// Keep the standalone initial snapshot aligned with one source's hard ceiling;
+// the match route supplies its explicit 300-second request budget instead.
+const DEFAULT_INITIAL_DEADLINE_MS = MAX_SOURCE_TIMEOUT_MS;
 const MAX_CACHE_ENTRIES = 500;
 
 const METRIC_TO_STAT_FIELD: Partial<Record<CanonicalMetricKey, StatKey>> = {
@@ -124,8 +131,10 @@ export interface OracleStatsFetchOptions {
   priority?: readonly string[];
   /** Bypass the result cache for explicit refresh operations. */
   force?: boolean;
-  /** Initial-response deadline; all adapters still have a 3000 ms hard cap. */
+  /** Initial-result wait budget, capped at the 300-second stream request budget. */
   global_deadline_ms?: number;
+  /** Per-source activity stream; callback failures never affect source resolution. */
+  on_event?: (event: OracleOrchestratorEvent) => void;
   /** Offline/test source mesh; when present, no registered provider or Academy adapter is constructed. */
   provider_adapters?: readonly OracleStatsProviderAdapter[];
   /** Owning route deadline; aborts active provider HTTP calls and preserves deferred lifecycle. */
@@ -868,28 +877,42 @@ async function runOracleStatsAsk(
         ...pythonBypassAdapters,
       ];
   const academyAdapter = injectedAdapters ? null : createOracleAcademyAdapter({ match });
+  const activeProviderNames = new Set([
+    ...ORACLE_LIVE_PROVIDER_NAMES,
+    ...providerAdapters.map((adapter) => adapter.source_name),
+    ...(academyAdapter ? [academyAdapter.source_name] : []),
+  ]);
+  const catalogAdapters = injectedAdapters
+    ? []
+    : createOracleCatalogStatusAdapters(activeProviderNames);
   const adapters: MockSourceAdapter[] = [
     ...providerAdapters,
     ...(academyAdapter ? [academyAdapter] : []),
+    ...catalogAdapters,
   ];
 
   let versioned: OracleVersionedResult;
   const orchestratorStartedAt = Date.now();
+  const initialDeadlineMs = Math.min(
+    MAX_ORACLE_GLOBAL_BUDGET_MS,
+    Math.max(1, options.global_deadline_ms ?? DEFAULT_INITIAL_DEADLINE_MS),
+  );
   console.log("[DIAGNOSTIC] oracleOrchestrator.ask starting", {
     eventId: identity.canonical_event_id,
     requestedFields: ORACLE_TEAM_METRIC_FIELDS,
     sources: adapters.map((adapter) => adapter.source_name),
-    initialDeadlineMs: Math.max(1, options.global_deadline_ms ?? DEFAULT_INITIAL_DEADLINE_MS),
+    initialDeadlineMs,
   });
   try {
     const handle = oracleOrchestrator.ask(
       { fixture: identity, requested_fields: ORACLE_TEAM_METRIC_FIELDS },
       adapters,
       {
-        global_deadline_ms: Math.max(1, options.global_deadline_ms ?? DEFAULT_INITIAL_DEADLINE_MS),
+        global_deadline_ms: initialDeadlineMs,
         signal: options.signal,
         on_event: (event) => {
           events.push(event);
+          options.on_event?.(event);
           console.log("[DIAGNOSTIC] oracleOrchestrator event", event);
           if (event.type === "fallback-triggered") {
             console.info(

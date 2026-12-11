@@ -272,6 +272,42 @@ describe("real match source enrichment", () => {
     ]));
   });
 
+  it("forwards the match deadline signal through the short-timeout VA fallbacks", async () => {
+    vi.stubEnv("THE_ODDS_API_KEY", "odds-key");
+    vi.stubEnv("ODDS_API_KEY", "");
+    vi.stubEnv("API_FOOTBALL_KEY", "");
+    vi.stubEnv("FOOTBALL_API_KEY", "");
+    vi.stubEnv("BZOOIRO_KEY", "bzzoiro-key");
+    providers.isBzzoiroConfigured.mockReturnValue(true);
+    providers.resolveBzzoiroEvent.mockResolvedValue({
+      eventId: "bzz-5546", status: "resolved", eventsInRange: 1, relatedInRange: 1, toleranceDays: 2,
+    });
+    providers.fetchEventDetail.mockResolvedValue({ homeTeamId: 11, awayTeamId: 22 });
+    providers.fetchMatchTeamXg.mockResolvedValue({ home: null, away: null });
+    providers.fetchOddsForEvent.mockResolvedValue([]);
+
+    const controller = new AbortController();
+    await fetchRealMatchEnrichment(fixture(), null, {
+      needXg: true,
+      needOdds: true,
+      signal: controller.signal,
+    });
+
+    expect(providers.fetchLeagueRealOdds).toHaveBeenCalledWith(
+      "eng.1",
+      expect.any(Date),
+      false,
+      expect.objectContaining({ usePersistentCache: false, signal: controller.signal }),
+    );
+    expect(providers.resolveBzzoiroEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ date: fixture().date }),
+      controller.signal,
+    );
+    expect(providers.fetchEventDetail).toHaveBeenCalledWith("bzz-5546", controller.signal);
+    expect(providers.fetchMatchTeamXg).toHaveBeenCalledWith(11, 22, 5, controller.signal);
+    expect(providers.fetchOddsForEvent).toHaveBeenCalledWith("bzz-5546", controller.signal);
+  });
+
   it("records exactly which rolling xG averages met the sample threshold", async () => {
     vi.stubEnv("BZOOIRO_KEY", "test-key");
     providers.isBzzoiroConfigured.mockReturnValue(true);

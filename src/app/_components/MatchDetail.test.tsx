@@ -570,4 +570,158 @@ describe("MatchDetail null-safe rendering", () => {
     expect(rowValues("SOT per match")).toEqual(["Not reported", "Not reported"]);
     expect(rowValues("Corners per match")).toEqual(["N/A", "N/A"]);
   });
+
+  it("renders the SSE source manifest and live context/Oracle events before applying rankings", async () => {
+    rankingsCache().delete(fixture.id);
+    const rankingPayload = { prediction, boxscore: null, valueBets: [] };
+    const finalPayload = {
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings: { A: rankingPayload, B: rankingPayload, C: rankingPayload, D: rankingPayload },
+      partial: true,
+      lifecycle: {
+        deadline_ms: 300_000,
+        elapsed_ms: 300_000,
+        deadline_expired: true,
+        fields: {
+          summary: { status: "complete", label: "Complete" },
+          recent_form: { status: "complete", label: "Complete" },
+          live_stats: { status: "complete", label: "Complete" },
+          bookmaker_odds: { status: "complete", label: "Complete" },
+          real_match_enrichment: { status: "complete", label: "Complete" },
+          ranking_modes: {
+            A: { status: "complete", label: "Complete" },
+            B: { status: "complete", label: "Complete" },
+            C: { status: "complete", label: "Complete" },
+            D: { status: "complete", label: "Complete" },
+          },
+          persistence: { status: "deferred", label: "Pending", reason: "global-deadline-expired" },
+        },
+      },
+    };
+    const events: Array<[string, unknown]> = [
+      ["manifest", {
+        budget_ms: 300_000,
+        per_source_timeout_ms: 60_000,
+        sources: [{
+          id: "open-meteo",
+          name: "Open-Meteo",
+          group: "Context",
+          integration: "public-api",
+          status: "pending",
+          message: "Registered public weather feed.",
+          sourceNames: ["Open-Meteo"],
+        }, {
+          id: "api-football",
+          name: "API-Football",
+          group: "Live Statistics",
+          integration: "rest-api",
+          status: "pending",
+          message: "Registered canonical statistics feed.",
+          sourceNames: ["API-Football"],
+        }],
+      }],
+      ["progress", { type: "phase", phase: "context", status: "fetching" }],
+      ["progress", {
+        type: "source-event",
+        sourceEvent: { type: "source-started", source_name: "Open-Meteo" },
+      }],
+      ["progress", {
+        type: "source-event",
+        sourceEvent: {
+          type: "source-result",
+          source_name: "Open-Meteo",
+          status: "succeeded",
+          detail: "Open-Meteo supplied kickoff weather in Lusaka: 12°C.",
+          data_points: 2,
+        },
+      }],
+      ["progress", {
+        type: "oracle-source-event",
+        sourceEvent: {
+          type: "wave-started",
+          wave_number: 1,
+          sources: [{ source_name: "API-Football", fields: ["team_xG"] }],
+        },
+      }],
+      ["progress", {
+        type: "oracle-source-event",
+        sourceEvent: { type: "source-started", source_name: "API-Football", fields: ["team_xG"] },
+      }],
+      ["progress", {
+        type: "oracle-source-event",
+        sourceEvent: {
+          type: "source-succeeded",
+          source_name: "API-Football",
+          fields: ["team_xG"],
+          data_points: 2,
+        },
+      }],
+      ["rankings", finalPayload],
+      ["complete", { status: 200, partial: true, ranking: "all" }],
+    ];
+    const wire = events.map(([eventName, data]) =>
+      `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`,
+    ).join("");
+    const bytes = new TextEncoder().encode(wire);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let offset = 0; offset < bytes.length; offset += 37) {
+          controller.enqueue(bytes.slice(offset, offset + 37));
+        }
+        controller.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(stream, {
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+    })));
+
+    await act(async () => {
+      root?.render(createElement(MatchDetail, { fixture, onClose: vi.fn() }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    const text = container?.textContent ?? "";
+    expect(vi.mocked(fetch)).toHaveBeenCalledWith(
+      "/api/match?ranking=all",
+      expect.objectContaining({
+        headers: expect.objectContaining({ Accept: "text/event-stream" }),
+      }),
+    );
+    expect(text).toContain("Live Oracle Feed");
+    expect(text).toContain("Open-Meteo supplied kickoff weather in Lusaka: 12°C.");
+    expect(text).toContain("2 validated observation(s) accepted for team_xG.");
+    expect(text).toContain("Wave 1 started for API-Football.");
+    expect(text).toContain("Live source log");
+    expect(text).toContain("Partial match response · deadline reached");
+    expect(text).toContain("300000 ms / 300000 ms");
+    expect(text).toContain("RANK-ONLY / LOW CONFIDENCE");
+  });
+
+  it("falls back to the JSON match response when no SSE stream is returned", async () => {
+    rankingsCache().delete(fixture.id);
+    const rankingPayload = { prediction, boxscore: null, valueBets: [] };
+    const jsonPayload = {
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings: { A: rankingPayload, B: rankingPayload, C: rankingPayload, D: rankingPayload },
+      partial: false,
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(jsonPayload)));
+
+    await act(async () => {
+      root?.render(createElement(MatchDetail, { fixture, onClose: vi.fn() }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    const text = container?.textContent ?? "";
+    expect(text).toContain("Live Oracle Feed");
+    expect(text).toContain("The JSON response did not include a source manifest.");
+    expect(text).toContain("Total Goals Over 2.5");
+    expect(text).not.toContain("Failed to reach oracle.");
+  });
 });

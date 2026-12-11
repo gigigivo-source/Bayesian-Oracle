@@ -20,6 +20,7 @@ import {
   type OracleStatsProviderAdapter,
 } from "@/lib/data/oracleStatsService";
 import { createSoccerdataAdapter, type PythonScraperRunner } from "@/lib/data/pythonScraperAdapters";
+import type { OracleOrchestratorEvent } from "@/lib/data/oracleOrchestrator";
 import type { InjuryContext, RankingMode, WeatherContext } from "@/lib/engine/selector";
 import { buildRankingContext, runEngineFromReal } from "@/lib/engine/engine";
 
@@ -796,6 +797,7 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     });
 
     const response = await POST(request);
+    expect(response.headers.get("content-type")).toContain("application/json");
     const body = await response.json() as {
       bookOdds: { provider?: string } | null;
       rankings: Record<RankingMode, {
@@ -1201,6 +1203,92 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("streams the source manifest plus context and Oracle events only when requested", async () => {
+    const fixture = mockFixture();
+    routeMocks.runEngineFromRealWithProfiles.mockImplementation(async (
+      currentFixture: FixtureLite,
+      summary: MatchSummary | null,
+      _liveStats: Record<string, number> | null,
+      rankingMode: RankingMode,
+      _beforeDate: string | undefined,
+      options?: { onSourceEvent?: (event: OracleOrchestratorEvent) => void },
+    ) => {
+      if (rankingMode === "A") {
+        options?.onSourceEvent?.({
+          type: "source-started",
+          source_name: "API-Football",
+          wave_number: 1,
+          fields: ["team_xG"],
+        });
+        options?.onSourceEvent?.({
+          type: "source-succeeded",
+          source_name: "API-Football",
+          fields: ["team_xG"],
+          data_points: 2,
+        });
+      }
+      return runEngineFromReal(
+        currentFixture,
+        summary,
+        undefined,
+        { rankingMode, stats: mockStats(), context: buildRankingContext(currentFixture, summary) },
+      );
+    });
+
+    const response = await POST(new Request("http://localhost:3000/api/match?ranking=all", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "text/event-stream",
+      },
+      body: JSON.stringify({ fixture }),
+    }));
+    const text = await response.text();
+    const events = text.split(/\r?\n\r?\n/)
+      .filter((block) => block.startsWith("event: "))
+      .map((block) => {
+        const eventName = block.match(/^event: ([^\r\n]+)/)?.[1] ?? "";
+        const data = block.split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).replace(/^ /, ""))
+          .join("\n");
+        return { eventName, payload: data ? JSON.parse(data) as Record<string, unknown> : {} };
+      });
+    const progress = events
+      .filter(({ eventName }) => eventName === "progress")
+      .map(({ payload }) => payload);
+    const contextEvent = progress.find((event) => event.type === "source-event")?.sourceEvent as {
+      source_name?: string;
+    } | undefined;
+    const oracleEvent = progress.find((event) => event.type === "oracle-source-event")?.sourceEvent as {
+      source_name?: string;
+    } | undefined;
+    const finalPayload = events.find(({ eventName }) => eventName === "rankings")?.payload;
+    const completePayload = events.find(({ eventName }) => eventName === "complete")?.payload;
+    const manifest = events[0]?.payload as {
+      budget_ms?: number;
+      per_source_timeout_ms?: number;
+      sources?: Array<{ name?: string }>;
+    } | undefined;
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    expect(events[0]?.eventName).toBe("manifest");
+    expect(manifest).toMatchObject({ budget_ms: 300_000, per_source_timeout_ms: 60_000 });
+    expect(manifest?.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "FPL API" }),
+      expect.objectContaining({ name: "Open-Meteo" }),
+      expect.objectContaining({ name: "API-Football" }),
+    ]));
+    expect(events.map(({ eventName }) => eventName)).toEqual(
+      expect.arrayContaining(["progress", "rankings", "complete"]),
+    );
+    expect(contextEvent?.source_name).toBe("FPL API");
+    expect(oracleEvent?.source_name).toBe("API-Football");
+    expect(finalPayload?.partial).toBe(false);
+    expect(completePayload?.partial).toBe(false);
   });
 
   it("does not log post-match performance for Rank-Only output", async () => {

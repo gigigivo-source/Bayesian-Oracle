@@ -36,6 +36,7 @@ import {
   peekOracleStats,
   type OracleStatsFetchResult,
 } from "../data/oracleStatsService";
+import { MAX_ORACLE_GLOBAL_BUDGET_MS, type OracleOrchestratorEvent } from "../data/oracleOrchestrator";
 import type { CanonicalFixtureFieldStates } from "../data/oracleContract";
 import {
   fetchRealMatchEnrichment,
@@ -609,7 +610,11 @@ interface StatsInFlightEntry {
 }
 const statsInFlight = new Map<string, StatsInFlightEntry[]>();
 
-function fetchStatsOnce(fx: FixtureLite, signal?: AbortSignal): Promise<OracleStatsFetchResult> {
+function fetchStatsOnce(
+  fx: FixtureLite,
+  signal?: AbortSignal,
+  onSourceEvent?: (event: OracleOrchestratorEvent) => void,
+): Promise<OracleStatsFetchResult> {
   const key = `${fx.leagueSlug}|${fx.id}|${fx.state ?? ""}`;
   const entries = statsInFlight.get(key) ?? [];
   const existing = entries.find((entry) => entry.signal === signal);
@@ -617,7 +622,11 @@ function fetchStatsOnce(fx: FixtureLite, signal?: AbortSignal): Promise<OracleSt
 
   const query = statsQueryForFixture(fx);
   let entry: StatsInFlightEntry;
-  const walk = fetchOracleStats(query, signal ? { signal } : {}).catch((): OracleStatsFetchResult => ({
+  const walk = fetchOracleStats(query, signal ? {
+    signal,
+    global_deadline_ms: MAX_ORACLE_GLOBAL_BUDGET_MS,
+    on_event: onSourceEvent,
+  } : {}).catch((): OracleStatsFetchResult => ({
     stats: null,
     cacheKey: oracleStatsCacheKey(query),
     attempts: [],
@@ -645,7 +654,11 @@ export async function runEngineFromRealWithProfiles(
   liveStats?:  Record<string, number> | null,
   rankingMode?: RankingMode,
   beforeDate?: string,
-  options: { signal?: AbortSignal; enrichment?: RealMatchEnrichment } = {},
+  options: {
+    signal?: AbortSignal;
+    enrichment?: RealMatchEnrichment;
+    onSourceEvent?: (event: OracleOrchestratorEvent) => void;
+  } = {},
 ): Promise<EngineResult> {
   let profiles: RealProfiles | undefined;
   try {
@@ -730,7 +743,7 @@ export async function runEngineFromRealWithProfiles(
 
     // The full priority walk has no first-N cutoff. Partial results keep moving
     // through every registered source that could fill a still-null field.
-    statsTrace = await fetchStatsOnce(fx, options.signal);
+    statsTrace = await fetchStatsOnce(fx, options.signal, options.onSourceEvent);
   } else {
     const skipReason = hasResolvedXgPair
       ? "reported/cached xG and profiles cover required inputs; no canonical-only source can fill a missing field"

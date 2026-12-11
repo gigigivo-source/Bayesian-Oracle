@@ -323,7 +323,7 @@ function buildRankingContext(
 // odds movement) is always available to rank the full market registry, without
 // ever using simulated values. Sources are tried in a strict priority order;
 // each has its own normaliser into the unified ExternalMatchData shape, a
-// 15-second budget, a 5-minute cooldown on HTTP 429, immediate skip on
+// 60-second source bound, a 5-minute cooldown on HTTP 429, immediate skip on
 // 404/5xx, partial results are kept (first-wins per field by priority), and
 // successful responses are cached per fixture for 2 hours.
 //
@@ -485,7 +485,7 @@ const TSDB_LEAGUE_IDS: Record<string, string> = {
 
 // ─── Config (env-overridable for tests / future migrations) ──────────────────
 
-const SOURCE_TIMEOUT_MS        = 15_000;               // hard 15-second per-source budget
+const SOURCE_TIMEOUT_MS        = 60_000;               // hard 60-second per-source budget
 const RATE_LIMIT_COOLDOWN_MS   = 5 * 60_000;           // 429 → unavailable for 5 minutes
 const ENRICHMENT_CACHE_TTL_MS  = 2 * 60 * 60_000;      // 2-hour cache TTL
 
@@ -788,7 +788,7 @@ function positionForTeam(rows: TableRow[], teamName: string): number | null {
 // ─── Per-source fetchers + normalisers ───────────────────────────────────────
 // Each fetcher returns a PARTIAL ExternalMatchData (only fields it actually
 // obtained from real data — never invented), a `skip` note, or nothing thrown.
-// All requests share the source's 15-second deadline. Hard HTTP failures are
+// All requests share the source's 60-second deadline. Hard HTTP failures are
 // propagated via `status`/`hardStatus` so the orchestrator can classify the
 // attempt (and arm the 429 cooldown) accurately.
 

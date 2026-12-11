@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, useCallback } from "react";
+import { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import type { EngineResult, Market, DeepStatsVector, DeepStatsValueKey } from "@/lib/engine/types";
 import type { CanonicalMetricKey } from "@/lib/data/oracleContract";
 import type { StatField } from "@/lib/data/types";
@@ -666,6 +666,229 @@ function setCachedRankings(entry: CachedRankings): void {
   rankingsCache.set(entry.fixture.id, entry);
 }
 
+type LiveOracleSourceStatus =
+  | "pending"
+  | "fetching"
+  | "succeeded"
+  | "no-data"
+  | "failed"
+  | "timeout"
+  | "skipped"
+  | "credential-unavailable"
+  | "requires-scraping-infrastructure"
+  | "integration-unavailable"
+  | "not-attempted";
+
+interface LiveOracleSource {
+  id: string;
+  name: string;
+  group: string;
+  integration: string;
+  status: LiveOracleSourceStatus;
+  message: string;
+  sourceNames?: string[];
+}
+
+interface LiveOracleFeedLog {
+  id: number;
+  time: string;
+  source: string;
+  status: LiveOracleSourceStatus;
+  detail: string;
+}
+
+interface LiveOracleFeedState {
+  sources: LiveOracleSource[];
+  logs: LiveOracleFeedLog[];
+  phase: string;
+  elapsedMs: number;
+  budgetMs: number;
+  perSourceTimeoutMs: number;
+}
+
+const LIVE_ORACLE_STATUS_LABEL: Record<LiveOracleSourceStatus, string> = {
+  pending: "Pending",
+  fetching: "Fetching",
+  succeeded: "Success",
+  "no-data": "No data",
+  failed: "Failed",
+  timeout: "Timed out",
+  skipped: "Skipped",
+  "credential-unavailable": "Credential unavailable",
+  "requires-scraping-infrastructure": "Scraping infrastructure required",
+  "integration-unavailable": "Integration unavailable",
+  "not-attempted": "Not attempted",
+};
+
+function liveOracleStatusClass(status: LiveOracleSourceStatus): string {
+  switch (status) {
+    case "succeeded": return "border-emerald-500/40 bg-emerald-500/10 text-emerald-300";
+    case "fetching": return "border-amber-400/40 bg-amber-400/10 text-amber-200 animate-pulse";
+    case "failed":
+    case "timeout": return "border-rose-500/40 bg-rose-500/10 text-rose-300";
+    case "credential-unavailable":
+    case "requires-scraping-infrastructure":
+    case "integration-unavailable": return "border-violet-400/30 bg-violet-400/10 text-violet-200";
+    case "no-data":
+    case "skipped":
+    case "not-attempted": return "border-slate-600 bg-slate-800 text-slate-400";
+    default: return "border-sky-400/30 bg-sky-400/10 text-sky-200";
+  }
+}
+
+export function LiveOracleFeed({
+  feed,
+  loading,
+}: {
+  feed: LiveOracleFeedState;
+  loading: boolean;
+}) {
+  const total = feed.sources.length;
+  const resolved = feed.sources.filter((source) => source.status !== "pending" && source.status !== "fetching").length;
+  const succeeded = feed.sources.filter((source) => source.status === "succeeded").length;
+  const failed = feed.sources.filter((source) => source.status === "failed" || source.status === "timeout").length;
+  const percent = total === 0 ? 0 : Math.round((resolved / total) * 100);
+  const groups = [...new Set(feed.sources.map((source) => source.group))];
+
+  return (
+    <details open={loading} className="mb-4 overflow-hidden rounded-xl border border-amber-400/25 bg-slate-950/80 shadow-lg shadow-black/20">
+      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-3 px-4 py-3 marker:hidden">
+        <span className={`inline-block h-2.5 w-2.5 rounded-full ${loading ? "animate-pulse bg-amber-300" : "bg-emerald-400"}`} />
+        <span className="font-mono text-xs font-bold uppercase tracking-[0.16em] text-amber-200">
+          Live Oracle Feed
+        </span>
+        <span className="text-[11px] text-slate-400">{feed.phase}</span>
+        <span className="ml-auto font-mono text-[10px] text-slate-400">
+          {resolved}/{total} resolved · {succeeded} success · {failed} failed
+        </span>
+      </summary>
+      <div className="border-t border-slate-800 px-4 pb-4 pt-3">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-400">
+          <span>Aggregate source progress · {percent}%</span>
+          <span>Global {Math.round(feed.budgetMs / 1000)}s · per source ≤ {Math.round(feed.perSourceTimeoutMs / 1000)}s · elapsed {Math.floor(feed.elapsedMs / 1000)}s</span>
+        </div>
+        <div className="mb-4 h-1.5 overflow-hidden rounded-full bg-slate-800" role="progressbar" aria-label="Oracle source progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+          <div className="h-full rounded-full bg-gradient-to-r from-amber-400 to-emerald-400 transition-[width] duration-500" style={{ width: `${percent}%` }} />
+        </div>
+
+        {feed.sources.length === 0 ? (
+          <div className="rounded-md border border-slate-800 bg-slate-900/80 p-3 text-xs text-slate-400">
+            {loading
+              ? "Connecting to the source registry…"
+              : "The JSON response did not include a source manifest."}
+          </div>
+        ) : (
+          <div className="max-h-[430px] space-y-4 overflow-y-auto pr-1">
+            {groups.map((group) => {
+              const rows = feed.sources.filter((source) => source.group === group);
+              return (
+                <section key={group}>
+                  <h4 className="mb-2 flex items-center justify-between font-mono text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    <span>{group}</span><span>{rows.length} sources</span>
+                  </h4>
+                  <ul className="grid gap-2 sm:grid-cols-2">
+                    {rows.map((source) => (
+                      <li key={source.id} className="min-w-0 rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="min-w-0 truncate text-xs font-semibold text-slate-100" title={source.name}>{source.name}</span>
+                          <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide ${liveOracleStatusClass(source.status)}`}>
+                            {LIVE_ORACLE_STATUS_LABEL[source.status]}
+                          </span>
+                        </div>
+                        <p className="mt-1 line-clamp-2 text-[10px] leading-4 text-slate-500" title={source.message}>{source.message}</p>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="mt-4 rounded-lg border border-slate-800 bg-[#0b1019] p-3" aria-live="polite">
+          <div className="mb-2 flex items-center justify-between font-mono text-[10px] font-bold uppercase tracking-wider text-slate-400">
+            <span>Live source log</span><span>{feed.logs.length} events</span>
+          </div>
+          {feed.logs.length === 0 ? (
+            <p className="text-[10px] text-slate-600">Waiting for source activity…</p>
+          ) : (
+            <ul className="max-h-36 space-y-1 overflow-y-auto">
+              {feed.logs.slice(-12).reverse().map((entry) => (
+                <li key={entry.id} className="flex gap-2 text-[10px] leading-4">
+                  <time className="shrink-0 text-slate-600">{new Date(entry.time).toLocaleTimeString()}</time>
+                  <span className="shrink-0 text-amber-200">{entry.source}</span>
+                  <span className="shrink-0 text-slate-500">{LIVE_ORACLE_STATUS_LABEL[entry.status]}</span>
+                  <span className="min-w-0 truncate text-slate-400" title={entry.detail}>{entry.detail}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+    </details>
+  );
+}
+
+async function consumeMatchEventStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (eventName: string, payload: unknown) => void,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let complete = false;
+  const dispatch = (block: string): void => {
+    const lines = block.split(/\r\n|\r|\n/);
+    const eventName = lines.find((line) => line.startsWith("event:"))?.slice(6).trim() ?? "message";
+    const data = lines
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).replace(/^ /, ""))
+      .join("\n");
+    if (!data) return;
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(data) as unknown;
+    } catch {
+      throw new Error(`The Oracle ${eventName} event contained invalid JSON.`);
+    }
+    onEvent(eventName, payload);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      let boundary: RegExpMatchArray | null;
+      while ((boundary = /\r\n\r\n|\n\n|\r\r/.exec(buffer)) !== null) {
+        const index = boundary.index ?? 0;
+        dispatch(buffer.slice(0, index));
+        buffer = buffer.slice(index + boundary[0].length);
+      }
+      if (done) break;
+    }
+    if (buffer.trim()) dispatch(buffer);
+    complete = true;
+  } finally {
+    if (!complete) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The fetch abort or parse failure may already have cancelled the stream.
+      }
+    }
+    reader.releaseLock();
+  }
+}
+
+function feedStatusFromUnknown(status: unknown): LiveOracleSourceStatus {
+  return status === "pending" || status === "fetching" || status === "succeeded" || status === "no-data" ||
+    status === "failed" || status === "timeout" || status === "skipped" || status === "credential-unavailable" ||
+    status === "requires-scraping-infrastructure" || status === "integration-unavailable" || status === "not-attempted"
+    ? status
+    : "failed";
+}
+
 export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClose: () => void }) {
   // Selected ranking mode — A = Classic 11-factor, B = 12-Factor, C = Hybrid, D = Consensus.
   // The default is deterministic for SSR/first paint; localStorage is read only
@@ -703,6 +926,8 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [dataSource, setDataSource] = useState<"cache" | "api">("api");
+  const [oracleFeed, setOracleFeed] = useState<LiveOracleFeedState | null>(null);
+  const requestController = useRef<AbortController | null>(null);
 
   const [familyFilter, setFamilyFilter] = useState("ALL");
   const [showJson, setShowJson] = useState(false);
@@ -724,6 +949,8 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const loadRankings = useCallback((fx: FixtureLite, forceRefresh = false) => {
     const existing = forceRefresh ? null : getCachedRankings(fx.id);
     if (existing) {
+      requestController.current?.abort();
+      setOracleFeed(null);
       console.log("[DIAGNOSTIC] MatchDetail rankings cache hit", {
         eventId: fx.id,
         cacheAgeMs: Date.now() - existing.timestamp,
@@ -749,85 +976,300 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
       endpoint: "/api/match?ranking=all",
       method: "POST",
     });
-    fetch(`/api/match?ranking=all`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fixture: fx }),
-    })
-      .then((response) => {
+    requestController.current?.abort();
+    const controller = new AbortController();
+    requestController.current = controller;
+    let nextLogId = 0;
+    let finalPayload: MatchAllRankingsResponse | null = null;
+    let streamError: string | null = null;
+
+    const appendLog = (source: string, status: LiveOracleSourceStatus, detail: string) => {
+      setOracleFeed((current) => current ? {
+        ...current,
+        elapsedMs: Date.now() - requestStartedAt,
+        logs: [...current.logs, {
+          id: ++nextLogId,
+          time: new Date().toISOString(),
+          source,
+          status,
+          detail,
+        }].slice(-80),
+      } : current);
+    };
+    const updateSource = (
+      sourceName: string,
+      status: LiveOracleSourceStatus,
+      detail: string,
+      catalogId?: string,
+    ) => {
+      setOracleFeed((current) => current ? {
+        ...current,
+        elapsedMs: Date.now() - requestStartedAt,
+        sources: current.sources.map((source) =>
+          (catalogId && source.id === catalogId) ||
+          source.id === sourceName ||
+          source.name === sourceName ||
+          source.sourceNames?.includes(sourceName)
+            ? { ...source, status, message: detail }
+            : source,
+        ),
+      } : current);
+      appendLog(sourceName || catalogId || "Oracle", status, detail);
+    };
+    const handleOracleEvent = (candidate: unknown) => {
+      if (controller.signal.aborted || typeof candidate !== "object" || candidate === null) return;
+      const event = candidate as Record<string, unknown>;
+      const type = typeof event.type === "string" ? event.type : "unknown";
+      const sourceName = typeof event.source_name === "string" ? event.source_name : "Oracle";
+      const fields = Array.isArray(event.fields) ? event.fields.filter((field): field is string => typeof field === "string") : [];
+      if (type === "source-catalog-status") {
+        const status = feedStatusFromUnknown(event.status);
+        updateSource(sourceName, status, String(event.message ?? status), String(event.catalog_id ?? ""));
+      } else if (type === "source-started") {
+        updateSource(sourceName, "fetching", fields.length ? `Fetching ${fields.join(", ")}.` : "Provider request started.");
+      } else if (type === "source-succeeded") {
+        const points = typeof event.data_points === "number" ? event.data_points : 0;
+        updateSource(sourceName, "succeeded", `${points} validated observation(s) accepted for ${fields.join(", ") || "this fixture"}.`);
+      } else if (type === "source-failed") {
+        const reason = String(event.reason ?? "provider error");
+        updateSource(sourceName, reason === "timeout" ? "timeout" : "failed", `Provider failed: ${reason}.`);
+      } else if (type === "source-skipped") {
+        const reason = String(event.reason ?? "not eligible");
+        updateSource(sourceName, reason === "credential-unavailable" ? "credential-unavailable" : "skipped", `Skipped: ${reason}.`);
+      } else if (type === "wave-started") {
+        const waveNumber = typeof event.wave_number === "number" ? event.wave_number : "?";
+        const waveSources = Array.isArray(event.sources)
+          ? event.sources.flatMap((entry) =>
+              typeof entry === "object" && entry !== null && typeof (entry as Record<string, unknown>).source_name === "string"
+                ? [(entry as Record<string, unknown>).source_name as string]
+                : [],
+            )
+          : [];
+        setOracleFeed((current) => current ? {
+          ...current,
+          phase: `Oracle source wave ${waveNumber}`,
+          elapsedMs: Date.now() - requestStartedAt,
+        } : current);
+        appendLog("Oracle scheduler", "fetching", `Wave ${waveNumber} started for ${waveSources.join(", ") || "eligible sources"}.`);
+      } else if (type === "fallback-triggered") {
+        const fallback = typeof event.fallback_source_name === "string" ? event.fallback_source_name : "fallback source";
+        const triggerSources = Array.isArray(event.trigger_sources)
+          ? event.trigger_sources.filter((name): name is string => typeof name === "string")
+          : [];
+        appendLog(
+          "Oracle scheduler",
+          "fetching",
+          `HTTP ${String(event.http_status ?? "error")} triggered ${fallback} for ${fields.join(", ") || "remaining fields"}${triggerSources.length ? ` after ${triggerSources.join(", ")}` : ""}.`,
+        );
+      } else if (type === "circuit-opened") {
+        appendLog(sourceName, "skipped", `Circuit opened after ${String(event.consecutive_failures ?? "repeated")} failure(s); cooling down.`);
+      } else if (type === "field-failed") {
+        appendLog(sourceName, event.reason === "timeout" ? "timeout" : "failed", `${String(event.field ?? "field")}: ${String(event.reason ?? "provider error")}.`);
+      } else if (type === "initial-result") {
+        appendLog("Oracle stats", "succeeded", "Initial canonical stats snapshot published.");
+      } else if (type === "version-published") {
+        appendLog("Oracle stats", "succeeded", "Final canonical stats snapshot published.");
+      }
+    };
+    const handleContextEvent = (candidate: unknown) => {
+      if (controller.signal.aborted || typeof candidate !== "object" || candidate === null) return;
+      const event = candidate as Record<string, unknown>;
+      const sourceName = typeof event.source_name === "string" ? event.source_name : "Context source";
+      if (event.type === "source-started") {
+        updateSource(sourceName, "fetching", "Public context adapter request started.");
+      } else if (event.type === "source-result") {
+        const status = feedStatusFromUnknown(event.status);
+        updateSource(sourceName, status, String(event.detail ?? status));
+      }
+    };
+    const handleProgress = (candidate: unknown) => {
+      if (controller.signal.aborted || typeof candidate !== "object" || candidate === null) return;
+      const event = candidate as Record<string, unknown>;
+      if (event.type === "phase") {
+        const phase = `${String(event.phase ?? "Oracle")}: ${String(event.status ?? "working")}`;
+        setOracleFeed((current) => current ? { ...current, phase, elapsedMs: Date.now() - requestStartedAt } : current);
+      } else if (event.type === "oracle-source-event") {
+        handleOracleEvent(event.sourceEvent);
+      } else if (event.type === "source-event") {
+        handleContextEvent(event.sourceEvent);
+      } else if (event.type === "source-result") {
+        const sourceName = typeof event.source_name === "string" ? event.source_name : "Match source";
+        const status = feedStatusFromUnknown(event.status);
+        updateSource(sourceName, status, String(event.detail ?? status));
+      }
+    };
+    const finishFeed = (phase: string, status: LiveOracleSourceStatus) => {
+      setOracleFeed((current) => current ? {
+        ...current,
+        phase,
+        elapsedMs: Date.now() - requestStartedAt,
+        sources: current.sources.map((source) => source.status === "pending" || source.status === "fetching"
+          ? {
+              ...source,
+              status: status === "failed" ? "failed" : "not-attempted",
+              message: status === "failed"
+                ? "The stream ended before this source reported a result."
+                : "No provider attempt was recorded for this fixture/request.",
+            }
+          : source),
+      } : current);
+    };
+    const applyRankings = (candidate: MatchAllRankingsResponse & { error?: string }): void => {
+      const d = candidate;
+      console.log("[DIAGNOSTIC] MatchDetail response body parsed", {
+        eventId: fx.id,
+        hasRankings: Boolean(d.rankings),
+        rankingModes: Object.keys(d.rankings ?? {}),
+        error: d.error ?? null,
+        durationMs: Date.now() - requestStartedAt,
+      });
+      const receivedModes = MATCH_DETAIL_RANKING_MODES.filter((mode) => Boolean(d.rankings?.[mode]));
+      const partial = d.partial ?? d.lifecycle?.deadline_expired ?? false;
+      if (d.error || !d.rankings || (receivedModes.length === 0 && !partial)) {
+        console.error("[DIAGNOSTIC] MatchDetail API payload rejected", {
+          eventId: fx.id,
+          error: d.error ?? "Oracle returned no rankings.",
+          hasRankings: Boolean(d.rankings),
+          receivedModes,
+          partial,
+        });
+        setError(d.error ?? "Oracle returned no rankings.");
+        setLoading(false);
+        return;
+      }
+      const entry: CachedRankings = {
+        fixture: d.fixture ?? fx,
+        summary: d.summary ?? null,
+        bookOdds: d.bookOdds ?? null,
+        multiBookOdds: d.multiBookOdds ?? [],
+        rankings: d.rankings,
+        lifecycle: d.lifecycle,
+        partial,
+        timestamp: Date.now(),
+      };
+      if (!partial) setCachedRankings(entry);
+      setCached(entry);
+      setDataSource("api");
+      setLoading(false);
+      console.log("[DIAGNOSTIC] MatchDetail rankings loaded and cached", {
+        eventId: fx.id,
+        rankingModes: Object.keys(d.rankings),
+        durationMs: Date.now() - requestStartedAt,
+      });
+    };
+
+    setOracleFeed({
+      sources: [],
+      logs: [],
+      phase: "Connecting to source registry",
+      elapsedMs: 0,
+      budgetMs: 300_000,
+      perSourceTimeoutMs: 60_000,
+    });
+    void (async () => {
+      try {
+        const response = await fetch(`/api/match?ranking=all`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+          body: JSON.stringify({ fixture: fx }),
+          signal: controller.signal,
+        });
         console.log("[DIAGNOSTIC] MatchDetail HTTP response received", {
           eventId: fx.id,
           status: response.status,
           ok: response.ok,
           durationMs: Date.now() - requestStartedAt,
         });
-        if (!response.ok) {
-          console.error("[DIAGNOSTIC] MatchDetail received non-2xx response", {
-            eventId: fx.id,
-            status: response.status,
+        const contentType = (response.headers?.get?.("content-type") ?? "").toLowerCase();
+        if (contentType.includes("text/event-stream") && response.body && typeof response.body.getReader === "function") {
+          await consumeMatchEventStream(response.body, (eventName, payload) => {
+            if (controller.signal.aborted) return;
+            if (eventName === "manifest" && typeof payload === "object" && payload !== null) {
+              const manifest = payload as Record<string, unknown>;
+              const sources = Array.isArray(manifest.sources) ? manifest.sources.flatMap((entry): LiveOracleSource[] => {
+                if (typeof entry !== "object" || entry === null) return [];
+                const source = entry as Record<string, unknown>;
+                if (typeof source.id !== "string" || typeof source.name !== "string") return [];
+                return [{
+                  id: source.id,
+                  name: source.name,
+                  group: String(source.group ?? "Other"),
+                  integration: String(source.integration ?? "unknown"),
+                  status: feedStatusFromUnknown(source.status),
+                  message: String(source.message ?? "Registered."),
+                  ...(Array.isArray(source.sourceNames)
+                    ? { sourceNames: source.sourceNames.filter((name): name is string => typeof name === "string") }
+                    : {}),
+                }];
+              }) : [];
+              setOracleFeed({
+                sources,
+                logs: [],
+                phase: "Source walk started",
+                elapsedMs: Date.now() - requestStartedAt,
+                budgetMs: typeof manifest.budget_ms === "number" ? manifest.budget_ms : 300_000,
+                perSourceTimeoutMs: typeof manifest.per_source_timeout_ms === "number" ? manifest.per_source_timeout_ms : 60_000,
+              });
+              appendLog("Source registry", "succeeded", `Loaded ${sources.length} registered sources.`);
+            } else if (eventName === "progress") {
+              handleProgress(payload);
+            } else if (eventName === "rankings") {
+              finalPayload = payload as MatchAllRankingsResponse;
+              appendLog("Rankings", "succeeded", "Final ranking payload received.");
+            } else if (eventName === "complete") {
+              finishFeed("Rankings ready", "not-attempted");
+              appendLog("Match route", "succeeded", "Source walk finished; transitioning to final rankings.");
+            } else if (eventName === "error") {
+              const data = typeof payload === "object" && payload !== null ? payload as Record<string, unknown> : {};
+              streamError = typeof data.error === "string" ? data.error : "Oracle stream failed.";
+              finishFeed("Stream failed", "failed");
+              appendLog("Match route", "failed", streamError);
+            }
           });
+          if (streamError) throw new Error(streamError);
+          if (!finalPayload) throw new Error("Oracle stream ended without a final rankings event.");
+          applyRankings(finalPayload as MatchAllRankingsResponse & { error?: string });
+        } else {
+          const d = await response.json() as MatchAllRankingsResponse & { error?: string };
+          if (!response.ok) throw new Error(d.error ?? `Oracle returned HTTP ${response.status}.`);
+          finalPayload = d;
+          finishFeed("Rankings ready (JSON fallback)", "not-attempted");
+          applyRankings(d);
         }
-        return response.json();
-      })
-      .then((d: MatchAllRankingsResponse & { error?: string }) => {
-        console.log("[DIAGNOSTIC] MatchDetail response body parsed", {
-          eventId: fx.id,
-          hasRankings: Boolean(d.rankings),
-          rankingModes: Object.keys(d.rankings ?? {}),
-          error: d.error ?? null,
-          durationMs: Date.now() - requestStartedAt,
-        });
-        const receivedModes = MATCH_DETAIL_RANKING_MODES.filter((mode) => Boolean(d.rankings?.[mode]));
-        const partial = d.partial ?? d.lifecycle?.deadline_expired ?? false;
-        if (d.error || !d.rankings || (receivedModes.length === 0 && !partial)) {
-          console.error("[DIAGNOSTIC] MatchDetail API payload rejected", {
-            eventId: fx.id,
-            error: d.error ?? "Oracle returned no rankings.",
-            hasRankings: Boolean(d.rankings),
-            receivedModes,
-            partial,
-          });
-          setError(d.error ?? "Oracle returned no rankings.");
-          setLoading(false);
-          return;
-        }
-        const entry: CachedRankings = {
-          fixture: d.fixture ?? fx,
-          summary: d.summary ?? null,
-          bookOdds: d.bookOdds ?? null,
-          multiBookOdds: d.multiBookOdds ?? [],
-          rankings: d.rankings,
-          lifecycle: d.lifecycle,
-          partial,
-          timestamp: Date.now(),
-        };
-        // A deferred response is useful to render but should not poison the
-        // 30-minute cache; the user can retry the unfinished ranking modes.
-        if (!partial) setCachedRankings(entry);
-        setCached(entry);
-        setDataSource("api");
-        setLoading(false);
-        console.log("[DIAGNOSTIC] MatchDetail rankings loaded and cached", {
-          eventId: fx.id,
-          rankingModes: Object.keys(d.rankings),
-          durationMs: Date.now() - requestStartedAt,
-        });
-      })
-      .catch((error: unknown) => {
-        console.error("[DIAGNOSTIC] MatchDetail request or JSON parsing failed", {
+      } catch (error: unknown) {
+        if (controller.signal.aborted) return;
+        console.error("[DIAGNOSTIC] MatchDetail request or streaming parse failed", {
           eventId: fx.id,
           durationMs: Date.now() - requestStartedAt,
           error,
         });
-        setError("Failed to reach oracle.");
+        const message = error instanceof Error ? error.message : "Failed to reach Oracle.";
+        finishFeed("Stream failed", "failed");
+        setError(message || "Failed to reach oracle.");
         setLoading(false);
-      });
+      } finally {
+        if (requestController.current === controller) requestController.current = null;
+      }
+    })();
   }, []);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     loadRankings(fixture);
+    return () => requestController.current?.abort();
   }, [fixture, loadRankings]);
+
+  const hasOracleFeed = oracleFeed !== null;
+  useEffect(() => {
+    if (!loading || !hasOracleFeed) return;
+    const timer = setInterval(() => {
+      setOracleFeed((current) => current
+        ? { ...current, elapsedMs: Math.min(current.budgetMs, current.elapsedMs + 1_000) }
+        : current,
+      );
+    }, 1_000);
+    return () => clearInterval(timer);
+  }, [loading, hasOracleFeed]);
 
   // Derived view for the currently-selected ranking mode — purely client-side.
   const activePayload: RankingPayload | null = cached?.rankings[selectedMode] ?? null;
@@ -1061,6 +1503,8 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             </div>
           ) : null}
         </div>
+
+        {oracleFeed ? <LiveOracleFeed feed={oracleFeed} loading={loading} /> : null}
 
         {!loading && cached?.partial ? (
           <RouteLifecyclePanel lifecycle={cached.lifecycle} />
@@ -1560,7 +2004,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             </div>
             <p className="text-amber-100/80">
               {selectedModeLifecycle?.reason === "global-deadline-expired"
-                ? "The 15-second match deadline was reached before this ranking mode finished. Completed modes and shared data are still available above."
+                ? `The ${Math.round((cached?.lifecycle?.deadline_ms ?? 15_000) / 1_000)}-second match deadline was reached before this ranking mode finished. Completed modes and shared data are still available above.`
                 : selectedModeLifecycle?.status === "failed"
                   ? "This ranking mode did not finish successfully. Other completed modes remain available; refresh to retry."
                   : "No prediction for this ranking mode was returned yet. Refresh to retry the unfinished work."}
