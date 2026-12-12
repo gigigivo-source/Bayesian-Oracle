@@ -1,9 +1,9 @@
-# External sports data inventory
+# External sports data inventory (historical snapshot)
 
 **Audit date:** 2026-12-05  
 **Scope:** football match discovery, canonical match statistics, real xG, market odds, and cached team profiles used by the standard real-data engine.
 
-This inventory describes code paths and their gates, not guaranteed provider coverage. A registered handler may be disabled by missing credentials, a league/state gate, cooldown, network egress, or missing fixture data. For the full normalized field matrix and precedence, see [`SOURCE_COVERAGE_MATRIX.md`](./SOURCE_COVERAGE_MATRIX.md). For required egress hosts, see [`NETWORK_ALLOWLIST.md`](./NETWORK_ALLOWLIST.md).
+This is the 2026-12-05 inventory snapshot. The current canonical registry has 34 entries and is documented in [`DATA_SOURCES.md`](./DATA_SOURCES.md); the older source table below is retained for audit history and must not be treated as current enablement or priority. A registered handler is not a guarantee of provider coverage. For the previous capability matrix see [`SOURCE_COVERAGE_MATRIX.md`](./SOURCE_COVERAGE_MATRIX.md); for current egress allowlist guidance see [`NETWORK_ALLOWLIST.md`](./NETWORK_ALLOWLIST.md).
 
 ## Fixture and team context
 
@@ -12,9 +12,9 @@ This inventory describes code paths and their gates, not guaranteed provider cov
 | ESPN | Fixture discovery, event IDs, team/league metadata, recent form, head-to-head, lineups and boxscores; the scoreboard/summary can include market odds. | Public feed; no API key. The standard ESPN summary does not provide xG; xG is taken from separate reported-data providers. |
 | Team profile mesh | Cached team-level distributions for secondary rates (shots, corners, cards, fouls, possession, passes, etc.). | Read through the optional database-backed profile cache. Provider lineage is carried with profiles; unavailable profiles do not become synthetic observations. |
 
-## Registered canonical match-stat sources
+## Registered canonical match-stat sources (audit-time 12-handler snapshot)
 
-These handlers feed the priority-ordered `StatsAggregator`; fields merge first-wins by team and statistic. Sources can return partial data. Missing values remain null and the walk can continue to later eligible providers.
+At the audit date these handlers fed the priority-ordered `StatsAggregator`; the production path and registry have since changed. The current 34-entry manifest, fail-closed rules, and active/disabled status supersede this table. The older handlers could return partial data, leaving missing values null.
 
 | Priority | Source | Enablement and pre-match scope |
 |---:|---|---|
@@ -31,7 +31,7 @@ These handlers feed the priority-ordered `StatsAggregator`; fields merge first-w
 | 11 | Highlightly | `HIGHLIGHTLY_KEY`; `soccer.highlightly.net` with `x-rapidapi-key`. Match lookup uses date + ordered team names, then its returned numeric match ID for `/statistics/{matchId}`; explicit pre-match fixtures are skipped. |
 | 12 | GitHubDatasets | Active historical fallback through the GitHub Contents API for published Big-Five seasons (2014-15 through 2024-25); post-match only. Current/upcoming fixtures and unsupported seasons are skipped without a request. Optional `GITHUB_DATASET_URLS` can override with operator-provided historical CSVs. |
 
-The aggregator registry and priority order contain all 12 handlers. Scope gates determine which feeds are eligible for each fixture; the exact normalized capabilities are documented in the source coverage matrix.
+At the audit date, the registry and priority order contained 12 handlers. The current 34-source list and scope/credential status are authoritative in [`DATA_SOURCES.md`](./DATA_SOURCES.md).
 
 ## Separate market and xG enrichment paths
 

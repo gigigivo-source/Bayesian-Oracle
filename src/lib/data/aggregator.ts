@@ -32,8 +32,8 @@
 // At the end of EVERY walk a summary line is logged and stored for
 // GET /api/diagnostics/data-sources (diagnostics.perSourceFailures):
 //
-//   [aggregator] eng.1:401879288 — 12 sources tried.
-//     Failed: API-Football (403), TheSportsDB (no usable event stats), … → NO DATA
+//   [aggregator] eng.1:401879288 — 34 sources tried.
+//     Failed: FotMob (not covered), API-Football (403), TheSportsDB (no usable event stats), … → NO DATA
 //
 // so a silent synthetic fallback can never happen again: every skipped or
 // failed source is named with its exact reason.
@@ -58,40 +58,30 @@ import {
 // ─── Config ───────────────────────────────────────────────────────────────────
 
 /**
- * Source priority, highest first. First-wins merging means an earlier source's
- * value is never overwritten, so this order IS the data-quality policy:
+ * Source priority follows the 34-name manifest in docs/DATA_SOURCES.md; ESPN
+ * stays a separate fixture/summary feed. New providers with unverified endpoint
+ * or payload contracts fail closed with empty capabilities. The three
+ * historical-only legacy handlers (StatsBomb, worldcup2026, GitHubDatasets) are
+ * registered to preserve the manifest count but disabled.
  *
- *   1. SportScore      — no key, broadest live coverage
- *   2. API-Football    — keyed, most complete per-match stat set
- *   3. OpenFootAPI     — keyed xG fallback (optional; null without a key)
- *   4. StatsBomb       — open-data xG/shots fallback for completed top-five matches
- *   5. datafc          — optional keyed/self-hosted endpoint
- *   6. worldcup2026    — tournament-scoped supplement
- *   7. FBref           — mapped-league xG/shots match reports; pre-match averages
- *   8. TheSportsDB     — keyed tier
- *   9. Understat       — Big-5 pre-match team xG averages and completed match xG/shots
- *  10. OpenLigaDB      — German leagues only
- *  11. Highlightly     — keyed
- *  12. GitHubDatasets  — historical, last resort
- *
- * League-scoped sources (Understat, OpenLigaDB) sit after the general ones:
- * their `available()` gate rejects every other league anyway, and where both
- * apply Understat's xG coverage is the richer signal.
- *
- * Scope-gated sources are registered but report unavailable outside their
- * league/state. FBref is registered for mapped leagues (pre-match requests use
- * season-to-date corners/cards only). For completed top-five matches, the
- * StatsBomb → FBref → Understat sequence remains in this full priority walk as
- * the xG/shots fallback chain: partial payloads keep walking until those fields
- * (and every other canonical field) are filled. For upcoming Big-Five matches,
- * Understat may add season-to-date xG/goals averages from completed rows before
- * kickoff. GitHubDatasets is an active, season-gated historical fallback; its
- * current/upcoming requests are skipped without network traffic.
+ * Active league-scoped handlers include FBref, Understat and OpenLigaDB. Their
+ * `available()` gates restrict requests by competition/state, and pre-match
+ * averages remain distinguishable from match observations. API-Football,
+ * OpenFootAPI, Highlightly, TheSportsDB, datafc and Bzzoiro retain their own
+ * key/endpoint/state gates. Registry presence is not proof of live coverage.
  */
 const DEFAULT_PRIORITY: StatSourceName[] = [
-  "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",
-  "worldcup2026", "FBref", "TheSportsDB",
-  "Understat", "OpenLigaDB", "Highlightly", "GitHubDatasets",
+  // The supplied list begins with ESPN, but ESPN is a separate fixture/summary
+  // feed, not one of the 34 canonical SourceHandler entries.
+  "FotMob", "TheSportsDB", "Bzzoiro", "SofaScoreExtra", "SportScore",
+  "FootballStandings", "ClubElo", "Open-Meteo", "ASA Public",
+  "MoviOdds", "Oddsmagnet", "OddsBench", "livescoreFootball", "FootballVideos",
+  "StrikerAPI", "PitchAPI", "PlayerElo", "KickoffAPI", "FootballLeagues",
+  "FootyStats", "Lumify", "FDB4", "FootballMashape", "Transfermarkt",
+  "API-Football", "OpenFootAPI", "Highlightly", "Understat", "FBref",
+  "OpenLigaDB", "datafc",
+  // Registered but disabled historical-only handlers (kept for the 34-name manifest).
+  "StatsBomb", "worldcup2026", "GitHubDatasets",
 ];
 
 /**
@@ -106,8 +96,18 @@ const DEFAULT_PRIORITY: StatSourceName[] = [
 const SOURCE_ENV_REQUIREMENTS: Partial<Record<StatSourceName, string[]>> = {
   "API-Football": ["API_FOOTBALL_KEY", "FOOTBALL_API_KEY"],
   "Highlightly": ["HIGHLIGHTLY_KEY"],
-  "datafc": ["DATAFCC_ENDPOINT"],
-  "OpenFootAPI": ["OPENFOOT_API_KEY"],
+  datafc: ["DATAFCC_ENDPOINT"],
+  OpenFootAPI: ["OPENFOOT_API_KEY"],
+  Bzzoiro: ["BZOOIRO_KEY"],
+  StrikerAPI: ["STRIKERAPI_KEY"],
+  PitchAPI: ["PITCHAPI_KEY"],
+  PlayerElo: ["PLAYERELO_KEY"],
+  KickoffAPI: ["KICKOFFAPI_KEY"],
+  FootballLeagues: ["FOOTBALLLEAGUES_KEY"],
+  FootballMashape: ["FOOTBALL_DATA_MASHAPE_KEY"],
+  Lumify: ["LUMIFY_KEY"],
+  FDB4: ["FDB4_KEY"],
+  FootyStats: ["FOOTYSTATS_KEY"],
 };
 
 /**
@@ -838,10 +838,12 @@ export class StatsAggregator {
         return { payload: null, http: tracker.calls, rateLimited: tracker.rateLimited };
       }
       const payload = await handler.fetch(match, ctx);
+      if (!payload) this.logSink(`[aggregator] ${handler.name} → FAIL`);
       if (tracker.rateLimited) this.setCooldown(source);
       return { payload, http: tracker.calls, rateLimited: tracker.rateLimited };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      this.logSink(`[aggregator] ${handler.name} → FAIL`);
       this.logSink(`[stats:${source}] source threw (treated as unavailable): ${message}`);
       return { payload: null, error: message, http: tracker.calls, rateLimited: tracker.rateLimited };
     }
@@ -989,6 +991,9 @@ export class StatsAggregator {
         }
 
         const filled = mergePayload(stats, payload, source, contributions, fieldSources);
+        this.logSink(
+          `[aggregator] ${source} → ${filled > 0 ? `SUCCESS (${filled} field(s))` : "FAIL (no new fields)"}`,
+        );
         attempts.push({
           source,
           status: filled > 0 ? "ok" : "empty",
@@ -1062,9 +1067,9 @@ export class StatsAggregator {
    * End-of-walk bookkeeping + the summary log that MUST appear at the end of
    * every aggregator call:
    *
-   *   [aggregator] eng.1:401879288 — 12 sources tried. Failed: API-Football (403),
-   *     TheSportsDB (no usable event stats), … → NO DATA
-   *   [aggregator] eng.1:401879288 — 12 sources tried. Failed: StatsBomb (no data)
+   *   [aggregator] eng.1:401879288 — 34 sources tried. Failed: FotMob (not covered),
+   *     API-Football (403), TheSportsDB (no usable event stats), … → NO DATA
+   *   [aggregator] eng.1:401879288 — 34 sources tried. Failed: FotMob (not covered)
    *     → source API-Football (52 fields)
    *
    * Every failed source carries its exact reason; the same trace is stored in

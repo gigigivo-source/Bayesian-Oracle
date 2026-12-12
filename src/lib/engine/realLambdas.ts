@@ -789,6 +789,8 @@ export function buildRealLambdas(
     const source = statFieldSource(statsTrace, side, "xga");
     return source ? { source, basis: "reported-stat" } : null;
   };
+  const homeShotsAvg = observedContextValue(stats?.home.shots, profiles?.home?.shots);
+  const awayShotsAvg = observedContextValue(stats?.away.shots, profiles?.away?.shots);
   const homePossessionPct = observedContextValue(stats?.home.possession, profiles?.home?.possession);
   const awayPossessionPct = observedContextValue(stats?.away.possession, profiles?.away?.possession);
   const provenance: Partial<Record<DeepStatsValueKey, DeepStatsProvenance>> = {};
@@ -823,6 +825,8 @@ export function buildRealLambdas(
     : (getStat("away", "goalsConceded") !== null && statFieldSource(statsTrace, "away", "goalsConceded")
       ? { source: statFieldSource(statsTrace, "away", "goalsConceded")!, basis: "reported-stat" }
       : null));
+  addProvenance("homeShotsAvg", homeShotsAvg, statOrProfileLineage("home", ["shots"], "shots"));
+  addProvenance("awayShotsAvg", awayShotsAvg, statOrProfileLineage("away", ["shots"], "shots"));
   addProvenance("homeSotAvg", fields.homeSot, statOrProfileLineage("home", ["shotsOnTarget"], "sot"));
   addProvenance("awaySotAvg", fields.awaySot, statOrProfileLineage("away", ["shotsOnTarget"], "sot"));
   addProvenance("homeCornersAvg", fields.homeCorners, statOrProfileLineage("home", ["avgCornersPerGame"], "corners"));
@@ -843,6 +847,8 @@ export function buildRealLambdas(
     homeGaAvg,
     awayGfAvg,
     awayGaAvg,
+    homeShotsAvg,
+    awayShotsAvg,
     homeSotAvg: fields.homeSot,
     awaySotAvg: fields.awaySot,
     homeCornersAvg: fields.homeCorners,

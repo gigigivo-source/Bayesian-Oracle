@@ -415,6 +415,53 @@ describe("SportScore", () => {
     expect(payload?.away.xgPerShot).toBe(0.16);
     expect(SPORTSCORE_CAPABILITIES).toContain("xgPerShot");
   });
+
+  it("falls back to the direct event ID after a slug miss and verifies both team names", async () => {
+    const { calls } = stubFetch([
+      {
+        match: /\/api\/widget\/matches\/\?sport=football/,
+        body: { matches: [] },
+      },
+      {
+        match: /\/api\/v1\/matches\/401879288$/,
+        body: { match: {
+          home: { name: "Manchester City", Shots: 14 },
+          away: { name: "Chelsea", Shots: 9 },
+        } },
+      },
+    ]);
+
+    const payload = await sportscoreSource.fetch(MATCH, makeCtx());
+
+    expect(payload).toBeNull();
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain("/api/widget/matches/");
+    expect(calls[1]).toContain("sportscore.io/api/v1/matches/401879288");
+  });
+
+  it("accepts direct-ID stats only when the response echoes the requested fixture", async () => {
+    const { calls } = stubFetch([
+      {
+        match: /\/api\/widget\/matches\/\?sport=football/,
+        body: { matches: [] },
+      },
+      {
+        match: /\/api\/v1\/matches\/401879288$/,
+        body: { match: {
+          home: { name: "Arsenal", xG: 1.4, Shots: 14 },
+          away: { name: "Chelsea", xG: 0.8, Shots: 10 },
+        } },
+      },
+    ]);
+
+    const payload = await sportscoreSource.fetch(MATCH, makeCtx());
+
+    expect(payload?.home.shots).toBe(14);
+    expect(payload?.away.shots).toBe(10);
+    expect(payload?.home.xgPerShot).toBe(0.1);
+    expect(payload?.away.xgPerShot).toBe(0.08);
+    expect(calls).toHaveLength(2);
+  });
 });
 
 // ─── TheSportsDB: free test key default (Problem 5) ──────────────────────────
@@ -1143,13 +1190,13 @@ describe("aggregator summary + diagnostics", () => {
     const result = await agg.fetchWithTrace(MATCH);
     expect(result.stats).toBeNull();
 
-    // The walk covers the full 12-slot priority list; unregistered slots are
+    // The walk covers the full 34-slot priority list; unregistered slots are
     // named as failures too (here "no handler"), so every source is accounted
-    // for in the summary line.
-    const summary = lines.find((l) => l.startsWith("[aggregator]"));
+    // for in the final summary line.
+    const summary = lines.find((l) => l.startsWith("[aggregator]") && l.includes("sources tried"));
     expect(summary).toBeTruthy();
     expect(summary).toContain("eng.1:401879288");
-    expect(summary).toContain("12 sources tried");
+    expect(summary).toContain("34 sources tried");
     expect(summary).toContain("SportScore (id unresolved)");
     expect(summary).toContain("API-Football (no key)");
     // No baseline is synthesised any more: the summary names the null result.
@@ -1163,7 +1210,7 @@ describe("aggregator summary + diagnostics", () => {
     expect(bySource["API-Football"].reason).toBe("key-missing");
     expect(bySource["API-Football"].short).toBe("no key");
     // Every priority slot appears exactly once.
-    expect(diag.perSourceFailures).toHaveLength(12);
+    expect(diag.perSourceFailures).toHaveLength(34);
   });
 
   it("names HTTP 403 failures with their status code in the summary + trace", async () => {
@@ -1186,7 +1233,7 @@ describe("aggregator summary + diagnostics", () => {
     });
     await agg.fetchWithTrace(MATCH);
 
-    const summary = lines.find((l) => l.startsWith("[aggregator]"))!;
+    const summary = lines.find((l) => l.startsWith("[aggregator]") && l.includes("sources tried"))!;
     expect(summary).toContain("FBref (403)");
 
     const diag = agg.diagnostics();

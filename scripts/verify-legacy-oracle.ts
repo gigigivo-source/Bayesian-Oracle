@@ -22,7 +22,7 @@ dotenv.config({ path: ".env.local" });
 dotenv.config({ path: ".env" });
 
 const TIER_ONE_LEAGUES = ["eng.1", "esp.1", "ger.1", "ita.1", "fra.1"] as const;
-const DEEP_STAT_SOURCES = new Set(["FBref", "Understat", "StatsBomb"]);
+const DEEP_STAT_SOURCES = new Set(["FBref", "Understat"]);
 const REAL_ODDS_PROVIDERS = new Set(["Bzzoiro", "The Odds API"]);
 const MAX_KELLY_FRACTION = 0.25;
 
@@ -104,6 +104,7 @@ async function main(): Promise<void> {
   }
 
   const { runOracleWithStandings } = await import("../src/lib/engine/oracle");
+  const { REGISTERED_SOURCES } = await import("../src/lib/data/sources");
   const result = await runOracleWithStandings(fixture, { rankingMode: "B" });
   if (!result) throw new Error("The legacy Oracle marked the live fixture unplayable; no proof payload was generated");
   if (fixture.state !== "pre" || Date.parse(fixture.date) <= Date.now()) {
@@ -111,8 +112,8 @@ async function main(): Promise<void> {
   }
 
   const chain = result.statsSourcePriority ?? [];
-  if (chain.length !== 12 || !["FBref", "Understat", "StatsBomb"].every((source) => chain.includes(source))) {
-    throw new Error(`Legacy Oracle did not expose the expected 12-source chain (received ${chain.length} entries)`);
+  if (chain.length !== 34 || chain.join(",") !== REGISTERED_SOURCES.join(",")) {
+    throw new Error(`Legacy Oracle did not expose the canonical 34-source order (received ${chain.length} entries)`);
   }
 
   const statsProviders = statSourceNames(result.fieldSources);

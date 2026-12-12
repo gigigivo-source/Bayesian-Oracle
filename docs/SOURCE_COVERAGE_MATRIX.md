@@ -1,9 +1,10 @@
-# Football stats source coverage matrix
+# Historical football stats source coverage matrix (superseded)
 
-**Audit date:** 2026-12-05  
-**Implementation references:** `src/lib/data/sources/index.ts`, each source's `*_CAPABILITIES` declaration, and `src/lib/data/types.ts`.
+**Audit date:** 2026-12-05
+**Status:** Historical 12-handler snapshot; superseded on 2026-12-12 by [`DATA_SOURCES.md`](./DATA_SOURCES.md), the authoritative 34-entry manifest.
+**Implementation references at audit time:** `src/lib/data/sources/index.ts`, each source's `*_CAPABILITIES` declaration, and `src/lib/data/types.ts`.
 
-This matrix records what each normalizer can potentially contribute, not a promise that a field is present for every fixture. Provider payloads are sparse and may omit individual stats; a missing value remains `null` and can be filled by a later eligible source. All 12 default-priority handlers are registered; source-specific state, league, and key gates still determine which make a request for a particular fixture.
+This matrix records the pre-manifest capabilities and is retained for audit history only. Its source order, enabled-state claims, and provider availability are not current: StatsBomb, `worldcup2026`, and GitHubDatasets are now disabled, and most newly registered providers are deliberately fail-closed until their contracts are verified. Use [`DATA_SOURCES.md`](./DATA_SOURCES.md) for current registration, status, credential, and field-integrity rules. The older normalizers described below may still be useful for historical context; sparse provider payloads always leave missing fields null.
 
 ## Top 10 core match-stat coverage
 
@@ -24,7 +25,7 @@ This quick view lists the ten core match-stat categories used in the audit. Prov
 
 ## Full registered source order and capabilities
 
-The default precedence is the merge order. `priorityLevels()` may fetch sources concurrently when their declared capabilities do not overlap, but results are merged in precedence order and the first non-null value for each team/field wins. All 12 sources are registered; state, league, and key gates prevent unsupported requests. The full field inventory and match-scope gates follow.
+At the audit date, the prior 12-source default precedence was the merge order. `priorityLevels()` could fetch sources concurrently when their declared capabilities did not overlap, but results were merged in precedence order and the first non-null value for each team/field won. The current 34-entry order and enabled/disabled gates are documented in [`DATA_SOURCES.md`](./DATA_SOURCES.md); the table below must not be used as the current registry.
 
 | Default priority | Source / registry state | Eligible match scope and mode | Potential normalized fields |
 |---:|---|---|---|

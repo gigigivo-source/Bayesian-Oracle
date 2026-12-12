@@ -7,8 +7,13 @@ const mocks = vi.hoisted(() => ({
   fetchOracleStats: vi.fn(),
   oracleStatsCacheKey: vi.fn(() => "stats-cache-key"),
   oracleSourcePriority: vi.fn(() => [
-    "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc", "worldcup2026",
-    "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly", "GitHubDatasets",
+    "FotMob", "TheSportsDB", "Bzzoiro", "SofaScoreExtra", "SportScore",
+    "FootballStandings", "ClubElo", "Open-Meteo", "ASA Public", "MoviOdds",
+    "Oddsmagnet", "OddsBench", "livescoreFootball", "FootballVideos", "StrikerAPI",
+    "PitchAPI", "PlayerElo", "KickoffAPI", "FootballLeagues", "FootyStats", "Lumify",
+    "FDB4", "FootballMashape", "Transfermarkt", "API-Football", "OpenFootAPI",
+    "Highlightly", "Understat", "FBref", "OpenLigaDB", "datafc", "StatsBomb",
+    "worldcup2026", "GitHubDatasets",
   ]),
   getStandings: vi.fn(),
   fetchRealMatchEnrichment: vi.fn(),
@@ -116,8 +121,13 @@ beforeEach(() => {
   mocks.fetchOracleStats.mockReset();
   mocks.oracleStatsCacheKey.mockReturnValue("stats-cache-key");
   mocks.oracleSourcePriority.mockReturnValue([
-    "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc", "worldcup2026",
-    "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly", "GitHubDatasets",
+    "FotMob", "TheSportsDB", "Bzzoiro", "SofaScoreExtra", "SportScore",
+    "FootballStandings", "ClubElo", "Open-Meteo", "ASA Public", "MoviOdds",
+    "Oddsmagnet", "OddsBench", "livescoreFootball", "FootballVideos", "StrikerAPI",
+    "PitchAPI", "PlayerElo", "KickoffAPI", "FootballLeagues", "FootyStats", "Lumify",
+    "FDB4", "FootballMashape", "Transfermarkt", "API-Football", "OpenFootAPI",
+    "Highlightly", "Understat", "FBref", "OpenLigaDB", "datafc", "StatsBomb",
+    "worldcup2026", "GitHubDatasets",
   ]);
   mocks.getStandings.mockResolvedValue([]);
   mocks.fetchRealMatchEnrichment.mockResolvedValue({ odds: null, marketPrices: [], attempts: [] });

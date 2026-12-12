@@ -889,6 +889,71 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     console.log(`RANKING_ALL_HANDLER_PROOF=${JSON.stringify(proof, null, 2)}`);
   });
 
+  it.each([
+    { slots: 8, quality: "Real" },
+    { slots: 7, quality: "Mixed" },
+  ])("classifies $slots of 16 real pre-match slots as $quality at the 50% boundary", async ({ slots, quality }) => {
+    routeMocks.runEngineFromRealWithProfiles.mockImplementation(async (
+      fixture: FixtureLite,
+      summary: MatchSummary | null,
+      _liveStats: Record<string, number> | null,
+      rankingMode: RankingMode,
+    ) => {
+      const result = runEngineFromReal(
+        fixture,
+        summary,
+        undefined,
+        { rankingMode, stats: mockStats(), context: buildRankingContext(fixture, summary) },
+      );
+      const deepStats = result.deepStats;
+      if (!deepStats) throw new Error("Expected the engine to return deep stats for the qualification fixture");
+      const allGateSlots: Record<string, number | null> = {
+        homeXg: deepStats.homeXg,
+        awayXg: deepStats.awayXg,
+        homeGfAvg: deepStats.homeGfAvg,
+        awayGfAvg: deepStats.awayGfAvg,
+        homeGaAvg: deepStats.homeGaAvg,
+        awayGaAvg: deepStats.awayGaAvg,
+        homeShotsAvg: deepStats.homeShotsAvg ?? null,
+        awayShotsAvg: deepStats.awayShotsAvg ?? null,
+        homeSotAvg: deepStats.homeSotAvg,
+        awaySotAvg: deepStats.awaySotAvg,
+        homeCornersAvg: deepStats.homeCornersAvg,
+        awayCornersAvg: deepStats.awayCornersAvg,
+        homeCardsAvg: deepStats.homeCardsAvg,
+        awayCardsAvg: deepStats.awayCardsAvg,
+        homeFoulsAvg: deepStats.homeFoulsAvg,
+        awayFoulsAvg: deepStats.awayFoulsAvg,
+      };
+      const present = new Set(Object.keys(allGateSlots).slice(0, slots));
+      for (const key of Object.keys(allGateSlots)) {
+        if (!present.has(key)) allGateSlots[key] = null;
+      }
+      return {
+        ...result,
+        deepStats: { ...result.deepStats, ...allGateSlots },
+      };
+    });
+
+    const fixture = mockFixture("pre", `coverage-boundary-${slots}`);
+    const response = await POST(new Request("http://localhost:3000/api/match?ranking=B", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ fixture }),
+    }));
+    const body = await response.json() as {
+      prediction: Awaited<ReturnType<typeof runEngineFromReal>>;
+      top10Criteria: { dataQuality?: string | null } | null;
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.top10Criteria?.dataQuality).toBe(quality);
+    if (slots === 8) {
+      expect(body.prediction.deepStats?.homeShotsAvg).toBe(13);
+      expect(body.prediction.deepStats?.awayShotsAvg).toBe(11);
+    }
+  });
+
   it("ingests the local 50+ source mesh, qualifies the actual route pick, and persists value bets", async () => {
     const fixture = mockFixture("pre", POSITIVE_FIXTURE_ID);
     routeMocks.fetchSummary.mockImplementation(async () => {

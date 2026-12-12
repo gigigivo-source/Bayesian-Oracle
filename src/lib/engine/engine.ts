@@ -560,6 +560,21 @@ function statsQueryForFixture(fx: FixtureLite): MatchStatsQuery {
   };
 }
 
+/** Emit the production Oracle source-attempt summary in the legacy aggregator log format. */
+function logAggregatorAttempts(trace: EngineStatsTrace | null): void {
+  if (!trace || ("from_cache" in trace && trace.from_cache)) return;
+  for (const attempt of trace.attempts) {
+    const skipped = (attempt.status === "unavailable" || attempt.status === "cooldown") &&
+      (attempt.reason === "not-applicable" || attempt.reason === "key-missing" || attempt.reason === "cooldown");
+    if (skipped) {
+      console.log(`[aggregator] ${attempt.source} → SKIP (${attempt.reason})`);
+      continue;
+    }
+    const succeeded = attempt.status === "ok" && attempt.fields > 0;
+    console.log(`[aggregator] ${attempt.source} → ${succeeded ? "SUCCESS" : "FAIL"}`);
+  }
+}
+
 /** Emit one honest outcome for every registered canonical xG provider. */
 function logXgSourceTrace(fx: FixtureLite, trace: EngineStatsTrace | null): void {
   const readiness = new Map(
@@ -738,6 +753,7 @@ export async function runEngineFromRealWithProfiles(
     console.log(`[engine] ${skipReason} for ${fx.home.name} vs ${fx.away.name} — skipping aggregator walk`);
   }
 
+  logAggregatorAttempts(statsTrace);
   const stats = statsTrace?.stats ?? null;
   const xgBeforeExternal = resolveRealXg(summaryForPrediction, stats, profiles, null, statsTrace);
   const needXg = xgBeforeExternal.realHomeXG === null || xgBeforeExternal.realAwayXG === null;
