@@ -109,7 +109,7 @@ async function handle(params: StatsRouteParams, req: Request): Promise<Response>
   }
 
   // The network path is authenticated. Universal Ask schedules eligible
-  // source adapters with a 3000 ms cap per provider; refresh bypasses the
+  // source adapters with a 15-second cap per provider; refresh bypasses the
   // orchestration result cache but never bypasses provider access controls.
   // Cache hits above stay public because they are memory reads only.
   const denied = requireAppAuth(req);

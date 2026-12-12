@@ -2,8 +2,8 @@
 //   npx tsx scripts/prove-timeout.ts
 //
 // Starts a deliberately slow HTTP server (5s delay, then a slow-drip body) and
-// asserts that the production client gives up at the configured ceiling instead
-// of waiting it out, and that a slow host is then short-circuited.
+// asserts that the production client gives up at a deliberately lowered 3s test
+// ceiling, and that a host is short-circuited after the configured five failures.
 
 import http from "node:http";
 import { performance } from "node:perf_hooks";
@@ -47,6 +47,13 @@ async function main() {
   const port = (server.address() as { port: number }).port;
   const base = `http://127.0.0.1:${port}`;
 
+  // Use a shorter explicit timeout here so this diagnostic stays quick; the
+  // production defaults are 15 seconds for ordinary sources and five failures.
+  process.env.HTTP_TIMEOUT_MS = "3000";
+  process.env.HTTP_HARD_TIMEOUT_MS = "3000";
+  process.env.HTTP_TOTAL_TIMEOUT_MS = "3000";
+  process.env.HTTP_HOST_FAILURE_THRESHOLD = "5";
+
   // Import AFTER the server exists so the module-level breaker starts clean.
   const { resilientJson, hostBreakerSnapshot, resetHostBreakers } = await import(
     "../src/lib/httpClient"
@@ -72,9 +79,9 @@ async function main() {
     const data = await resilientJson(`${base}/slow-headers`, { retries: 0 });
     const ms = Math.round(performance.now() - t0);
     results.push({
-      name: "slow headers aborted at ceiling",
+      name: "slow headers aborted at test ceiling",
       passed: data === null && ms < 3_800,
-      detail: `${ms}ms (ceiling 3000ms, server delays ${SLOW_MS}ms)`,
+      detail: `${ms}ms (test ceiling 3000ms, server delays ${SLOW_MS}ms)`,
     });
   }
 
@@ -90,42 +97,37 @@ async function main() {
     });
   }
 
-  // ── 4. Two timeouts trip the breaker; the third call never dials ─────────
-  //
-  // The threshold is 2 failures, matching "times out or fails twice in a row".
-  // With retries:0 each call records exactly one failure, so it takes two
-  // calls to trip — which is what this asserts, in order.
+  // ── 4. Five timeouts trip the breaker; the sixth call never dials ────────
   {
     const host = `http://127.0.0.1:${port}/slow-again`;
     resetHostBreakers();
+    const failureDurations: number[] = [];
+    const outcomes: Array<unknown> = [];
 
-    const t1 = performance.now();
-    const first = await resilientJson(host, { retries: 0 });
-    const firstMs = Math.round(performance.now() - t1);
-    const openAfterOne = hostBreakerSnapshot().length > 0;
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const startedAt = performance.now();
+      outcomes.push(await resilientJson(`${host}-${attempt}`, { retries: 0 }));
+      failureDurations.push(Math.round(performance.now() - startedAt));
+      if (attempt < 5) {
+        results.push({
+          name: `breaker remains closed after ${attempt} of five failures`,
+          passed: hostBreakerSnapshot().length === 0,
+          detail: `failure ${attempt} recorded`,
+        });
+      }
+    }
 
-    const t2 = performance.now();
-    const second = await resilientJson(`${host}2`, { retries: 0 });
-    const secondMs = Math.round(performance.now() - t2);
-
-    const snapshot = hostBreakerSnapshot();
-    const isOpen = snapshot.some((e) => e.host === `127.0.0.1:${port}` && e.reason === "unreachable");
-
-    // Third call must not dial: the host is open, so it returns essentially
-    // instantly instead of waiting out another 3-second ceiling.
-    const t3 = performance.now();
-    const third = await resilientJson(`${host}3`, { retries: 0 });
-    const thirdMs = Math.round(performance.now() - t3);
+    const isOpen = hostBreakerSnapshot().some(
+      (entry) => entry.host === `127.0.0.1:${port}` && entry.reason === "unreachable" && entry.failures === 5,
+    );
+    const startedAt = performance.now();
+    const skipped = await resilientJson(`${host}-sixth`, { retries: 0 });
+    const skippedMs = Math.round(performance.now() - startedAt);
 
     results.push({
-      name: "two timeouts trip the breaker and the third call is skipped",
-      passed:
-        first === null && !openAfterOne &&
-        second === null && isOpen &&
-        third === null && thirdMs < 50,
-      detail:
-        `dials ${firstMs}ms + ${secondMs}ms, open=${isOpen}, ` +
-        `skipped call=${thirdMs}ms (no dial)`,
+      name: "five timeouts trip the breaker and the sixth call is skipped",
+      passed: outcomes.every((outcome) => outcome === null) && isOpen && skipped === null && skippedMs < 50,
+      detail: `five dials ${failureDurations.join("ms + ")}ms, open=${isOpen}, skipped call=${skippedMs}ms (no dial)`,
     });
   }
 

@@ -479,7 +479,7 @@ describe("Phase 8 local historical loader", () => {
         return null;
       },
     });
-    expect(qualification).toMatchObject({ required: 2, observedCount: 2, qualifies: true });
+    expect(qualification).toMatchObject({ required: 1, observedCount: 2, qualifies: true });
   });
 
   it("runs a 50-fixture mocked CSV-structure sample and separates it from verified performance", async () => {

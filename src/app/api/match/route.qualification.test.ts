@@ -170,6 +170,38 @@ function mockStats(query: MatchStatsQuery = statsQuery): CanonicalMatchStats {
   return result;
 }
 
+function mockStatsTrace(
+  query: MatchStatsQuery = statsQuery,
+  sourceName = "test-observation",
+): OracleStatsFetchResult {
+  const stats = mockStats(query);
+  const sources = {
+    goals: sourceName,
+    xg: sourceName,
+    xga: sourceName,
+    shots: sourceName,
+    shotsOnTarget: sourceName,
+    corners: sourceName,
+    yellowCards: sourceName,
+    fouls: sourceName,
+    possession: sourceName,
+    goalsConceded: sourceName,
+    avgCornersPerGame: sourceName,
+    avgCardsPerGame: sourceName,
+  } as const;
+  return {
+    stats,
+    cacheKey: `test:${query.eventId}`,
+    attempts: [],
+    fieldSources: { home: { ...sources }, away: { ...sources } },
+    lifecycle: {},
+    requested_fields: [],
+    version: 2,
+    initial_deadline_expired: false,
+    from_cache: false,
+  };
+}
+
 type RichMetric = Extract<
   CanonicalMetricKey,
   "team_xG" | "team_xGA" | "goals_scored" | "goals_conceded" | "corner_average_per_game"
@@ -769,13 +801,21 @@ beforeEach(() => {
     const richTrace = fixture.id === POSITIVE_FIXTURE_ID
       ? await richPositiveTraceFor(fixture)
       : null;
-    const stats = richTrace?.statsTrace.stats ?? mockStats();
+    const statsTrace = richTrace?.statsTrace ?? mockStatsTrace({
+      ...statsQuery,
+      eventId: fixture.id,
+      leagueSlug: fixture.leagueSlug,
+      homeTeam: fixture.home.name,
+      awayTeam: fixture.away.name,
+      state: fixture.state,
+    });
+    const stats = statsTrace.stats;
     return runEngineFromReal(
       fixture,
       summary,
       undefined,
       { rankingMode, stats, context: buildRankingContext(fixture, summary) },
-      richTrace?.statsTrace,
+      statsTrace,
     );
   });
   vi.stubGlobal("fetch", vi.fn(async () => pickerResponse()));
@@ -836,7 +876,7 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
         registryFallback: prediction.registryFallback,
         noUsableEvidence: prediction.noUsableEvidence,
         qualificationStatus: prediction.qualification?.status,
-        advancedMetrics: `${prediction.qualification?.advancedMetrics.observedCount}/3; ${prediction.qualification?.advancedMetrics.required} required`,
+        advancedMetrics: `${prediction.qualification?.advancedMetrics.observedCount}/6; ${prediction.qualification?.advancedMetrics.required} required`,
         allTop10Rejected: prediction.top10.every((pick) => pick.rejected),
         allTop10EvidenceBacked: prediction.top10.every((pick) => pick.inputEvidence?.status === "observed" || pick.inputEvidence?.status === "form-derived"),
         allTop10RankOnly: prediction.top10.every((pick) => pick.qualification?.status === "rank-only"),
@@ -858,6 +898,7 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     const engineOptions = routeMocks.runEngineFromRealWithProfiles.mock.calls.map((call) => call[5]);
     expect(engineOptions.every((options) => options?.enrichment === engineOptions[0]?.enrichment)).toBe(true);
     expect(engineOptions.every((options) => typeof options?.onBackgroundTask === "function")).toBe(true);
+    expect(engineOptions.every((options) => typeof options?.statsDeadlineMs === "number" && options.statsDeadlineMs > 0 && options.statsDeadlineMs <= 55_000)).toBe(true);
     for (const mode of modes) {
       const prediction = body.rankings[mode].prediction;
       expect(prediction.top10).toHaveLength(10);
@@ -865,8 +906,9 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
       expect(prediction.registryFallback).toBe(false);
       expect(prediction.noUsableEvidence).toBe(false);
       expect(prediction.qualification?.status).toBe("rank-only");
+      expect(prediction.top10Criteria?.dataQuality).toBe("Synthetic");
       expect(prediction.qualification?.advancedMetrics).toMatchObject({
-        required: 2,
+        required: 1,
         observedCount: 0,
         qualifies: false,
       });
@@ -891,20 +933,29 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
   });
 
   it.each([
-    { slots: 8, quality: "Real" },
-    { slots: 7, quality: "Mixed" },
-  ])("classifies $slots of 16 real pre-match slots as $quality at the 50% boundary", async ({ slots, quality }) => {
+    { slots: 2, quality: "Real" },
+    { slots: 1, quality: "Mixed" },
+  ])("classifies $slots of 16 real pre-match slots as $quality at the two-field minimum", async ({ slots, quality }) => {
     routeMocks.runEngineFromRealWithProfiles.mockImplementation(async (
       fixture: FixtureLite,
       summary: MatchSummary | null,
       _liveStats: Record<string, number> | null,
       rankingMode: RankingMode,
     ) => {
+      const statsTrace = mockStatsTrace({
+        ...statsQuery,
+        eventId: fixture.id,
+        leagueSlug: fixture.leagueSlug,
+        homeTeam: fixture.home.name,
+        awayTeam: fixture.away.name,
+        state: fixture.state,
+      }, "StatsBomb");
       const result = runEngineFromReal(
         fixture,
         summary,
         undefined,
-        { rankingMode, stats: mockStats(), context: buildRankingContext(fixture, summary) },
+        { rankingMode, stats: statsTrace.stats, context: buildRankingContext(fixture, summary) },
+        statsTrace,
       );
       const deepStats = result.deepStats;
       if (!deepStats) throw new Error("Expected the engine to return deep stats for the qualification fixture");
@@ -949,10 +1000,74 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
 
     expect(response.status).toBe(200);
     expect(body.top10Criteria?.dataQuality).toBe(quality);
-    if (slots === 8) {
-      expect(body.prediction.deepStats?.homeShotsAvg).toBe(13);
-      expect(body.prediction.deepStats?.awayShotsAvg).toBe(11);
+    if (slots === 2) {
+      expect(body.prediction.deepStats?.homeXg).toBe(1.5);
+      expect(body.prediction.deepStats?.awayXg).toBe(1.2);
+      expect(body.prediction.deepStats?.homeShotsAvg).toBeNull();
+      expect(body.prediction.deepStats?.awayShotsAvg).toBeNull();
     }
+  });
+
+  it("does not pass the two-field Top-10 gate when populated values lack trusted provenance", async () => {
+    routeMocks.runEngineFromRealWithProfiles.mockImplementation(async (
+      fixture: FixtureLite,
+      summary: MatchSummary | null,
+      _liveStats: Record<string, number> | null,
+      rankingMode: RankingMode,
+    ) => {
+      const statsTrace = mockStatsTrace({
+        ...statsQuery,
+        eventId: fixture.id,
+        leagueSlug: fixture.leagueSlug,
+        homeTeam: fixture.home.name,
+        awayTeam: fixture.away.name,
+        state: fixture.state,
+      }, "UnlistedProvider");
+      const result = runEngineFromReal(
+        fixture,
+        summary,
+        undefined,
+        { rankingMode, stats: statsTrace.stats, context: buildRankingContext(fixture, summary) },
+        statsTrace,
+      );
+      if (!result.deepStats) throw new Error("Expected populated stats for the provenance gate fixture");
+      return {
+        ...result,
+        deepStats: {
+          ...result.deepStats,
+          homeXg: 1.5,
+          awayXg: 1.2,
+          homeGfAvg: null,
+          awayGfAvg: null,
+          homeGaAvg: null,
+          awayGaAvg: null,
+          homeShotsAvg: null,
+          awayShotsAvg: null,
+          homeSotAvg: null,
+          awaySotAvg: null,
+          homeCornersAvg: null,
+          awayCornersAvg: null,
+          homeCardsAvg: null,
+          awayCardsAvg: null,
+          homeFoulsAvg: null,
+          awayFoulsAvg: null,
+        },
+      };
+    });
+
+    const fixture = mockFixture("pre", "untrusted-top10-provenance");
+    const response = await POST(new Request("http://localhost:3000/api/match?ranking=B", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ fixture }),
+    }));
+    const body = await response.json() as {
+      top10Criteria: { dataQuality?: string | null; available?: boolean } | null;
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.top10Criteria?.dataQuality).toBe("Synthetic");
+    expect(body.top10Criteria?.available).toBe(false);
   });
 
   it("ingests the local 50+ source mesh, qualifies the actual route pick, and persists value bets", async () => {
@@ -1158,14 +1273,17 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     expect(prediction.noUsableEvidence).toBe(false);
     expect(prediction.qualification?.status).toBe("betting-qualified");
     expect(prediction.qualification?.advancedMetrics).toMatchObject({
-      required: 2,
-      observedCount: 3,
+      required: 1,
+      observedCount: 6,
       qualifies: true,
     });
     expect(metrics.map(({ metric, status }) => [metric, status])).toEqual([
       ["team_xG", "observed"],
       ["team_xGA", "observed"],
       ["shots_on_target", "observed"],
+      ["goals", "observed"],
+      ["shots", "observed"],
+      ["form", "observed"],
     ]);
     expect(lifecycleProvenance).toEqual([
       {
@@ -1212,33 +1330,67 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     console.log(`RANKING_ALL_POSITIVE_HANDLER_PROOF=${JSON.stringify(proof, null, 2)}`);
   });
 
-  it("returns a lifecycle-labelled partial response when the 15-second route deadline expires", async () => {
+  it("returns real markets completed during finalization grace after the 55-second deadline", async () => {
+    const fixture = mockFixture("pre", POSITIVE_FIXTURE_ID);
+    const richTrace = await richPositiveTraceFor(fixture);
+    const summary = mockPositiveSummary(richTrace.rankingContext);
     vi.useFakeTimers();
     let requestSignal: AbortSignal | undefined;
-    routeMocks.fetchSummary.mockImplementation((_leagueSlug, _eventId, options) => {
+    routeMocks.fetchSummary.mockResolvedValue(summary);
+    routeMocks.runEngineFromRealWithProfiles.mockImplementation((
+      engineFixture: FixtureLite,
+      engineSummary: MatchSummary | null,
+      _liveStats: Record<string, number> | null,
+      rankingMode: RankingMode,
+      _beforeDate: string | undefined,
+      options?: { signal?: AbortSignal },
+    ) => {
       requestSignal = options?.signal;
-      return new Promise<null>(() => {});
+      const result = runEngineFromReal(
+        engineFixture,
+        engineSummary,
+        undefined,
+        {
+          rankingMode,
+          stats: richTrace.statsTrace.stats,
+          context: buildRankingContext(engineFixture, engineSummary),
+        },
+        richTrace.statsTrace,
+      );
+      return new Promise((resolve) => {
+        const finishAfterAbort = () => setTimeout(() => resolve(result), 1_000);
+        if (options?.signal?.aborted) finishAfterAbort();
+        else options?.signal?.addEventListener("abort", finishAfterAbort, { once: true });
+      });
     });
 
     try {
-      const fixture = mockFixture();
       const responsePromise = POST(new Request("http://localhost:3000/api/match?ranking=all", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ fixture }),
       }));
-      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(routeMocks.runEngineFromRealWithProfiles).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(55_000);
+      expect(requestSignal?.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+
       const response = await responsePromise;
       const body = await response.json() as {
         partial: boolean;
-        rankings: Record<string, unknown>;
+        rankings: Record<string, { prediction: {
+          top10: unknown[];
+          qualification?: { advancedMetrics?: { qualifies: boolean } };
+        } }>;
         lifecycle: {
           deadline_ms: number;
           deadline_expired: boolean;
           fields: Record<string, unknown> & {
             live_stats: { status: string; label: string };
-            summary: { status: string; label: string; reason?: string };
-            ranking_modes: Record<string, { status: string; label: string; reason?: string }>;
+            persistence: { status: string; label: string; reason?: string };
+            summary: { status: string; label: string };
+            ranking_modes: Record<string, { status: string; label: string }>;
           };
         };
       };
@@ -1250,20 +1402,22 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
 
       expect(response.status).toBe(200);
       expect(body.partial).toBe(true);
-      expect(body.rankings).toEqual({});
-      expect(body.lifecycle.deadline_ms).toBe(15_000);
+      expect(Object.keys(body.rankings).sort()).toEqual(["A", "B", "C", "D"]);
+      expect(Object.values(body.rankings).every(({ prediction }) => prediction.top10.length > 0)).toBe(true);
+      expect(Object.values(body.rankings).every(({ prediction }) => prediction.qualification?.advancedMetrics?.qualifies)).toBe(true);
+      expect(body.lifecycle.deadline_ms).toBe(55_000);
       expect(body.lifecycle.deadline_expired).toBe(true);
+      expect(body.lifecycle.fields.summary).toMatchObject({ status: "complete", label: "Complete" });
       expect(body.lifecycle.fields).toMatchObject({
-        summary: pending,
-        recent_form: pending,
-        bookmaker_odds: pending,
-        real_match_enrichment: pending,
-        ranking_modes: { A: pending, B: pending, C: pending, D: pending },
+        ranking_modes: {
+          A: { status: "complete", label: "Complete" },
+          B: { status: "complete", label: "Complete" },
+          C: { status: "complete", label: "Complete" },
+          D: { status: "complete", label: "Complete" },
+        },
         persistence: pending,
       });
       expect(body.lifecycle.fields.live_stats).toMatchObject({ status: "complete", label: "Complete" });
-      expect(requestSignal?.aborted).toBe(true);
-      expect(routeMocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

@@ -279,7 +279,7 @@ describe("Universal Ask orchestration", () => {
     await handle.completion;
   });
 
-  it("enforces the 3000 ms source ceiling and aborts the timed-out mock", async () => {
+  it("enforces the 15-second source ceiling and aborts the timed-out mock", async () => {
     vi.useFakeTimers();
     let observedSignal: AbortSignal | undefined;
     let completionSettled = false;
@@ -297,12 +297,12 @@ describe("Universal Ask orchestration", () => {
     const handle = orchestrator.ask({
       fixture: FIXTURE,
       requested_fields: ["team_xG"],
-    }, [source], { global_deadline_ms: 6_000 });
+    }, [source], { global_deadline_ms: 30_000 });
     void handle.completion.then(() => {
       completionSettled = true;
     });
 
-    expect(MAX_SOURCE_TIMEOUT_MS).toBe(3_000);
+    expect(MAX_SOURCE_TIMEOUT_MS).toBe(15_000);
     await vi.advanceTimersByTimeAsync(MAX_SOURCE_TIMEOUT_MS - 1);
     expect(completionSettled).toBe(false);
     await vi.advanceTimersByTimeAsync(1);

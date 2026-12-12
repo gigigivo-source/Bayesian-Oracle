@@ -111,11 +111,11 @@ const SOURCE_ENV_REQUIREMENTS: Partial<Record<StatSourceName, string[]>> = {
 };
 
 /**
- * Per-source fetch budget. The repository constitution sets a hard 3000 ms
- * ceiling on external calls; a source that cannot answer inside it is treated
- * as unavailable (the walk moves on), never allowed to stall the fixture.
+ * Per-source fetch budget. External source calls default to 15 seconds; a
+ * source that cannot answer inside that budget is treated as unavailable (the
+ * walk moves on), never allowed to stall the fixture.
  */
-const DEFAULT_SOURCE_TIMEOUT_MS = Number(process.env.STATS_SOURCE_TIMEOUT_MS) || 3_000;
+const DEFAULT_SOURCE_TIMEOUT_MS = Number(process.env.STATS_SOURCE_TIMEOUT_MS) || 15_000;
 const DEFAULT_COOLDOWN_MS = 5 * 60_000;
 /** Max sources fetched concurrently inside one priority level. */
 const PARALLEL_LEVEL_CAP = 4;

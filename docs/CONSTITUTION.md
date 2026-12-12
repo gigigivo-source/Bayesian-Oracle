@@ -77,7 +77,7 @@ These are operational and architectural rules. They have the same force as the s
 ### Product & Architecture (The Squad Architecture)
 
 - **The Ball Must Reach the Net (Graceful Degradation).** The data sources are a squad. If one source fails (a turnover), the engine must immediately pass to the next eligible source. The engine must NEVER abort a prediction or return empty arrays just because one source failed.
-- **Deep Means Deep & Rank-Only Boundary:** Deep stats (xG, xGA, shots) inform context, vetoes, and ranking when available. A defined deep-stat threshold (a sufficient subset of advanced metrics, not necessarily all) is strictly required for **betting-qualified Top Picks**. If deep stats are absent but partial real evidence exists (e.g., form, historical averages), the engine may still support a **Rank-Only / Low Confidence** display. Minimum usable evidence must exceed mere fixture identity; if no usable evidence remains, return an explicit no-data result rather than fabricate a ranking.
+- **Deep Means Deep & Rank-Only Boundary:** Deep stats (xG, xGA, shots) inform context, vetoes, and ranking when available. Betting-qualified picks require a selector-qualified market plus at least one trusted real-stat category (xG, xGA, shots on target, goals, shots, or sufficiently sampled form); partial coverage is valid. Keep unavailable values null, show them as N/A, and return explicit no-data when no real market evidence remains—never fabricate a ranking.
 - **Use ALL Eligible Sources.** No siloing. Every source that can fill a requested field gets a bounded turn. "Eligible" accounts for coverage, authorization, cooldowns, and circuit breakers.
 - **Exhaustion vs. Deferral:** Distinguish "N/A after eligible sources are exhausted" from "Deferred/Pending because the time budget ran out."
 - **Exhaustive Effort ≠ Guaranteed Availability.** The engine must exhaust every eligible source before declaring a stat N/A.
@@ -85,7 +85,7 @@ These are operational and architectural rules. They have the same force as the s
 ### Technical
 
 - **No API keys the user does not have.**
-- **3000 ms ceiling** on external calls. **Circuit breaker trips at 2 fails.** **Never block on ESPN.**
+- **15-second timeout** for non-ESPN sources and **30 seconds for ESPN requests**. `/api/match` keeps the 60-second platform ceiling with a 55-second internal cutoff. **HTTP host breaker opens after 5 consecutive transport failures.** Return available real-data partial results at the deadline.
 - **Orchestration:** Use bounded, field-aware waves for the "Universal Ask". Set per-source timeouts and global deadlines. Do not block the UI; use versioned partial results if necessary.
 - **TheSportsDB: 30 requests/minute.**
 - **Sandbox Rule:** Do not assume data is missing just because a sandbox cannot reach it. Distinguish between environment-unreachable, credential-unavailable, provider-no-data, and confirmed logic failure. Only claim logic failure when verified.

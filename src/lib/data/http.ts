@@ -31,7 +31,7 @@ export interface HttpRequestOptions {
 }
 
 const DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; GigiGivo/1.0)";
-const DEFAULT_TIMEOUT_MS = 12_000;
+const DEFAULT_TIMEOUT_MS = 15_000;
 
 /** Fetch JSON or text with a hard deadline, returning a typed outcome. */
 export async function fetchWithTimeout(
