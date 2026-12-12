@@ -624,7 +624,11 @@ interface StatsInFlightEntry {
 }
 const statsInFlight = new Map<string, StatsInFlightEntry[]>();
 
-function fetchStatsOnce(fx: FixtureLite, signal?: AbortSignal): Promise<OracleStatsFetchResult> {
+function fetchStatsOnce(
+  fx: FixtureLite,
+  signal?: AbortSignal,
+  onBackgroundTask?: (task: Promise<void>) => void,
+): Promise<OracleStatsFetchResult> {
   const key = `${fx.leagueSlug}|${fx.id}|${fx.state ?? ""}`;
   const entries = statsInFlight.get(key) ?? [];
   const existing = entries.find((entry) => entry.signal === signal);
@@ -632,7 +636,13 @@ function fetchStatsOnce(fx: FixtureLite, signal?: AbortSignal): Promise<OracleSt
 
   const query = statsQueryForFixture(fx);
   let entry: StatsInFlightEntry;
-  const walk = fetchOracleStats(query, signal ? { signal } : {}).catch((): OracleStatsFetchResult => ({
+  const walk = fetchOracleStats(query, {
+    ...(signal ? { signal } : {}),
+    ...(onBackgroundTask ? {
+      return_initial_on_first_result: true,
+      on_background_task: onBackgroundTask,
+    } : {}),
+  }).catch((): OracleStatsFetchResult => ({
     stats: null,
     cacheKey: oracleStatsCacheKey(query),
     attempts: [],
@@ -660,7 +670,11 @@ export async function runEngineFromRealWithProfiles(
   liveStats?:  Record<string, number> | null,
   rankingMode?: RankingMode,
   beforeDate?: string,
-  options: { signal?: AbortSignal; enrichment?: RealMatchEnrichment } = {},
+  options: {
+    signal?: AbortSignal;
+    enrichment?: RealMatchEnrichment;
+    onBackgroundTask?: (task: Promise<void>) => void;
+  } = {},
 ): Promise<EngineResult> {
   let profiles: RealProfiles | undefined;
   try {
@@ -745,7 +759,7 @@ export async function runEngineFromRealWithProfiles(
 
     // The full priority walk has no first-N cutoff. Partial results keep moving
     // through every registered source that could fill a still-null field.
-    statsTrace = await fetchStatsOnce(fx, options.signal);
+    statsTrace = await fetchStatsOnce(fx, options.signal, options.onBackgroundTask);
   } else {
     const skipReason = hasResolvedXgPair
       ? "reported/cached xG and profiles cover required inputs; no canonical-only source can fill a missing field"
