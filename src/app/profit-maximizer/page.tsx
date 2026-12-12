@@ -87,6 +87,7 @@ interface SourceReport {
   source: ProfitSource | "Ranking Modes (A–D)";
   ok: boolean;
   fixtures: number;
+  sourceRejectedFixtures?: number;
   marketsEvaluated: number;
   /** Unique markets this source won after cross-source dedupe. */
   retained: number;
@@ -559,7 +560,9 @@ export default function ProfitMaximizerPage() {
             {data.sources.map((report) => (
               <div
                 key={report.source}
-                title={report.error ? `Failed: ${report.error}` : `${report.fixtures} fixture(s) scanned`}
+                title={report.error
+                  ? `Failed: ${report.error}`
+                  : `${report.fixtures} fixture(s) scanned${report.sourceRejectedFixtures ? ` · ${report.sourceRejectedFixtures} withheld by advanced-evidence gate` : ""}`}
                 className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 font-mono text-[10px] uppercase tracking-wider ${
                   report.error
                     ? "border-rose-400/40 bg-rose-500/10 text-rose-300"
@@ -570,6 +573,9 @@ export default function ProfitMaximizerPage() {
               >
                 <span className="font-bold normal-case tracking-normal">{report.source}</span>
                 <span>{report.marketsEvaluated} scanned</span>
+                {report.sourceRejectedFixtures ? (
+                  <span className="text-amber-300">{report.sourceRejectedFixtures} evidence-gated</span>
+                ) : null}
                 <span className="text-slate-500">{report.retained} kept</span>
                 <span className={report.qualifying > 0 ? "text-emerald-300" : "text-slate-500"}>
                   {report.qualifying} ✓

@@ -1947,6 +1947,17 @@ export async function GET(req: Request): Promise<Response> {
 
       try {
         const prediction = await runPrematchEngine(fx, summary);
+        if (!prediction.deepStats?.provenance?.advancedEvidence.qualified) {
+          const evidence = prediction.deepStats?.provenance?.advancedEvidence;
+          reject(
+            fx,
+            "advancedEvidence",
+            prediction.deepStats?.provenance?.statsLookup?.reason ??
+              "Betting picks require field-attributed xG, xGA and total-shot evidence for both teams.",
+            evidence?.missing ?? ["home/away xG, xGA and shots"],
+          );
+          return null;
+        }
         const evaluation = evaluateFixture(fx, input, prediction);
         if (!evaluation.match) {
           reject(

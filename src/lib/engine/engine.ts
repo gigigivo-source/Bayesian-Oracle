@@ -15,9 +15,17 @@ import {
   type RankingMode,
 } from "./selector";
 import { round } from "./stats";
-import { statsAggregator } from "../data/aggregator";
-import type { CanonicalMatchStats } from "../data/types";
-import type { AgentSignal, EngineResult, LockedMatchObject, Market, PredictInput, DeepStatsVector } from "./types";
+import { fetchOracleStats, ORACLE_TEAM_METRIC_FIELDS, type OracleStatsFetchResult } from "../data/oracleStatsService";
+import type { CanonicalMatchStats, MatchStatsQuery } from "../data/types";
+import type {
+  AgentSignal,
+  DeepStatsVector,
+  EngineResult,
+  LockedMatchObject,
+  Market,
+  OracleStatsLookupProvenance,
+  PredictInput,
+} from "./types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
 
 const AGENTS: AgentSignal[] = [
@@ -180,7 +188,7 @@ export function runEngineFromReal(
     weatherForecast:       "Live venue conditions applied at kickoff",
     keyInjuryFlags:        injuryFlags,
     dataCompletenessScore: Math.round(completeness),
-    fallbackMode:          completeness < 45,
+    fallbackMode:          completeness < 45 || !deepStats.provenance?.hasUsableEvidence,
   };
 
   const input: PredictInput = {
@@ -193,92 +201,205 @@ export function runEngineFromReal(
   return assemble(match, lam, input, notes, deepStats, opts);
 }
 
+/** All real inputs shared by ranking modes for one fixture request. */
+export interface RealEngineInputs {
+  profiles: RealProfiles | undefined;
+  stats: CanonicalMatchStats | null;
+  statsLookup: OracleStatsLookupProvenance;
+}
+
+const REAL_STATS_LOOKUP_BUDGET_MS = 4_000;
+
+async function fetchCanonicalStatsWithBudget(
+  fixture: FixtureLite,
+): Promise<{ stats: CanonicalMatchStats | null; lookup: OracleStatsLookupProvenance }> {
+  const query: MatchStatsQuery = {
+    leagueSlug: fixture.leagueSlug,
+    eventId: fixture.id,
+    homeTeam: fixture.home.name,
+    awayTeam: fixture.away.name,
+    date: fixture.date,
+    state: fixture.state,
+  };
+  const work = fetchOracleStats(query).then(
+    (result) => ({ kind: "complete" as const, result }),
+    (error: unknown) => ({ kind: "failed" as const, error }),
+  );
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<{ kind: "deferred" }>((resolve) => {
+    timeoutHandle = setTimeout(() => resolve({ kind: "deferred" }), REAL_STATS_LOOKUP_BUDGET_MS);
+  });
+  const outcome = await Promise.race([work, deadline]);
+  if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+
+  if (outcome.kind === "deferred") {
+    return {
+      stats: null,
+      lookup: {
+        status: "deferred",
+        reason: `Canonical source lookup exceeded the ${REAL_STATS_LOOKUP_BUDGET_MS} ms response budget; eligible providers may still be running. Refresh to use a completed cached result.`,
+        sourcesAttempted: [],
+        sourcesContributed: [],
+        fieldStatuses: {},
+      },
+    };
+  }
+  if (outcome.kind === "failed") {
+    const detail = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+    return {
+      stats: null,
+      lookup: {
+        status: "deferred",
+        reason: `Canonical stats orchestration failed before source exhaustion could be verified: ${detail}`,
+        sourcesAttempted: [],
+        sourcesContributed: [],
+        fieldStatuses: {},
+      },
+    };
+  }
+
+  const result: OracleStatsFetchResult = outcome.result;
+  const fieldStatuses: OracleStatsLookupProvenance["fieldStatuses"] = {};
+  const fieldPendingSources: NonNullable<OracleStatsLookupProvenance["fieldPendingSources"]> = {};
+  const fieldReasons: NonNullable<OracleStatsLookupProvenance["fieldReasons"]> = {};
+  for (const field of ORACLE_TEAM_METRIC_FIELDS) {
+    const lifecycle = result.lifecycle[field];
+    const status = lifecycle?.status;
+    if (!status) continue;
+    fieldStatuses[field] = status;
+    if ("pending_source_names" in lifecycle && lifecycle.pending_source_names.length > 0) {
+      fieldPendingSources[field] = [...lifecycle.pending_source_names];
+    }
+    if (lifecycle.status === "exhausted") fieldReasons[field] = lifecycle.n_a_reason;
+    else if (lifecycle.status === "deferred") fieldReasons[field] = "Eligible sources remain pending after the global deadline.";
+    else if (lifecycle.status === "unresolved") fieldReasons[field] = "Eligible source attempts have not completed.";
+  }
+  const statuses = Object.values(fieldStatuses);
+  const hasUnresolvedLifecycle = ORACLE_TEAM_METRIC_FIELDS.some((field) => !fieldStatuses[field]);
+  const pending = statuses.some((status) => status === "deferred" || status === "unresolved") ||
+    Object.values(fieldPendingSources).some((sources) => Boolean(sources?.length)) ||
+    hasUnresolvedLifecycle;
+  const observed = statuses.some((status) => status === "observed" || status === "conflicting");
+  const exhausted = statuses.some((status) => status === "exhausted");
+  const orchestratorFailed = result.attempts.some((attempt) =>
+    attempt.source === "Oracle orchestrator" && attempt.status === "error",
+  );
+  const lookupStatus: OracleStatsLookupProvenance["status"] = pending || orchestratorFailed
+    ? "deferred"
+    : result.stats
+      ? exhausted || statuses.some((status) => status === "conflicting") ? "partial" : "complete"
+      : ORACLE_TEAM_METRIC_FIELDS.every((field) => fieldStatuses[field] === "exhausted")
+        ? "exhausted"
+        : observed ? "partial" : "deferred";
+  const sourcesContributed = result.stats?.metadata.sources ?? [];
+  const lookupReason = lookupStatus === "complete"
+    ? null
+    : lookupStatus === "partial"
+      ? "Some canonical fields were sourced, but other requested metrics were missing after eligible provider attempts completed."
+      : lookupStatus === "deferred"
+        ? orchestratorFailed
+          ? "The canonical stats orchestrator failed or returned incomplete lifecycle state; source exhaustion could not be verified."
+          : "Some canonical metrics still have unresolved, pending, or deadline-deferred provider attempts."
+        : "All eligible canonical-stat source attempts completed; no usable canonical stats were returned.";
+
+  return {
+    stats: result.stats,
+    lookup: {
+      status: lookupStatus,
+      reason: lookupReason,
+      sourcesAttempted: [...new Set(result.attempts.map((attempt) => attempt.source))],
+      sourcesContributed: [...sourcesContributed],
+      fieldStatuses,
+      fieldPendingSources,
+      fieldReasons,
+      fromCache: result.from_cache,
+    },
+  };
+}
+
+/** Load profiles and the canonical stats source walk once for all ranking modes. */
+export async function loadRealEngineInputs(
+  fx: FixtureLite,
+  beforeDate?: string,
+): Promise<RealEngineInputs> {
+  const [home, away] = await Promise.all([
+    getCachedMeshProfile(fx.home.name, fx.leagueSlug, beforeDate).catch(() => null),
+    getCachedMeshProfile(fx.away.name, fx.leagueSlug, beforeDate).catch(() => null),
+  ]);
+  const profiles = home || away ? { home, away } : undefined;
+
+  if (beforeDate !== undefined) {
+    return {
+      profiles,
+      stats: null,
+      statsLookup: {
+        status: "not-requested",
+        reason: "Live canonical providers are skipped for point-in-time runs; only cutoff-filtered profiles are eligible.",
+        sourcesAttempted: [],
+        sourcesContributed: [],
+        fieldStatuses: {},
+      },
+    };
+  }
+
+  const stats = await fetchCanonicalStatsWithBudget(fx);
+  return { profiles, stats: stats.stats, statsLookup: stats.lookup };
+}
+
 /** Real-data + mesh profiles (async — used by live single-match route). */
+function withholdUnusablePrediction(result: EngineResult): EngineResult {
+  const reason = result.deepStats?.provenance?.reason ??
+    "No usable source-backed evidence remains; model-only predictions are withheld.";
+  return {
+    ...result,
+    lambdas: {},
+    scoreGrid: undefined,
+    markets: [],
+    top1: [],
+    top3: [],
+    top5: [],
+    top10: [],
+    safeMode: [],
+    ultraSafe: [],
+    rejected: [],
+    familyCounts: {},
+    totalMarkets: 0,
+    qualifiedMarkets: 0,
+    calibrationNotes: [...result.calibrationNotes, reason],
+  };
+}
+
 export async function runEngineFromRealWithProfiles(
   fx:          FixtureLite,
   sum:         MatchSummary | null,
   liveStats?:  Record<string, number> | null,
   rankingMode?: RankingMode,
   beforeDate?: string,
+  preloadedInputs?: RealEngineInputs,
 ): Promise<EngineResult> {
-  let profiles: RealProfiles | undefined;
-  try {
-    const [home, away] = await Promise.all([
-      getCachedMeshProfile(fx.home.name, fx.leagueSlug, beforeDate).catch(() => null),
-      getCachedMeshProfile(fx.away.name, fx.leagueSlug, beforeDate).catch(() => null),
-    ]);
-    if (home || away) profiles = { home, away };
-  } catch {
-    profiles = undefined;
-  }
-
-  // ── Fast path: mesh profiles present → skip the aggregator walk ───────────
-  // The mesh wins on source quality and the 12-source walk returns SYNTHETIC
-  // for every fixture while costing ~5s per match. When BOTH profiles carry
-  // samples the aggregator cannot add anything, so skip it entirely.
-  const haveMesh =
-    (profiles?.home?.samples ?? 0) > 0 &&
-    (profiles?.away?.samples ?? 0) > 0;
-
-  // The aggregator has no as-of guarantee even in pre-match mode; in a
-  // point-in-time run use only the cutoff-filtered mesh and model fallbacks.
-  if (haveMesh || beforeDate !== undefined) {
-    console.log(
-      `[engine] ${beforeDate !== undefined ? "point-in-time mode" : "mesh profiles present"} for ${fx.home.name} vs ${fx.away.name} ` +
-      `— skipping aggregator walk`
-    );
-    const fastOpts: SelectOptions = {
-      stats: null,
-      context:       buildRankingContext(fx, sum),
-      sourceQuality: buildSourceQuality(sum, null, profiles),
-      rankingMode,
-    };
-    const fastResult = runEngineFromReal(fx, sum, profiles, fastOpts);
-    // In-play re-calibration — lock markets already decided mid-match
-    if (fx.state === "in" && liveStats) {
-      applyLiveLock(fx, fastResult, liveStats);
-    }
-    return fastResult;
-  }
-
-  // ── Canonical stats from the multi-source aggregator (fail-soft) ──────────
-  // Grounds the 12-factor ranking in REAL per-match stats. Null when no source
-  // has anything for the fixture — the stats-backed factors are then excluded
-  // and their weight redistributed (no simulated values).
-  // NOTE: only reached when the mesh fast-path above misses (rare). Budget is
-  // 4s — most sources fail fast and the slow ones never succeed anyway.
-  let stats: CanonicalMatchStats | null = null;
-  try {
-    stats = await Promise.race([
-      statsAggregator.fetch({
-        leagueSlug: fx.leagueSlug,
-        eventId:    fx.id,
-        homeTeam:   fx.home.name,
-        awayTeam:   fx.away.name,
-        date:       fx.date,
-        // Pre-match fixtures have no match statistics yet — sources route to
-        // historical team stats instead of an empty /fixtures/statistics call.
-        state:      fx.state,
-      }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
-    ]);
-  } catch {
-    stats = null;
-  }
-
+  const inputs = preloadedInputs ?? await loadRealEngineInputs(fx, beforeDate);
+  const profiles = inputs.profiles;
+  const stats = inputs.stats;
   const opts: SelectOptions = {
     stats,
     context:       buildRankingContext(fx, sum),
     sourceQuality: buildSourceQuality(sum, stats, profiles),
     rankingMode,
   };
-
   const result = runEngineFromReal(fx, sum, profiles, opts);
+  if (result.deepStats?.provenance) {
+    result.deepStats.provenance.statsLookup = inputs.statsLookup;
+    if (!result.deepStats.provenance.hasUsableEvidence && inputs.statsLookup.status === "deferred") {
+      result.deepStats.provenance.status = "pending";
+      result.deepStats.provenance.reason = inputs.statsLookup.reason;
+    }
+  }
+  if (!result.deepStats?.provenance?.hasUsableEvidence) {
+    return withholdUnusablePrediction(result);
+  }
 
   // In-play re-calibration — lock markets already decided mid-match
-  if (fx.state === "in" && liveStats) {
-    applyLiveLock(fx, result, liveStats);
-  }
+  if (fx.state === "in" && liveStats) applyLiveLock(fx, result, liveStats);
   return result;
 }
 
@@ -374,23 +495,54 @@ function buildSourceQuality(
   stats:    CanonicalMatchStats | null,
   profiles?: RealProfiles,
 ): SourceQualityContext {
-  const sources = new Set<string>(["espn"]);
-  if (stats?.metadata.source) sources.add(stats.metadata.source);
-  for (const p of [profiles?.home, profiles?.away]) {
-    for (const prov of p?.providers ?? []) sources.add(prov);
+  const sources = new Set<string>();
+  const summaryHasData = Boolean(
+    sum?.homeForm?.games.length || sum?.awayForm?.games.length || sum?.odds ||
+    sum?.h2h?.length || sum?.lineupAvailable || sum?.homeFormation || sum?.awayFormation,
+  );
+  const isUsableSource = (source: string) => {
+    const normalized = source.trim().toLowerCase();
+    return Boolean(normalized) && !normalized.includes("unknown") && !normalized.includes("synthetic");
+  };
+  if (summaryHasData) sources.add("ESPN");
+  for (const source of stats?.metadata.sources ?? []) if (isUsableSource(source)) sources.add(source);
+  for (const source of [
+    ...Object.values(stats?.metadata.fieldSources?.home ?? {}),
+    ...Object.values(stats?.metadata.fieldSources?.away ?? {}),
+  ]) {
+    if (isUsableSource(source)) sources.add(source);
   }
-  // Field coverage: which real signals this route actually carried.
-  const fields = [
-    sum?.homeForm, sum?.awayForm, sum?.odds,
-    sum?.h2h?.length ? sum.h2h : null,
-    sum?.homeFormation, sum?.awayFormation,
-    stats,
+  if (!stats?.metadata.sources?.length && stats?.metadata.source && isUsableSource(stats.metadata.source)) {
+    sources.add(stats.metadata.source);
+  }
+  for (const profile of [profiles?.home, profiles?.away]) {
+    for (const source of profile?.providers ?? []) {
+      if (isUsableSource(source) && source !== "TheSportsDB") sources.add(source);
+    }
+  }
+
+  // Field coverage reflects real payloads, not a non-null object shell or a
+  // hard-coded ESPN label when the summary request returned no usable fields.
+  const realSignals = [
+    Boolean(sum?.homeForm?.games.length),
+    Boolean(sum?.awayForm?.games.length),
+    Boolean(sum?.odds),
+    Boolean(sum?.h2h?.length),
+    Boolean(sum?.lineupAvailable),
+    Boolean(sum?.homeFormation || sum?.awayFormation),
+    Boolean(stats && (Object.values(stats.home).some((value) => value !== null) ||
+      Object.values(stats.away).some((value) => value !== null))),
+    Boolean(profiles?.home?.samples),
+    Boolean(profiles?.away?.samples),
   ];
-  const filled = fields.filter((f) => f != null && f !== undefined).length;
+  const filled = realSignals.filter(Boolean).length;
+  const primarySource = stats?.metadata.source && sources.has(stats.metadata.source)
+    ? stats.metadata.source
+    : [...sources][0] ?? null;
   return {
-    primarySource:       "espn",
+    primarySource,
     contributingSources: [...sources],
-    fieldCoverage:       filled / fields.length,
+    fieldCoverage: filled / realSignals.length,
   };
 }
 
@@ -401,21 +553,33 @@ export { evaluateFinishedMatch } from "./evaluator";
 function applyLiveLock(fx: FixtureLite, res: EngineResult, bs: Record<string, number>) {
   const hn = fx.home.name;
   const an = fx.away.name;
-  const hScore    = Number(fx.home.score) || 0;
-  const aScore    = Number(fx.away.score) || 0;
-  const totalGoals = hScore + aScore;
+  const observedNumber = (value: unknown): number | null => {
+    const parsed = typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  };
+  const hScore = observedNumber(fx.home.score);
+  const aScore = observedNumber(fx.away.score);
+  const totalGoals = hScore !== null && aScore !== null ? hScore + aScore : null;
+  const stat = (key: string) => observedNumber(bs[key]);
+  const totalStat = (homeKey: string, awayKey: string): number | null => {
+    const home = stat(homeKey);
+    const away = stat(awayKey);
+    return home !== null && away !== null ? home + away : null;
+  };
 
   const currentFor = (m: Market): number | null => {
     const n = m.name;
-    if (n.includes("Total Goals"))   return totalGoals;
-    if (n.includes(`${hn} Goals`))   return hScore;
-    if (n.includes(`${an} Goals`))   return aScore;
-    if (n.includes("Total Shots"))   return (bs.homeShots ?? 0) + (bs.awayShots ?? 0);
-    if (n.includes("Total SOT"))     return (bs.homeSot   ?? 0) + (bs.awaySot   ?? 0);
-    if (n.includes("Total Corners")) return (bs.homeCorners ?? 0) + (bs.awayCorners ?? 0);
-    if (n.includes("Total Cards"))   return (bs.homeCards ?? 0) + (bs.awayCards ?? 0);
-    if (n.includes("Total Offsides"))return (bs.homeOffsides ?? 0) + (bs.awayOffsides ?? 0);
-    if (n.includes("Total Saves"))   return (bs.homeSaves ?? 0) + (bs.awaySaves ?? 0);
+    if (n.includes("Total Goals")) return totalGoals;
+    if (n.includes(`${hn} Goals`)) return hScore;
+    if (n.includes(`${an} Goals`)) return aScore;
+    if (n.includes("Total Shots")) return totalStat("homeShots", "awayShots");
+    if (n.includes("Total SOT")) return totalStat("homeSot", "awaySot");
+    if (n.includes("Total Corners")) return totalStat("homeCorners", "awayCorners");
+    if (n.includes("Total Cards")) return totalStat("homeCards", "awayCards");
+    if (n.includes("Total Offsides")) return totalStat("homeOffsides", "awayOffsides");
+    if (n.includes("Total Saves")) return totalStat("homeSaves", "awaySaves");
     return null;
   };
 

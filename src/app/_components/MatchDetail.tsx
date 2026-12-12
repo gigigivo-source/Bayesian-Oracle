@@ -1,7 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useState, useCallback } from "react";
-import type { EngineResult, Market, DeepStatsVector } from "@/lib/engine/types";
+import type {
+  DeepStatsField,
+  DeepStatsFieldProvenance,
+  DeepStatsVector,
+  EngineResult,
+  Market,
+} from "@/lib/engine/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
 import type { BookmakerOdds } from "@/lib/engine/value";
 import {
@@ -243,7 +249,7 @@ function fallbackMonteCarloFromMarkets(
     winnerProbability,
     scoreline,
     scorelineProbability,
-    dataQuality: result.dataQuality ?? (result.match?.fallbackMode ? "Synthetic" : "Real"),
+    dataQuality: result.dataQuality ?? (result.match?.fallbackMode ? "Synthetic" : "Mixed"),
   };
 }
 
@@ -251,6 +257,10 @@ function resolveMonteCarloPrediction(
   result: EnrichedEngineResult,
   fixture: FixtureLite,
 ): MonteCarloPrediction | null {
+  const availability = result.deepStats?.provenance?.status;
+  if (availability === "no-data" || availability === "pending" || result.dataQuality === "Synthetic") {
+    return null;
+  }
   const nested = result.monteCarlo;
   if (
     nested &&
@@ -275,7 +285,7 @@ function resolveMonteCarloPrediction(
       winnerProbability: result.winningTeamProbability,
       scoreline: result.expectedScoreline,
       scorelineProbability: result.expectedScorelineProbability,
-      dataQuality: result.dataQuality ?? (result.match?.fallbackMode ? "Synthetic" : "Real"),
+      dataQuality: result.dataQuality ?? (result.match?.fallbackMode ? "Synthetic" : "Mixed"),
     };
   }
 
@@ -371,6 +381,7 @@ function Top10PredictionBanner({
 }) {
   const criteria = resolveTop10Criteria(result);
   const monteCarlo = resolveMonteCarloPrediction(result, fixture);
+  const provenance = result.deepStats?.provenance;
   const criteriaReady = Boolean(
     criteria.available &&
       criteria.winner &&
@@ -378,13 +389,36 @@ function Top10PredictionBanner({
       criteria.winnerProbability !== null &&
       criteria.scorelineProbability !== null,
   );
-  if (!monteCarlo && !criteriaReady) return null;
+  if (!monteCarlo && !criteriaReady) {
+    if (provenance?.status !== "no-data" && provenance?.status !== "pending") return null;
+    const pending = provenance.status === "pending";
+    return (
+      <div className="mb-4 overflow-hidden rounded-xl border border-amber-400/30 bg-gradient-to-r from-slate-900/90 via-slate-900/70 to-amber-950/30 shadow-lg shadow-black/30 backdrop-blur-xl">
+        <div className="h-px bg-gradient-to-r from-transparent via-amber-400/60 to-transparent" />
+        <div className="flex items-center justify-between gap-2 px-4 pt-3">
+          <span className="font-mono text-[10px] font-bold uppercase tracking-widest text-amber-300/80">
+            MODEL PREDICTION
+          </span>
+          <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-amber-200">
+            {pending ? "PENDING" : "N/A"}
+          </span>
+        </div>
+        <div className="m-3 rounded-lg border border-slate-700/70 bg-slate-950/35 p-4 text-center">
+          <div className="font-semibold text-slate-300">
+            {pending ? "Source-backed data is still being checked; predictions are withheld." : "No usable source-backed data; predictions are withheld."}
+          </div>
+          <div className="mt-1 font-mono text-[10px] leading-relaxed text-slate-500">
+            {provenance.reason ?? "Refresh after the eligible data-source search completes."}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
-  // A passing Top-10 field gate (Real data) owns the badge so the winner /
-  // scoreline cards render with REAL. Mixed/Synthetic only win the badge
-  // when the criteria section itself is hidden.
+  // A passing evidence gate owns the badge. Unknown/legacy results default to
+  // Mixed rather than being upgraded to Real from numeric completeness alone.
   const badgeQuality: PredictionDataQuality = criteriaReady
-    ? (criteria.dataQuality ?? "Real")
+    ? (criteria.dataQuality ?? "Mixed")
     : (criteria.dataQuality ?? monteCarlo?.dataQuality ?? "Synthetic");
   const qualityTitle =
     badgeQuality === "Real"
@@ -1380,11 +1414,174 @@ function RankingChip({
 const IX_BASE =
   "cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60 active:scale-95";
 
+const CANONICAL_STATUS_KEY: Partial<Record<DeepStatsField, string>> = {
+  xg: "team_xG",
+  xga: "team_xGA",
+  goalsFor: "goals_scored",
+  goalsAgainst: "goals_conceded",
+  corners: "corner_average_per_game",
+};
+
+function deepStatCellInfo(
+  stats: DeepStatsVector,
+  side: "home" | "away",
+  field: DeepStatsField,
+  rawValue: number | null | undefined,
+): { value: string; status: string; detail: string; tone: string } {
+  const provenance = stats.provenance;
+  const lineage: DeepStatsFieldProvenance | undefined = provenance?.fields[side][field];
+  const lookup = provenance?.statsLookup;
+  const metric = CANONICAL_STATUS_KEY[field];
+  const lifecycle = metric ? lookup?.fieldStatuses[metric] : undefined;
+  const pendingSources = metric ? lookup?.fieldPendingSources?.[metric] ?? [] : [];
+  const hasNumber = typeof rawValue === "number" && Number.isFinite(rawValue) && rawValue >= 0;
+  const hasAttributedLineage = Boolean(lineage && lineage.sourceNames.length > 0);
+
+  if (hasNumber && hasAttributedLineage && lineage) {
+    const value = field === "possession"
+      ? `${rawValue.toFixed(0)}%`
+      : rawValue.toFixed(field === "xg" || field === "xga" || field === "goalsFor" || field === "goalsAgainst" ? 2 : 1);
+    const statusByBasis: Record<DeepStatsFieldProvenance["basis"], { status: string; tone: string }> = {
+      provider_stat: { status: "SOURCED", tone: "text-emerald-300" },
+      historical_average: { status: "HISTORICAL", tone: "text-sky-300" },
+      team_form: { status: "FORM", tone: "text-sky-300" },
+      market_derived: { status: "MARKET-DERIVED", tone: "text-emerald-300" },
+      shot_proxy: { status: "PROXY", tone: "text-amber-300" },
+      model_estimate: { status: "DERIVED", tone: "text-amber-300" },
+    };
+    const badge = statusByBasis[lineage.basis];
+    const sampleNote = lineage.sampleSize !== null ? ` Sample: ${lineage.sampleSize}.` : "";
+    return {
+      value,
+      status: badge.status,
+      tone: badge.tone,
+      detail: `${lineage.note} Sources: ${lineage.sourceNames.join(", ")}.${sampleNote}`,
+    };
+  }
+
+  if (lifecycle === "deferred" || lifecycle === "unresolved" || pendingSources.length > 0 ||
+      (lookup?.status === "deferred" && lifecycle === undefined)) {
+    const pending = pendingSources.length > 0 ? ` Pending source(s): ${pendingSources.join(", ")}.` : "";
+    return {
+      value: "PENDING",
+      status: "PENDING",
+      tone: "text-amber-300",
+      detail: `${lookup?.fieldReasons?.[metric ?? ""] ?? lookup?.reason ?? "Eligible providers have not completed."}${pending}`,
+    };
+  }
+
+  if (hasNumber && lineage?.basis === "provider_stat") {
+    return {
+      value: "—",
+      status: "UNVERIFIED",
+      tone: "text-amber-300",
+      detail: lineage.note,
+    };
+  }
+  if (hasNumber && lineage?.basis === "model_estimate") {
+    return {
+      value: "—",
+      status: "MODEL ONLY",
+      tone: "text-slate-400",
+      detail: lineage.note,
+    };
+  }
+  if (hasNumber && !lineage) {
+    return {
+      value: "—",
+      status: "UNKNOWN",
+      tone: "text-slate-400",
+      detail: "This cached result has no field-level provenance; the numeric value is hidden rather than presented as sourced.",
+    };
+  }
+  if (lookup?.status === "not-requested") {
+    return {
+      value: "N/A",
+      status: "NOT CHECKED",
+      tone: "text-slate-400",
+      detail: lookup.reason ?? "This provider field was not requested for this run.",
+    };
+  }
+  if (lifecycle === "observed" || lifecycle === "conflicting") {
+    return {
+      value: "N/A",
+      status: "NO SIDE VALUE",
+      tone: "text-slate-400",
+      detail: "The source lifecycle recorded an observation for this metric, but no attributed value is available for this team.",
+    };
+  }
+  const reason = metric ? lookup?.fieldReasons?.[metric] : undefined;
+  return {
+    value: "N/A",
+    status: lifecycle === "exhausted" ? "EXHAUSTED" : "UNAVAILABLE",
+    tone: "text-slate-400",
+    detail: reason
+      ? `No value after eligible source attempts completed (${reason}).`
+      : lineage?.note ?? "No attributed source value is available for this field.",
+  };
+}
+
 function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVector; homeName: string; awayName: string }) {
+  const provenance = stats.provenance;
+  const advanced = provenance?.advancedEvidence;
+  const rankStatus = provenance?.status ?? "rank-only";
+  const statusLabel = rankStatus === "qualified"
+    ? "BETTING-QUALIFIED"
+    : rankStatus === "pending"
+      ? "PENDING"
+      : rankStatus === "no-data"
+        ? "N/A"
+        : "RANK-ONLY";
+  const statusTone = rankStatus === "qualified"
+    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+    : rankStatus === "pending"
+      ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+      : rankStatus === "no-data"
+        ? "border-slate-600 bg-slate-800 text-slate-300"
+        : "border-amber-500/30 bg-amber-500/5 text-amber-200";
+  const rows: Array<{ field: DeepStatsField; label: string; home: number | null | undefined; away: number | null | undefined }> = [
+    { field: "xg", label: "Expected goals λ (model forecast)", home: stats.homeXg, away: stats.awayXg },
+    { field: "xga", label: "Provider-reported xGA", home: stats.homeXga, away: stats.awayXga },
+    { field: "shots", label: "Total shots", home: stats.homeShotsAvg, away: stats.awayShotsAvg },
+    { field: "goalsFor", label: "Goals scored per match", home: stats.homeGfAvg, away: stats.awayGfAvg },
+    { field: "goalsAgainst", label: "Goals conceded per match", home: stats.homeGaAvg, away: stats.awayGaAvg },
+    { field: "shotsOnTarget", label: "Modelled shots on target", home: stats.homeSotAvg, away: stats.awaySotAvg },
+    { field: "corners", label: "Modelled corners per match", home: stats.homeCornersAvg, away: stats.awayCornersAvg },
+    { field: "cards", label: "Modelled yellow cards per match", home: stats.homeCardsAvg, away: stats.awayCardsAvg },
+    { field: "fouls", label: "Modelled fouls per match", home: stats.homeFoulsAvg, away: stats.awayFoulsAvg },
+    { field: "possession", label: "Model share (not observed possession)", home: stats.homePossessionPct, away: stats.awayPossessionPct },
+  ];
+
   return (
     <div className="space-y-4">
+      <div className={`rounded-lg border p-3 ${statusTone}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-mono text-[10px] font-bold uppercase tracking-widest">{statusLabel}</span>
+          {advanced ? (
+            <span className="font-mono text-[10px]">
+              Advanced evidence {advanced.observedTotal}/{advanced.requiredTotal} · minimum {advanced.minimumPerTeam} per team
+            </span>
+          ) : null}
+        </div>
+        <p className="mt-1 text-xs leading-relaxed opacity-90">
+          {rankStatus === "qualified"
+            ? "Provider-attributed xG, xGA and total-shot evidence meets the configured threshold. Picks may be considered for betting, subject to the remaining market/risk checks."
+            : rankStatus === "pending"
+              ? "Predictions are withheld until the eligible provider search completes."
+              : rankStatus === "no-data"
+                ? "No usable source-backed evidence remains; model-only picks are withheld."
+                : "Partial source evidence may be used for ranking display only. This match is not betting-qualified."}
+        </p>
+        {provenance?.reason ? <p className="mt-1 text-[10px] leading-relaxed opacity-75">{provenance.reason}</p> : null}
+        {provenance?.statsLookup?.status === "deferred" ? (
+          <p className="mt-1 text-[10px] leading-relaxed text-amber-200/90">
+            Provider status: pending — {provenance.statsLookup.reason ?? "eligible source attempts remain"}
+          </p>
+        ) : null}
+      </div>
+
       <div className="overflow-x-auto rounded-lg border border-slate-700 bg-slate-800 p-4">
-        <table className="w-full min-w-[420px] text-center text-xs font-mono">
+        <table className="w-full min-w-[520px] text-center text-xs font-mono">
           <thead>
             <tr className="border-b border-slate-700 text-slate-400 text-[11px] uppercase">
               <th className="py-2 text-left font-sans text-amber-300">{homeName}</th>
@@ -1393,48 +1590,68 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-700 text-slate-200">
-            {[
-              [stats.homeXg.toFixed(2), "Expected Goals (xG)", stats.awayXg.toFixed(2)],
-              [`${stats.homeGfAvg.toFixed(2)} / ${stats.homeGaAvg.toFixed(2)}`, "Goals Scored / Conceded per 90", `${stats.awayGfAvg.toFixed(2)} / ${stats.awayGaAvg.toFixed(2)}`],
-              [stats.homeSotAvg.toFixed(1), "SOT per match", stats.awaySotAvg.toFixed(1)],
-              [stats.homeCornersAvg.toFixed(1), "Corners per match", stats.awayCornersAvg.toFixed(1)],
-              [stats.homeCardsAvg.toFixed(1), "Yellow Cards per match", stats.awayCardsAvg.toFixed(1)],
-              [stats.homeFoulsAvg.toFixed(1), "Fouls Committed per match", stats.awayFoulsAvg.toFixed(1)],
-              [`${stats.homePossessionPct}%`, "Possession Share Baseline", `${stats.awayPossessionPct}%`],
-            ].map(([h, label, a], i) => (
-              <tr key={i}>
-                <td className="py-2 text-left font-bold text-amber-300">{h}</td>
-                <td className="py-2 px-3 text-slate-400 font-sans">{label}</td>
-                <td className="py-2 text-right font-bold text-amber-300">{a}</td>
-              </tr>
-            ))}
+            {rows.map((row) => {
+              const home = deepStatCellInfo(stats, "home", row.field, row.home);
+              const away = deepStatCellInfo(stats, "away", row.field, row.away);
+              return (
+                <tr key={row.field}>
+                  <td className="py-2 text-left align-top">
+                    <div className="font-bold text-amber-300">{home.value}</div>
+                    <div className={`mt-0.5 text-[9px] font-bold ${home.tone}`} title={home.detail}>{home.status}</div>
+                  </td>
+                  <td className="py-2 px-3 text-slate-400 font-sans">
+                    <div>{row.label}</div>
+                    {row.field === "xg" || row.field === "possession" ? (
+                      <div className="mt-0.5 text-[9px] text-slate-500">Derived model output; not a target-match observation</div>
+                    ) : null}
+                  </td>
+                  <td className="py-2 text-right align-top">
+                    <div className="font-bold text-amber-300">{away.value}</div>
+                    <div className={`mt-0.5 text-[9px] font-bold ${away.tone}`} title={away.detail}>{away.status}</div>
+                  </td>
+                </tr>
+              );
+            })}
             {stats.marketHomeProb !== null && (
               <tr className="bg-amber-400/5">
-                <td className="py-2 text-left font-bold text-emerald-300">{stats.marketHomeProb}%</td>
-                <td className="py-2 px-3 text-slate-300 font-sans font-medium">De-vigged Bookmaker Implied Probs (1X2)</td>
+                <td className="py-2 text-left font-bold text-emerald-300">{stats.marketHomeProb}% · MARKET</td>
+                <td className="py-2 px-3 text-slate-300 font-sans font-medium">
+                  De-vigged bookmaker implied probabilities (1X2)
+                  <div className="mt-0.5 text-[9px] text-slate-500">Market-derived context, not an oracle outcome observation</div>
+                </td>
                 <td className="py-2 text-right font-bold text-emerald-300">{stats.marketAwayProb}% (X: {stats.marketDrawProb}%)</td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
+
       <div>
-        <div className="mb-2 text-xs font-semibold text-slate-300 uppercase tracking-wider">
-          Autonomous Multi-Source Data Mesh (100% Fetched — Zero Simulation)
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
+          <span>Sources that contributed to this result</span>
+          {provenance?.statsLookup ? (
+            <span className="font-mono text-[10px] normal-case text-slate-500">
+              Canonical stats: {provenance.statsLookup.status}{provenance.statsLookup.fromCache ? " · cache" : ""}
+            </span>
+          ) : null}
         </div>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 text-xs font-mono">
-          {stats.sources.map((src) => (
-            <div key={src.name} className="rounded-md border border-slate-700 p-2">
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-slate-200">{src.name}</span>
-                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300 font-bold">
-                  Trust {src.trust}
-                </span>
+        {stats.sources.length > 0 ? (
+          <div className="grid grid-cols-1 gap-2 text-xs font-mono sm:grid-cols-2">
+            {stats.sources.map((source) => (
+              <div key={source.name} className="rounded-md border border-slate-700 p-2">
+                <div className="font-bold text-slate-200">{source.name}</div>
+                <div className="mt-1 text-[10px] leading-relaxed text-slate-400">{source.coverage}</div>
               </div>
-              <div className="mt-1 text-[10px] text-slate-400 truncate">{src.coverage}</div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        ) : (
+          <div className="rounded-md border border-slate-700 bg-slate-900/40 p-3 text-xs text-slate-400">
+            No source was recorded as contributing data to this result. Displayed numeric model-only values are suppressed.
+          </div>
+        )}
+        <p className="mt-2 text-[10px] leading-relaxed text-slate-500">
+          Per-field badges distinguish provider statistics, historical/team-form inputs, model-derived estimates and proxies. Missing fields are shown as N/A or Pending; provider names are not inferred from non-null values.
+        </p>
       </div>
     </div>
   );

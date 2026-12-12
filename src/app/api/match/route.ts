@@ -3,7 +3,12 @@ import { predictions, performanceLog, valueBetLog } from "@/db/schema";
 import { fetchSummary, type FixtureLite } from "@/lib/espn";
 import type { RankingMode } from "@/lib/engine/selector";
 import { resolveRankingMode } from "@/lib/engine/selector";
-import { runEngineFromRealWithProfiles, evaluateFinishedMatch } from "@/lib/engine";
+import {
+  loadRealEngineInputs,
+  runEngineFromRealWithProfiles,
+  evaluateFinishedMatch,
+  type RealEngineInputs,
+} from "@/lib/engine";
 import { findValueBets, type BookmakerOdds, type ValueBet } from "@/lib/engine/value";
 import { evaluateLeg } from "@/lib/settlement/evaluate";
 import { searchFixture, getMultiBookOdds } from "@/lib/apiFootball";
@@ -72,29 +77,36 @@ async function fetchBoxscore(
 
     const parse = (stats: BoxStat[]): Record<string, number> => {
       const m: Record<string, number> = {};
-      for (const s of stats) m[s.name] = parseFloat(s.displayValue) || 0;
+      for (const s of stats) {
+        const value = Number.parseFloat(s.displayValue);
+        if (Number.isFinite(value) && value >= 0) m[s.name] = value;
+      }
       return m;
     };
 
     const home = parse(teams[0]?.statistics ?? []);
     const away = parse(teams[1]?.statistics ?? []);
-
-    return {
-      homeGoals:         home.totalGoals           ?? 0, awayGoals:         away.totalGoals           ?? 0,
-      homeShots:         home.totalShots            ?? 0, awayShots:         away.totalShots            ?? 0,
-      homeSot:           home.shotsOnTarget         ?? 0, awaySot:           away.shotsOnTarget         ?? 0,
-      homeCorners:       home.wonCorners            ?? 0, awayCorners:       away.wonCorners            ?? 0,
-      homeCards:         home.yellowCards           ?? 0, awayCards:         away.yellowCards           ?? 0,
-      homeFouls:         home.foulsCommitted        ?? 0, awayFouls:         away.foulsCommitted        ?? 0,
-      homeOffsides:      home.offsides              ?? 0, awayOffsides:      away.offsides              ?? 0,
-      homeSaves:         home.saves                 ?? 0, awaySaves:         away.saves                 ?? 0,
-      homeInterceptions: home.interceptions         ?? 0, awayInterceptions: away.interceptions         ?? 0,
-      homeTackles:       home.totalTackles          ?? 0, awayTackles:       away.totalTackles          ?? 0,
-      homeClearances:    home.totalClearance        ?? 0, awayClearances:    away.totalClearance        ?? 0,
-      homePasses:        home.totalPasses           ?? 0, awayPasses:        away.totalPasses           ?? 0,
-      homeRedCards:      home.redCards              ?? 0, awayRedCards:      away.redCards              ?? 0,
-      homePenaltyGoals:  home.penaltyKickGoals      ?? 0, awayPenaltyGoals:  away.penaltyKickGoals      ?? 0,
-    };
+    const fields: Array<[string, number | undefined]> = [
+      ["homeGoals", home.totalGoals], ["awayGoals", away.totalGoals],
+      ["homeShots", home.totalShots], ["awayShots", away.totalShots],
+      ["homeSot", home.shotsOnTarget], ["awaySot", away.shotsOnTarget],
+      ["homeCorners", home.wonCorners], ["awayCorners", away.wonCorners],
+      ["homeCards", home.yellowCards], ["awayCards", away.yellowCards],
+      ["homeFouls", home.foulsCommitted], ["awayFouls", away.foulsCommitted],
+      ["homeOffsides", home.offsides], ["awayOffsides", away.offsides],
+      ["homeSaves", home.saves], ["awaySaves", away.saves],
+      ["homeInterceptions", home.interceptions], ["awayInterceptions", away.interceptions],
+      ["homeTackles", home.totalTackles], ["awayTackles", away.totalTackles],
+      ["homeClearances", home.totalClearance], ["awayClearances", away.totalClearance],
+      ["homePasses", home.totalPasses], ["awayPasses", away.totalPasses],
+      ["homeRedCards", home.redCards], ["awayRedCards", away.redCards],
+      ["homePenaltyGoals", home.penaltyKickGoals], ["awayPenaltyGoals", away.penaltyKickGoals],
+    ];
+    const boxscore: Record<string, number> = {};
+    for (const [key, value] of fields) {
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) boxscore[key] = value;
+    }
+    return boxscore;
   } catch {
     return null;
   }
@@ -138,15 +150,38 @@ async function runEngineForMode(
   summary: MatchSummaryLite,
   liveStats: Record<string, number> | null,
   rankingMode: RankingMode,
+  inputs: RealEngineInputs,
 ): Promise<EngineResult> {
   const prevRankingEnv = process.env.RANKING_MODE;
   process.env.RANKING_MODE = rankingMode;
   try {
-    return await runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode);
+    return await runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode, undefined, inputs);
   } finally {
     if (prevRankingEnv === undefined) delete process.env.RANKING_MODE;
     else process.env.RANKING_MODE = prevRankingEnv;
   }
+}
+
+function withholdModelOnlyPicks(prediction: EngineResult): EngineResult {
+  if (prediction.deepStats?.provenance?.hasUsableEvidence) return prediction;
+  const reason = prediction.deepStats?.provenance?.reason ??
+    "No usable source-backed inputs were available; model-only picks are withheld.";
+  return {
+    ...prediction,
+    scoreGrid: undefined,
+    markets: [],
+    top1: [],
+    top3: [],
+    top5: [],
+    top10: [],
+    safeMode: [],
+    ultraSafe: [],
+    rejected: [],
+    familyCounts: {},
+    totalMarkets: 0,
+    qualifiedMarkets: 0,
+    calibrationNotes: [...prediction.calibrationNotes, reason],
+  };
 }
 
 /**
@@ -162,6 +197,8 @@ async function persistAndEvaluate(
   rankingMode: RankingMode,
   valueBets: ValueBet[] = [],
 ): Promise<Record<string, number> | null> {
+  // Never persist or settle a model-only ranking as if it were a sourced pick.
+  if (!prediction.deepStats?.provenance?.hasUsableEvidence) return null;
   // ── Post-match: fetch real boxscore, verify Top-10, log performance ──────────
   let boxscore: Record<string, number> | null = null;
   if (fixture.state === "post" && fixture.home.score !== null) {
@@ -431,12 +468,12 @@ export interface MonteCarloPrediction {
  * consumed by the match-detail panel.
  */
 export interface MatchPredictionExtras {
-  winningTeam: PredictedWinner;
-  winningTeamProbability: number;
-  expectedScoreline: string;
-  expectedScorelineProbability: number;
-  /** Existing Monte Carlo quality label. */
-  dataQuality: "Real" | "Synthetic";
+  /** Omitted when the request has no usable source-backed evidence. */
+  winningTeam?: PredictedWinner;
+  winningTeamProbability?: number;
+  expectedScoreline?: string;
+  expectedScorelineProbability?: number;
+  dataQuality: PredictionDataQuality;
   top10Criteria?: Top10CriteriaPrediction;
   monteCarlo?: MonteCarloPrediction;
 }
@@ -588,8 +625,24 @@ function inspectTop10CriteriaFields(
   }
 
   const ratio = total === 0 ? 0 : present / total;
-  const quality: PredictionDataQuality =
-    ratio >= TOP10_COMPLETENESS_THRESHOLD ? "Real" : present > 0 ? "Mixed" : "Synthetic";
+  const provenance = stats.provenance;
+  // A complete set of model-filled numbers is not proof of source data. Top 10
+  // may claim Real only when the advanced xG/xGA/shots evidence threshold was
+  // met from provider-backed inputs as well as the display fields being present.
+  const quality: PredictionDataQuality = !provenance
+    ? "Mixed" // legacy/cached result: lineage is unknown, so never upgrade it to Real
+    : provenance.advancedEvidence.qualified && ratio >= TOP10_COMPLETENESS_THRESHOLD
+      ? "Real"
+      : provenance.hasUsableEvidence ? "Mixed" : "Synthetic";
+  if (quality !== "Real") {
+    if (!provenance) {
+      missing.splice(0, missing.length, "field-level source provenance");
+    } else if (!provenance.advancedEvidence.qualified) {
+      missing.splice(0, missing.length, ...(provenance.advancedEvidence.missing.length
+        ? provenance.advancedEvidence.missing
+        : ["advanced-source evidence threshold"]));
+    }
+  }
 
   return { present, total, missing, quality, preMatch };
 }
@@ -700,11 +753,17 @@ function buildTop10Criteria(
   // gate failed — log the exact missing field names.
   if (dataQuality !== "Real") {
     const missing = inspection?.missing ?? [];
-    const reason = missing.length
-      ? `${TOP10_UNAVAILABLE_REASON} Missing fields: ${missing.join(", ")}.`
-      : dataQuality === "Synthetic"
-        ? "Stats aggregator returned no real match statistics; the data-quality gate requires real data."
-        : TOP10_UNAVAILABLE_REASON;
+    const provenance = prediction.deepStats?.provenance;
+    const lookup = provenance?.statsLookup;
+    const reason = provenance?.status === "pending"
+      ? lookup?.reason ?? "Canonical source-backed inputs are still pending; refresh before relying on this match."
+      : provenance?.status === "no-data"
+        ? lookup?.reason ?? provenance.reason ?? "No usable source-backed inputs were available; prediction withheld."
+        : provenance?.advancedEvidence.qualified && missing.length
+          ? `${TOP10_UNAVAILABLE_REASON} Required display fields are incomplete: ${missing.join(", ")}.`
+          : missing.length
+            ? `${TOP10_UNAVAILABLE_REASON} Advanced-source evidence missing: ${missing.join(", ")}.`
+            : TOP10_UNAVAILABLE_REASON;
     return emptyTop10Criteria(reason, dataQuality);
   }
 
@@ -763,7 +822,7 @@ function buildTop10Criteria(
 function fallbackExtrasFromMarkets(
   prediction: EngineResult,
   fixture: FixtureLite,
-  dataQuality: "Real" | "Synthetic",
+  dataQuality: PredictionDataQuality,
 ): MatchPredictionExtras {
   const homeName = fixture.home.name;
   const awayName = fixture.away.name;
@@ -822,11 +881,16 @@ function enrichPredictionWithMonteCarlo(
   fixture: FixtureLite,
   top10Criteria: Top10CriteriaPrediction,
 ): EngineResult & MatchPredictionExtras {
-  const completeness = prediction.match?.dataCompletenessScore ?? 100;
-  const dataQuality: "Real" | "Synthetic" =
-    prediction.match?.fallbackMode === true || completeness < 45
-      ? "Synthetic"
-      : "Real";
+  const completeness = prediction.match?.dataCompletenessScore ?? 0;
+  const provenance = prediction.deepStats?.provenance;
+  const dataQuality: PredictionDataQuality = provenance?.dataQuality ??
+    (prediction.match?.fallbackMode === true || completeness < 45 ? "Synthetic" : "Mixed");
+
+  // No source-backed evidence means no numerical forecast is exposed. The
+  // response carries an explicit N/A/pending status via deepStats.provenance.
+  if (!provenance?.hasUsableEvidence) {
+    return { ...prediction, dataQuality, top10Criteria };
+  }
 
   try {
     const homeLambda = finiteLambda(
@@ -884,6 +948,14 @@ function enrichPredictionWithMonteCarlo(
     return { ...prediction, ...extras };
   } catch {
     const fallback = fallbackExtrasFromMarkets(prediction, fixture, dataQuality);
+    if (
+      !fallback.winningTeam ||
+      fallback.winningTeamProbability == null ||
+      !fallback.expectedScoreline ||
+      fallback.expectedScorelineProbability == null
+    ) {
+      return { ...prediction, dataQuality, top10Criteria };
+    }
     return {
       ...prediction,
       ...fallback,
@@ -938,9 +1010,14 @@ async function handlePost(req: Request): Promise<Response> {
 
   // ── Run the engine for one (single mode) or four (all) ranking modes ────────
   const modes: RankingMode[] = isAll ? ['A', 'B', 'C', 'D'] : [rankingMode];
+  // Share one bounded, field-aware source walk across all ranking variants.
+  // The profile cache and the canonical provider lifecycle are each consulted
+  // once per fixture request, not once per ranking mode.
+  const engineInputs = await loadRealEngineInputs(fixture);
   const predictions = new Map<RankingMode, EngineResult>();
   for (const mode of modes) {
-    predictions.set(mode, await runEngineForMode(fixture, summary, liveStats, mode));
+    const prediction = await runEngineForMode(fixture, summary, liveStats, mode, engineInputs);
+    predictions.set(mode, withholdModelOnlyPicks(prediction));
   }
 
   // The Deep Statistics dashboard renders `prediction.deepStats` directly.
@@ -957,7 +1034,11 @@ async function handlePost(req: Request): Promise<Response> {
   for (const mode of modes) {
     const pred = predictions.get(mode);
     if (!pred) continue;
-    valueBetsByMode.set(mode, computeValueBets(pred, bookOdds, fixture));
+    const evidenceQualified = pred.deepStats?.provenance?.advancedEvidence.qualified === true;
+    valueBetsByMode.set(
+      mode,
+      evidenceQualified ? computeValueBets(pred, bookOdds, fixture) : [],
+    );
   }
 
   // ── Side effects (DB writes + post-match evaluation) per ranking mode ───────

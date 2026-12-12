@@ -29,7 +29,7 @@ import {
 import { probRunOfAtLeast, probRunOfEither } from "./markets";
 import type { RankingMode } from "./selector";
 import { getStandings } from "../footballData";
-import { statsAggregator } from "../data/aggregator";
+import { fetchOracleStats } from "../data/oracleStatsService";
 import type { CanonicalMatchStats } from "../data/types";
 
 /** Optional league-table context used for match-importance (title race / relegation) detection. */
@@ -2370,6 +2370,26 @@ export interface OracleStatsOptions {
   rankingMode?: RankingMode;
 }
 
+async function fetchCanonicalStatsForFixture(
+  fixture: FixtureLite,
+  statsPriority?: readonly string[],
+): Promise<CanonicalMatchStats | null> {
+  const result = await fetchOracleStats(
+    {
+      leagueSlug: fixture.leagueSlug,
+      eventId: fixture.id,
+      homeTeam: fixture.home.name,
+      awayTeam: fixture.away.name,
+      date: fixture.date,
+      // Pre-match fixtures use historical team stats; finished matches use
+      // match observations. Keep this state in the shared cache identity.
+      state: fixture.state,
+    },
+    statsPriority?.length ? { priority: statsPriority } : undefined,
+  ).catch(() => null);
+  return result?.stats ?? null;
+}
+
 export async function runOracleWithStandings(
   fixture: FixtureLite,
   opts?: OracleStatsOptions,
@@ -2398,25 +2418,11 @@ export async function runOracleWithStandings(
     // or is excluded with its weight redistributed by the selector.
   }
 
-  // ── Step 3.5: canonical match stats (multi-source aggregator, fail-soft) ─
-  // Grounds the ranking λ in real stats (Part 3). Null when no source has any
-  // stat for the match — the engine then falls back to league priors, and each
-  // stat-backed market's λ weight is halved (statConfidence = 0.5).
-  const stats = await statsAggregator
-    .fetch(
-      {
-        leagueSlug: fixture.leagueSlug,
-        eventId: fixture.id,
-        homeTeam: fixture.home.name,
-        awayTeam: fixture.away.name,
-        date: fixture.date,
-        // Pre-match fixtures have no match statistics yet — sources route to
-        // historical team stats instead of an empty /fixtures/statistics call.
-        state: fixture.state,
-      },
-      opts?.statsPriority?.length ? { priority: opts.statsPriority } : undefined,
-    )
-    .catch(() => null);
+  // ── Step 3.5: canonical match stats (Universal Ask, fail-soft) ───────────
+  // Grounds the ranking λ in real, field-attributed stats (Part 3). Null when
+  // no source has any stat for the match — the engine then falls back to
+  // league priors, and each stat-backed market's λ weight is halved.
+  const stats = await fetchCanonicalStatsForFixture(fixture, opts?.statsPriority);
 
   // ── Step 4: rank all markets and fill the Top 10 with real data only ─────
   return runOracle(fixture, tables, enrichment, stats, { rankingMode: opts?.rankingMode });
@@ -2456,22 +2462,8 @@ export async function runOracleAllModesWithStandings(
     // or is excluded with its weight redistributed by the selector.
   }
 
-  // ── Step 3.5: canonical match stats (multi-source aggregator, fail-soft) ─
-  const stats = await statsAggregator
-    .fetch(
-      {
-        leagueSlug: fixture.leagueSlug,
-        eventId: fixture.id,
-        homeTeam: fixture.home.name,
-        awayTeam: fixture.away.name,
-        date: fixture.date,
-        // Pre-match fixtures have no match statistics yet — sources route to
-        // historical team stats instead of an empty /fixtures/statistics call.
-        state: fixture.state,
-      },
-      opts?.statsPriority?.length ? { priority: opts.statsPriority } : undefined,
-    )
-    .catch(() => null);
+  // ── Step 3.5: canonical match stats (Universal Ask, fail-soft) ───────────
+  const stats = await fetchCanonicalStatsForFixture(fixture, opts?.statsPriority);
 
   // ── Step 4: one ranking pass per mode over the shared fetch results ──────
   for (const mode of ALL_RANKING_MODES) {

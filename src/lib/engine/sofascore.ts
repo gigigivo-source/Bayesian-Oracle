@@ -102,25 +102,30 @@ interface EspnSummaryBox {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function num(v: string | undefined): number {
-  if (!v) return 0;
-  const m = v.match(/[\d.]+/);
-  return m ? Number(m[0]) : 0;
+function num(v: string | undefined): number | null {
+  if (v == null || v.trim() === "") return null;
+  const m = v.match(/-?(?:\d+(?:\.\d*)?|\.\d+)/);
+  if (!m) return null;
+  const value = Number(m[0]);
+  return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-function distribution(values: number[]): StatDistribution {
-  const n = values.length;
+function distribution(values: Array<number | null>): StatDistribution {
+  const observed = values.filter((value): value is number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0,
+  );
+  const n = observed.length;
   if (n === 0) return { mean: 0, std: 0, n: 0 };
-  const mean     = values.reduce((s, v) => s + v, 0) / n;
-  const variance = values.reduce((s, v) => s + (v - mean) ** 2, 0) / n;
+  const mean     = observed.reduce((s, v) => s + v, 0) / n;
+  const variance = observed.reduce((s, v) => s + (v - mean) ** 2, 0) / n;
   return { mean, std: Math.sqrt(variance), n };
 }
 
 interface OneMatch {
-  shots: number; sot: number; corners: number; cards: number;
-  fouls: number; offsides: number; saves: number; possession: number;
-  passes: number; passAccuracy: number; crosses: number; longBalls: number;
-  tackles: number; clearances: number; interceptions: number; blockedShots: number;
+  shots: number | null; sot: number | null; corners: number | null; cards: number | null;
+  fouls: number | null; offsides: number | null; saves: number | null; possession: number | null;
+  passes: number | null; passAccuracy: number | null; crosses: number | null; longBalls: number | null;
+  tackles: number | null; clearances: number | null; interceptions: number | null; blockedShots: number | null;
 }
 
 // ─── Team ID resolution ───────────────────────────────────────────────────────
@@ -209,20 +214,25 @@ async function matchStatsForTeam(
   const side  = teams.find((t) => t.team?.id === teamId) ?? teams[0];
   const stats = side.statistics ?? [];
 
-  const g = (names: string[]): number => {
+  const g = (names: string[]): number | null => {
     for (const s of stats) {
       if (names.some((nm) => (s.name ?? "").toLowerCase() === nm.toLowerCase())) {
         return num(s.displayValue);
       }
     }
-    return 0;
+    return null;
   };
+
+  const yellowCards = g(["yellowCards"]);
+  const redCards = g(["redCards"]);
 
   return {
     shots:         g(["totalShots",       "shotsSummary"]),
     sot:           g(["shotsOnTarget",    "onTargetShots"]),
     corners:       g(["wonCorners",       "corners"]),
-    cards:         g(["yellowCards"])     + g(["redCards"]),
+    // A missing card category is unknown, not zero; only publish the total
+    // when both yellow and red counts were explicitly present in the feed.
+    cards:         yellowCards !== null && redCards !== null ? yellowCards + redCards : null,
     fouls:         g(["foulsCommitted",   "fouls"]),
     offsides:      g(["offsides"]),
     saves:         g(["saves",            "goalKeeperSaves"]),
@@ -300,7 +310,10 @@ export async function buildTeamStatProfile(
       batch.map((e) => matchStatsForTeam(slug, e.id!, id).catch(() => null)),
     );
     for (const st of results) {
-      if (st && (st.shots > 0 || st.corners > 0 || st.fouls > 0)) rows.push(st);
+      // Keep an explicitly reported zero, but never turn an omitted statistic
+      // into a zero-filled sample. A row counts only if at least one field was
+      // actually present in the provider response.
+      if (st && Object.values(st).some((value) => value !== null)) rows.push(st);
     }
   }
   // A single match's corner/card counts are a weak signal but real data —

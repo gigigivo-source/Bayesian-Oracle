@@ -92,6 +92,7 @@ vi.mock("./oddsFetcher", async (importOriginal) => {
 const { runEngineFromRealWithProfiles, fetchLeagueRealOdds } = vi.hoisted(() => {
   const runEngineFromRealWithProfiles = vi.fn(() => ({
     match: { dataCompletenessScore: 80 },
+    deepStats: { provenance: { advancedEvidence: { qualified: true } } },
     markets: [] as Array<{ name: string; selection: string; family?: string; hitRate: number }>,
   }));
   const fetchLeagueRealOdds = vi.fn(
@@ -1602,6 +1603,7 @@ describe("Value Accumulator — real bookmaker odds in the scan", () => {
 
     runEngineFromRealWithProfiles.mockReturnValue({
       match: { dataCompletenessScore: 80 },
+      deepStats: { provenance: { advancedEvidence: { qualified: true } } },
       markets: stackMarket,
     });
     fetchLeagueRealOdds.mockImplementation(async (slug: string) => (slug === "eng.1" ? realEngOdds : []));
@@ -1871,6 +1873,7 @@ describe("Value Accumulator — persist backtest runs and tickets", () => {
     ]);
     runEngineFromRealWithProfiles.mockReturnValue({
       match: { dataCompletenessScore: 80 },
+      deepStats: { provenance: { advancedEvidence: { qualified: true } } },
       markets: [{ name: "Total Goals O/U 0.5", selection: "Over 0.5", family: "goals", hitRate: 0.7 }],
     });
 

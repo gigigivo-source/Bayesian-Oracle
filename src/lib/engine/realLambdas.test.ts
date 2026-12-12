@@ -4,10 +4,13 @@ import {
   combineCornerMultipliers,
   MAX_COMBINED_CORNER_MULT,
   MAX_TOTAL_CORNERS,
+  resolveRealXg,
+  type RealProfiles,
 } from "./realLambdas";
 import { deriveFromGoals, getAnchors } from "./statisticalAnchors";
 import { analyseFormationMismatch } from "./players";
 import { clamp } from "./stats";
+import { emptyCanonicalMatchStats } from "../data/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
 
 // Minimal FixtureLite — same shape the VA scanner passes to runEngineFromReal(fx, null).
@@ -268,5 +271,193 @@ describe("buildRealLambdas — total corners λ cap at 11.0", () => {
     const lamGoals = lam.homeGoals + lam.awayGoals;
     const pre = deriveFromGoals(lamGoals, anchors.homePossession, anchors);
     expect(lamTotal).toBeCloseTo(pre.homeCorners + pre.awayCorners, 10);
+  });
+});
+
+describe("buildRealLambdas — real-input provenance and betting evidence", () => {
+  function statProfile(teamId: string, provider = "ESPN Boxscore", samples = 5): NonNullable<RealProfiles["home"]> {
+    const distribution = (mean: number) => ({ mean, std: 1.2, n: samples });
+    return {
+      teamId,
+      samples,
+      shots: distribution(13),
+      sot: distribution(5),
+      corners: distribution(5),
+      cards: distribution(2),
+      fouls: distribution(11),
+      offsides: distribution(2),
+      saves: distribution(3),
+      possession: distribution(52),
+      passes: distribution(480),
+      passAccuracy: distribution(82),
+      crosses: distribution(18),
+      longBalls: distribution(55),
+      tackles: distribution(16),
+      clearances: distribution(20),
+      interceptions: distribution(10),
+      blockedShots: distribution(4),
+      providers: [provider],
+      fieldSources: {
+        shots: [provider],
+        sot: [provider],
+        corners: [provider],
+        cards: [provider],
+        fouls: [provider],
+        offsides: [provider],
+        saves: [provider],
+        possession: [provider],
+        passes: [provider],
+        passAccuracy: [provider],
+        crosses: [provider],
+        longBalls: [provider],
+        tackles: [provider],
+        clearances: [provider],
+        interceptions: [provider],
+        blockedShots: [provider],
+      },
+    };
+  }
+
+  function attributedAdvancedStats(values = { xg: 1.4, xga: 1.1, shots: 13 }) {
+    const stats = emptyCanonicalMatchStats({
+      leagueSlug: "eng.1",
+      eventId: "eng-1",
+      homeTeam: "Arsenal",
+      awayTeam: "Everton",
+      date: "2026-09-20T15:00:00Z",
+      state: "pre",
+    });
+    stats.home.xg = values.xg;
+    stats.home.xga = values.xga;
+    stats.home.shots = values.shots;
+    stats.away.xg = values.xg;
+    stats.away.xga = values.xga;
+    stats.away.shots = values.shots;
+    stats.metadata.source = "StatsBomb";
+    stats.metadata.sources = ["StatsBomb"];
+    stats.metadata.fieldSources = {
+      home: { xg: "StatsBomb", xga: "StatsBomb", shots: "StatsBomb" },
+      away: { xg: "StatsBomb", xga: "StatsBomb", shots: "StatsBomb" },
+    };
+    return stats;
+  }
+
+  it("marks an anchor-only model as no-data and exposes no provider sources", () => {
+    const { deepStats } = buildRealLambdas(engFixture(), null);
+    expect(deepStats.sources).toEqual([]);
+    expect(deepStats.provenance?.hasUsableEvidence).toBe(false);
+    expect(deepStats.provenance?.status).toBe("no-data");
+    expect(deepStats.provenance?.dataQuality).toBe("Synthetic");
+    expect(deepStats.provenance?.fields.home.xg?.basis).toBe("model_estimate");
+    expect(deepStats.provenance?.fields.home.xg?.sourceNames).toEqual([]);
+  });
+
+  it("does not treat a source label with a null xG value as an observed xG input", () => {
+    const summary = summaryWith(null, null, null, null, {
+      __homeXg: null,
+      __awayXg: null,
+      __homeXgSource: "bzzoiro-team-avg",
+      __awayXgSource: "bzzoiro-team-avg",
+    });
+    const resolved = resolveRealXg(summary);
+
+    expect(resolved.homeXgSource).toBe("anchor");
+    expect(resolved.awayXgSource).toBe("anchor");
+    expect(resolved.xgSource).toBe("anchor");
+  });
+
+  it("keeps attributed xG usable for rank-only output when no other source fields exist", () => {
+    const summary = summaryWith(null, null, null, null, {
+      __homeXg: 0.8,
+      __awayXg: 1.1,
+      __homeXgSource: "bzzoiro-match",
+      __awayXgSource: "bzzoiro-match",
+    });
+    const { deepStats } = buildRealLambdas(engFixture(), summary);
+
+    expect(deepStats.provenance?.hasUsableEvidence).toBe(true);
+    expect(deepStats.provenance?.status).toBe("rank-only");
+    expect(deepStats.provenance?.advancedEvidence.qualified).toBe(false);
+    expect(deepStats.sources.map((source) => source.name)).toContain("Bzzoiro");
+  });
+
+  it("records shot-proxy xG as derived and never counts it as provider xG", () => {
+    const profile = statProfile("home-id");
+    const away = statProfile("away-id");
+    const { deepStats } = buildRealLambdas(engFixture(), null, { home: profile, away });
+    const evidence = deepStats.provenance!.advancedEvidence;
+
+    expect(deepStats.provenance?.fields.home.xg?.basis).toBe("shot_proxy");
+    expect(evidence.home.xg).toBe(false);
+    expect(evidence.away.xg).toBe(false);
+    expect(evidence.home.shots).toBe(true);
+    expect(evidence.away.shots).toBe(true);
+    expect(evidence.qualified).toBe(false);
+    expect(deepStats.provenance?.status).toBe("rank-only");
+    expect(deepStats.sources.map((source) => source.name)).toContain("ESPN Boxscore");
+  });
+
+  it("qualifies only when xG, xGA and total shots are field-attributed for each side", () => {
+    const { deepStats } = buildRealLambdas(engFixture(), null, undefined, attributedAdvancedStats());
+    const evidence = deepStats.provenance!.advancedEvidence;
+
+    expect(evidence.home).toEqual({ xg: true, xga: true, shots: true });
+    expect(evidence.away).toEqual({ xg: true, xga: true, shots: true });
+    expect(evidence.observedTotal).toBe(6);
+    expect(evidence.qualified).toBe(true);
+    expect(deepStats.provenance?.status).toBe("qualified");
+    expect(deepStats.provenance?.dataQuality).toBe("Real");
+    expect(deepStats.provenance?.fields.home.xg?.basis).toBe("model_estimate");
+    expect(deepStats.provenance?.fields.home.xg?.sourceNames).toEqual(["StatsBomb"]);
+  });
+
+  it("uses attributed canonical shots when cached profile samples lack field lineage", () => {
+    const home = statProfile("home-id");
+    const away = statProfile("away-id");
+    delete home.fieldSources;
+    delete away.fieldSources;
+    home.shots = { mean: 22, std: 1, n: 5 };
+    away.shots = { mean: 19, std: 1, n: 5 };
+
+    const { deepStats } = buildRealLambdas(
+      engFixture(), null, { home, away }, attributedAdvancedStats(),
+    );
+
+    expect(deepStats.homeShotsAvg).toBe(13);
+    expect(deepStats.awayShotsAvg).toBe(13);
+    expect(deepStats.provenance?.fields.home.shots?.basis).toBe("provider_stat");
+    expect(deepStats.provenance?.fields.home.shots?.sourceNames).toEqual(["StatsBomb"]);
+    expect(deepStats.provenance?.advancedEvidence.qualified).toBe(true);
+  });
+
+  it("accepts explicitly reported zero stats but rejects unattributed non-null values", () => {
+    const zeroStats = attributedAdvancedStats({ xg: 0, xga: 0, shots: 0 });
+    const sourcedZero = buildRealLambdas(engFixture(), null, undefined, zeroStats).deepStats;
+    expect(sourcedZero.provenance?.advancedEvidence.qualified).toBe(true);
+    expect(sourcedZero.provenance?.fields.home.xga?.sourceNames).toEqual(["StatsBomb"]);
+
+    const unattributedStats = attributedAdvancedStats();
+    delete unattributedStats.metadata.fieldSources;
+    const unattributed = buildRealLambdas(engFixture(), null, undefined, unattributedStats).deepStats;
+    expect(unattributed.provenance?.hasUsableEvidence).toBe(true);
+    expect(unattributed.provenance?.advancedEvidence.qualified).toBe(false);
+    expect(unattributed.provenance?.advancedEvidence.home.xg).toBe(false);
+    expect(unattributed.provenance?.fields.home.xga?.sourceNames).toEqual([]);
+  });
+
+  it("does not count non-finite provider values as advanced evidence", () => {
+    const invalidStats = attributedAdvancedStats();
+    invalidStats.home.xg = Number.NaN;
+    invalidStats.home.xga = null;
+    invalidStats.home.shots = null;
+    invalidStats.away.xg = Number.POSITIVE_INFINITY;
+    invalidStats.away.xga = null;
+    invalidStats.away.shots = null;
+
+    const { deepStats } = buildRealLambdas(engFixture(), null, undefined, invalidStats);
+
+    expect(deepStats.provenance?.advancedEvidence.home).toEqual({ xg: false, xga: false, shots: false });
+    expect(deepStats.provenance?.advancedEvidence.away).toEqual({ xg: false, xga: false, shots: false });
+    expect(deepStats.provenance?.advancedEvidence.qualified).toBe(false);
   });
 });

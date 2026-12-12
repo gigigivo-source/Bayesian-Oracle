@@ -15,16 +15,24 @@ export function evaluateFinishedMatch(
   res:       EngineResult,
   boxscore?: Record<string, number> | null,
 ): void {
-  if (fx.home.score === null || fx.away.score === null) return;
+  const parseScore = (value: string | null): number | null => {
+    if (value === null || value.trim() === "") return null;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  };
+  const hScore = parseScore(fx.home.score);
+  const aScore = parseScore(fx.away.score);
+  if (hScore === null || aScore === null) return;
 
-  const hScore     = Number(fx.home.score) || 0;
-  const aScore     = Number(fx.away.score) || 0;
   const totalGoals = hScore + aScore;
-  const bs         = boxscore ?? null;
-  const hn         = fx.home.name;
-  const an         = fx.away.name;
+  const bs = boxscore ?? null;
+  const hn = fx.home.name;
+  const an = fx.away.name;
 
-  const stat = (key: string): number => bs?.[key] ?? -1;
+  const stat = (key: string): number => {
+    const value = bs?.[key];
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : -1;
+  };
   const both = (a: string, b: string): number => {
     const va = stat(a); const vb = stat(b);
     return (va >= 0 && vb >= 0) ? va + vb : -1;

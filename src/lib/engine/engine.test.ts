@@ -29,7 +29,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/db", () => ({ db: {}, pool: {} }));
 
-import { runEngineFromReal } from "./engine";
+import { runEngineFromReal, runEngineFromRealWithProfiles, type RealEngineInputs } from "./engine";
 import { buildRealLambdas } from "./realLambdas";
 import { MarketEngine } from "./markets";
 import { calibrateAgainstBacktest } from "./calibration";
@@ -159,5 +159,48 @@ describe("assemble() — scanner path emits raw probabilities (no backtest calib
     expect(cornersJson(again)).toBe(cornersJson(result));
     expect(again.markets.filter((m) => m.family === "Corners").length)
       .toBe(corners.length);
+  });
+});
+
+describe("runEngineFromRealWithProfiles — source lifecycle availability", () => {
+  function preloaded(status: "deferred" | "exhausted"): RealEngineInputs {
+    return {
+      profiles: undefined,
+      stats: null,
+      statsLookup: {
+        status,
+        reason: status === "deferred"
+          ? "Eligible provider requests remain pending."
+          : "Every eligible provider request completed without usable data.",
+        sourcesAttempted: ["StatsBomb", "FBref"],
+        sourcesContributed: [],
+        fieldStatuses: status === "deferred"
+          ? { team_xG: "deferred" }
+          : { team_xG: "exhausted", team_xGA: "exhausted" },
+      },
+    };
+  }
+
+  it("keeps deadline-deferred no-data distinct from N/A and marks the prediction pending", async () => {
+    const result = await runEngineFromRealWithProfiles(
+      espn1Fixture(), null, null, undefined, undefined, preloaded("deferred"),
+    );
+    expect(result.deepStats?.provenance?.hasUsableEvidence).toBe(false);
+    expect(result.deepStats?.provenance?.status).toBe("pending");
+    expect(result.deepStats?.provenance?.statsLookup?.status).toBe("deferred");
+    expect(result.markets).toEqual([]);
+    expect(result.lambdas).toEqual({});
+  });
+
+  it("keeps no-data after eligible source exhaustion as N/A, not pending", async () => {
+    const result = await runEngineFromRealWithProfiles(
+      espn1Fixture(), null, null, undefined, undefined, preloaded("exhausted"),
+    );
+    expect(result.deepStats?.provenance?.hasUsableEvidence).toBe(false);
+    expect(result.deepStats?.provenance?.status).toBe("no-data");
+    expect(result.deepStats?.provenance?.statsLookup?.status).toBe("exhausted");
+    expect(result.deepStats?.provenance?.dataQuality).toBe("Synthetic");
+    expect(result.markets).toEqual([]);
+    expect(result.top10).toEqual([]);
   });
 });

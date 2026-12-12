@@ -42,9 +42,30 @@ export interface ProviderStat {
   saves?:    number;
 }
 
+export type MeshProfileField =
+  | "shots"
+  | "sot"
+  | "corners"
+  | "cards"
+  | "fouls"
+  | "offsides"
+  | "saves"
+  | "possession"
+  | "passes"
+  | "passAccuracy"
+  | "crosses"
+  | "longBalls"
+  | "tackles"
+  | "clearances"
+  | "interceptions"
+  | "blockedShots";
+
 export interface MeshProfile extends TeamStatProfile {
-  providers:     string[]; // which real sources contributed
+  /** Sources that supplied numeric observations, not identity-resolution aids. */
+  providers:     string[];
   providerCount: number;
+  /** Provider attribution retained for each profile distribution. */
+  fieldSources:  Partial<Record<MeshProfileField, string[]>>;
 }
 
 // ─── Provider 2: ESPN Core season per-game aggregates ────────────────────────
@@ -73,7 +94,10 @@ async function espnCoreSeasonStats(
     const pick = (cat: string, stat: string): number | undefined => {
       const c = cats.find((x) => x.name === cat);
       const s = c?.stats?.find((x) => x.name === stat);
-      return s?.perGameValue ?? (s?.value != null ? s.value / 38 : undefined);
+      const value = s?.perGameValue ?? (s?.value != null ? s.value / 38 : undefined);
+      return typeof value === "number" && Number.isFinite(value) && value >= 0
+        ? value
+        : undefined;
     };
 
     const shots = pick("offensive", "totalShots") ?? pick("offensive", "shotsTotal");
@@ -81,7 +105,7 @@ async function espnCoreSeasonStats(
     const fouls = pick("general",   "foulsCommitted");
     const saves = pick("goalKeeping", "saves");
 
-    if (shots || sot || fouls || saves) {
+    if ([shots, sot, fouls, saves].some((value) => value !== undefined)) {
       return { provider: "ESPN Core (season)", shots, sot, fouls, saves };
     }
   }
@@ -114,7 +138,7 @@ function blendInto(
   value: number | undefined,
   weight: number,
 ): StatDistribution {
-  if (value === undefined || value <= 0) return dist;
+  if (value === undefined || !Number.isFinite(value) || value < 0) return dist;
   if (dist.n === 0) return { mean: value, std: value * 0.3, n: 1 };
   const totalW = 1 + weight;
   const mean   = (dist.mean * 1 + value * weight) / totalW;
@@ -133,15 +157,12 @@ export async function buildMeshProfile(
   leagueSlug: string,
   beforeDate?: string,
 ): Promise<MeshProfile | null> {
-  const providers: string[] = [];
-
   // Provider 1: ESPN per-match boxscore distributions (primary).
   const base = await buildTeamStatProfile(teamName, leagueSlug, beforeDate).catch(() => null);
-  if (base) providers.push("ESPN Boxscore");
 
-  // Provider 4: resolve cross-provider IDs via TheSportsDB.
+  // TheSportsDB may resolve an ESPN team ID, but it does not supply numeric
+  // profile statistics on this path and is not reported as a data contributor.
   const ids = await tsdbResolve(teamName).catch(() => null);
-  if (ids?.espnId || ids?.tsdbId) providers.push("TheSportsDB");
 
   // Provider 2: ESPN Core season aggregates (second independent ESPN signal).
   const espnId = base?.teamId ?? ids?.espnId;
@@ -149,7 +170,6 @@ export async function buildMeshProfile(
   // Current season aggregates cannot be reconstructed as of a past cutoff.
   if (espnId && beforeDate === undefined) {
     core = await espnCoreSeasonStats(leagueSlug, espnId).catch(() => null);
-    if (core) providers.push(core.provider);
   }
 
   if (!base && !core) return null;
@@ -179,11 +199,30 @@ export async function buildMeshProfile(
       }
     : start;
 
+  const fieldSources: MeshProfile["fieldSources"] = {};
+  const baseFields: MeshProfileField[] = [
+    "shots", "sot", "corners", "cards", "fouls", "offsides", "saves",
+    "possession", "passes", "passAccuracy", "crosses", "longBalls",
+    "tackles", "clearances", "interceptions", "blockedShots",
+  ];
+  for (const field of baseFields) {
+    if ((base?.[field].n ?? 0) > 0) fieldSources[field] = ["ESPN Boxscore"];
+  }
+  if (core) {
+    for (const field of ["shots", "sot", "fouls", "saves"] as const) {
+      if (core[field] !== undefined) {
+        fieldSources[field] = [...new Set([...(fieldSources[field] ?? []), core.provider])];
+      }
+    }
+  }
+  const providers = [...new Set(Object.values(fieldSources).flat())];
+
   return {
     ...merged,
     samples:       Math.max(merged.samples, core ? 1 : 0),
     providers,
     providerCount: providers.length,
+    fieldSources,
   };
 }
 
