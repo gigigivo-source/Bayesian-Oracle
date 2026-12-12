@@ -44,6 +44,7 @@ async function handle(params: StatsRouteParams, req: Request): Promise<Response>
   if (!leagueSlug || !eventId) {
     return json({
       error: "Expected /api/stats/{leagueSlug}/{eventId}",
+      sourceRegistryUrl: "/api/stats/sources",
       capabilities: SOURCE_CAPABILITIES,
       statSources: STAT_SOURCES,
     }, 400);
@@ -79,6 +80,7 @@ async function handle(params: StatsRouteParams, req: Request): Promise<Response>
   if (cached && !refresh) {
     return json({
       cacheKey,
+      sourceRegistryUrl: "/api/stats/sources",
       fromCache: true,
       stats: cached.stats,
       source: cached.stats?.metadata.source ?? null,
@@ -98,6 +100,7 @@ async function handle(params: StatsRouteParams, req: Request): Promise<Response>
   if (!home || !away || !date) {
     return json({
       cacheKey,
+      sourceRegistryUrl: "/api/stats/sources",
       fromCache: false,
       stats: null,
       hint: "Cache miss. Provide ?home=&away=&date= (ISO date) to trigger a fresh fetch.",
@@ -120,6 +123,7 @@ async function handle(params: StatsRouteParams, req: Request): Promise<Response>
 
   return json({
     cacheKey: result.cacheKey,
+    sourceRegistryUrl: "/api/stats/sources",
     fromCache: result.from_cache,
     stats,
     source: stats?.metadata.source ?? null,

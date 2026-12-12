@@ -74,17 +74,17 @@ describe("StatsAggregator fallback chain", () => {
 
   it("continues through more than five applicable sources to fill a still-null xG field", async () => {
     const sourceNames: SourceHandler["name"][] = [
-      "SportScore", "API-Football", "OpenFootAPI", "StatsBomb",
+      "SportScore", "API-Football", "StatsBomb",
       "datafc", "worldcup2026", "FBref", "TheSportsDB",
     ];
     const calls: string[] = [];
-    const handlers = Object.fromEntries(sourceNames.map((name, index) => [name, {
+    const handlers = Object.fromEntries(sourceNames.map((name) => [name, {
       name,
       capabilities: ["xg"],
       available: () => true,
       fetch: async () => {
         calls.push(name);
-        return index === 7 ? { home: { xg: 1.6 }, away: { xg: 0.9 } } : null;
+        return name === "TheSportsDB" ? { home: { xg: 1.6 }, away: { xg: 0.9 } } : null;
       },
     }])) as Partial<Record<SourceHandler["name"], SourceHandler>>;
     const agg = new StatsAggregator({ handlers, log: () => {} });
@@ -552,12 +552,15 @@ describe("StatsAggregator priority and readiness", () => {
 
     expect(priority[0]).toBe("SportScore");
     expect(priority[1]).toBe("API-Football");
-    expect(priority[2]).toBe("OpenFootAPI");
-    expect(priority[3]).toBe("StatsBomb");
+    expect(priority[2]).toBe("Bzzoiro");
+    expect(priority[3]).toBe("ESPN");
+    expect(priority[4]).toBe("StatsBomb");
+    expect(priority[5]).toBe("datafc");
     // Understat (Big-5 xG) is consulted before the German-only OpenLigaDB.
     expect(priority.indexOf("Understat")).toBeLessThan(priority.indexOf("OpenLigaDB"));
-    // Historical CSV is always the last resort.
-    expect(priority[priority.length - 1]).toBe("GitHubDatasets");
+    // Historical data and score-only Football-Data.org stay at the chain's tail.
+    expect(priority[priority.length - 2]).toBe("GitHubDatasets");
+    expect(priority[priority.length - 1]).toBe("Football-Data.org");
     // Every registered source appears exactly once.
     expect(new Set(priority).size).toBe(priority.length);
   });
@@ -565,6 +568,8 @@ describe("StatsAggregator priority and readiness", () => {
   it("exposes per-source env readiness without touching the network", () => {
     delete process.env.API_FOOTBALL_KEY;
     delete process.env.FOOTBALL_API_KEY;
+    delete process.env.RAPIDAPI_KEY;
+    delete process.env.BZOOIRO_KEY;
     process.env.HIGHLIGHTLY_KEY = "test-key";
 
     const readiness = new StatsAggregator().sourceReadiness(MATCH);
@@ -572,7 +577,7 @@ describe("StatsAggregator priority and readiness", () => {
 
     expect(byName["SportScore"].keyPresent).toBeNull(); // unkeyed source
     expect(byName["API-Football"].keyPresent).toBe(false);
-    expect(byName["API-Football"].requiresEnv).toEqual(["API_FOOTBALL_KEY", "FOOTBALL_API_KEY"]);
+    expect(byName["API-Football"].requiresEnv).toEqual(["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"]);
     expect(byName["Highlightly"].keyPresent).toBe(true);
     expect(readiness.map((r) => r.priority)).toEqual(readiness.map((_, i) => i + 1));
 
@@ -595,11 +600,11 @@ describe("StatsAggregator priority and readiness", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("registers the full twelve-source chain and gates historical/scope-specific handlers", () => {
+  it("registers the full fourteen-source chain and gates historical/scope-specific handlers", () => {
     expect(REGISTERED_SOURCES).toEqual([
-      "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",
+      "SportScore", "API-Football", "Bzzoiro", "ESPN", "StatsBomb", "datafc",
       "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
-      "GitHubDatasets",
+      "GitHubDatasets", "Football-Data.org",
     ]);
     expect(SOURCE_CAPABILITIES?.Understat).toContain("shots");
     expect(SOURCE_CAPABILITIES?.OpenLigaDB).toEqual(["goals", "goalsConceded", "cleanSheet"]);
@@ -632,7 +637,7 @@ describe("StatsAggregator priority and readiness", () => {
     expect(englishPre.FBref.applicable).toBe(true);
     expect(englishPost.FBref.registered).toBe(true);
     expect(englishPost.FBref.applicable).toBe(true);
-    // GitHubDatasets is active in the 12-source registry, but this 2026 fixture
+    // GitHubDatasets is active in the 14-source registry, but this 2026 fixture
     // is outside the published historical seasons and is skipped without I/O.
     expect(englishPre.GitHubDatasets.registered).toBe(true);
     expect(englishPre.GitHubDatasets.applicable).toBe(false);

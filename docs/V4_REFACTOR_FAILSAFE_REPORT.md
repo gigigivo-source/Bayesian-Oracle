@@ -5,6 +5,8 @@
 **Verdict:** ❌ **Refactor NOT implemented.** The fail-safe condition (`MW1–MW10 average ≥ 81`) was **not met by any candidate** across 79 measured configurations. Per the protocol: no implementation, no commit, no push, no PR.
 **Code changed:** none. `git diff` is empty; all production edits were reverted. `tsc --noEmit` clean, 44/44 v4 tests pass on the original code.
 
+> **Archival data-path note (2026-12-12):** the evaluation below used a Football-Data-format CSV mirror alongside OpenFootball. That was a local research workflow, not a licence statement. The current V4 production route uses ESPN/OpenFootball for fixtures and score history and no longer fetches Football-Data CSVs; keep this report's measurements separate from the current live data path.
+
 ---
 
 ## 1. Which metric yields 81 — answered

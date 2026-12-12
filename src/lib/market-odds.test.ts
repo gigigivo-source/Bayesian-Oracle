@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  bestPriceForFixture,
   buildSlatePrices,
   clubKey,
   normaliseClub,
   priceForFixture,
+  pricesForFixture,
   sameTeam,
 } from "./market-odds";
 import { applyMarketBlend, MARKET_BLEND_CONFIG, impliedProbabilities } from "./v4-predictor";
@@ -77,6 +79,23 @@ describe("market-odds — price selection", () => {
       ...line("Arsenal", "Chelsea", "Pinnacle", 2.15, 3.55, 3.35),
     ];
     expect(priceForFixture(rows, "Arsenal", "Chelsea")).toEqual({ home: 2.15, draw: 3.55, away: 3.35 });
+  });
+
+  it("returns all complete book lines for the same fixture with their attribution", () => {
+    const rows = [
+      ...line("Arsenal", "Chelsea", "Book A", 2.1, 3.6, 3.4),
+      ...line("Arsenal", "Chelsea", "Book B", 2.15, 3.55, 3.35),
+    ];
+    expect(pricesForFixture(rows, "Arsenal", "Chelsea")).toEqual([
+      { bookmaker: "Book A", home: 2.1, draw: 3.6, away: 3.4 },
+      { bookmaker: "Book B", home: 2.15, draw: 3.55, away: 3.35 },
+    ]);
+    expect(bestPriceForFixture(rows, "Arsenal", "Chelsea")).toEqual({
+      bookmaker: "Book B",
+      home: 2.15,
+      draw: 3.55,
+      away: 3.35,
+    });
   });
 
   it("rejects a line that does not look like a real market", () => {

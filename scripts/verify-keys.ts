@@ -183,14 +183,14 @@ function emptyReason(r: FetchResult, keys: string[]): string {
 
 const KEY_NAMES = [
   "DATABASE_URL",
+  "RAPIDAPI_KEY",
   "API_FOOTBALL_KEY",
   "FOOTBALL_API_KEY",
   "FOOTBALL_DATA_KEY",
+  "BZOOIRO_KEY",
   "THESPORTSDB_KEY",
   "THE_ODDS_API_KEY",
   "HIGHLIGHTLY_KEY",
-  "BZOOIRO_KEY",
-  "OPENFOOT_API_KEY",
 ] as const;
 
 function envSummary(): Array<{ key: string; state: string }> {
@@ -232,11 +232,11 @@ async function checkLive() {
     record({
       name: "/api/live",
       url: `${BASE}/api/live`,
-      keys: ["API_FOOTBALL_KEY"],
+      keys: ["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"],
       grade: "❌",
-      verdict: `Failed — ${emptyReason(r, ["API_FOOTBALL_KEY", "FOOTBALL_API_KEY"])}`,
+      verdict: `Failed — ${emptyReason(r, ["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"])}`,
       evidence: [`HTTP ${r.status} in ${r.ms}ms`, r.text.slice(0, 200)],
-      hint: "Verify API_FOOTBALL_KEY is not expired/rate-limited at https://dashboard.api-football.com",
+      hint: "Verify RAPIDAPI_KEY is not expired/rate-limited in the RapidAPI dashboard",
     });
     return;
   }
@@ -244,7 +244,7 @@ async function checkLive() {
     record({
       name: "/api/live",
       url: `${BASE}/api/live`,
-      keys: ["API_FOOTBALL_KEY"],
+      keys: ["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"],
       grade: "✅",
       verdict: `Real data — ${live.length} live fixture(s)`,
       evidence: [`HTTP 200 in ${r.ms}ms`, `sample: ${names}`, `scores: ${scores.join("-") || "in play"}`],
@@ -254,11 +254,11 @@ async function checkLive() {
   record({
     name: "/api/live",
     url: `${BASE}/api/live`,
-    keys: ["API_FOOTBALL_KEY"],
+    keys: ["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"],
     grade: "⚠️",
     verdict:
       live.length === 0
-        ? `Reachable but zero live fixtures — ${emptyReason(r, ["API_FOOTBALL_KEY", "FOOTBALL_API_KEY"])}`
+        ? `Reachable but zero live fixtures — ${emptyReason(r, ["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"])}`
         : "Fixtures returned without recognisable team names",
     evidence: [`HTTP 200 in ${r.ms}ms`, `liveCount: ${String(count)}`],
     hint:
@@ -329,7 +329,7 @@ async function checkAccumulator() {
     record({
       name: "/api/accumulator",
       url: `${BASE}/api/accumulator`,
-      keys: ["API_FOOTBALL_KEY", "THE_ODDS_API_KEY"],
+      keys: ["THE_ODDS_API_KEY", "BZOOIRO_KEY"],
       grade: "✅",
       verdict: `Real accumulators — ${withPicks.length} slip(s) built`,
       evidence: [
@@ -343,7 +343,7 @@ async function checkAccumulator() {
   record({
     name: "/api/accumulator",
     url: `${BASE}/api/accumulator`,
-    keys: ["API_FOOTBALL_KEY", "THE_ODDS_API_KEY"],
+    keys: ["THE_ODDS_API_KEY", "BZOOIRO_KEY"],
     grade: "⚠️",
     verdict: `No accumulators — ${emptyReason(r, [])}`,
     evidence: [
@@ -369,7 +369,7 @@ async function checkArbitrage() {
     record({
       name: "/api/arbitrage",
       url: `${BASE}/api/arbitrage`,
-      keys: ["THE_ODDS_API_KEY", "API_FOOTBALL_KEY"],
+      keys: ["THE_ODDS_API_KEY"],
       grade: "❌",
       verdict: "REGRESSION — synthetic arbitrage has returned. These are not real bets.",
       evidence: [`${synthetic.length} of ${arbs.length} entries are Synthetic`],
@@ -409,7 +409,7 @@ async function checkArbitrage() {
     record({
       name: "/api/arbitrage",
       url: `${BASE}/api/arbitrage`,
-      keys: ["THE_ODDS_API_KEY", "API_FOOTBALL_KEY"],
+      keys: ["THE_ODDS_API_KEY"],
       grade: "⚠️",
       verdict: "No fixture carried a complete real bookmaker 1X2 market",
       evidence: [
@@ -418,7 +418,7 @@ async function checkArbitrage() {
         typeof message === "string" ? `API says: "${message}"` : "",
       ].filter(Boolean),
       hint:
-        "Needs THE_ODDS_API_KEY (or ODDS_API_KEY) or API_FOOTBALL_KEY with 1X2 odds coverage. Arbitrage deliberately refuses to price from model data.",
+        "Needs THE_ODDS_API_KEY (or ODDS_API_KEY) with supported 1X2 bookmaker coverage. API-Football is not an odds source for this route, and arbitrage deliberately refuses consensus/model prices.",
     });
     return;
   }
@@ -426,7 +426,7 @@ async function checkArbitrage() {
   record({
     name: "/api/arbitrage",
     url: `${BASE}/api/arbitrage`,
-    keys: ["THE_ODDS_API_KEY", "API_FOOTBALL_KEY"],
+    keys: ["THE_ODDS_API_KEY"],
     grade: arbs.length > 0 ? "✅" : "⚠️",
     verdict:
       arbs.length > 0

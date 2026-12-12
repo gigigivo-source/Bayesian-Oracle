@@ -1,17 +1,20 @@
 // ĞIGI GIVØ — Stats source registry.
 //
-// Registers all 12 sources in the aggregator's priority list. League- and
-// state-scoped handlers use cheap no-network availability gates, so they are
-// skipped outside the data they can actually provide. FBref includes pre-match
-// season-to-date corners/cards; GitHubDatasets is an active historical fallback
-// with a verified, season-specific GitHub Contents API endpoint.
+// Registers the 14 native canonical match-stat normalizers in priority order.
+// This map is intentionally TeamStats-only. The broader typed, multi-feed
+// canonical source-handler registry (including odds, fixtures, standings, Elo,
+// datasets, and scouting) is in ./canonical.ts. League-, state-, and
+// identifier-scoped stat handlers use cheap no-network availability gates.
+// ESPN contributes native-event summary boxscores; FBref includes pre-match
+// season-to-date corners/cards; GitHubDatasets is a historical fallback.
 
 import type { SourceHandler } from "./context";
 import type { StatField, StatSourceName } from "../types";
 
 import { sportscoreSource } from "./sportscore";
 import { apiFootballSource } from "./apiFootball";
-import { openfootSource } from "./openfoot";
+import { bzzoiroSource } from "./bzzoiro";
+import { espnSource } from "./espn";
 import { statsbombSource } from "./statsbomb";
 import { datafcSource } from "./datafc";
 import { worldcup2026Source } from "./worldcup2026";
@@ -21,6 +24,7 @@ import { understatSource } from "./understat";
 import { openligadbSource } from "./openligadb";
 import { highlightlySource } from "./highlightly";
 import { githubDatasetsSource } from "./githubDatasets";
+import { footballDataOrgSource } from "./footballDataOrg";
 
 /**
  * All registered source handlers, keyed by canonical name.
@@ -30,7 +34,12 @@ import { githubDatasetsSource } from "./githubDatasets";
 export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   "SportScore": sportscoreSource,
   "API-Football": apiFootballSource,
-  "OpenFootAPI": openfootSource,
+  // Bzzoiro supplies post-match xG/xGA only; live and pre-match rolling xG
+  // remain in the existing, separately attributed enrichment paths.
+  "Bzzoiro": bzzoiroSource,
+  // ESPN summary boxscore fallback: accepts only ESPN-native event IDs and
+  // skips pre-match fixtures; all contributed fields retain ESPN attribution.
+  "ESPN": espnSource,
   // Active xG/shots fallback for completed top-five-league matches. Open data
   // is primarily historical; available() gates upcoming fixtures before fetch.
   "StatsBomb": statsbombSource,
@@ -54,6 +63,8 @@ export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   // Active historical goals/cards fallback; pre-match and unsupported seasons
   // are gated without network traffic.
   "GitHubDatasets": githubDatasetsSource,
+  // Free-tier result source; only verified final goals are normalized.
+  "Football-Data.org": footballDataOrgSource,
 };
 
 /** Capability matrix: source name → stat fields its normaliser can fill. */

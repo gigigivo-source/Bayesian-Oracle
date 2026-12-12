@@ -1,11 +1,11 @@
-// ĞIGI GIVØ — API-Football (api-sports.io) stats normaliser.
+// ĞIGI GIVØ — API-Football (RapidAPI) stats normaliser.
 //
-// Endpoints (https://v3.football.api-sports.io):
+// Endpoints (https://api-football-v1.p.rapidapi.com/v3):
 //   · /fixtures/statistics?fixture={id}  — per-match stats (LIVE/FINISHED only)
 //   · /teams?search={name}&league={id}&season={year} — team name → numeric team id
 //   · /teams/statistics?league=&season=&team= — season totals per team
 //   · /fixtures?team={id}&last=10        — last 10 finished fixtures (form)
-// Key: API_FOOTBALL_KEY (or FOOTBALL_API_KEY) via env.
+// Key: RAPIDAPI_KEY, API_FOOTBALL_KEY, or FOOTBALL_API_KEY via env.
 //
 // The most comprehensive live source: when it works it provides nearly every
 // per-match stat (xG, shots, SOT, corners, cards, fouls, passes, possession,
@@ -64,19 +64,33 @@
 
 import type { SourceContext, SourceHandler } from "./context";
 import {
-  asArray, asNumber, asNumberLoose, asRecord, asString, fetchErrorBody, getPath,
+  asArray, asNumber, asRecord, asString, fetchErrorBody, getPath,
   normalizeName, pct, roundTo, teamNamesMatch,
 } from "./shared";
 import { fetchWithTimeout } from "../http";
-import type { OddsInfo } from "../../espn";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField, StatKey } from "../types";
 
 /**
- * API base, read lazily so env loaded after module init (dotenv in scripts)
- * still applies. Overridable via API_FOOTBALL_BASE (tests / local proxies).
+ * RapidAPI base, read lazily so env loaded after module init (dotenv in
+ * scripts) still applies. `API_FOOTBALL_BASE` is retained for tests/local
+ * proxies, but authentication always follows RapidAPI's documented headers.
  */
 function base(): string {
-  return (process.env.API_FOOTBALL_BASE ?? "").trim() || "https://v3.football.api-sports.io";
+  return (process.env.API_FOOTBALL_BASE ?? "").trim() || "https://api-football-v1.p.rapidapi.com/v3";
+}
+
+function apiFootballKey(ctx: Pick<SourceContext, "env">): string {
+  return ctx.env("RAPIDAPI_KEY") || ctx.env("API_FOOTBALL_KEY") || ctx.env("FOOTBALL_API_KEY");
+}
+
+function apiFootballHeaders(key: string): Record<string, string> {
+  let host = "api-football-v1.p.rapidapi.com";
+  try {
+    host = new URL(base()).hostname;
+  } catch {
+    // Keep the documented RapidAPI host if a test/local override is malformed.
+  }
+  return { "x-rapidapi-key": key, "x-rapidapi-host": host };
 }
 
 /** Stat fields API-Football can fill. Per-match fields come from
@@ -224,11 +238,11 @@ function handle403(
   ctx.log(`[API-Football] 403 from ${url} — response body: ${body ?? "<empty body; host answered but no payload>"}`);
   if (!body) return false;
   if (/invalid api key|api key not (?:found|valid)|no (?:such|valid) key/i.test(body)) {
-    ctx.log("[API-Football] 403 classification: INVALID OR EXPIRED KEY — set a valid API_FOOTBALL_KEY in .env.local (get one at https://dashboard.api-sports.io)");
+    ctx.log("[API-Football] 403 classification: INVALID OR EXPIRED KEY — set a valid RAPIDAPI_KEY in .env.local (API-Football RapidAPI subscription).");
     return false;
   }
   if (/plan|subscription|upgrade|premium|not (?:available|included)/i.test(body)) {
-    ctx.log("[API-Football] 403 classification: PLAN RESTRICTION — this endpoint is not available on the current plan (check quota at https://dashboard.api-sports.io)");
+    ctx.log("[API-Football] 403 classification: PLAN RESTRICTION — this endpoint is not available on the current RapidAPI subscription or its request quota.");
     return false;
   }
   if (RATE_LIMIT_BODY_RE.test(body)) {
@@ -337,153 +351,6 @@ async function resolveFixture(
   }
   fixtureIdCache.set(ck, { at: Date.now(), hit: null, rateLimited, rejected });
   return { fixture: null, rateLimited, rejected };
-}
-
-function decimalToAmerican(decimal: number): number | null {
-  if (!Number.isFinite(decimal) || decimal <= 1) return null;
-  return decimal >= 2
-    ? Math.round((decimal - 1) * 100)
-    : Math.round(-100 / (decimal - 1));
-}
-
-export interface ApiFootballMarketPrice {
-  bookmaker: string;
-  marketLabel: "h2h";
-  selection: "Home" | "Draw" | "Away";
-  line: null;
-  decimalOdds: number;
-}
-
-export interface ApiFootballOddsResult {
-  odds: OddsInfo | null;
-  /** Best quote retained separately for each actual bookmaker and 1X2 outcome. */
-  marketPrices: ApiFootballMarketPrice[];
-}
-
-/**
- * Fetch actual bookmaker 1X2 quotes from API-Football for a fixture. This is
- * deliberately separate from the canonical stat payload: odds are market
- * evidence, not team statistics. It reuses the same fixture-id resolver/cache
- * as the stats handler and fails soft when the plan does not expose /odds.
- */
-export async function fetchApiFootballOddsWithPricesForMatch(
-  match: MatchStatsQuery,
-  ctx: SourceContext,
-): Promise<ApiFootballOddsResult> {
-  const key = ctx.env("API_FOOTBALL_KEY") || ctx.env("FOOTBALL_API_KEY");
-  if (!key) {
-    ctx.log("[API-Football odds] skipped: API_FOOTBALL_KEY / FOOTBALL_API_KEY is not configured.");
-    return { odds: null, marketPrices: [] };
-  }
-
-  const headers = { "x-apisports-key": key };
-  const resolved = await resolveFixture(match, ctx, headers);
-  if (!resolved.fixture) {
-    ctx.log(
-      `[API-Football odds] no fixture id resolved for ${match.homeTeam} vs ${match.awayTeam}` +
-      `${resolved.rateLimited ? " (rate-limited)" : resolved.rejected ? " (key/plan rejected)" : ""}.`,
-    );
-    return { odds: null, marketPrices: [] };
-  }
-
-  const url = `${base()}/odds?fixture=${resolved.fixture.fixtureId}`;
-  const response = await ctx.http(url, { headers, timeoutMs: ctx.timeoutMs });
-  if (response.status === "http-error" && response.httpStatus === 403) {
-    handle403(ctx, url, response.body);
-    ctx.log("[API-Football odds] HTTP 403 — the key, plan, or quota does not permit this odds request.");
-    return { odds: null, marketPrices: [] };
-  }
-  if (response.status === "rate-limited") {
-    ctx.reportRateLimit?.("API-Football odds 429");
-    ctx.log("[API-Football odds] HTTP 429 — backing off.");
-    return { odds: null, marketPrices: [] };
-  }
-  if (response.status !== "ok") {
-    ctx.log(`[API-Football odds] request failed (${response.status}) for fixture ${resolved.fixture.fixtureId}.`);
-    return { odds: null, marketPrices: [] };
-  }
-
-  const rows = asArray(getPath(response.data, "response"));
-  const first = asRecord(rows[0]);
-  const bookmakers = asArray(first?.bookmakers);
-  let bestHomeDecimal: number | null = null;
-  let bestDrawDecimal: number | null = null;
-  let bestAwayDecimal: number | null = null;
-  let bestHomeBook: string | null = null;
-  let bestDrawBook: string | null = null;
-  let bestAwayBook: string | null = null;
-  const marketPrices: ApiFootballMarketPrice[] = [];
-
-  for (const rawBook of bookmakers) {
-    const book = asRecord(rawBook);
-    const bets = asArray(book?.bets).map(asRecord).filter((bet): bet is Record<string, unknown> => bet !== null);
-    const winner = bets.find((bet) => /match\s*winner|1x2/i.test(asString(bet.name) ?? ""));
-    if (!winner) continue;
-    const bookName = asString(book?.name) ?? "API-Football bookmaker";
-    const values = asArray(winner.values).map(asRecord).filter((value): value is Record<string, unknown> => value !== null);
-    for (const value of values) {
-      const label = (asString(value.value) ?? "").trim().toLowerCase();
-      const decimal = asNumberLoose(value.odd);
-      const american = decimal === null ? null : decimalToAmerican(decimal);
-      if (decimal === null || american === null) continue;
-      const selection = (label === "home" || label === "1")
-        ? "Home"
-        : (label === "draw" || label === "x")
-          ? "Draw"
-          : (label === "away" || label === "2")
-            ? "Away"
-            : null;
-      if (!selection) continue;
-      marketPrices.push({
-        bookmaker: bookName,
-        marketLabel: "h2h",
-        selection,
-        line: null,
-        decimalOdds: decimal,
-      });
-      if (selection === "Home" && (bestHomeDecimal === null || decimal > bestHomeDecimal)) {
-        bestHomeDecimal = decimal;
-        bestHomeBook = bookName;
-      } else if (selection === "Draw" && (bestDrawDecimal === null || decimal > bestDrawDecimal)) {
-        bestDrawDecimal = decimal;
-        bestDrawBook = bookName;
-      } else if (selection === "Away" && (bestAwayDecimal === null || decimal > bestAwayDecimal)) {
-        bestAwayDecimal = decimal;
-        bestAwayBook = bookName;
-      }
-    }
-  }
-
-  const bestBooksByOutcome = [
-    bestHomeBook ? `home=${bestHomeBook}` : null,
-    bestDrawBook ? `draw=${bestDrawBook}` : null,
-    bestAwayBook ? `away=${bestAwayBook}` : null,
-  ].filter((entry): entry is string => entry !== null);
-  if (bestHomeDecimal === null && bestDrawDecimal === null && bestAwayDecimal === null) {
-    ctx.log(`[API-Football odds] fixture ${resolved.fixture.fixtureId} returned no usable 1X2 prices.`);
-    return { odds: null, marketPrices: [] };
-  }
-  ctx.log(
-    `[API-Football odds] fixture ${resolved.fixture.fixtureId} best-price books by outcome: ` +
-    `${bestBooksByOutcome.join(", ") || "available bookmakers"}.`,
-  );
-  return {
-    odds: {
-      homeML: bestHomeDecimal === null ? null : decimalToAmerican(bestHomeDecimal),
-      drawML: bestDrawDecimal === null ? null : decimalToAmerican(bestDrawDecimal),
-      awayML: bestAwayDecimal === null ? null : decimalToAmerican(bestAwayDecimal),
-      provider: "API-Football",
-    },
-    marketPrices,
-  };
-}
-
-/** Backward-compatible 1X2 summary for existing callers. */
-export async function fetchApiFootballOddsForMatch(
-  match: MatchStatsQuery,
-  ctx: SourceContext,
-): Promise<OddsInfo | null> {
-  return (await fetchApiFootballOddsWithPricesForMatch(match, ctx)).odds;
 }
 
 // ─── Team id resolution (team name → API-Football team id) ───────────────────
@@ -962,19 +829,19 @@ export async function checkApiFootballKey(opts?: {
 }): Promise<ApiFootballKeyReport> {
   const log = opts?.log ?? ((m: string) => console.log(m));
   const checkedAt = new Date().toISOString();
-  const key = ((process.env.API_FOOTBALL_KEY ?? "") || (process.env.FOOTBALL_API_KEY ?? "")).trim();
+  const key = process.env.RAPIDAPI_KEY?.trim() || process.env.API_FOOTBALL_KEY?.trim() || process.env.FOOTBALL_API_KEY?.trim() || "";
 
   if (!key) {
-    log("[API-Football] key check: NO KEY CONFIGURED — set API_FOOTBALL_KEY in .env.local (free signup: https://dashboard.api-sports.io)");
+    log("[API-Football] key check: NO KEY CONFIGURED — set RAPIDAPI_KEY in .env.local and enable the API-Football RapidAPI free plan.");
     return {
       configured: false, reachable: false, valid: null, httpStatus: null,
-      resultsCount: null, errors: [], note: "API_FOOTBALL_KEY (or FOOTBALL_API_KEY) is not set", checkedAt,
+      resultsCount: null, errors: [], note: "RAPIDAPI_KEY (or a legacy API_FOOTBALL_KEY alias) is not set", checkedAt,
     };
   }
 
   const url = `${base()}/status`;
   const res = await fetchWithTimeout(url, {
-    headers: { "x-apisports-key": key },
+    headers: apiFootballHeaders(key),
     timeoutMs: opts?.timeoutMs ?? 10_000,
   });
 
@@ -985,9 +852,8 @@ export async function checkApiFootballKey(opts?: {
       .filter(Boolean);
     const resultsCount = typeof body.results === "number" ? body.results : null;
     log(
-      `[API-Football] key check: OK — HTTP ${res.httpStatus}, /status accepted the key ` +
-      `(${resultsCount ?? "?"} catalogue entries). Plan / requests-used / expiry are dashboard-only: ` +
-      `inspect the quota at https://dashboard.api-sports.io`,
+      `[API-Football] key check: OK — HTTP ${res.httpStatus}, RapidAPI /status accepted the key ` +
+      `(${resultsCount ?? "?"} catalogue entries). Check remaining free-tier quota in your RapidAPI dashboard.`,
     );
     return {
       configured: true, reachable: true, valid: true, httpStatus: res.httpStatus,
@@ -997,7 +863,7 @@ export async function checkApiFootballKey(opts?: {
 
   const httpStatus = res.httpStatus;
   if (res.status === "network-error" || res.status === "timeout") {
-    log(`[API-Football] key check: HOST UNREACHABLE (${res.status}) — check the network allowlist for v3.football.api-sports.io`);
+    log(`[API-Football] key check: HOST UNREACHABLE (${res.status}) — check the network allowlist for api-football-v1.p.rapidapi.com`);
     return {
       configured: true, reachable: false, valid: null, httpStatus,
       resultsCount: null, errors: [],
@@ -1006,7 +872,7 @@ export async function checkApiFootballKey(opts?: {
   }
 
   // Got an HTTP answer (403 / 401 / other) — log the exact body.
-  const body = await fetchErrorBody(url, { "x-apisports-key": key }, 8_000);
+  const body = await fetchErrorBody(url, apiFootballHeaders(key), 8_000);
   const { errors, resultsCount } = body ? parseApiFootballBody(body) : { errors: [], resultsCount: null };
   log(`[API-Football] key check: REJECTED — HTTP ${httpStatus ?? "?"}, body: ${body ?? "<empty>"}`);
   if (errors.length) log(`[API-Football] key check: API errors: ${errors.join("; ")}`);
@@ -1031,21 +897,18 @@ export const apiFootballSource: SourceHandler = {
   name: "API-Football",
   capabilities: API_FOOTBALL_CAPABILITIES,
 
-  available: (_match, ctx) => {
-    const key = ctx.env("API_FOOTBALL_KEY") || ctx.env("FOOTBALL_API_KEY");
-    return key.length > 0;
-  },
+  available: (_match, ctx) => apiFootballKey(ctx).length > 0,
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
-    const key = ctx.env("API_FOOTBALL_KEY") || ctx.env("FOOTBALL_API_KEY");
+    const key = apiFootballKey(ctx);
     if (!key) {
       // available() normally gates this path in the Oracle adapter, but keep
       // direct handler calls fail-soft too: never send an unauthenticated
       // request just because a caller bypassed the registry pre-flight.
-      ctx.log("[API-Football] No API_FOOTBALL_KEY or FOOTBALL_API_KEY configured — skipping.");
+      ctx.log("[API-Football] No RAPIDAPI_KEY, API_FOOTBALL_KEY, or FOOTBALL_API_KEY configured — skipping.");
       return null;
     }
-    const headers = { "x-apisports-key": key };
+    const headers = apiFootballHeaders(key);
 
     // Pre-match: /fixtures/statistics carries no data for fixtures that have
     // not been played yet, so build the model from historical team stats

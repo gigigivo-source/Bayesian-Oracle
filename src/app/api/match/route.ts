@@ -11,8 +11,9 @@ import {
 } from "@/lib/engine";
 import { findValueBets, type BookmakerOdds, type ValueBet } from "@/lib/engine/value";
 import { evaluateLeg } from "@/lib/settlement/evaluate";
-import { searchFixture, getMultiBookOdds } from "@/lib/apiFootball";
 import { LEAGUE_MAP } from "@/lib/leagues";
+import { fetchTheOddsApiBookPrices } from "@/lib/theOddsApiMarket";
+import type { MarketBookPrice } from "@/lib/market-odds";
 import { withMonitoring } from "@/lib/monitoring";
 import { simulateMatch } from "@/lib/data/monteCarlo";
 import { getRhoForLeague } from "@/lib/data/dixonColes";
@@ -22,6 +23,21 @@ import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
 export const dynamic = "force-dynamic";
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
+
+function decimalToAmericanOdds(decimal: number): number {
+  return decimal >= 2
+    ? Math.round((decimal - 1) * 100)
+    : Math.round(-100 / (decimal - 1));
+}
+
+function bestBookPrice(prices: readonly MarketBookPrice[]): MarketBookPrice | null {
+  return prices.reduce<MarketBookPrice | null>((best, price) => {
+    if (!best) return price;
+    const sum = 1 / price.home + 1 / price.draw + 1 / price.away;
+    const bestSum = 1 / best.home + 1 / best.draw + 1 / best.away;
+    return sum < bestSum ? price : best;
+  }, null);
+}
 
 // ─── ESPN types ───────────────────────────────────────────────────────────────
 
@@ -329,9 +345,9 @@ async function persistAndEvaluate(
 }
 
 /**
- * Layer 1 + 2 + 3 bookmaker-odds enrichment. Shared across all four ranking
- * modes for a given fixture (the odds do not depend on which ranking engine
- * was used). Returns { bookOdds, multiBookOdds }.
+ * ESPN summary/pickcenter and The Odds API free-tier 1X2 enrichment. Shared
+ * across ranking modes for the fixture; unnamed ESPN fallbacks stay attributed
+ * to ESPN, and The Odds API's matched bookmaker lines retain their book names.
  */
 async function enrichBookmakerOdds(
   fixture: FixtureLite,
@@ -345,7 +361,7 @@ async function enrichBookmakerOdds(
   if (summary?.odds) {
     const o = summary.odds;
     bookOdds = {
-      provider:  o.provider ?? "DraftKings",
+      provider:  o.provider ?? "ESPN",
       homeML:    o.homeML    ?? undefined,
       drawML:    o.drawML    ?? undefined,
       awayML:    o.awayML    ?? undefined,
@@ -364,7 +380,7 @@ async function enrichBookmakerOdds(
       const pc  = raw.pickcenter?.[0];
       if (pc) {
         bookOdds = {
-          provider:       pc.provider?.name ?? bookOdds?.provider ?? "DraftKings",
+          provider:       pc.provider?.name ?? bookOdds?.provider ?? "ESPN",
           homeML:         pc.moneyline?.home?.close?.odds  ?? bookOdds?.homeML,
           drawML:         pc.moneyline?.draw?.close?.odds  ?? bookOdds?.drawML,
           awayML:         pc.moneyline?.away?.close?.odds  ?? bookOdds?.awayML,
@@ -386,37 +402,32 @@ async function enrichBookmakerOdds(
     // keep whatever odds we already have
   }
 
-  // ── Bookmaker odds — layer 3: API-Football multi-book (optional) ─────────────
-  const multiBookOdds: Array<{ bookmaker: string; homeOdds: number; drawOdds: number; awayOdds: number }> = [];
-  if (fixture.state === "pre") {
-    try {
-      const apiFootballId = await searchFixture(
+  const oddsApiPrices = fixture.state === "pre"
+    ? await fetchTheOddsApiBookPrices(
+        fixture.leagueSlug,
         fixture.home.name,
         fixture.away.name,
-        fixture.date.slice(0, 10),
-      );
-      if (apiFootballId) {
-        const multiOdds = await getMultiBookOdds(apiFootballId);
-        if (multiOdds) {
-          multiBookOdds.push(...multiOdds.bookmakers);
-          // Prefer Pinnacle (sharpest market); fall back to first bookmaker
-          const pinnacle = multiOdds.bookmakers.find((b) => b.bookmaker === "Pinnacle");
-          const best     = pinnacle ?? multiOdds.bookmakers[0];
-          if (best) {
-            const toML = (dec: number) =>
-              dec >= 2 ? (dec - 1) * 100 : -100 / (dec - 1);
-            bookOdds = {
-              ...(bookOdds ?? {}),
-              provider: best.bookmaker,
-              homeML:   toML(best.homeOdds),
-              drawML:   toML(best.drawOdds),
-              awayML:   toML(best.awayOdds),
-            };
-          }
-        }
-      }
-    } catch {
-      // API-Football is optional enrichment — never fail the request
+        fixture.date,
+      )
+    : [];
+  const multiBookOdds = oddsApiPrices.map((price) => ({
+    bookmaker: price.bookmaker,
+    homeOdds: price.home,
+    drawOdds: price.draw,
+    awayOdds: price.away,
+  }));
+
+  // Use one complete The Odds API bookmaker line only when ESPN supplied no
+  // odds at all. Never splice outcomes from different books into one quote.
+  if (!bookOdds) {
+    const best = bestBookPrice(oddsApiPrices);
+    if (best) {
+      bookOdds = {
+        provider: `The Odds API · ${best.bookmaker}`,
+        homeML: decimalToAmericanOdds(best.home),
+        drawML: decimalToAmericanOdds(best.draw),
+        awayML: decimalToAmericanOdds(best.away),
+      };
     }
   }
 

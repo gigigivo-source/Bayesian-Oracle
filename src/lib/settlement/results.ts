@@ -50,7 +50,6 @@ import {
   type CanonicalMatchStats, type StatKey, type TeamStats,
 } from "@/lib/data/types";
 import { resilientJson } from "@/lib/httpClient";
-import { footballDataSeasonCode, seasonCodes } from "@/lib/data/historical";
 import type { MatchResult } from "./evaluate";
 import { captureError } from "@/lib/monitoring";
 
@@ -175,12 +174,11 @@ export function collectResultProbes(queues: SettlementQueues): ResultProbe[] {
 }
 
 /** Which source answered for a match — reported in the settlement log lines. */
-export type ResultSource = "espn-summary" | "scoreboard" | "football-data" | "football-data-org";
+export type ResultSource = "espn-summary" | "scoreboard" | "football-data-org";
 
 export interface ResultSourceCounts {
   espnSummary: number;
   scoreboard: number;
-  footballData: number;
   footballDataOrg: number;
 }
 
@@ -264,15 +262,13 @@ export class ResultsProvider {
   sourceCounts(): ResultSourceCounts {
     let espnSummary = 0;
     let scoreboard = 0;
-    let footballData = 0;
     let footballDataOrg = 0;
     for (const source of this.resultSources.values()) {
       if (source === "espn-summary") espnSummary++;
-      else if (source === "football-data") footballData++;
       else if (source === "football-data-org") footballDataOrg++;
       else scoreboard++;
     }
-    return { espnSummary, scoreboard, footballData, footballDataOrg };
+    return { espnSummary, scoreboard, footballDataOrg };
   }
 
   get size(): number { return this.byKey.size; }
@@ -991,130 +987,14 @@ async function resolveProbesFromEspn(provider: ResultsProvider, probes: ResultPr
  *    without an ESPN event id are matched on their "Home vs Away" label).
  *    The summary always wins when both know the same event.
  */
-// ─── Football-Data fallback ──────────────────────────────────────────────────
-//
-// Settlement previously had exactly one upstream: ESPN. When ESPN is blocked,
-// rate-limited, or has its breaker open, the whole post-match verification went
-// silent — while week derivation and results ingestion kept working off the
-// season schedule and the Football-Data CSV. That is why the slate looked
-// current but nothing ever settled.
-//
-// This fallback reads the same CSV the predictor already trusts, so settlement
-// degrades to "a slower source" instead of "no data".
-
-const FOOTBALL_DATA_BASE =
-  "https://api.github.com/repos/brysonhen/football_matchup_predictor/contents/data/raw/pl";
-
-let footballDataMemo: { at: number; rows: FootballDataRow[] } | null = null;
-const FOOTBALL_DATA_TTL_MS = 30 * 60_000;
-
-interface FootballDataRow {
-  isoDate: string;
-  homeTeam: string;
-  awayTeam: string;
-  homeScore: number;
-  awayScore: number;
-}
-
-/** dd/mm/yyyy → yyyy-mm-dd. */
-function footballDataIso(raw: string): string | null {
-  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(raw.trim());
-  return m ? `${m[3]}-${m[2]}-${m[1]}` : null;
-}
-
-/** Parse a non-negative integer score; blank CSV cells are missing, not 0. */
-export function parseFootballDataScore(raw: string | undefined): number | null {
-  const value = raw?.trim() ?? "";
-  if (value === "") return null;
-  const score = Number(value);
-  return Number.isInteger(score) && score >= 0 ? score : null;
-}
-
-/** Load the current-season EPL results CSV, memoized for 30 minutes. */
-async function loadFootballDataRows(): Promise<FootballDataRow[]> {
-  if (footballDataMemo && Date.now() - footballDataMemo.at < FOOTBALL_DATA_TTL_MS) {
-    return footballDataMemo.rows;
-  }
-  const season = seasonCodes(new Date(), 1)[0];
-  const code = footballDataSeasonCode(season);
-  try {
-    const res = await fetch(`${FOOTBALL_DATA_BASE}/E0_${code}.csv`, {
-      headers: {
-        Accept: "application/vnd.github.raw+json",
-        "User-Agent": "Mozilla/5.0 (compatible; GigiGivo/1.0)",
-      },
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!res.ok) return footballDataMemo?.rows ?? [];
-
-    const text = (await res.text()).replace(/^\uFEFF/, "");
-    const lines = text.split(/\r?\n/);
-    if (lines.length < 2) return footballDataMemo?.rows ?? [];
-
-    const head = lines[0].split(",").map((h) => h.trim());
-    const idx = (name: string): number => head.indexOf(name);
-    const [divI, dI, hI, aI, fI, gI] = [
-      idx("Div"), idx("Date"), idx("HomeTeam"), idx("AwayTeam"), idx("FTHG"), idx("FTAG"),
-    ];
-    if (dI < 0 || hI < 0 || aI < 0 || fI < 0 || gI < 0) return footballDataMemo?.rows ?? [];
-
-    const rows: FootballDataRow[] = [];
-    for (const line of lines.slice(1)) {
-      if (!line.trim()) continue;
-      const cols = line.split(",");
-      if (divI >= 0 && cols[divI] && cols[divI].trim() !== "E0") continue;
-      const isoDate = footballDataIso(cols[dI] ?? "");
-      const homeScore = parseFootballDataScore(cols[fI]);
-      const awayScore = parseFootballDataScore(cols[gI]);
-      const homeTeam = (cols[hI] ?? "").trim();
-      const awayTeam = (cols[aI] ?? "").trim();
-      if (!isoDate || !homeTeam || !awayTeam || homeScore === null || awayScore === null) continue;
-      rows.push({ isoDate, homeTeam, awayTeam, homeScore, awayScore });
-    }
-    footballDataMemo = { at: Date.now(), rows };
-    return rows;
-  } catch {
-    return footballDataMemo?.rows ?? [];
-  }
-}
-
 /**
- * Add any settlement row that ESPN did not resolve from the Football-Data CSV.
- * ESPN keeps precedence: entries already in the provider are never overwritten.
- */
-async function addFootballDataFallback(provider: ResultsProvider): Promise<void> {
-  const rows = await loadFootballDataRows();
-  if (rows.length === 0) return;
-  for (const row of rows) {
-    const label = `${row.homeTeam} vs ${row.awayTeam}`;
-    if (provider.find(null, label)) continue;
-    provider.addResult(
-      {
-        eventId: `football-data:${row.isoDate}:${row.homeTeam}:${row.awayTeam}`,
-        leagueSlug: "eng.1",
-        date: row.isoDate,
-        kickoffAt: `${row.isoDate}T15:00:00Z`,
-        homeName: row.homeTeam,
-        awayName: row.awayTeam,
-        homeScore: row.homeScore,
-        awayScore: row.awayScore,
-      },
-      "football-data",
-      [label],
-    );
-  }
-}
-
-/**
- * football-data.org as a fourth result source.
+ * football-data.org as an optional result fallback.
  *
- * This is a *different* provider from the Football-Data CSV above: it is live,
- * keyed (`FOOTBALL_DATA_KEY`) and returns finished matches for the current
- * competition directly, so it stays correct in windows where the season CSV has
- * not yet been regenerated. It is skipped entirely when no key is set, matching
- * the app-wide rule that a missing key is a skip, never a failure.
- *
- * Entries already resolved by ESPN or the CSV are never overwritten.
+ * This is distinct from football-data.co.uk's restricted CSV archive: it is a
+ * separate free-tier keyed API (`FOOTBALL_DATA_KEY`) for completed fixtures.
+ * It is skipped entirely when no key is set, matching the app-wide rule that a
+ * missing key is a skip, never a failure. Entries already resolved by ESPN are
+ * never overwritten.
  */
 async function addFootballDataOrgFallback(provider: ResultsProvider): Promise<void> {
   if ((process.env.FOOTBALL_DATA_KEY ?? "").trim().length === 0) return;
@@ -1159,17 +1039,16 @@ export async function fetchSettlementResults(queues: SettlementQueues): Promise<
     if (response.status === "fulfilled") response.value.forEach((fixture) => provider.add(fixture));
   }
 
-  // ESPN is not the only source of truth. If it resolved nothing — or simply
-  // fewer fixtures than exist — top up from the Football-Data CSV that the
-  // predictor already reads. ESPN entries always win.
-  await addFootballDataFallback(provider);
+  // ESPN summary and scoreboard stay first; the free-tier football-data.org
+  // API can add completed results when configured. The restricted .co.uk CSV
+  // source is not fetched by settlement or any production route.
   await addFootballDataOrgFallback(provider);
 
-  const { espnSummary, scoreboard, footballData, footballDataOrg } = provider.sourceCounts();
+  const { espnSummary, scoreboard, footballDataOrg } = provider.sourceCounts();
   console.log(
     `[Settle] Results indexed: ${provider.all().length} finished match(es) — ` +
     `${espnSummary} from the ESPN summary endpoint, ${scoreboard} from the scoreboard feed, ` +
-    `${footballData} from the Football-Data CSV, ${footballDataOrg} from football-data.org`,
+    `${footballDataOrg} from football-data.org`,
   );
   return provider;
 }

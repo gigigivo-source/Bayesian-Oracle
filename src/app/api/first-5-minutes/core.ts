@@ -25,8 +25,7 @@
 //   λ_match  = expected events for the WHOLE match (real per-team data only)
 //   λ_window = λ_match × (5 / 96) × openingIntensity × tempo
 //   P(Yes)   = 1 − exp(−λ_window)
-//   fairOdds = 1 / P(outcome)
-//   1xBet    = fair odds snapped to the 1xBet decimal ladder
+//   fairOdds = 1 / P(outcome), a model-derived reference only (not a book quote)
 //
 // `openingIntensity` corrects the naive uniform-minute assumption with the
 // observed shape of the opening five minutes (goals and especially cards are
@@ -127,8 +126,6 @@ export interface First5OutcomeSide {
   hitRate: number;
   /** 1 / probability. */
   fairOdds: number;
-  /** Fair odds snapped onto the 1xBet decimal ladder. */
-  odds1xBet: number;
   confidence: Confidence;
 }
 
@@ -148,8 +145,6 @@ export interface First5Market {
   hitRate: number;
   /** 1 / hitRate. */
   fairOdds: number;
-  /** 1xBet-style decimal prices for both sides. */
-  odds: { yes: number; no: number; selected: number };
   /** Dual-outcome payload — both sides are always populated. */
   yes: First5OutcomeSide;
   no: First5OutcomeSide;
@@ -826,27 +821,6 @@ export function fairOddsFor(probability: number): number {
   return round(1 / safe, 2);
 }
 
-/**
- * Snap decimal odds onto the 1xBet-style ladder:
- *   < 1.20  → 0.005 ticks  (1.03, 1.125)
- *   < 2.00  → 0.01 ticks   (1.5)
- *   < 3.00  → 0.02 ticks
- *   < 10.0  → 0.10 ticks   (5.8)
- *   ≥ 10.0  → integers     (15)
- */
-export function round1xBetOdds(odds: number): number {
-  const value = Math.max(1.01, odds);
-  if (value < 1.2) return round(Math.round(value * 200) / 200, 3);
-  if (value < 2) return round(Math.round(value * 100) / 100, 2);
-  if (value < 3) return round(Math.round(value * 50) / 50, 2);
-  if (value < 10) return round(Math.round(value * 10) / 10, 1);
-  return Math.round(value);
-}
-
-export function bookOddsFor(probability: number): number {
-  return round1xBetOdds(fairOddsFor(probability));
-}
-
 // ─── Real per-team data (one fetch per fixture) ───────────────────────────────
 
 /**
@@ -1039,7 +1013,6 @@ function buildOutcome(label: First5Outcome, probability: number): First5OutcomeS
     probability: hitRate,
     hitRate,
     fairOdds: fairOddsFor(probability),
-    odds1xBet: bookOddsFor(probability),
     confidence: confidenceFor(probability),
   };
 }
@@ -1081,11 +1054,6 @@ function buildMarket(
     probability: round(probability),
     hitRate: selected.hitRate,
     fairOdds: selected.fairOdds,
-    odds: {
-      yes: yes.odds1xBet,
-      no: no.odds1xBet,
-      selected: selected.odds1xBet,
-    },
     yes,
     no,
     isGuaranteed: yes.hitRate >= GUARANTEED_HIT_RATE || no.hitRate >= GUARANTEED_HIT_RATE,
@@ -1333,8 +1301,8 @@ function emptyResponse(overrides: Partial<First5MinutesResponse> = {}): First5Mi
  * feature's dedicated track record.
  *
  * The saved pick is the market's selected side — the more likely of Yes / No —
- * with its predicted hit rate, confidence tier and the 1xBet-ladder price at
- * pick time (stored inside top10Detail so P&L settles at the quoted price).
+ * with its predicted hit rate and confidence tier. The stored price is a
+ * model-derived fair-odds reference, never an observed bookmaker quote.
  * Idempotent: one row per (eventId, market label, selection).
  *
  * rankingMode is stamped with the 'F' feature sentinel — never one of the
@@ -1396,7 +1364,8 @@ async function persistFirst5Picks(matches: First5Match[]): Promise<void> {
             hitRate: market.hitRate,
             outcome: "PENDING",
             family: market.shortLabel,   // Goal | Corner | Card
-            odds: market.odds.selected,  // 1xBet-ladder price at pick time
+            modelFairOdds: market.fairOdds,
+            oddsSource: "model_fair",
           }],
           lowConfidence: false,
           rankingMode: "F",

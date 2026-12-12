@@ -103,7 +103,6 @@ function side(label: "Yes" | "No", hitRate: number) {
     probability: hitRate,
     hitRate,
     fairOdds: 1 / hitRate,
-    odds1xBet: 1 / hitRate,
     confidence: hitRate >= 0.8 ? ("HIGH" as const) : hitRate >= 0.6 ? ("MEDIUM" as const) : ("LOW" as const),
   };
 }
@@ -118,7 +117,6 @@ const first5Market: First5Market = {
   probability: 0.1148,
   hitRate: 0.8852,
   fairOdds: 1.13,
-  odds: { yes: 8.7, no: 1.13, selected: 1.13 },
   yes: side("Yes", 0.1148),
   no: side("No", 0.8852),
   isGuaranteed: false,

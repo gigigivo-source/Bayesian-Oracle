@@ -1,5 +1,9 @@
 # Phase 9 — Public historical CSV fetch and replay
 
+## Access and retention policy (audit 2026-12-12)
+
+Football-Data.co.uk's official terms describe use for private/personal betting or academic research, restrict commercial and AI-training use, and limit automated downloads to at most twice weekly. Public access without a key is not a general commercial or redistribution licence. The decision for this repository is to keep the existing checked-in archive and manifests unchanged for local private/research backtests only; this audit does not regenerate or add archive files. Automatic `.co.uk` fixture/result pulls have been removed from production routes. Future manual archive fetches must follow the source's terms and cadence; obtain separate permission before commercial use, AI training, or redistribution. The archive remains attributed and does not claim a public-domain licence.
+
 ## Source and archive
 
 Phase 9 downloads original football-data.co.uk-format CSVs through the unauthenticated GitHub REST API from the public mirror [`Char2mant/futbol-veri-aynasi`](https://github.com/Char2mant/futbol-veri-aynasi), pinned to commit `2045659b042b705b79f7e05040421ee8c5929906`. The mirror README attributes the CSVs to football-data.co.uk; the official source URL pattern is `https://www.football-data.co.uk/mmz4281/{season}/{division}.csv`. No API key is used. The downloaded files are preserved byte-for-byte and their SHA-256 hashes and Git blob identifiers are recorded in `data/historical/manifest.json`.

@@ -45,7 +45,6 @@ import { HIGHLIGHTLY_CAPABILITIES, highlightlySource } from "./highlightly";
 import { datafcSource } from "./datafc";
 import { githubDatasetsSource } from "./githubDatasets";
 import { SPORTSCORE_CAPABILITIES, sportscoreSource } from "./sportscore";
-import { OPENFOOT_CAPABILITIES, openfootSource } from "./openfoot";
 
 const MATCH: MatchStatsQuery = {
   leagueSlug: "eng.1",
@@ -99,9 +98,11 @@ function makeCtx(env: Record<string, string> = {}, lines: string[] = [], reportR
 }
 
 const ENV_KEYS = [
+  "RAPIDAPI_KEY",
   "API_FOOTBALL_KEY",
   "FOOTBALL_API_KEY",
-  "OPENFOOT_API_KEY",
+  "API_FOOTBALL_BASE",
+  "BZOOIRO_KEY",
   "DATAFCC_ENDPOINT",
   "THESPORTSDB_KEY",
   "HIGHLIGHTLY_KEY",
@@ -110,6 +111,9 @@ const savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
   for (const k of ENV_KEYS) savedEnv[k] = process.env[k];
+  delete process.env.RAPIDAPI_KEY;
+  delete process.env.API_FOOTBALL_BASE;
+  delete process.env.BZOOIRO_KEY;
   clearFixtureIdCache();
   resetFbrefRateLimiter();
   resetTheSportsDbNotice();
@@ -256,6 +260,7 @@ describe("API-Football fixture resolution", () => {
 
 describe("checkApiFootballKey", () => {
   it("reports no-key cleanly without any network call", async () => {
+    delete process.env.RAPIDAPI_KEY;
     delete process.env.API_FOOTBALL_KEY;
     delete process.env.FOOTBALL_API_KEY;
     const { calls } = stubFetch([]);
@@ -267,15 +272,20 @@ describe("checkApiFootballKey", () => {
     expect(lines.some((l) => l.includes("NO KEY CONFIGURED"))).toBe(true);
   });
 
-  it("verifies a valid key against /status", async () => {
+  it("uses the legacy key alias when RAPIDAPI_KEY is blank and verifies it against /status", async () => {
+    process.env.RAPIDAPI_KEY = "  ";
     process.env.API_FOOTBALL_KEY = "test-key";
-    stubFetch([
+    const { calls, headers } = stubFetch([
       { match: /\/status$/, body: { errors: [], results: 202, response: [] } },
     ]);
     const lines: string[] = [];
     const report = await checkApiFootballKey({ log: (m) => lines.push(m) });
     expect(report.valid).toBe(true);
     expect(report.resultsCount).toBe(202);
+    expect(headers[calls[0]]).toMatchObject({
+      "x-rapidapi-key": "test-key",
+      "x-rapidapi-host": "api-football-v1.p.rapidapi.com",
+    });
     expect(lines.some((l) => l.includes("key check: OK"))).toBe(true);
   });
 
@@ -296,87 +306,11 @@ describe("checkApiFootballKey", () => {
   });
 });
 
-// ─── OpenFootAPI: native fixture IDs, shot attribution and state gate ────────
-
-describe("OpenFootAPI", () => {
-  it("resolves its native fixture ID and attributes shot-map rows to the fixture sides", async () => {
-    const { calls, headers } = stubFetch([
-      {
-        match: /openfootapi\.com\/v1\/matches\?date=2026-08-21$/,
-        body: { data: [{
-          id: "match_fmb_eng_20260821_ars_che",
-          kickoffAt: "2026-08-21T19:00:00.000Z",
-          homeTeam: { id: "of-home", name: "Arsenal" },
-          awayTeam: { id: "of-away", name: "Chelsea" },
-        }] },
-      },
-      {
-        match: /\/matches\/match_fmb_eng_20260821_ars_che\/xg$/,
-        body: { data: {
-          homeXG: 1.5,
-          awayXG: 0.8,
-          shots: [
-            { teamId: "of-home", result: "Goal" },
-            { teamId: "of-home", result: "BlockedShot" },
-            { teamId: "of-away", result: "SavedShot" },
-            { teamId: "of-away", result: "ShotOnPost" },
-          ],
-        } },
-      },
-    ]);
-
-    const payload = await openfootSource.fetch(
-      { ...MATCH, state: "post", eventId: "401879288" },
-      makeCtx({ OPENFOOT_API_KEY: "key" }),
-    );
-
-    expect(calls).toEqual([
-      "https://openfootapi.com/v1/matches?date=2026-08-21",
-      "https://openfootapi.com/v1/matches/match_fmb_eng_20260821_ars_che/xg",
-    ]);
-    expect(headers[calls[0]]).toMatchObject({ Authorization: "Bearer key", Accept: "application/json" });
-    expect(payload?.home).toMatchObject({ xg: 1.5, shots: 2, shotsOnTarget: 1, xgPerShot: 0.75 });
-    expect(payload?.away).toMatchObject({ xg: 0.8, shots: 2, shotsOnTarget: 1, xgPerShot: 0.4 });
-    expect(OPENFOOT_CAPABILITIES).toContain("xgPerShot");
-  });
-
-  it("rejects ambiguous fixture matches and never sends an ESPN ID to the xG endpoint", async () => {
-    const { calls } = stubFetch([
-      {
-        match: /openfootapi\.com\/v1\/matches\?date=/,
-        body: { data: [
-          { id: "native-1", homeTeam: { name: "Arsenal" }, awayTeam: { name: "Chelsea" } },
-          { id: "native-2", homeTeam: { name: "Arsenal" }, awayTeam: { name: "Chelsea" } },
-        ] },
-      },
-    ]);
-
-    const payload = await openfootSource.fetch(
-      { ...MATCH, state: "post" },
-      makeCtx({ OPENFOOT_API_KEY: "key" }),
-    );
-
-    expect(payload).toBeNull();
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).not.toContain("/matches/401879288/xg");
-  });
-
-  it("skips xG lookup for an upcoming fixture before contacting the provider", async () => {
-    const { calls } = stubFetch([]);
-    const ctx = makeCtx({ OPENFOOT_API_KEY: "key" });
-    const query = { ...MATCH, state: "pre" as const };
-
-    expect(openfootSource.available(query, ctx)).toBe(false);
-    await expect(openfootSource.fetch(query, ctx)).resolves.toBeNull();
-    expect(calls).toEqual([]);
-  });
-});
-
 describe("optional source environment gates", () => {
   it("fails softly and makes no request when required configuration is absent", async () => {
     const { calls } = stubFetch([]);
     const ctx = makeCtx({});
-    const keyedSources = [apiFootballSource, openfootSource, datafcSource, highlightlySource];
+    const keyedSources = [apiFootballSource, datafcSource, highlightlySource];
 
     for (const source of keyedSources) {
       expect(source.available(MATCH, ctx), `${source.name} should be unavailable without its env value`).toBe(false);
@@ -1143,13 +1077,13 @@ describe("aggregator summary + diagnostics", () => {
     const result = await agg.fetchWithTrace(MATCH);
     expect(result.stats).toBeNull();
 
-    // The walk covers the full 12-slot priority list; unregistered slots are
+    // The walk covers the full 14-slot priority list; unregistered slots are
     // named as failures too (here "no handler"), so every source is accounted
     // for in the summary line.
     const summary = lines.find((l) => l.startsWith("[aggregator]"));
     expect(summary).toBeTruthy();
     expect(summary).toContain("eng.1:401879288");
-    expect(summary).toContain("12 sources tried");
+    expect(summary).toContain("14 sources tried");
     expect(summary).toContain("SportScore (id unresolved)");
     expect(summary).toContain("API-Football (no key)");
     // No baseline is synthesised any more: the summary names the null result.
@@ -1163,7 +1097,7 @@ describe("aggregator summary + diagnostics", () => {
     expect(bySource["API-Football"].reason).toBe("key-missing");
     expect(bySource["API-Football"].short).toBe("no key");
     // Every priority slot appears exactly once.
-    expect(diag.perSourceFailures).toHaveLength(12);
+    expect(diag.perSourceFailures).toHaveLength(14);
   });
 
   it("names HTTP 403 failures with their status code in the summary + trace", async () => {

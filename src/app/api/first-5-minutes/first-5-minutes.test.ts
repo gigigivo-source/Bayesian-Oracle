@@ -2,11 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   GET,
   atLeastOne,
-  bookOddsFor,
   confidenceFor,
   fairOddsFor,
   getTeamXgCached,
-  round1xBetOdds,
   type First5MinutesResponse,
 } from "./core";
 import * as espn from "@/lib/espn";
@@ -416,19 +414,10 @@ describe("First 5 Minutes model helpers", () => {
     expect(confidenceFor(0.59)).toBe("LOW");
   });
 
-  it("snaps odds onto the 1xBet ladder", () => {
-    expect(round1xBetOdds(1.126)).toBe(1.125);
-    expect(round1xBetOdds(1.032)).toBe(1.03);
-    expect(round1xBetOdds(1.5)).toBe(1.5);
-    expect(round1xBetOdds(5.84)).toBe(5.8);
-    expect(round1xBetOdds(14.6)).toBe(15);
-  });
-
-  it("computes fair odds as 1 / p and Poisson P(Yes)", () => {
+  it("computes only model fair odds as 1 / p and Poisson P(Yes)", () => {
     expect(fairOddsFor(0.5)).toBe(2);
     expect(atLeastOne(0)).toBe(0);
     expect(atLeastOne(Math.log(2))).toBeCloseTo(0.5, 5);
-    expect(bookOddsFor(0.5)).toBe(2);
   });
 });
 
@@ -469,8 +458,10 @@ describe("First 5 Minutes API (real-data-only)", () => {
       expect(market.no.label).toBe("No");
       expect(market.yes.hitRate).toBeGreaterThan(0);
       expect(market.no.hitRate).toBeGreaterThan(0);
-      expect(market.yes.odds1xBet).toBeGreaterThan(1);
-      expect(market.no.odds1xBet).toBeGreaterThan(1);
+      expect(market.yes.fairOdds).toBeGreaterThan(1);
+      expect(market.no.fairOdds).toBeGreaterThan(1);
+      expect(market).not.toHaveProperty("odds");
+      expect(market.yes).not.toHaveProperty("odds1xBet");
       expect(typeof market.isGuaranteed).toBe("boolean");
     }
   });

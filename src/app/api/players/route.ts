@@ -3,7 +3,14 @@ import { generatePlayerMarkets, type PlayerProfile } from "@/lib/engine/players"
 export const dynamic = "force-dynamic";
 
 const API_FOOTBALL_KEY =
-  process.env.API_FOOTBALL_KEY ?? process.env.FOOTBALL_API_KEY ?? "";
+  process.env.RAPIDAPI_KEY?.trim() || process.env.API_FOOTBALL_KEY?.trim() || process.env.FOOTBALL_API_KEY?.trim() || "";
+const API_FOOTBALL_BASE =
+  ((process.env.API_FOOTBALL_BASE ?? "").trim() || "https://api-football-v1.p.rapidapi.com/v3").replace(/\/+$/, "");
+const API_FOOTBALL_HEADERS = () => {
+  let host = "api-football-v1.p.rapidapi.com";
+  try { host = new URL(API_FOOTBALL_BASE).host; } catch { /* retain standard RapidAPI host */ }
+  return { "x-rapidapi-key": API_FOOTBALL_KEY, "x-rapidapi-host": host };
+};
 
 interface ApiFootballPlayer {
   player?: { name?: string };
@@ -31,9 +38,9 @@ export async function GET(req: Request) {
 
   try {
     const res = await fetch(
-      `https://v3.football.api-sports.io/players/topscorers?league=${league}&season=${season}`,
+      `${API_FOOTBALL_BASE}/players/topscorers?league=${encodeURIComponent(league)}&season=${encodeURIComponent(season)}`,
       {
-        headers: { "x-apisports-key": API_FOOTBALL_KEY },
+        headers: API_FOOTBALL_HEADERS(),
         next:    { revalidate: 3600 },
       },
     );

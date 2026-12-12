@@ -173,10 +173,16 @@ const APIF_LEAGUE_ID: Record<string, number> = {
   "uefa.champions": 2, "uefa.europa": 3, "uefa.europa.conf": 848,
 };
 
-const APIF_BASE = () => (process.env.API_FOOTBALL_BASE ?? "https://v3.football.api-sports.io").replace(/\/$/, "");
+const APIF_BASE = () => ((process.env.API_FOOTBALL_BASE ?? "").trim() || "https://api-football-v1.p.rapidapi.com/v3").replace(/\/+$/, "");
 
 function apifKey(): string {
-  return process.env.API_FOOTBALL_KEY ?? process.env.FOOTBALL_API_KEY ?? "";
+  return process.env.RAPIDAPI_KEY?.trim() || process.env.API_FOOTBALL_KEY?.trim() || process.env.FOOTBALL_API_KEY?.trim() || "";
+}
+
+function apifHeaders(): Record<string, string> {
+  let host = "api-football-v1.p.rapidapi.com";
+  try { host = new URL(APIF_BASE()).host; } catch { /* retain standard RapidAPI host */ }
+  return { "x-rapidapi-key": apifKey(), "x-rapidapi-host": host };
 }
 
 interface ApifTeamsResponse {
@@ -197,7 +203,7 @@ async function crestsForLeague(leagueSlug: string): Promise<Map<string, string>>
   const data = await resilientJson<ApifTeamsResponse>(
     `${APIF_BASE()}/teams?league=${leagueId}`,
     {
-      headers: { "x-apisports-key": apifKey() },
+      headers: apifHeaders(),
       revalidate: 86_400,
       cacheTtlMs: LEAGUE_CREST_TTL_MS,
       timeoutMs: 8_000,

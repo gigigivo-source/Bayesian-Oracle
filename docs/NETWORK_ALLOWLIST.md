@@ -15,14 +15,17 @@ All hosts are HTTPS on port 443.
 | Host | Used by | Key required |
 |---|---|---|
 | `sportscore.com` | SportScore handler — aggregator priority #1 | no |
-| `v3.football.api-sports.io` | API-Football stats and 1X2-odds fallback — priority #2 | `API_FOOTBALL_KEY` or `FOOTBALL_API_KEY` |
-| `api.the-odds-api.com` | The Odds API league markets — 1X2 and per-market quote prices | `THE_ODDS_API_KEY` (or legacy `ODDS_API_KEY`) |
-| `sports.bzzoiro.com` | Bzzoiro event xG, rolling team xG and consensus 1X2 fallback | `BZOOIRO_KEY` |
-| `openfootapi.com` | OpenFootAPI native fixture lookup and optional live/post-match xG shot maps — aggregator priority #3 | `OPENFOOT_API_KEY` (Developer+ for xG) |
+| `api-football-v1.p.rapidapi.com` | API-Football v3 fixtures and match/team statistics; odds endpoints are not part of the approved pricing path | `RAPIDAPI_KEY` (legacy API-Football aliases accepted) |
+| `sports.bzzoiro.com` | Bzzoiro post-match xG, rolling team xG, Value Accumulator consensus odds, and V4 fallback — aggregator priority #3 | `BZOOIRO_KEY` |
+| `api.football-data.org` | Football-Data.org v4 results/standings (free tier, 10 req/min) | `FOOTBALL_DATA_KEY` |
+| `api.open-meteo.com` | Open-Meteo forecast weather context | no |
+| `archive-api.open-meteo.com` | Open-Meteo historical weather context | no |
+| `fantasy.premierleague.com` | Public FPL fixture difficulty and player-form context | no |
+| `api.the-odds-api.com` | Approved The Odds API h2h/totals bookmaker prices for live odds, match, arbitrage, VA, and V4 when blending is enabled | `THE_ODDS_API_KEY` (or legacy `ODDS_API_KEY`) |
+| `site.api.espn.com` | ESPN fixtures and summary-boxscore canonical fallback — priority #4 (ESPN-native event IDs only) | no |
 | `raw.githubusercontent.com` | StatsBomb handler; tennis Sackmann season CSVs (`/api/tennis/predictions`) | no |
-| `api.github.com` | GitHubDatasets historical football-data season files via the Contents API; OpenFootball fixture fallback | no (optional `GITHUB_TOKEN` raises the API rate limit) |
+| `api.github.com` | GitHubDatasets historical JSON and OpenFootball fixture/history fallbacks; explicitly invoked local archive tools use a pinned public mirror | no (optional `GITHUB_TOKEN` raises the API rate limit) |
 | `a.espncdn.com` | Team/league crests (UI imagery) | no |
-| `site.api.espn.com` | ESPN fixture feed — schedule and event IDs; ESPN tennis scoreboard (`/api/tennis/predictions`) | no |
 | `www.thesportsdb.com` | TheSportsDB handler | no (free tier) |
 | `fbref.com` | FBref handler — advanced stats | no |
 | `understat.com` | Understat handler — xG | no |
@@ -30,6 +33,11 @@ All hosts are HTTPS on port 443.
 | `soccer.highlightly.net` | Highlightly match lookup/statistics and `/api/highlights` — `x-rapidapi-key` auth | `HIGHLIGHTLY_KEY` |
 | `worldcup2026-api.vercel.app` | worldcup2026 handler | no |
 | `www.tennis-data.co.uk` | Tennis odds layer — per-tournament CSVs (HTTP, not HTTPS) | no |
+
+The canonical multi-feed registry also supports operator-managed normalized
+source endpoints. Each `ORACLE_SOURCE_<ID>_URL` must use HTTPS; add that endpoint's
+host to the deployment egress allowlist before setting it. Optional credentials
+belong in the matching `ORACLE_SOURCE_<ID>_TOKEN`, never in the URL.
 
 ### FBref WAF responses
 

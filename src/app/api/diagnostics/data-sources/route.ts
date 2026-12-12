@@ -17,6 +17,7 @@
 // never writes, caches, or mutates provider results.
 
 import { oracleStatsDiagnostics } from "@/lib/data/oracleStatsService";
+import { getOracleSourceCatalog } from "@/lib/data/oracleSourceCatalog";
 import { checkApiFootballKey } from "@/lib/data/sources/apiFootball";
 import { fetchWithTimeout } from "@/lib/data/http";
 import type { StatSourceName } from "@/lib/data/types";
@@ -39,9 +40,26 @@ const PROBES: Record<StatSourceName, SourceProbe> = {
     url: "https://sportscore.com/api/v1/sports",
   },
   "API-Football": {
-    host: "v3.football.api-sports.io",
-    url: "https://v3.football.api-sports.io/status",
-    keyEnv: ["API_FOOTBALL_KEY", "FOOTBALL_API_KEY"],
+    host: "api-football-v1.p.rapidapi.com",
+    url: "https://api-football-v1.p.rapidapi.com/v3/status",
+    keyEnv: ["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"],
+  },
+  "Bzzoiro": {
+    host: "sports.bzzoiro.com",
+    url: "https://sports.bzzoiro.com/api/v2/events/?limit=1",
+    keyEnv: ["BZOOIRO_KEY"],
+    note: "post-match xG/xGA and optional consensus odds; key presence is reported, while coverage/quota depends on the account",
+  },
+  "Football-Data.org": {
+    host: "api.football-data.org",
+    url: "https://api.football-data.org/v4/competitions",
+    keyEnv: ["FOOTBALL_DATA_KEY"],
+    note: "free-tier match results are keyed and quota-limited to 10 requests/minute",
+  },
+  "ESPN": {
+    host: "site.api.espn.com",
+    url: "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard?limit=1",
+    note: "canonical boxscore fallback requires an ESPN-native event ID and a non-pre match state",
   },
   "StatsBomb": {
     host: "raw.githubusercontent.com",
@@ -89,12 +107,6 @@ const PROBES: Record<StatSourceName, SourceProbe> = {
     url: "https://raw.githubusercontent.com/schochastics/football-data/main/README.md",
     note: "historical CSV backfill — matches located by date + teams, not ESPN ids",
   },
-  "OpenFootAPI": {
-    host: "openfootapi.com",
-    url: "https://openfootapi.com/v1/health",
-    keyEnv: ["OPENFOOT_API_KEY"],
-    note: "native fixture ID lookup; xG is available only after kickoff and requires a Developer+ key",
-  },
 };
 
 /** Outcomes that prove the host was actually contacted. */
@@ -118,6 +130,7 @@ export async function GET(req: Request) {
 
   // Universal Ask state: per-source health + the last orchestration trace.
   const diag = oracleStatsDiagnostics();
+  const sourceCatalog = getOracleSourceCatalog();
 
   // Live key check for API-Football (GET /status with the configured key).
   const apiFootballKey = await checkApiFootballKey({ timeoutMs });
@@ -210,6 +223,15 @@ export async function GET(req: Request) {
       elapsedMs: Date.now() - started,
       summary,
       sources: rows,
+      sourceRegistry: {
+        url: "/api/stats/sources",
+        catalogCount: sourceCatalog.length,
+        canonicalHandlerCount: sourceCatalog.filter((source) => source.canonical_stats.state === "handler-registered").length,
+        configuredCanonicalAdapterCount: sourceCatalog.filter((source) => source.canonical_stats.state === "configured-adapter").length,
+        notIntegratedCanonicalCandidates: sourceCatalog
+          .filter((source) => source.canonical_stats.state === "not-integrated")
+          .map((source) => source.name),
+      },
       apiFootballKey,
       // The exact per-source failure reasons from the aggregator's last walk —
       // this is what the UI can surface next to a Synthetic data-quality badge.

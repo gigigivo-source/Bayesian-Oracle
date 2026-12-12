@@ -38,11 +38,11 @@ MW2, MW3, MW6 and MW8 are **not** in the offline replay, so any "average" quoted
 |---|---:|---|
 | `src/lib/v4-predictor.ts` | 696 | **The whole brain.** Tier constants, 15 tuning constants, `translateTeamName`, `generateV2Predictions` (Snipes + Locks), `pickCorrectScore` / `pickCorrectScoreHybrid`, `buildPredictions`, `calculateScore`. Pure, synchronous, zero I/O, zero DB, zero network, no Engine import. |
 | `src/lib/v4-predictor-server.ts` | 113 | **The only bridge to the maths.** `createMatchXgResolver()` turns a pre-kickoff history slice into a `MatchXgResolver` closure backed by `buildAttackDefenceTable` + `computeMatchExpectedGoals`. Marked server-only. Also holds `fixtureReadsXg` (the `onlyRelevant` filter). |
-| `src/app/api/v4-predictor/auto/route.ts` | 302 | **The live prediction path.** `GET ?week=N` → ESPN scoreboard → name translation → history assembly (4 prior openfootball seasons + current-season Football-Data CSV) → build resolver → `generateV2Predictions` → JSON. |
+| `src/app/api/v4-predictor/auto/route.ts` | **The live prediction path.** `GET ?week=N` → ESPN scoreboard (with its OpenFootball fixture fallback) → name translation → current plus four prior OpenFootball seasons for completed-match history → build resolver → `generateV2Predictions` → JSON. It does not fetch Football-Data.co.uk fixture, result, or odds CSVs. |
 | `src/app/api/v4-predictor/route.ts` | 46 | **Persistence only.** `GET` = recent saved matchweeks from Postgres. `POST` = validated insert into `v4_predictions`. Never recomputes predictions. |
 | `src/app/v4-predictor/page.tsx` | 387 | **Client dashboard.** Week dropdown 1–38, auto-fetch on mount and on week change, status badges, per-match points table, TOTAL SCORE footer. |
 
-Supporting cast called by v4: `src/lib/data/dixonColes.ts` (τ grid), `src/lib/data/attackDefence.ts` (λ), `src/lib/data/historical.ts` (ingestion/aggregation), `src/lib/espn.ts` (fixtures), `src/lib/data/sources/githubDatasets.ts` (`parseCsv`), `src/db/schema.ts` (`v4_predictions`).
+Supporting cast called by v4: `src/lib/data/dixonColes.ts` (τ grid), `src/lib/data/attackDefence.ts` (λ), `src/lib/data/historical.ts` (ingestion/aggregation), `src/lib/espn.ts` (fixtures), `src/lib/v4-predictor-sources.ts` (fixture and approved odds adapters), `src/db/schema.ts` (`v4_predictions`).
 
 ### 1.2 Layering (enforced, not just conventional)
 
@@ -104,19 +104,16 @@ There are **three distinct ingestion paths**, and they are not equivalent.
 
 ```
 ?week=N
- ├─ parseWeekParam                     (:49)  ints 1..38, else 400; null → espn.getCurrentMatchweek("eng.1") → DEFAULT_WEEK = 11
- ├─ espn.fetchScoreboard("eng.1", undefined, week)          (:253)
- ├─ filter by matchweek if the feed supplies it             (:254-257)
- ├─ backfillOpenfootballResults(...)                        (:115)
- │    └─ for fixtures id-prefixed "openfootball:" that are past kickoff,
- │       not state="post", and in season 2026-27:
- │       join on `${translateTeamName(home)}|${translateTeamName(away)}` against
- │       E0_2627.csv → set state="post", statusDetail="FT", home/away.score
- ├─ sort chronologically                                    (:261)
- └─ map to { home, away } short names                       (:265-268)
+ ├─ parseWeekParam                     (1..38; invalid values return 400)
+ ├─ fetchEspnFixtures(week)            → ESPN scoreboard; its fixture reader
+ │                                       uses OpenFootball as a fallback
+ ├─ filter by matchweek when supplied
+ ├─ when the implicit current week is empty, probe later weeks via ESPN
+ ├─ sort chronologically
+ └─ map to { home, away } short names
 ```
 
-The CSV source is `brysonhen/football_matchup_predictor…/E0_2627.csv` fetched from `api.github.com` with `Accept: application/vnd.github.raw+json`, optional `GITHUB_TOKEN`, `AbortSignal.timeout(8_000)`, **30-minute in-process cache** (`RESULTS_TTL_MS`). Parsed by `parseCsv`; columns located **by header name** (`Div`, `Date`, `Time`, `HomeTeam`, `AwayTeam`, `FTHG`, `FTAG`), `Div` filtered to `E0`. Rows with blank or non-integer goals are dropped rather than coerced to 0-0. Dates go through `parseHistoricalDate`, and the date is rebuilt as `${day}T${HH:MM}:00Z` with `15:00` as the default time.
+This production path does not download or parse Football-Data.co.uk CSVs for fixtures, result backfill, current-season history, or prices. The existing Football-Data archive is consumed only by explicitly invoked local research/backtest tooling and remains separately attributed. ESPN/OpenFootball is the fixture source; OpenFootball completed results supply the route's historical model inputs.
 
 A `dns.setDefaultResultOrder("ipv4first")` + merged CA-certificate shim runs at module load (`:24–40`) — a sandbox/CI workaround.
 
@@ -125,11 +122,12 @@ A `dns.setDefaultResultOrder("ipv4first")` + merged CA-certificate shim runs at 
 ```
 cutoffIso = sorted[0].date                       ← FIRST KICKOFF of the slate
 seasonCodes(kickoff, 5).reverse() → [S, S-1, S-2, S-3, S-4]
-  ├─ drop S, load S-1..S-4 via loadPriorSeason (openfootball JSON per season)
-  │    valid only if notes.length === 0 AND matches.length === 380  (20×19)
-  │    60-min per-season cache; a partial season is used once, uncached
-  ├─ if ANY prior season is empty  →  return null  (flat V2 for the whole request)
-  ├─ current season: csvHistoryBefore(results, cutoffIso)
+  ├─ load S..S-4 via loadOpenfootballSeason (one OpenFootball JSON file per season)
+  │    complete 380-match seasons are cached for 60 minutes; partial rows are retried
+  ├─ prior seasons: matchesBefore(..., cutoffIso)
+  ├─ current season: only completed rows dated before the cutoff calendar day
+  │    (OpenFootball schedule rows may omit kickoff times, so same-day rows are excluded)
+  ├─ if ANY prior season is empty  →  return null (flat V2 for the whole request)
   └─ createMatchXgResolver({ history, leagueSlug:"eng.1", onlyRelevant:false })
 ```
 
@@ -140,7 +138,7 @@ Two things to internalise:
 
 ### 2.3 Path C — historical matches → features (`data/historical.ts`)
 
-`HistoricalMatch` (`:45`) is the internal row: `{id, homeTeam, awayTeam, leagueSlug, matchDate, homeGoals, awayGoals, competitionName, source}`. V4's own route builds these objects inline (with synthetic `id` = `league|home|away|date|index`, `source:"github-datasets"`) rather than going through `loadHistoricalMatches`'s multi-layer cascade.
+`HistoricalMatch` (`:45`) is the internal row: `{id, homeTeam, awayTeam, leagueSlug, matchDate, homeGoals, awayGoals, competitionName, source}`. V4's route calls `loadMatchesFromOpenfootball` for the current season and four prior seasons, then filters those completed match rows to the pre-kickoff history window. It does not use the general `loadHistoricalMatches` CSV/database cascade. OpenFootball supplies scores, not match xG, so `form.xgFor`/`form.xgAgainst` stay null on this live path unless a future source explicitly contributes real xG; no xG is fabricated. The attack/defence lambda is still fitted from historical goals.
 
 Cleaning rules that matter:
 
@@ -272,7 +270,7 @@ Also dead or near-dead: `blowoutGoals` (`:545`) has **no production call site** 
 There is **no online update**. "Updating" is a full recompute:
 
 ```
-new match result → appended to the CSV/openfootball history
+new match result → appended to the OpenFootball history
                  → λ tables rebuilt from scratch (all matches re-aggregated)
                  → ρ still DEFAULT_RHO
                  → tier lists unchanged (hardcoded, never learn)
@@ -288,11 +286,11 @@ Trace `GET /api/v4-predictor/auto?week=7`; "Everton vs Chelsea" is fixture *i*.
 
 **Step 1 — Request and week resolution.** `GET` (`auto/route.ts:226`) → `parseWeekParam("7")` → `7`. (`null` → `espn.getCurrentMatchweek("eng.1")`, default `11`; out-of-range/non-integer → `400`.)
 
-**Step 2 — Fixtures.** `espn.fetchScoreboard("eng.1", undefined, 7)`; if the payload carries `matchweek`, filter to `=== 7`; dedupe by `id`; keep `inSeason(date, 2026)`; attempt CSV backfill on stale `openfootball:` rows.
+**Step 2 — Fixtures.** `fetchEspnFixtures(7)` reads the ESPN scoreboard (whose existing fixture reader falls back to OpenFootball); if the payload carries `matchweek`, filter to `=== 7`, then sort. No Football-Data CSV fixture or result fallback runs in this route.
 
 **Step 3 — Canonicalise.** `sorted` by kickoff; `v2Fixtures[i] = {home: translateTeamName(fx.home.name), away: …}` → `{home:"Everton", away:"Chelsea"}`.
 
-**Step 4 — Build the λ resolver.** `buildMatchXgResolver(sorted[0].date)`: load 2025-26…2022-23 openfootball (each must be 380 rows), append current-season CSV rows strictly before the first kickoff, `createMatchXgResolver({history, leagueSlug:"eng.1", onlyRelevant:false})` ⇒ `buildAttackDefenceTable` ⇒ a closure. Any failure ⇒ `null`.
+**Step 4 — Build the λ resolver.** `buildMatchXgResolver(sorted[0].date)`: load the current and four prior OpenFootball seasons; include prior-season results before the first kickoff and current-season results only from earlier calendar days, then call `createMatchXgResolver({history, leagueSlug:"eng.1", onlyRelevant:false})` ⇒ `buildAttackDefenceTable` ⇒ a closure. An empty prior season ⇒ `null`.
 
 **Step 5 — Rule tree.** `generateV2Predictions(v2Fixtures, xg)`:
 1. `normalizeFixturePair` (name translation again — belt and braces).
@@ -346,7 +344,7 @@ for week in weeks:
     buildXgResolver(sorted[0].date, cfg):                   ← cutoff = FIRST kickoff
         eng.1 only, else null
         loadXgHistory: 4 prior seasons, one cached fetch for the whole run
-        + seasonalCsvHistory(results, cutoff)                ← strictly before cutoff
+        + currentSeasonOpenFootballHistory(cutoff)           ← earlier days only; untimed same-day rows excluded
         createMatchXgResolver({..., onlyRelevant:false})
     generateV2Predictions(inputs, xg)
     for each finished fixture: calculateScore([pred],[actual])
@@ -354,7 +352,7 @@ for week in weeks:
 renderMarkdown → points row, fixture-count row, per-week table, totals, warnings, optional --detail
 ```
 
-Leak control is the whole point of the design: `buildXgResolver` receives the **first kickoff of the matchweek**, and `csvHistoryBefore` drops `Date.parse(isoDate) >= cutoff`. A result can therefore never inform its own prediction. The cost is that later fixtures in a week are predicted without earlier same-week information.
+Leak control is the whole point of the design: the resolver receives the **first kickoff of the matchweek**. Prior-season rows are filtered strictly before that timestamp, and current-season date-only OpenFootball rows from the same calendar day are conservatively excluded. A result can therefore never inform its own prediction; later fixtures in a week do not see earlier same-week matches.
 
 **CLI:** `--league <slug>`, `--season <year>`, `--weeks "1-10"` or `"1,2,3"`, `--detail`, `--self-test` (12-fixture, network-free rule assertion — note it has **no xG**, so it pins the flat tree only), `--help`. Exit code 1 if every week scored 0.
 

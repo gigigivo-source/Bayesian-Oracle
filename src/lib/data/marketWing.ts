@@ -1,6 +1,6 @@
 import type { FixtureLite } from "../espn";
 
-export type MarketWingSourceName = "Oddsmagnet" | "MoviOdds";
+export type MarketWingSourceName = "Oddsmagnet";
 export type MarketWingOddsFormat = "decimal" | "american";
 export type MarketWingDirection = "shortening" | "drifting" | "stable";
 
@@ -65,7 +65,6 @@ export interface MarketWingProviderConfig {
 
 export interface MarketWingFetchOptions {
   oddsmagnet?: MarketWingProviderConfig;
-  moviodds?: MarketWingProviderConfig;
   /** Injectable HTTP boundary; production uses global fetch. */
   fetcher?: typeof fetch;
   now?: () => number;
@@ -435,17 +434,12 @@ function normalizeProviderPayload(
   }));
 }
 
-function marketWingConfigFromEnv(): Required<Pick<MarketWingFetchOptions, "oddsmagnet" | "moviodds">> {
+function marketWingConfigFromEnv(): Required<Pick<MarketWingFetchOptions, "oddsmagnet">> {
   return {
     oddsmagnet: {
       endpoint: process.env.ODDSMAGNET_API_URL,
       apiKey: process.env.ODDSMAGNET_API_KEY,
       authHeader: process.env.ODDSMAGNET_AUTH_HEADER,
-    },
-    moviodds: {
-      endpoint: process.env.MOVIODDS_API_URL,
-      apiKey: process.env.MOVIODDS_API_KEY,
-      authHeader: process.env.MOVIODDS_AUTH_HEADER,
     },
   };
 }
@@ -586,12 +580,11 @@ export async function fetchMarketWingOdds(
   const parsedKickoff = Date.parse(fixture.date);
   if (fixture.state !== "pre" || !Number.isFinite(parsedKickoff) || parsedKickoff <= now()) {
     const detail = "current odds are only requested for future pre-match fixtures";
-    const attempts: MarketWingAttempt[] = ["Oddsmagnet", "MoviOdds"].map((source) => ({
-      source: source as MarketWingSourceName,
-      status: "skipped",
-      detail,
-    }));
-    return { quotes: [], bettingSplits: [], attempts };
+    return {
+      quotes: [],
+      bettingSplits: [],
+      attempts: [{ source: "Oddsmagnet", status: "skipped", detail }],
+    };
   }
 
   const fetchOptions = {
@@ -599,11 +592,8 @@ export async function fetchMarketWingOdds(
     now,
     timeout_ms: Math.min(Math.max(1, options.timeout_ms ?? DEFAULT_MARKET_WING_TIMEOUT_MS), MAX_MARKET_WING_TIMEOUT_MS),
   };
-  const [oddsmagnet, moviodds] = await Promise.all([
-    fetchProvider("Oddsmagnet", config.oddsmagnet, fixture, fetchOptions),
-    fetchProvider("MoviOdds", config.moviodds, fixture, fetchOptions),
-  ]);
-  const quotes = [...oddsmagnet.quotes, ...moviodds.quotes];
+  const oddsmagnet = await fetchProvider("Oddsmagnet", config.oddsmagnet, fixture, fetchOptions);
+  const quotes = oddsmagnet.quotes;
   const bettingSplits = quotes.flatMap((quote) => quote.bettingSplit
     ? [{
         source: quote.source,
@@ -615,6 +605,6 @@ export async function fetchMarketWingOdds(
   return {
     quotes,
     bettingSplits,
-    attempts: [oddsmagnet.attempt, moviodds.attempt],
+    attempts: [oddsmagnet.attempt],
   };
 }

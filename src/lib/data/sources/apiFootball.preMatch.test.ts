@@ -22,8 +22,6 @@ import {
   apiFootballTeamSearchVariants,
   clearFixtureIdCache,
   clearTeamIdCache,
-  fetchApiFootballOddsForMatch,
-  fetchApiFootballOddsWithPricesForMatch,
 } from "./apiFootball";
 
 // ─── Canned API-Football responses ───────────────────────────────────────────
@@ -279,9 +277,10 @@ function makeHarness(routes: Map<string, Canned>): Harness {
     http: async (url) => {
       calls.push(url);
       const u = new URL(url);
+      const path = u.pathname.replace(/^\/v3(?=\/|$)/, "");
       const q = u.searchParams;
 
-      if (u.pathname === "/teams") {
+      if (path === "/teams") {
         const team = q.get("search") ?? "";
         const league = q.get("league") ?? "";
         const season = q.get("season") ?? "";
@@ -290,25 +289,19 @@ function makeHarness(routes: Map<string, Canned>): Harness {
         return c ? respond(c) : { status: "ok", data: { results: 0, response: [] }, httpStatus: 200 };
       }
 
-      if (u.pathname === "/teams/statistics") {
+      if (path === "/teams/statistics") {
         const key = `teams:statistics:${q.get("team") ?? ""}:${q.get("season") ?? ""}`;
         const c = routes.get(key);
         return c ? respond(c) : { status: "not-found", httpStatus: 404 };
       }
 
-      if (u.pathname === "/fixtures/statistics") {
+      if (path === "/fixtures/statistics") {
         const key = `fixtures:statistics:${q.get("fixture") ?? ""}`;
         const c = routes.get(key);
         return c ? respond(c) : { status: "ok", data: { results: 0, response: [] }, httpStatus: 200 };
       }
 
-      if (u.pathname === "/odds") {
-        const key = `odds:${q.get("fixture") ?? ""}`;
-        const c = routes.get(key);
-        return c ? respond(c) : { status: "ok", data: { results: 0, response: [] }, httpStatus: 200 };
-      }
-
-      if (u.pathname === "/fixtures") {
+      if (path === "/fixtures") {
         if (q.get("last") !== null) {
           const key = `fixtures:last10:${q.get("team") ?? ""}`;
           const c = routes.get(key);
@@ -356,77 +349,6 @@ beforeEach(() => {
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 describe("API-Football pre-match path (upcoming fixtures)", () => {
-  it("fetches 1X2 odds by the resolved API-Football fixture id and chooses best prices", async () => {
-    const h = makeHarness(new Map<string, Canned>([
-      ["fixtures:byDate", ok({
-        results: 1,
-        response: [{
-          fixture: { id: 99001 },
-          teams: { home: { name: "Arsenal" }, away: { name: "Chelsea" } },
-        }],
-      })],
-      ["odds:99001", ok({
-        response: [{
-          bookmakers: [
-            { name: "Book A", bets: [{ name: "Match Winner", values: [
-              { value: "Home", odd: "2.10" },
-              { value: "Draw", odd: "3.40" },
-              { value: "Away", odd: "3.60" },
-            ] }] },
-            { name: "Book B", bets: [{ name: "Match Winner", values: [
-              { value: "Home", odd: "2.30" },
-              { value: "Draw", odd: "3.20" },
-              { value: "Away", odd: "3.80" },
-            ] }] },
-          ],
-        }],
-      })],
-    ]));
-
-    const odds = await fetchApiFootballOddsForMatch(PRE_MATCH, h.ctx);
-
-    expect(callsWith(h, "/fixtures?date=")).toHaveLength(1);
-    expect(callsWith(h, "/odds?fixture=99001")).toHaveLength(1);
-    expect(odds).toEqual({ homeML: 130, drawML: 240, awayML: 280, provider: "API-Football" });
-    expect(h.logs.some((line) => line.includes("API-Football odds") && line.includes("Book A") && line.includes("Book B"))).toBe(true);
-  });
-
-  it("retains bookmaker identity and decimal odds for every valid 1X2 quote", async () => {
-    const h = makeHarness(new Map<string, Canned>([
-      ["fixtures:byDate", ok({
-        results: 1,
-        response: [{
-          fixture: { id: 99002 },
-          teams: { home: { name: "Arsenal" }, away: { name: "Chelsea" } },
-        }],
-      })],
-      ["odds:99002", ok({
-        response: [{
-          bookmakers: [
-            { name: "Book A", bets: [{ name: "Match Winner", values: [
-              { value: "Home", odd: "2.10" },
-              { value: "Draw", odd: "3.40" },
-            ] }] },
-            { name: "Book B", bets: [{ name: "Match Winner", values: [
-              { value: "Home", odd: "2.30" },
-              { value: "Away", odd: "3.80" },
-            ] }] },
-          ],
-        }],
-      })],
-    ]));
-
-    const result = await fetchApiFootballOddsWithPricesForMatch(PRE_MATCH, h.ctx);
-
-    expect(result.odds).toEqual({ homeML: 130, drawML: 240, awayML: 280, provider: "API-Football" });
-    expect(result.marketPrices).toEqual([
-      { bookmaker: "Book A", marketLabel: "h2h", selection: "Home", line: null, decimalOdds: 2.1 },
-      { bookmaker: "Book A", marketLabel: "h2h", selection: "Draw", line: null, decimalOdds: 3.4 },
-      { bookmaker: "Book B", marketLabel: "h2h", selection: "Home", line: null, decimalOdds: 2.3 },
-      { bookmaker: "Book B", marketLabel: "h2h", selection: "Away", line: null, decimalOdds: 3.8 },
-    ]);
-  });
-
   it("builds per-match averages from /teams/statistics + last-10 form and never calls /fixtures/statistics", async () => {
     const h = makeHarness(standardRoutes());
     const payload = await apiFootballSource.fetch(PRE_MATCH, h.ctx);
@@ -438,13 +360,13 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     expect(callsWith(h, "/teams?search=Chelsea&league=39&season=2026")).toHaveLength(1);
     expect(callsWith(h, "/teams/statistics?")).toHaveLength(2);
     expect(callsWith(h, "/teams/statistics?")).toContain(
-      "https://v3.football.api-sports.io/teams/statistics?team=35&season=2026&league=39",
+      "https://api-football-v1.p.rapidapi.com/v3/teams/statistics?team=35&season=2026&league=39",
     );
     expect(callsWith(h, "/teams/statistics?")).toContain(
-      "https://v3.football.api-sports.io/teams/statistics?team=49&season=2026&league=39",
+      "https://api-football-v1.p.rapidapi.com/v3/teams/statistics?team=49&season=2026&league=39",
     );
     expect(callsWith(h, "last=10")).toHaveLength(2);
-    expect(callsWith(h, "last=10")).toContain("https://v3.football.api-sports.io/fixtures?team=35&last=10");
+    expect(callsWith(h, "last=10")).toContain("https://api-football-v1.p.rapidapi.com/v3/fixtures?team=35&last=10");
     // THE BUG: /fixtures/statistics has no data for upcoming fixtures —
     // and the pre-match path must not even bother calling it.
     expect(callsWith(h, "/fixtures/statistics?")).toHaveLength(0);
@@ -535,9 +457,9 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
       away: { xg: 2.2, xga: 0.8, shots: 14, corners: 6 },
     });
     expect(callsWith(h, "/teams?search=")).toEqual(expect.arrayContaining([
-      "https://v3.football.api-sports.io/teams?search=Athletic%20Club&league=140&season=2026",
-      "https://v3.football.api-sports.io/teams?search=Athletic%20Bilbao&league=140&season=2026",
-      "https://v3.football.api-sports.io/teams?search=Real%20Madrid&league=140&season=2026",
+      "https://api-football-v1.p.rapidapi.com/v3/teams?search=Athletic%20Club&league=140&season=2026",
+      "https://api-football-v1.p.rapidapi.com/v3/teams?search=Athletic%20Bilbao&league=140&season=2026",
+      "https://api-football-v1.p.rapidapi.com/v3/teams?search=Real%20Madrid&league=140&season=2026",
     ]));
     expect(h.logs.join("\n")).toContain("Resolved team Athletic Bilbao → id 531");
   });
@@ -563,8 +485,8 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
       away: { xg: 2.3, xga: 0.78, shots: 12.4, corners: 5.4 },
     });
     expect(callsWith(h, "/teams?search=")).toEqual(expect.arrayContaining([
-      "https://v3.football.api-sports.io/teams?search=Tottenham&league=39&season=2026",
-      "https://v3.football.api-sports.io/teams?search=Tottenham%20Hotspur&league=39&season=2026",
+      "https://api-football-v1.p.rapidapi.com/v3/teams?search=Tottenham&league=39&season=2026",
+      "https://api-football-v1.p.rapidapi.com/v3/teams?search=Tottenham%20Hotspur&league=39&season=2026",
     ]));
   });
 
@@ -588,10 +510,10 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     const teamSearchCalls = callsWith(h, "/teams?search=");
     expect(teamSearchCalls).toHaveLength(4);
     expect(teamSearchCalls).toEqual(expect.arrayContaining([
-      "https://v3.football.api-sports.io/teams?search=Borussia%20Dortmund&league=78&season=2026",
-      "https://v3.football.api-sports.io/teams?search=Dortmund&league=78&season=2026",
-      "https://v3.football.api-sports.io/teams?search=Schalke%2004&league=78&season=2026",
-      "https://v3.football.api-sports.io/teams?search=FC%20Schalke%2004&league=78&season=2026",
+      "https://api-football-v1.p.rapidapi.com/v3/teams?search=Borussia%20Dortmund&league=78&season=2026",
+      "https://api-football-v1.p.rapidapi.com/v3/teams?search=Dortmund&league=78&season=2026",
+      "https://api-football-v1.p.rapidapi.com/v3/teams?search=Schalke%2004&league=78&season=2026",
+      "https://api-football-v1.p.rapidapi.com/v3/teams?search=FC%20Schalke%2004&league=78&season=2026",
     ]));
     expect(h.logs.join("\\n")).toContain("Resolved team Borussia Dortmund → id 165");
     expect(h.logs.join("\\n")).toContain("Resolved team FC Schalke 04 → id 1746");

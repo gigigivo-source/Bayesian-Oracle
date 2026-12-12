@@ -1,7 +1,9 @@
 /**
- * Emergency MW12 slate dump — V4 Predictor (Paradigm B), run headless.
+ * Historical MW12 slate dump — V4 Predictor (Paradigm B), run headless.
  *
- * This mirrors `src/app/api/v4-predictor/auto/route.ts` exactly:
+ * This is a manually invoked research replay, not a mirror of the current
+ * production route. It preserves the CSV-backed 2026-27 analysis workflow below;
+ * the live route uses ESPN/OpenFootball and does not fetch Football-Data CSVs.
  *
  *   fixtures  openfootball/football.json 2026-27/en.1.json, "Matchday 12"
  *             (ESPN's scoreboard is the route's primary fixture source, but it

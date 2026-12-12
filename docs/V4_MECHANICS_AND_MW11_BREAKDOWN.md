@@ -2,7 +2,9 @@
 
 **Date:** 2026-11-28 · **Branch:** `arena/3516e17a-bayesian-oracle` @ `77768c2` (unmodified)
 **Data:** Football-Data `E0_2627.csv` (110 matches = MW1–MW11, 100% scored, with `HxG`/`AxG`) + `openfootball/football.json` `en.1` 2022-23…2026-27 (380 matches/season). Both fetched from the allowlisted `api.github.com`.
-**Method:** every number below is produced by driving the **unmodified production code** (`generateV2Predictions`, `createMatchXgResolver`, `calculateScore`, `buildAttackDefenceTable`) over a strictly pre-kickoff history slice. Nothing is estimated.
+**Method:** every number below was produced by driving the model functions as they stood on the report date (`generateV2Predictions`, `createMatchXgResolver`, `calculateScore`, `buildAttackDefenceTable`) over a strictly pre-kickoff, CSV-backed research slice. Nothing is estimated.
+
+> **Archival data-path note (2026-12-12):** this report describes a local research replay that used a Football-Data-format CSV mirror. The current V4 production route uses ESPN/OpenFootball for fixtures and score history and no longer fetches Football-Data CSVs. These historical measurements do not describe the live route's current data source.
 
 Baseline reproduced exactly: `[70, 100, 60, 50, 100, 60, 120, 80, 80, 90]` → **810 / 10 = 81.00**; MW11 = **30/200**.
 

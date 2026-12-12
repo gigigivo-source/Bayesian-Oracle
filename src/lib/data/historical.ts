@@ -10,10 +10,10 @@
 //   1. `database`        — `performance_log` (settled picks carry real final
 //                          scores), plus a generic `fixtures`/`matches` table
 //                          when the deployment happens to have one.
-//   2. `github-datasets` — CSV dumps parsed with the app's existing
-//                          GitHubDatasets reader. Defaults to football-data.co.uk
-//                          season files (small, league-scoped); set
-//                          `HISTORICAL_CSV_URLS` to point at a consolidated dump.
+//   2. `github-datasets` — optional operator-supplied CSV URLs parsed with the
+//                          app's existing GitHubDatasets reader. No source URL
+//                          is fetched by default; Football-Data.co.uk is not an
+//                          automatic production fallback under its download terms.
 //   3. `openfootball`    — openfootball/football.json via the GitHub Contents
 //                          API: one small JSON file per league per season, and
 //                          reachable from deployments whose egress allowlist
@@ -495,7 +495,7 @@ export function datasetFromMatches(
   };
 }
 
-// ─── CSV plumbing (football-data.co.uk layer) ─────────────────────────────────
+// ─── Optional CSV plumbing (football-data-compatible format) ─────────────────
 
 const CSV_ALIASES: Record<string, string> = {
   hometeam: "home", home: "home", home_team: "home", team1: "home",
@@ -723,35 +723,26 @@ export async function loadMatchesFromDatabase(
   return { matches: collected, notes: collected.length ? [] : notes };
 }
 
-// ─── Layer 2: CSV dumps (football-data.co.uk by default) ──────────────────────
+// ─── Layer 2: operator-provided CSV URLs (no default provider URL) ────────────
 
-function csvUrlsFor(leagueSlug: string | null, seasons: string[]): string[] {
-  const configured = (process.env.HISTORICAL_CSV_URLS ?? process.env.GITHUB_DATASET_URLS ?? "")
+function csvUrlsFor(): string[] {
+  return (process.env.HISTORICAL_CSV_URLS ?? process.env.GITHUB_DATASET_URLS ?? "")
     .split(",")
     .map((url) => url.trim())
     .filter(Boolean);
-  if (configured.length) return configured;
-
-  const code = leagueSlug ? FOOTBALL_DATA_CODES[leagueSlug] : undefined;
-  if (!code) return [];
-  return seasons.map(
-    (season) => `https://www.football-data.co.uk/mmz4281/${footballDataSeasonCode(season)}/${code}.csv`,
-  );
 }
 
-/** CSV dumps — football-data.co.uk season files, or `HISTORICAL_CSV_URLS`. */
+/** Optional operator-supplied CSV URLs; no Football-Data.co.uk URL is fetched by default. */
 export async function loadMatchesFromCsvSources(
   leagueSlug: string | null,
-  seasons: string[],
+  _seasons: string[],
 ): Promise<{ matches: HistoricalMatch[]; notes: string[] }> {
-  const urls = csvUrlsFor(leagueSlug, seasons);
+  const urls = csvUrlsFor();
   if (!urls.length) {
     return {
       matches: [],
       notes: [
-        leagueSlug
-          ? `no CSV mapping for ${leagueSlug} (set HISTORICAL_CSV_URLS to override)`
-          : "no league selected and HISTORICAL_CSV_URLS is unset",
+        "no operator-provided HISTORICAL_CSV_URLS; automatic Football-Data.co.uk CSV fetching is disabled",
       ],
     };
   }

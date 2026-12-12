@@ -25,14 +25,13 @@ The endpoint receives `event_id`, `league`, `home`, `away`, `date`, and `fields`
 
 Both `scripts/bypass_soccerdata.py` and `scripts/bypass_qiuxiaoce.py` use the shared normalizer in `scripts/_bypass_json.py`. Unsupported/missing metrics are omitted rather than fabricated. A denied provider response is emitted as parseable JSON with `http_status: 403`.
 
-## Oddsmagnet and MoviOdds
+## Oddsmagnet
 
-Configure each optional odds feed independently:
+The optional Oddsmagnet module is retained as an **unwired** provider adapter; no production caller is present in this checkout:
 
 - `ODDSMAGNET_API_URL` / `ODDSMAGNET_API_KEY` / optional `ODDSMAGNET_AUTH_HEADER`
-- `MOVIODDS_API_URL` / `MOVIODDS_API_KEY` / optional `MOVIODDS_AUTH_HEADER`
 
-The default authorization header is `Authorization: Bearer <key>`; set the optional header variable to `x-api-key` for that provider's documented contract. HTTPS is required outside loopback tests. Requests are made only for future pre-match fixtures and include event, league, team, and date query parameters.
+If a caller is added, the adapter requires HTTPS outside loopback tests and limits requests to future pre-match fixtures with event, league, team, and date query parameters. The default authorization header is `Authorization: Bearer <key>`; set the optional header variable to `x-api-key` only if required by the provider's documented contract. MoviOdds support and its configuration have been removed.
 
 Provider payloads may contain `markets` (or `odds`, `lines`, or `prices`) with outcomes, opening/current prices, timestamps, and provider-reported betting splits. The normalizer converts American odds to decimal, calculates signed odds movement and implied-probability change, and derives ticket/handle shares only from supplied percentages or counts. The normalized quotes and splits are retained on `OracleResult.marketWing`; current prices are also merged with other real bookmaker quotes. Recent movement is passed into the Oracle ranking context used by Hybrid C. No prices or betting splits are synthesized when a provider is unconfigured or unavailable.
 

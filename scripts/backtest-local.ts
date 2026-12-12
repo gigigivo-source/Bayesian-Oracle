@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 /**
- * ĞIGI GIVØ — V4 Predictor: LOCAL, REAL-DATA backtest (True V2 Strict 3-Snipe System).
+ * ĞIGI GIVØ — V4 Predictor: local research backtest (True V2 Strict 3-Snipe System).
  * ------------------------------------------------------------------------------------
+ * This explicitly invoked script is not the production V4 data path. It retains
+ * an archived Football-Data-format results/xG mirror for historical replay; the
+ * live route uses ESPN/OpenFootball and does not fetch that CSV.
+ *
  * Run with:
  *
  *     npx tsx scripts/backtest-local.ts

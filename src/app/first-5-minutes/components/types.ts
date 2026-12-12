@@ -22,7 +22,6 @@ export interface First5OutcomeSide {
   probability: number;
   hitRate: number;
   fairOdds: number;
-  odds1xBet: number;
   confidence: Confidence;
 }
 
@@ -36,7 +35,6 @@ export interface First5Market {
   probability: number;
   hitRate: number;
   fairOdds: number;
-  odds: { yes: number; no: number; selected: number };
   yes: First5OutcomeSide;
   no: First5OutcomeSide;
   isGuaranteed: boolean;

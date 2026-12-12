@@ -13,7 +13,7 @@ export function percentage(value: number): string {
   return `${(value * 100).toFixed(1)}%`;
 }
 
-/** Display 1xBet / fair odds without trailing zeros (1.125, 1.03, 5.8, 15). */
+/** Display model fair odds without unnecessary trailing zeros. */
 export function formatOdds(value: number): string {
   if (!Number.isFinite(value)) return "—";
   if (Number.isInteger(value)) return String(value);

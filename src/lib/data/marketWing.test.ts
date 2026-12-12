@@ -14,9 +14,6 @@ beforeEach(() => {
     "ODDSMAGNET_API_URL",
     "ODDSMAGNET_API_KEY",
     "ODDSMAGNET_AUTH_HEADER",
-    "MOVIODDS_API_URL",
-    "MOVIODDS_API_KEY",
-    "MOVIODDS_AUTH_HEADER",
   ]) vi.stubEnv(name, "");
 });
 
@@ -100,7 +97,6 @@ describe("Market Wing odds normalization and calculations", () => {
     const result = await fetchMarketWingOdds(fixture(), {
       now: () => NOW,
       oddsmagnet: { endpoint: "https://oddsmagnet.example/odds", apiKey: "mock-key" },
-      moviodds: {},
       fetcher,
     });
 
@@ -131,14 +127,10 @@ describe("Market Wing odds normalization and calculations", () => {
     expect(calculateBettingSplit({ ticket_count: 4, total_tickets: 0 })).toBeNull();
   });
 
-  it("fetches both configured odds APIs, derives movement and preserves betting splits", async () => {
-    const fetcher = vi.fn<typeof fetch>(async (input, _init) => {
-      const url = new URL(String(input));
-      const payload = url.hostname.startsWith("oddsmagnet")
-        ? providerPayload(1.8, 74)
-        : { data: providerPayload(1.9, 68) };
-      return new Response(JSON.stringify(payload), { status: 200 });
-    });
+  it("fetches the retained Oddsmagnet feed and preserves provider-reported movement and splits", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify(providerPayload(1.8, 74)), { status: 200 }),
+    );
 
     const result = await fetchMarketWingOdds(fixture(), {
       now: () => NOW,
@@ -146,21 +138,18 @@ describe("Market Wing odds normalization and calculations", () => {
         endpoint: "https://oddsmagnet.example/v1/odds",
         apiKey: "mock-oddsmagnet-key",
       },
-      moviodds: {
-        endpoint: "https://moviodds.example/v1/markets",
-        apiKey: "mock-moviodds-key",
-      },
       fetcher,
     });
 
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenCalledOnce();
     const firstCall = fetcher.mock.calls[0];
     const firstUrl = new URL(String(firstCall?.[0]));
     expect(firstUrl.searchParams.get("event_id")).toBe(fixture().id);
     expect(firstUrl.searchParams.get("home")).toBe("Arsenal");
     expect(firstCall?.[1]?.headers).toMatchObject({ Authorization: "Bearer mock-oddsmagnet-key" });
-    expect(result.attempts.map(({ status }) => status)).toEqual(["used", "used"]);
-    expect(result.quotes).toHaveLength(2);
+    expect(result.attempts.map(({ status }) => status)).toEqual(["used"]);
+    expect(result.attempts.map(({ source }) => source)).toEqual(["Oddsmagnet"]);
+    expect(result.quotes).toHaveLength(1);
     expect(result.quotes[0]).toMatchObject({
       source: "Oddsmagnet",
       marketLabel: "h2h",
@@ -175,7 +164,7 @@ describe("Market Wing odds normalization and calculations", () => {
         moneyTicketDeltaPct: 14,
       },
     });
-    expect(result.bettingSplits).toHaveLength(2);
+    expect(result.bettingSplits).toHaveLength(1);
     if (process.env.ORACLE_PHASE6_SAMPLE_LOG === "1") {
       const sample = result.quotes.map((quote) => ({
         source: quote.source,

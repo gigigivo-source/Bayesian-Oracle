@@ -18,7 +18,7 @@ interface VaTicketLeg {
   bookmaker: string;
   eventId: string;
   modelProbability: number;
-  /** "real" = real bookmaker price, "consensus" = Bzzoiro fair line. Absent on tickets built before this existed. */
+  /** "real" is a named bookmaker quote; "consensus" is Bzzoiro consensus; absent on legacy tickets. */
   oddsSource?: "real" | "consensus";
 }
 
@@ -824,7 +824,7 @@ function ValueAccumulatorPageContent() {
                                   whiteSpace: "nowrap",
                                 }}
                               >
-                                fair line
+                                {leg.oddsSource === "consensus" ? "consensus" : "legacy"}
                               </span>
                             )}
                           </td>

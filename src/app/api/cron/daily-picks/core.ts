@@ -354,8 +354,13 @@ export async function fetchSportScoreFixtures(): Promise<AggregatedFixture[]> {
 
 // ─── Provider 5: API-Football (free tier — requires key) ──────────────────────
 
-const APIF_BASE = () => env("API_FOOTBALL_BASE") || "https://v3.football.api-sports.io";
-const APIF_KEY  = () => env("API_FOOTBALL_KEY") || env("FOOTBALL_API_KEY");
+const APIF_BASE = () => env("API_FOOTBALL_BASE") || "https://api-football-v1.p.rapidapi.com/v3";
+const APIF_KEY  = () => env("RAPIDAPI_KEY") || env("API_FOOTBALL_KEY") || env("FOOTBALL_API_KEY");
+const APIF_HEADERS = () => {
+  let host = "api-football-v1.p.rapidapi.com";
+  try { host = new URL(APIF_BASE()).host; } catch { /* retain standard RapidAPI host */ }
+  return { "x-rapidapi-key": APIF_KEY(), "x-rapidapi-host": host };
+};
 
 /** API-Football league id → catalog slug (free tier coverage map). */
 const APIF_LEAGUE_IDS: Record<number, string> = {
@@ -384,7 +389,7 @@ export async function fetchApiFootballFixtures(dates: string[]): Promise<Aggrega
   for (const d of dates) {
     const data = await resilientJson<{ response?: ApiFFixture[] }>(
       `${APIF_BASE()}/fixtures?date=${d}`,
-      { headers: { "x-apisports-key": APIF_KEY() }, revalidate: 300, cacheTtlMs: 5 * 60_000 },
+      { headers: APIF_HEADERS(), revalidate: 300, cacheTtlMs: 5 * 60_000 },
     );
     for (const f of data?.response ?? []) {
       const homeName = f.teams?.home?.name?.trim();

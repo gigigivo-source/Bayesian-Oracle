@@ -126,8 +126,13 @@ const TSDB_BASE = () => (process.env.THESPORTSDB_BASE ?? "https://www.thesportsd
 const TSDB_KEY = () => (process.env.THESPORTSDB_KEY ?? "3").trim() || "3";
 const SPORTSCORE_BASE = () => (process.env.SPORTSCORE_BASE ?? "https://sportscore.com").replace(/\/$/, "");
 const OPENLIGADB_BASE = () => (process.env.OPENLIGADB_BASE ?? "https://api.openligadb.de").replace(/\/$/, "");
-const APIF_BASE = () => (process.env.API_FOOTBALL_BASE ?? "https://v3.football.api-sports.io").replace(/\/$/, "");
-const APIF_KEY = () => (process.env.API_FOOTBALL_KEY ?? process.env.FOOTBALL_API_KEY ?? "").trim();
+const APIF_BASE = () => ((process.env.API_FOOTBALL_BASE ?? "").trim() || "https://api-football-v1.p.rapidapi.com/v3").replace(/\/+$/, "");
+const APIF_KEY = () => process.env.RAPIDAPI_KEY?.trim() || process.env.API_FOOTBALL_KEY?.trim() || process.env.FOOTBALL_API_KEY?.trim() || "";
+const APIF_HEADERS = () => {
+  let host = "api-football-v1.p.rapidapi.com";
+  try { host = new URL(APIF_BASE()).host; } catch { /* retain standard RapidAPI host */ }
+  return { "x-rapidapi-key": APIF_KEY(), "x-rapidapi-host": host };
+};
 
 const COMP_CACHE_TTL_MS = 60 * 60_000; // 1 hour per competition
 const CATALOGUE_TTL_MS = 6 * 60 * 60_000;
@@ -812,7 +817,7 @@ async function fetchApiFootballFixtures(
         goals?: { home: number | null; away: number | null };
       }>;
     }>(`${APIF_BASE()}/fixtures?date=${d}`, {
-      headers: { "x-apisports-key": key },
+      headers: APIF_HEADERS(),
       revalidate: 300,
       cacheTtlMs: 5 * 60_000,
     });

@@ -18,7 +18,8 @@
 //   outcome : HOME/DRAW/AWAY (1x2, uppercase) · over/under (totals, lowercase) ·
 //             yes/no (btts) · 1X/12/X2 (double chance) — case-sensitive
 //   A free key is served the consensus aggregate only: bookmaker_slug ===
-//   "consensus", bookmaker_name === "Consensus", one row per selection.
+//   "consensus", bookmaker_name === "Consensus", one row per selection. The
+//   paid per-book comparison feed is never consumed by this adapter.
 //
 // Hard rules implemented here: 8s timeout per request, fail soft ([] / null on
 // any error), event-id resolution cached in memory, no price ever fabricated.
@@ -431,9 +432,9 @@ function lineFromMarketSlug(market: string): number | null {
 }
 
 /**
- * Fetch all odds rows for a Bzzoiro event, flattened into VaBookmakerOdds.
- * Prefers consensus rows (the aggregate price) when present; otherwise falls
- * back to whatever bookmaker rows are available. Fails soft: [] on any error.
+ * Fetch only Bzzoiro's free consensus odds for an event, flattened into
+ * VaBookmakerOdds. Never fall back to per-book rows, which require a paid
+ * comparison feature. Fails soft: [] on any error.
  */
 export async function fetchOddsForEvent(bzzoiroEventId: string): Promise<VaBookmakerOdds[]> {
   const idTrim = bzzoiroEventId.trim();
@@ -445,9 +446,13 @@ export async function fetchOddsForEvent(bzzoiroEventId: string): Promise<VaBookm
   console.log(`[VA][Bzzoiro] GET /odds/?event_id=${idTrim} → ${rows.length} rows`);
   if (rows.length === 0) return [];
 
-  // Prefer the consensus aggregate when the feed mixes it with per-book rows.
-  const consensus = rows.filter((r) => (r.bookmaker_slug ?? "").toLowerCase() === "consensus");
-  const usable = consensus.length > 0 ? consensus : rows;
+  // Accept only the free consensus aggregate. Never silently consume paid
+  // per-book comparison rows if the provider returns a mixed/expanded payload.
+  const usable = rows.filter((row) =>
+    (row.bookmaker_slug ?? "").trim().toLowerCase() === "consensus" ||
+    (row.bookmaker_name ?? "").trim().toLowerCase() === "consensus",
+  );
+  if (usable.length === 0) return [];
 
   const out: VaBookmakerOdds[] = [];
   for (const r of usable) {

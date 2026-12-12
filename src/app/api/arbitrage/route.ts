@@ -37,8 +37,9 @@
 // implied probability exceeds 100% is a normal book (the excess is the vig).
 // Below 1.0 the book is Dutchable. There is no cross-match scan any more.
 
-import { searchFixture, getMultiBookOdds } from "@/lib/apiFootball";
 import { assessMarketConfidence, type MarketDataQuality } from "@/lib/data/confidence";
+import { pricesForFixture } from "@/lib/market-odds";
+import { fetchLeagueRealOdds, type RealBookOdds, sportKeyForLeague } from "@/lib/va/realOddsFetcher";
 import type { FixtureLite } from "@/lib/espn";
 
 export const dynamic = "force-dynamic";
@@ -83,19 +84,44 @@ const MIN_ODDS = 1.10;
 const MAX_MATCHES = 300;
 /** Odds resolution runs with bounded concurrency. */
 const ODDS_CONCURRENCY = 8;
-/** Per-match ceiling for the API-Football enrichment call. */
-const PER_MATCH_ODDS_TIMEOUT_MS = 6_000;
+/** The Odds API call itself is capped by the repository's 3s source ceiling. */
+const PER_LEAGUE_ODDS_TIMEOUT_MS = 3_000;
 /**
- * API-Football enrichment is expensive (2 upstream calls per match) and the
- * free tier is quota-limited, so a scan only enriches matches that have no
- * ESPN moneyline, and only up to this many matches per scan.
+ * The free The Odds API tier charges two credits per supported league request
+ * (UK region × h2h/totals). Keep arbitrage to four cold league fetches per scan.
  */
-const API_ODDS_MAX_FETCHES = 40;
+const MAX_ODDS_API_LEAGUE_FETCHES = 4;
 
 const OUTCOME_LABELS = ["Home Win", "Draw", "Away Win"] as const;
 const OUTCOME_KEYS = ["home", "draw", "away"] as const;
 type OutcomeKey = (typeof OUTCOME_KEYS)[number];
 type LegSource = "bookmaker" | "model";
+
+/** One The Odds API result promise per league; never fan out per fixture. */
+class OddsBudget {
+  private usedLeagues = 0;
+  private readonly rowsByLeague = new Map<string, Promise<RealBookOdds[]>>();
+
+  constructor(private readonly maxLeagues: number) {}
+
+  rowsFor(fx: FixtureLite): Promise<RealBookOdds[]> {
+    const cached = this.rowsByLeague.get(fx.leagueSlug);
+    if (cached) return cached;
+    if (!sportKeyForLeague(fx.leagueSlug) || this.usedLeagues >= this.maxLeagues) {
+      return Promise.resolve([]);
+    }
+
+    this.usedLeagues++;
+    const kickoff = new Date(fx.date);
+    const rows = fetchLeagueRealOdds(
+      fx.leagueSlug,
+      Number.isFinite(kickoff.getTime()) ? kickoff : null,
+      false,
+    ).catch(() => []);
+    this.rowsByLeague.set(fx.leagueSlug, rows);
+    return rows;
+  }
+}
 
 // ─── Public response types ────────────────────────────────────────────────────
 
@@ -422,46 +448,6 @@ interface PricedMatch {
 
 // ─── Odds resolution (1.1) ────────────────────────────────────────────────────
 
-/** Track the per-scan API-Football enrichment budget. */
-class OddsBudget {
-  used = 0;
-  constructor(readonly max: number) {}
-  canUseApiFootball(): boolean {
-    return this.used < this.max;
-  }
-  markApiFootballUsed(): void {
-    this.used++;
-  }
-}
-
-interface ApiFootballOddsResult {
-  /** Full per-book 1X2 triples. Arbitrage needs these, not just the best line. */
-  bookmakers: Array<{ name: string; homeOdds: number; drawOdds: number; awayOdds: number }>;
-}
-
-async function fetchApiFootballOdds(fx: FixtureLite): Promise<ApiFootballOddsResult | null> {
-  const date = fx.date.slice(0, 10);
-  const fixtureId = await searchFixture(fx.home.name, fx.away.name, date);
-  if (!fixtureId) return null;
-  const odds = await getMultiBookOdds(fixtureId);
-  if (!odds || odds.bookmakers.length === 0) return null;
-  // Keep only books quoting all three outcomes — a partial 1X2 line cannot be
-  // dutched, and silently filling the gap is what produced the old fakes.
-  const complete = odds.bookmakers.filter(
-    (b) =>
-      positiveFinite(b.homeOdds) && positiveFinite(b.drawOdds) && positiveFinite(b.awayOdds),
-  );
-  if (complete.length === 0) return null;
-  return {
-    bookmakers: complete.map((b) => ({
-      name: b.bookmaker,
-      homeOdds: b.homeOdds,
-      drawOdds: b.drawOdds,
-      awayOdds: b.awayOdds,
-    })),
-  };
-}
-
 function confidenceForLeg(legQuality: MarketDataQuality, providers: string[]): number {
   const assessment = assessMarketConfidence({
     dataQuality: legQuality,
@@ -500,25 +486,19 @@ async function resolveMatchOdds(
     });
   }
 
-  // 2. API-Football multi-book enrichment, bounded per scan. Worth doing even
-  //    when ESPN quoted, because a second book is what makes a mixed-book
-  //    dutch possible at all.
-  if (budget.canUseApiFootball()) {
-    const result = await withTimeout(
-      fetchApiFootballOdds(fx),
-      PER_MATCH_ODDS_TIMEOUT_MS,
-      null,
-      () => console.warn(`[Arbitrage] ${formatMatch(fx)}: API-Football odds timed out`),
-    );
-    if (result) {
-      budget.markApiFootballUsed();
-      for (const b of result.bookmakers) {
-        books.push({
-          name: b.name,
-          odds: { home: b.homeOdds, draw: b.drawOdds, away: b.awayOdds },
-        });
-      }
-    }
+  // 2. The Odds API's free-tier football feed. Cache/request at league level,
+  //    then keep only complete same-book triples matched to this exact fixture.
+  const oddsRows = await withTimeout(
+    budget.rowsFor(fx),
+    PER_LEAGUE_ODDS_TIMEOUT_MS,
+    [] as RealBookOdds[],
+    () => console.warn(`[Arbitrage] ${formatMatch(fx)}: The Odds API request timed out`),
+  );
+  for (const price of pricesForFixture(oddsRows, fx.home.name, fx.away.name)) {
+    books.push({
+      name: price.bookmaker,
+      odds: { home: price.home, draw: price.draw, away: price.away },
+    });
   }
 
   if (books.length === 0) return null;
@@ -683,7 +663,7 @@ export async function GET(req: Request): Promise<Response> {
 
     // Odds resolution runs concurrently; stop handing out work once the scan
     // budget is close to being spent so combination scanning keeps some time.
-    const oddsBudget = new OddsBudget(API_ODDS_MAX_FETCHES);
+    const oddsBudget = new OddsBudget(MAX_ODDS_API_LEAGUE_FETCHES);
     const resolved = await mapWithConcurrency(pool, ODDS_CONCURRENCY, async (fx) => {
       if (expired()) {
         partial = true;

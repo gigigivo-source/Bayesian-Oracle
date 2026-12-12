@@ -25,7 +25,6 @@
 
 import type { FixtureLite } from "./espn";
 import * as espn from "./espn";
-import { fetchUpcomingFixtureOdds } from "./football-data-fixtures";
 import { fetchOddsForEvent, resolveBzzoiroEventId } from "./va/oddsFetcher";
 import { translateTeamName } from "./v4-predictor";
 
@@ -52,13 +51,9 @@ export interface SourceAttempt {
  * ESPN is first because it is the only source carrying live state (`in`/`post`
  * with a clock) and real crests. openfootball is *inside* `espn.fetchScoreboard`
  * (see `fetchMatchweekFixtures`) as its own fallback, so ESPN being down already
- * degrades to openfootball rather than to an empty slate. Football-Data's
- * `fixtures.csv` is the third leg: it lists upcoming fixtures with prices and is
- * the only source that still answers when both of those are unreachable.
- *
- * A later provider only contributes fixtures whose teams are not already known
- * for the same round, so the merge is a widening of the slate, never a
- * duplicate of it.
+ * degrades to openfootball rather than to an empty slate. No Football-Data.co.uk
+ * request is made by the production V4 route; its historical archive is kept
+ * separate and has a restricted private/research use policy.
  */
 export interface FixtureSourceResult {
   fixtures: FixtureLite[];
@@ -93,91 +88,6 @@ export async function fetchEspnFixtures(week: number): Promise<FixtureSourceResu
   }
 }
 
-/**
- * Football-Data `fixtures.csv` as a fixture source.
- *
- * This is the same file the odds layer reads, reused here as a *slate* source:
- * when ESPN and openfootball are both dark we still know which matches are on,
- * for which teams, on which date. Rows are restricted to the requested division
- * and to the week's date window so a "week 13" request cannot pull in fixtures
- * from a different round.
- *
- * The synthetic id is namespaced `football-data:` so settlement and the
- * openfootball result backfill can tell these apart from ESPN events.
- */
-export function footballDataRowsToFixtures(
-  rows: readonly { homeTeam: string; awayTeam: string; date: string; division: string }[],
-  week: number,
-  window?: { from: string; to: string },
-): FixtureLite[] {
-  const out: FixtureLite[] = [];
-  for (const row of rows) {
-    if (window && (row.date < window.from || row.date > window.to)) continue;
-    const home = translateTeamName(row.homeTeam);
-    const away = translateTeamName(row.awayTeam);
-    out.push({
-      id: `football-data:${row.date}:${row.homeTeam}:${row.awayTeam}`,
-      leagueSlug: "eng.1",
-      leagueName: "Premier League",
-      date: `${row.date}T15:00:00Z`,
-      state: "pre",
-      statusDetail: `Matchweek ${week}`,
-      venue: null,
-      neutralSite: false,
-      matchweek: week,
-      home: {
-        id: "",
-        name: home,
-        shortName: home,
-        abbrev: home.slice(0, 3).toUpperCase(),
-        logo: null,
-        color: null,
-        score: null,
-        homeAway: "home",
-      },
-      away: {
-        id: "",
-        name: away,
-        shortName: away,
-        abbrev: away.slice(0, 3).toUpperCase(),
-        logo: null,
-        color: null,
-        score: null,
-        homeAway: "away",
-      },
-    });
-  }
-  return out;
-}
-
-/**
- * Widen a slate with fixture rows from Football-Data.
- *
- * A fixture counts as "already present" when the same unordered team pair is on
- * the slate; the date is allowed to differ by a day because sources disagree on
- * whether a 20:00 UTC kickoff belongs to that date or the next.
- */
-export function mergeFixtures(
-  primary: readonly FixtureLite[],
-  extra: readonly FixtureLite[],
-): FixtureLite[] {
-  const key = (fx: FixtureLite) =>
-    [translateTeamName(fx.home.name), translateTeamName(fx.away.name)]
-      .map((n) => n.toLowerCase().replace(/[^a-z0-9]/g, ""))
-      .sort()
-      .join("|");
-
-  const seen = new Set(primary.map(key).filter(Boolean));
-  const merged = [...primary];
-  for (const fx of extra) {
-    const k = key(fx);
-    if (!k || seen.has(k)) continue;
-    seen.add(k);
-    merged.push(fx);
-  }
-  return merged;
-}
-
 // ─── Odds ────────────────────────────────────────────────────────────────────
 
 /** A price triple for one fixture. `null` means "no source priced it". */
@@ -188,23 +98,16 @@ export interface OddsTriple {
 }
 
 /**
- * The configured bookmakers, in priority order.
- *
- * 1. Football-Data `fixtures.csv` — free, keyless, and the exact `B365` book the
- *    backtest was measured on, so live and historical pricing stay comparable.
- * 2. The Odds API — sharper books, needs `ODDS_API_KEY`.
- * 3. Bzzoiro consensus — needs `BZOOIRO_KEY`, resolves per fixture by event id.
- * 4. ESPN's embedded odds — present on some scoreboard payloads.
- *
- * Each provider is tried only for fixtures the higher-priority ones could not
- * price, so a run with one provider answering costs one extra call, not four.
+ * Approved live-price inputs are The Odds API, Bzzoiro consensus, and ESPN.
+ * Historical football-data.co.uk prices remain in their archive/backtest path
+ * and are not an input to the live prediction blend.
  */
 /**
  * Bzzoiro consensus prices for one fixture, or null.
  *
  * Bzzoiro resolves by *event id*, not by team name, so each fixture costs two
- * calls (resolve → odds). That is why it is last: it is the only provider that
- * cannot be batched, and the key is optional.
+ * calls (resolve → odds). It follows the batchable feeds to limit extra calls;
+ * ESPN is the final fallback when its scoreboard payload already has odds.
  */
 export async function priceFromBzzoiro(fixture: {
   date: string;

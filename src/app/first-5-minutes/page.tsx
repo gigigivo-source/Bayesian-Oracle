@@ -3,7 +3,7 @@
 // ĞIGI GIVØ — First 5 Minutes Markets.
 //
 // Cyan/teal opening-phase board. Dual-outcome tiles show Yes and No side by
-// side with hit rate, fair odds, 1xBet odds and confidence. Data comes from
+// side with hit rate and model fair odds (not bookmaker quotes). Data comes from
 // /api/first-5-minutes (1-hour cache, force-refresh via the Refresh button).
 
 import Link from "next/link";
@@ -452,9 +452,9 @@ export default function First5MinutesPage() {
         <RecentResults matches={settledMatches} loading={settledLoading} />
 
         <p className="border-t border-cyan-400/10 pt-4 text-center text-[11px] leading-relaxed text-slate-500">
-          Opening-phase markets are inherently volatile. Odds shown are model
-          prices (fair odds plus a 1xBet-style tick round), not a bookmaker quote,
-          and no model can guarantee a sports result.
+          Opening-phase markets are inherently volatile. Fair odds are model
+          references only, not bookmaker prices or a promise of returns. No model
+          can guarantee a sports result.
         </p>
       </div>
 

@@ -21,6 +21,8 @@ export type HttpResult =
 
 export interface HttpRequestOptions {
   headers?: Record<string, string>;
+  method?: string;
+  body?: BodyInit | null;
   timeoutMs?: number;
   /** Return the raw text instead of parsed JSON. */
   text?: boolean;
@@ -47,6 +49,8 @@ export async function fetchWithTimeout(
 
   try {
     const res = await fetch(url, {
+      ...(opts.method ? { method: opts.method } : {}),
+      ...(opts.body !== undefined ? { body: opts.body } : {}),
       headers: {
         "User-Agent": opts.userAgent ?? DEFAULT_USER_AGENT,
         Accept: opts.text ? "text/html,application/xhtml+xml,text/plain,*/*" : "application/json",

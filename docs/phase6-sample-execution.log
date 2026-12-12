@@ -1,4 +1,5 @@
 # Observed integration log using local mocked HTTP endpoints (no live API keys or provider calls).
+# Historical mock output below includes MoviOdds from the original Phase 6 fixture; MoviOdds code/config has since been removed, and the adapter is not active.
 
 > test
 > vitest run src/lib/data/pythonScraperAdapters.test.ts src/lib/data/marketWing.test.ts --reporter=verbose
