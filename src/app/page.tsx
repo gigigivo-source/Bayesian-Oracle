@@ -2902,6 +2902,8 @@ function AccumulatorPage() {
   const [accas, setAccas]               = useState<Acca[]>([]);
   const [loading, setLoading]           = useState(true);
   const [totalAnalysed, setTotalAnalysed] = useState(0);
+  const [sourceRejectedMatches, setSourceRejectedMatches] = useState(0);
+  const [accaMessage, setAccaMessage] = useState<string | null>(null);
   const [accaTab, setAccaTab]           = useState<"highhit" | "value" | "slips" | "performance">("highhit");
   const [savedSlips, setSavedSlips]     = useState<SavedSlip[]>([]);
   const [verifying, setVerifying]       = useState(false);
@@ -2909,8 +2911,16 @@ function AccumulatorPage() {
   const [perfData, setPerfData]         = useState<{ all: AccaStats; highHit: AccaStats; value: AccaStats } | null>(null);
 
   const loadAll = useCallback(() => {
-    fetch("/api/accumulator").then(r => r.json()).then((d: { accumulators: Acca[]; totalMatchesAnalysed: number }) => {
-      setAccas(d.accumulators ?? []); setTotalAnalysed(d.totalMatchesAnalysed ?? 0);
+    fetch("/api/accumulator").then(r => r.json()).then((d: {
+      accumulators: Acca[];
+      totalMatchesAnalysed: number;
+      sourceRejectedMatches?: number;
+      message?: string;
+    }) => {
+      setAccas(d.accumulators ?? []);
+      setTotalAnalysed(d.totalMatchesAnalysed ?? 0);
+      setSourceRejectedMatches(d.sourceRejectedMatches ?? 0);
+      setAccaMessage(d.message ?? null);
     }).catch(() => {}).finally(() => setLoading(false));
     fetch("/api/slips").then(r => r.json()).then((d: { slips: SavedSlip[] }) => setSavedSlips(d.slips ?? [])).catch(() => {});
     fetch("/api/performance").then(r => r.json()).then((d: { accumulatorPerformance?: { all: AccaStats; highHit: AccaStats; value: AccaStats } }) => {
@@ -2981,7 +2991,10 @@ function AccumulatorPage() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-bold text-white">ACCUMULATORS</h2>
-            <p className="text-xs text-slate-400 mt-0.5">{totalAnalysed} matches analysed · {savedSlips.length} slips tracked</p>
+            <p className="text-xs text-slate-400 mt-0.5">
+              {totalAnalysed} matches analysed · {savedSlips.length} slips tracked
+              {sourceRejectedMatches > 0 ? ` · ${sourceRejectedMatches} evidence-gated` : ""}
+            </p>
           </div>
           {savedSlips.length > 0 && (
             <div className="flex gap-3 text-xs font-mono flex-wrap">
@@ -2994,6 +3007,12 @@ function AccumulatorPage() {
           )}
         </div>
       </div>
+
+      {sourceRejectedMatches > 0 ? (
+        <div className="rounded-lg border border-amber-400/20 bg-amber-400/5 px-4 py-2 text-xs text-amber-200 font-mono">
+          {accaMessage ?? `${sourceRejectedMatches} match(es) did not meet the field-attributed advanced-stat evidence gate.`}
+        </div>
+      ) : null}
 
       {/* Tabs */}
       <div className="flex gap-2 flex-wrap items-center">
@@ -3018,7 +3037,9 @@ function AccumulatorPage() {
       {/* ── HIGH HIT ── */}
       {accaTab === "highhit" && (
         accas.filter(a => a.type !== "value").length === 0 ? (
-          <div className="bg-slate-900 rounded-lg p-10 text-center text-slate-400 text-sm font-mono">No accumulators available right now. Check back on match day.</div>
+          <div className="bg-slate-900 rounded-lg p-10 text-center text-slate-400 text-sm font-mono">
+            {accaMessage ?? "No accumulators available right now. Check back on match day."}
+          </div>
         ) : (
           <div className="space-y-4">
             {accas.filter(a => a.type !== "value").map((acca, idx) => (
@@ -3627,6 +3648,8 @@ function BankrollTracker() {
 interface DailyPicksData {
   date: string;
   totalMatches: number;
+  sourceRejectedMatches?: number;
+  message?: string;
   picks: Array<{
     match: string; league: string; date: string; homeLogo: string | null; awayLogo: string | null;
     top3: Array<{ name: string; selection: string; hitRate: number; reason: string }>;
@@ -3648,7 +3671,12 @@ function DailyPicksPage() {
     <div className="space-y-6">
       <div className="bg-slate-900 rounded-lg p-4">
         <h2 className="text-base font-bold text-white">Daily Picks Report — {data?.date}</h2>
-        <p className="text-xs text-slate-400 mt-1">{data?.totalMatches ?? 0} matches analysed across top leagues</p>
+        <p className="text-xs text-slate-400 mt-1">{data?.totalMatches ?? 0} matches with betting-qualified picks across top leagues</p>
+        {data?.sourceRejectedMatches ? (
+          <p className="text-xs text-amber-300 mt-2">
+            {data.sourceRejectedMatches} match(es) withheld because field-attributed xG/xGA/shots evidence was insufficient.
+          </p>
+        ) : null}
       </div>
 
       {data?.picks?.map((p, idx) => (
@@ -3688,7 +3716,7 @@ function DailyPicksPage() {
 
       {(!data?.picks || data.picks.length === 0) && (
         <div className="bg-slate-900 rounded-lg p-10 text-center text-slate-400 text-sm font-mono">
-          No upcoming matches to analyse right now.
+          {data?.message ?? "No upcoming matches to analyse right now."}
         </div>
       )}
     </div>

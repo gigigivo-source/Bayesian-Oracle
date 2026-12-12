@@ -201,9 +201,83 @@ export interface PredictResult {
 
 // ─── Deep stats vector ────────────────────────────────────────────────────────
 
+export type DeepStatsField =
+  | "xg"
+  | "xga"
+  | "shots"
+  | "goalsFor"
+  | "goalsAgainst"
+  | "shotsOnTarget"
+  | "corners"
+  | "cards"
+  | "fouls"
+  | "possession";
+
+export type DeepStatsFieldBasis =
+  | "provider_stat"
+  | "historical_average"
+  | "team_form"
+  | "market_derived"
+  | "shot_proxy"
+  | "model_estimate";
+
+export interface DeepStatsFieldProvenance {
+  basis: DeepStatsFieldBasis;
+  sourceNames: string[];
+  sampleSize: number | null;
+  note: string;
+}
+
+export type OracleStatsFieldStatus =
+  | "unresolved"
+  | "observed"
+  | "conflicting"
+  | "exhausted"
+  | "deferred";
+
+export interface OracleStatsLookupProvenance {
+  status: "complete" | "partial" | "deferred" | "exhausted" | "not-requested";
+  reason: string | null;
+  sourcesAttempted: string[];
+  sourcesContributed: string[];
+  fieldStatuses: Partial<Record<string, OracleStatsFieldStatus>>;
+  fieldPendingSources?: Partial<Record<string, string[]>>;
+  fieldReasons?: Partial<Record<string, string>>;
+  fromCache?: boolean;
+}
+
+export interface DeepStatsProvenance {
+  /** Per-side basis for the model values shown in the Deep Statistics panel. */
+  fields: {
+    home: Partial<Record<DeepStatsField, DeepStatsFieldProvenance>>;
+    away: Partial<Record<DeepStatsField, DeepStatsFieldProvenance>>;
+  };
+  /** Source-backed advanced inputs; derived xG proxies do not count as xG. */
+  advancedEvidence: {
+    home: { xg: boolean; xga: boolean; shots: boolean };
+    away: { xg: boolean; xga: boolean; shots: boolean };
+    minimumPerTeam: number;
+    requiredTotal: number;
+    observedTotal: number;
+    qualified: boolean;
+    missing: string[];
+  };
+  hasUsableEvidence: boolean;
+  dataQuality: "Real" | "Mixed" | "Synthetic";
+  status: "qualified" | "rank-only" | "pending" | "no-data";
+  reason: string | null;
+  statsLookup?: OracleStatsLookupProvenance;
+}
+
 export interface DeepStatsVector {
   homeXg:             number;
   awayXg:             number;
+  /** Observed provider xGA when supplied; absent means no sourced xGA value. */
+  homeXga?:           number | null;
+  awayXga?:           number | null;
+  /** Historical total-shots means; absent when no source samples exist. */
+  homeShotsAvg?:      number | null;
+  awayShotsAvg?:      number | null;
   matchContext?:      MatchContextInsight;
   homeGfAvg:          number;
   homeGaAvg:          number;
@@ -222,11 +296,14 @@ export interface DeepStatsVector {
   marketHomeProb:     number | null;
   marketDrawProb:     number | null;
   marketAwayProb:     number | null;
-  sources:            Array<{ name: string; trust: number; coverage: string }>;
+  /** Actual providers/feeds that contributed inputs; model components are not listed as data sources. */
+  sources:            Array<{ name: string; trust?: number; coverage: string }>;
+  /** Basis and availability of real inputs used for the displayed model outputs. */
+  provenance?:        DeepStatsProvenance;
 }
 
 /** @deprecated — DataSource now inlined in DeepStatsVector.sources */
-export interface DataSource { name: string; trust: number; coverage: string; }
+export interface DataSource { name: string; trust?: number; coverage: string; }
 
 // ─── Full engine result ───────────────────────────────────────────────────────
 

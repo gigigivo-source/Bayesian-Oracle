@@ -82,6 +82,8 @@ export interface CanonicalMatchStats {
      * or absent means a synthetic/league-average baseline with no source data.
      */
     sources?: string[];
+    /** Exact provider attribution for each populated side/field when available. */
+    fieldSources?: StatsFieldSources;
   };
 }
 
@@ -186,6 +188,12 @@ export type BooleanKey = (typeof BOOLEAN_FIELDS)[number];
 
 /** Any per-team stat field (numeric or boolean) — used by the capability matrix. */
 export type StatField = StatKey | BooleanKey;
+
+/** Exact source that supplied each populated home/away stat field. */
+export interface StatsFieldSources {
+  home: Partial<Record<StatField, string>>;
+  away: Partial<Record<StatField, string>>;
+}
 
 // ─── Factories ────────────────────────────────────────────────────────────────
 

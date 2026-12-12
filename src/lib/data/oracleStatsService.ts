@@ -288,6 +288,9 @@ function cloneResult(result: OracleStatsFetchResult, fromCache = result.from_cac
           metadata: {
             ...result.stats.metadata,
             ...(result.stats.metadata.sources ? { sources: [...result.stats.metadata.sources] } : {}),
+            ...(result.stats.metadata.fieldSources
+              ? { fieldSources: cloneFieldSources(result.stats.metadata.fieldSources) }
+              : {}),
           },
         }
       : null,
@@ -474,6 +477,7 @@ function mergeLegacyPayloads(
   }, null);
   stats.metadata.source = primarySource ?? "unknown";
   stats.metadata.sources = sources;
+  stats.metadata.fieldSources = cloneFieldSources(fieldSources);
   stats.metadata.fetchedAt = nowIso();
   stats.metadata.matchDate = match.date.slice(0, 10);
   stats.metadata.leagueSlug = match.leagueSlug;

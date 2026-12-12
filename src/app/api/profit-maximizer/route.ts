@@ -40,6 +40,7 @@
 import { GET as first5GET, type First5MinutesResponse } from "@/app/api/first-5-minutes/core";
 import { GET as sureCornersGET, type SureCornersResponse } from "@/app/api/sure-corners/route";
 import { peekOracleStats } from "@/lib/data/oracleStatsService";
+import { canonicalStatsAdvancedEvidence } from "@/lib/engine/advancedEvidence";
 import {
   assessMarketConfidence,
   toConfidenceBreakdown,
@@ -164,6 +165,8 @@ export interface ProfitMaximizerSourceReport {
   source: ProfitSource | "Ranking Modes (A–D)";
   ok: boolean;
   fixtures: number;
+  /** Fixtures withheld because field-attributed advanced-stat evidence was insufficient. */
+  sourceRejectedFixtures?: number;
   /** Candidate markets this feed produced, before cross-source dedupe. */
   marketsEvaluated: number;
   /** Unique markets this source won after dedupe (highest hit rate keeps the row). */
@@ -511,9 +514,16 @@ function rankedMarkets(result: OracleResult): Market[] {
 async function scanRankingModes(
   fixtures: FixtureLite[],
   deadline: number,
-): Promise<{ candidates: CandidateMarket[]; walked: number; partial: boolean; error?: string }> {
+): Promise<{
+  candidates: CandidateMarket[];
+  walked: number;
+  sourceRejectedFixtures: number;
+  partial: boolean;
+  error?: string;
+}> {
   const candidates: CandidateMarket[] = [];
   let walked = 0;
+  let sourceRejectedFixtures = 0;
   let partial = false;
   let firstError: string | null = null;
 
@@ -536,6 +546,11 @@ async function scanRankingModes(
         // Read-only cache hit: the oracle run above just fetched (and cached)
         // these canonical stats, so the Data Quality score costs no extra traffic.
         const stats = peekOracleStats(rankingStatsQuery(fx))?.stats ?? null;
+        const evidence = canonicalStatsAdvancedEvidence(stats);
+        if (!evidence.qualified) {
+          sourceRejectedFixtures++;
+          continue;
+        }
         const quality = rankingMatchConfidence(stats);
         const odds = bookmakerOddsFor(fx);
 
@@ -580,6 +595,7 @@ async function scanRankingModes(
   return {
     candidates,
     walked,
+    sourceRejectedFixtures,
     partial,
     ...(firstError ? { error: firstError } : {}),
   };
@@ -886,6 +902,7 @@ async function buildScanPayload(forceRefresh: boolean): Promise<ProfitMaximizerS
     source: "Ranking Modes (A–D)",
     ok: !ranking.error,
     fixtures: ranking.walked,
+    sourceRejectedFixtures: ranking.sourceRejectedFixtures,
     marketsEvaluated: RANKING_SOURCES.reduce((sum, s) => sum + (evaluatedBySource.get(s) ?? 0), 0),
     retained: RANKING_SOURCES.reduce((sum, s) => sum + (retainedBySource.get(s) ?? 0), 0),
     ...(ranking.error ? { error: ranking.error } : {}),
@@ -909,8 +926,9 @@ async function buildScanPayload(forceRefresh: boolean): Promise<ProfitMaximizerS
 
   console.info(
     `[ProfitMax] Scanned ${markets.length} unique market(s) from ${candidates.length} candidate(s) ` +
-      `across ${fixturesWalked} engine fixture(s), ${sureCandidates.length} corner market(s) and ` +
-      `${first5CandidatesList.length} opening-phase market(s) in ${Math.round((Date.now() - started) / 1000)}s ` +
+      `across ${fixturesWalked} engine fixture(s) (${ranking.sourceRejectedFixtures} evidence-gated), ` +
+      `${sureCandidates.length} corner market(s) and ${first5CandidatesList.length} opening-phase market(s) ` +
+      `in ${Math.round((Date.now() - started) / 1000)}s ` +
       `(${duplicatesRemoved} duplicate(s) merged, ${skippedMarkets} skipped, ${partial ? "partial" : "complete"}).`,
   );
 
@@ -1044,6 +1062,7 @@ function buildResponse(
         "First 5 Minutes prices come from the 1xBet decimal ladder stored on each market; ranking-mode prices come from the fixture's bookmaker feed matched by the value engine.",
         "Stakes are FULL Kelly clamped to [0, 1] as specified. Real bettors scale that down (half or quarter Kelly) — full Kelly is the growth-optimal, not the risk-minimal, sizing.",
         `Markets below a ${round(MIN_HIT_RATE * 100, 0)}% hit rate are skipped outright: a longshot price would demand a nonsensical all-in Kelly stake.`,
+        "Ranking-mode markets are withheld unless both teams have field-attributed provider observations for at least two of xG, xGA, and total shots (four observed slots overall).",
       ],
     },
     cache: { ttlMinutes: CACHE_TTL_MS / 60_000, hit: meta.hit, forcedRefresh: meta.forcedRefresh },

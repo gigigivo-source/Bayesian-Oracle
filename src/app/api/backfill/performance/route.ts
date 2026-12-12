@@ -47,6 +47,7 @@ import {
   type CompetitionFixtures,
 } from "../../cron/daily-picks/core";
 import { peekOracleStats } from "@/lib/data/oracleStatsService";
+import { canonicalStatsAdvancedEvidence } from "@/lib/engine/advancedEvidence";
 import type { FixtureLite } from "@/lib/espn";
 
 export const dynamic = "force-dynamic";
@@ -161,6 +162,7 @@ export interface BackfillSummary {
   totalFailed: number;
   leaguesSwept: number;
   valueBetsLogged: number;
+  evidenceRejectedMatches: number;
   window: { from: string; to: string };
   failures: Array<{ leagueSlug: string; eventId: string; error: string }>;
   ranAt: string;
@@ -185,6 +187,7 @@ async function runBackfill(body: {
     totalFailed: 0,
     leaguesSwept: 0,
     valueBetsLogged: 0,
+    evidenceRejectedMatches: 0,
     window: { from: fmtDay(window.from), to: fmtDay(window.to) },
     failures: [],
     ranAt: new Date().toISOString(),
@@ -245,8 +248,17 @@ async function runBackfill(body: {
               summary.failures.push({ leagueSlug: slug, eventId: fx.id, error: "unplayable (no real data sources)" });
               continue;
             }
+            const canonicalStats = peekStats(fx);
+            const bettingEvidence = canonicalStatsAdvancedEvidence(canonicalStats);
+            if (!bettingEvidence.qualified) {
+              summary.evidenceRejectedMatches++;
+              console.info(
+                `[Backfill] ${fx.home.name} vs ${fx.away.name}: value-bet logging withheld; ` +
+                `advanced evidence missing ${bettingEvidence.missing.join(", ") || "field attribution"}.`,
+              );
+            }
             const boxscore = (await fetchEspnBoxscore(fx.leagueSlug, fx.id))
-              ?? statsToBoxscore(peekStats(fx));
+              ?? statsToBoxscore(canonicalStats);
 
             // 1) Re-settle rows that still carry PENDING picks, in their own mode.
             for (const row of pendingRows) {
@@ -277,8 +289,17 @@ async function runBackfill(body: {
               if (!pred) continue;
               if (await savePerformanceLog(fx, comp.competitionName, pred, boxscore, mode)) {
                 saved = true;
-                const vbs = await saveValueBets(fx, comp.competitionName, pred, oddsFromFixture(fx), mode);
-                summary.valueBetsLogged += vbs;
+                if (bettingEvidence.qualified) {
+                  const vbs = await saveValueBets(
+                    fx,
+                    comp.competitionName,
+                    pred,
+                    oddsFromFixture(fx),
+                    mode,
+                    bettingEvidence.qualified,
+                  );
+                  summary.valueBetsLogged += vbs;
+                }
               }
             }
             if (saved || pendingRows.length > 0) summary.totalSucceeded++;
@@ -305,7 +326,8 @@ async function runBackfill(body: {
   }
 
   console.log(
-    `[Backfill] Done: ${summary.totalProcessed} processed, ${summary.totalSucceeded} succeeded, ${summary.totalFailed} failed across ${summary.leaguesSwept} competitions`,
+    `[Backfill] Done: ${summary.totalProcessed} processed, ${summary.totalSucceeded} succeeded, ${summary.totalFailed} failed, ` +
+    `${summary.evidenceRejectedMatches} value-bet evidence-gated across ${summary.leaguesSwept} competitions`,
   );
   return summary;
 }

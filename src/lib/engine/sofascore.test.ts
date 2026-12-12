@@ -126,9 +126,47 @@ describe("buildTeamStatProfile — minimum-sample & look-back policy", () => {
     expect(profile!.cards).toEqual({ mean: 3, std: 0, n: 1 }); // 2 yellow + 1 red
   });
 
+  it("keeps omitted statistics missing instead of adding them as zero samples", async () => {
+    stubEspn({
+      "ev-1": boxscoreResponse([
+        { name: "wonCorners", displayValue: "6" },
+        // `shotsOnTarget` and card categories are deliberately omitted.
+      ]),
+    });
+
+    const profile = await buildTeamStatProfile("Arsenal", "eng.1");
+
+    expect(profile).not.toBeNull();
+    expect(profile!.corners).toEqual({ mean: 6, std: 0, n: 1 });
+    expect(profile!.shots).toEqual({ mean: 0, std: 0, n: 0 });
+    expect(profile!.sot).toEqual({ mean: 0, std: 0, n: 0 });
+    expect(profile!.cards).toEqual({ mean: 0, std: 0, n: 0 });
+  });
+
+  it("preserves explicit zero counts as observed data", async () => {
+    stubEspn({
+      "ev-1": boxscoreResponse([
+        { name: "totalShots", displayValue: "0" },
+        { name: "wonCorners", displayValue: "0" },
+        { name: "shotsOnTarget", displayValue: "0" },
+        { name: "yellowCards", displayValue: "0" },
+        { name: "redCards", displayValue: "0" },
+      ]),
+    });
+
+    const profile = await buildTeamStatProfile("Arsenal", "eng.1");
+
+    expect(profile).not.toBeNull();
+    expect(profile!.samples).toBe(1);
+    expect(profile!.shots).toEqual({ mean: 0, std: 0, n: 1 });
+    expect(profile!.corners).toEqual({ mean: 0, std: 0, n: 1 });
+    expect(profile!.sot).toEqual({ mean: 0, std: 0, n: 1 });
+    expect(profile!.cards).toEqual({ mean: 0, std: 0, n: 1 });
+  });
+
   it("still returns null when no match has any usable stat", async () => {
     stubEspn({
-      // Boxscore present but zero usable fields → row filtered out…
+      // Boxscore present but no stat fields → row filtered out…
       "ev-1": boxscoreResponse([]),
       // …and a match with no boxscore at all → matchStatsForTeam null.
       "ev-2": null,

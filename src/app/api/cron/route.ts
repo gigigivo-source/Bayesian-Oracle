@@ -28,22 +28,30 @@ interface EspnBoxscoreResponse {
 function parseBoxTeams(teams: EspnTeamStats[]): Record<string, number> {
   const parse = (stats: EspnStatEntry[]) => {
     const m: Record<string, number> = {};
-    for (const s of stats) m[s.name] = parseFloat(s.displayValue) || 0;
+    for (const s of stats) {
+      const value = Number.parseFloat(s.displayValue);
+      if (Number.isFinite(value) && value >= 0) m[s.name] = value;
+    }
     return m;
   };
   const h = parse(teams[0]?.statistics ?? []);
   const a = parse(teams[1]?.statistics ?? []);
-  return {
-    homeShots:         h.totalShots      ?? 0, awayShots:         a.totalShots      ?? 0,
-    homeSot:           h.shotsOnTarget   ?? 0, awaySot:           a.shotsOnTarget   ?? 0,
-    homeCorners:       h.wonCorners      ?? 0, awayCorners:       a.wonCorners      ?? 0,
-    homeCards:         h.yellowCards     ?? 0, awayCards:         a.yellowCards     ?? 0,
-    homeOffsides:      h.offsides        ?? 0, awayOffsides:      a.offsides        ?? 0,
-    homeSaves:         h.saves           ?? 0, awaySaves:         a.saves           ?? 0,
-    homeInterceptions: h.interceptions   ?? 0, awayInterceptions: a.interceptions   ?? 0,
-    homeFouls:         h.foulsCommitted  ?? 0, awayFouls:         a.foulsCommitted  ?? 0,
-    homeRedCards:      h.redCards        ?? 0, awayRedCards:      a.redCards        ?? 0,
-  };
+  const fields: Array<[string, number | undefined]> = [
+    ["homeShots", h.totalShots], ["awayShots", a.totalShots],
+    ["homeSot", h.shotsOnTarget], ["awaySot", a.shotsOnTarget],
+    ["homeCorners", h.wonCorners], ["awayCorners", a.wonCorners],
+    ["homeCards", h.yellowCards], ["awayCards", a.yellowCards],
+    ["homeOffsides", h.offsides], ["awayOffsides", a.offsides],
+    ["homeSaves", h.saves], ["awaySaves", a.saves],
+    ["homeInterceptions", h.interceptions], ["awayInterceptions", a.interceptions],
+    ["homeFouls", h.foulsCommitted], ["awayFouls", a.foulsCommitted],
+    ["homeRedCards", h.redCards], ["awayRedCards", a.redCards],
+  ];
+  const boxscore: Record<string, number> = {};
+  for (const [key, value] of fields) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) boxscore[key] = value;
+  }
+  return boxscore;
 }
 
 async function fetchBoxscore(slug: string, eventId: string): Promise<Record<string, number> | null> {
@@ -63,8 +71,8 @@ async function fetchBoxscore(slug: string, eventId: string): Promise<Record<stri
 
 interface MatchResult {
   finished: boolean;
-  homeScore: number;
-  awayScore: number;
+  homeScore: number | null;
+  awayScore: number | null;
   box: Record<string, number> | null;
 }
 
@@ -87,16 +95,21 @@ async function fetchMatchById(slug: string, eventId: string): Promise<MatchResul
     const away = competitors.find((c) => c.homeAway === "away");
 
     if (state !== "post") {
-      return { finished: false, homeScore: 0, awayScore: 0, box: null };
+      return { finished: false, homeScore: null, awayScore: null, box: null };
     }
 
+    const parseScore = (value: string | number | undefined): number | null => {
+      if (value === undefined || String(value).trim() === "") return null;
+      const parsed = Number(value);
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+    };
     const teams = data.boxscore?.teams;
     const box = teams && teams.length >= 2 ? parseBoxTeams(teams) : null;
 
     return {
       finished: true,
-      homeScore: Number(home?.score) || 0,
-      awayScore: Number(away?.score) || 0,
+      homeScore: parseScore(home?.score),
+      awayScore: parseScore(away?.score),
       box,
     };
   } catch {
@@ -237,7 +250,10 @@ async function runVerification() {
       for (const pick of picks) {
         if (!pick?.fixtureId || !pick?.leagueSlug) { allSettled = false; continue; }
         const mr = await getMatch(pick.leagueSlug, pick.fixtureId);
-        if (!mr || !mr.finished) { allSettled = false; continue; }
+        if (!mr || !mr.finished || mr.homeScore === null || mr.awayScore === null) {
+          allSettled = false;
+          continue;
+        }
 
         const fx = {
           home: { name: pick.matchLabel?.split(" vs ")[0] ?? "", score: String(mr.homeScore) },
@@ -279,7 +295,7 @@ async function runVerification() {
       if (!dp.eventId || !dp.leagueSlug) continue;
 
       const mr = await fetchMatchById(dp.leagueSlug, dp.eventId);
-      if (!mr || !mr.finished) continue;
+      if (!mr || !mr.finished || mr.homeScore === null || mr.awayScore === null) continue;
 
       const { homeScore: hScore, awayScore: aScore, box } = mr;
       const total = hScore + aScore;
@@ -331,45 +347,64 @@ function settlePick(
   selection: string,
   fx: FixtureLite,
   box: Record<string, number> | null,
-  total: number,
+  total: number | null,
 ): "HIT" | "MISS" | "PENDING" {
-  const hn     = fx.home.name;
-  const an     = fx.away.name;
-  const hScore = Number(fx.home.score) || 0;
-  const aScore = Number(fx.away.score) || 0;
+  const hn = fx.home.name;
+  const an = fx.away.name;
+  const parseScore = (value: string | null): number | null => {
+    if (value === null || value.trim() === "") return null;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  };
+  const hScore = parseScore(fx.home.score);
+  const aScore = parseScore(fx.away.score);
 
-  const lineM  = name.match(/O\/U\s+([\d.]+)/);
-  const line   = lineM ? Number(lineM[1]) : NaN;
+  const lineM = name.match(/O\/U\s+([\d.]+)/);
+  const line = lineM ? Number(lineM[1]) : NaN;
   const isOver = selection.startsWith("Over");
-  const ou = (v: number): "HIT" | "MISS" =>
-    (isOver ? v > line : v < line) ? "HIT" : "MISS";
+  const ou = (value: number): "HIT" | "MISS" =>
+    (isOver ? value > line : value < line) ? "HIT" : "MISS";
+  const totalBoxStat = (homeKey: string, awayKey: string): number | null => {
+    const home = box?.[homeKey];
+    const away = box?.[awayKey];
+    return typeof home === "number" && Number.isFinite(home) && home >= 0 &&
+      typeof away === "number" && Number.isFinite(away) && away >= 0
+      ? home + away
+      : null;
+  };
 
-  // Goals (score-only — no boxscore needed)
-  if (name.includes("Total Goals"))  return isNaN(line) ? "PENDING" : ou(total);
-  if (name.includes(`${hn} Goals`)) return isNaN(line) ? "PENDING" : ou(hScore);
-  if (name.includes(`${an} Goals`)) return isNaN(line) ? "PENDING" : ou(aScore);
+  // Goals and outcomes need observed final scores; a finished-state flag alone
+  // is not enough to turn an absent score into a 0-0 result.
+  if (name.includes("Total Goals")) return total === null || isNaN(line) ? "PENDING" : ou(total);
+  if (name.includes(`${hn} Goals`)) return hScore === null || isNaN(line) ? "PENDING" : ou(hScore);
+  if (name.includes(`${an} Goals`)) return aScore === null || isNaN(line) ? "PENDING" : ou(aScore);
 
-  // Match result
   if (name.startsWith("Match Result")) {
+    if (hScore === null || aScore === null) return "PENDING";
     const r = hScore > aScore ? "Home Win" : hScore === aScore ? "Draw" : "Away Win";
     return selection === r ? "HIT" : "MISS";
   }
 
-  // BTTS
   if (name.includes("Both Teams")) {
+    if (hScore === null || aScore === null) return "PENDING";
     const both = hScore > 0 && aScore > 0;
     return (selection === "Yes" ? both : !both) ? "HIT" : "MISS";
   }
 
-  // Boxscore-dependent markets
   if (!box || isNaN(line)) return "PENDING";
-
-  if (name.includes("Total Corners"))  return ou((box.homeCorners  ?? 0) + (box.awayCorners  ?? 0));
-  if (name.includes("Total Cards"))    return ou((box.homeCards     ?? 0) + (box.awayCards     ?? 0));
-  if (name.includes("Total SOT"))      return ou((box.homeSot       ?? 0) + (box.awaySot       ?? 0));
-  if (name.includes("Total Shots"))    return ou((box.homeShots     ?? 0) + (box.awayShots     ?? 0));
-  if (name.includes("Total Offsides")) return ou((box.homeOffsides  ?? 0) + (box.awayOffsides  ?? 0));
-  if (name.includes("Total Saves"))    return ou((box.homeSaves     ?? 0) + (box.awaySaves     ?? 0));
+  const marketTotals: Array<[string, string, string]> = [
+    ["Total Corners", "homeCorners", "awayCorners"],
+    ["Total Cards", "homeCards", "awayCards"],
+    ["Total SOT", "homeSot", "awaySot"],
+    ["Total Shots", "homeShots", "awayShots"],
+    ["Total Offsides", "homeOffsides", "awayOffsides"],
+    ["Total Saves", "homeSaves", "awaySaves"],
+  ];
+  for (const [label, homeKey, awayKey] of marketTotals) {
+    if (!name.includes(label)) continue;
+    const actual = totalBoxStat(homeKey, awayKey);
+    return actual === null ? "PENDING" : ou(actual);
+  }
 
   return "PENDING";
 }

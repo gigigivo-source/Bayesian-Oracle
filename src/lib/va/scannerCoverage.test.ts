@@ -26,9 +26,11 @@ vi.mock("@/lib/espn", () => ({ fetchScoreboard: (s: string, r: string) => fetchS
 
 const runEngineFromReal = vi.fn<() => {
   match: { dataCompletenessScore: number };
+  deepStats: { provenance: { advancedEvidence: { qualified: boolean } } };
   markets: Array<{ name: string; selection: string; family?: string; hitRate: number; ev?: number }>;
 }>(() => ({
   match: { dataCompletenessScore: 80 },
+  deepStats: { provenance: { advancedEvidence: { qualified: true } } },
   markets: [],
 }));
 vi.mock("@/lib/engine", () => ({ runEngineFromReal }));
@@ -164,6 +166,7 @@ describe("Value Accumulator — league coverage skipping", () => {
     resolveBzzoiroEvent.mockResolvedValue(resolved("stack-event"));
     runEngineFromReal.mockReturnValue({
       match: { dataCompletenessScore: 10 },
+      deepStats: { provenance: { advancedEvidence: { qualified: true } } },
       markets: [{ name: "Total Goals O/U 2.5", selection: "Over 2.5", family: "goals", hitRate: 0.63, ev: -0.02 }],
     });
     fetchOddsForEvent.mockResolvedValue([

@@ -337,6 +337,9 @@ function cloneCanonicalStats(stats: CanonicalMatchStats): CanonicalMatchStats {
     metadata: {
       ...stats.metadata,
       ...(stats.metadata.sources ? { sources: [...stats.metadata.sources] } : {}),
+      ...(stats.metadata.fieldSources
+        ? { fieldSources: cloneFieldSources(stats.metadata.fieldSources) }
+        : {}),
     },
   };
 }
@@ -1037,6 +1040,7 @@ export class StatsAggregator {
     // Additive metadata only — never consumed by the prediction paths; it
     // powers the data-source-agreement factor of the market confidence score.
     stats.metadata.sources = priority.filter((source) => (contributions.get(source) ?? 0) > 0);
+    stats.metadata.fieldSources = cloneFieldSources(fieldSources);
     stats.metadata.fetchedAt = new Date().toISOString();
     stats.metadata.matchDate = match.date.slice(0, 10);
     stats.metadata.leagueSlug = match.leagueSlug;

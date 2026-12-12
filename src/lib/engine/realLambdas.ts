@@ -6,13 +6,31 @@ import { calculateXg } from "./xg";
 import { getRefereeProfile, refereeMultipliers } from "./referee";
 import { analyseFormationMismatch, getFormationProfile } from "./players";
 import type { LambdaSet } from "./lambdas";
-import type { DeepStatsVector } from "./types";
+import type {
+  DeepStatsField,
+  DeepStatsFieldProvenance,
+  DeepStatsProvenance,
+  DeepStatsVector,
+} from "./types";
 import type { FixtureLite, MatchSummary } from "../espn";
-import type { TeamStatProfile } from "./sofascore";
+import type { StatDistribution, TeamStatProfile } from "./sofascore";
 import type { CanonicalMatchStats } from "../data/types";
+import {
+  buildAdvancedEvidence,
+  MIN_ADVANCED_EVIDENCE_PER_TEAM,
+  REQUIRED_ADVANCED_EVIDENCE_TOTAL,
+} from "./advancedEvidence";
 
-// Mesh profiles carry an optional list of contributing real-data providers.
-type ProfileWithProviders = TeamStatProfile & { providers?: string[] };
+// Mesh profiles carry real providers and per-distribution source attribution.
+type ProfileWithProviders = TeamStatProfile & {
+  providers?: string[];
+  fieldSources?: Partial<Record<
+    | "shots" | "sot" | "corners" | "cards" | "fouls" | "offsides" | "saves"
+    | "possession" | "passes" | "passAccuracy" | "crosses" | "longBalls"
+    | "tackles" | "clearances" | "interceptions" | "blockedShots",
+    string[]
+  >>;
+};
 
 /**
  * Corner λ ceilings.
@@ -68,7 +86,9 @@ export function combineCornerMultipliers(
  */
 export function shrinkCorners(model: number, meshMean: number, samples: number): number {
   const n = Number.isFinite(samples) ? Math.max(0, samples) : 0;
-  if (!(meshMean > 0) || n <= 0) return Math.min(model, MAX_TEAM_CORNERS);
+  if (!Number.isFinite(meshMean) || meshMean < 0 || n <= 0) {
+    return Math.min(model, MAX_TEAM_CORNERS);
+  }
   const meshWeight = Math.min(0.65, n / (n + 10));
   const blended    = model * (1 - meshWeight) + meshMean * meshWeight;
   return Math.min(blended, MAX_TEAM_CORNERS);
@@ -108,6 +128,7 @@ export type XgSource =
   | "bzzoiro-match"
   | "bzzoiro-team-avg"
   | "aggregator"
+  | "enrichment"
   | "proxy"
   | "anchor";
 
@@ -116,6 +137,7 @@ const XG_SOURCES: readonly XgSource[] = [
   "bzzoiro-match",
   "bzzoiro-team-avg",
   "aggregator",
+  "enrichment",
   "proxy",
   "anchor",
 ];
@@ -124,6 +146,25 @@ function asXgSource(v: unknown): XgSource | null {
   return typeof v === "string" && (XG_SOURCES as readonly string[]).includes(v)
     ? (v as XgSource)
     : null;
+}
+
+function isFiniteNonnegative(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isUsableProviderName(value: unknown): value is string {
+  if (typeof value !== "string" || !value.trim()) return false;
+  const normalized = value.trim().toLowerCase();
+  return !normalized.includes("unknown") && !normalized.includes("synthetic");
+}
+
+function cleanProviderNames(names: readonly string[]): string[] {
+  return [...new Set(names.map((name) => name.trim()).filter(isUsableProviderName))];
+}
+
+function hasProfileSamples(distribution: StatDistribution | undefined): distribution is StatDistribution {
+  return Boolean(distribution && Number.isFinite(distribution.n) && distribution.n > 0 &&
+    isFiniteNonnegative(distribution.mean));
 }
 
 /** Minimal structural view of the legacy enrichment xG (oracle.ts concept). */
@@ -137,7 +178,10 @@ export interface XgEnrichmentLike {
 export interface ResolvedXg {
   realHomeXG: number | null;
   realAwayXG: number | null;
+  /** Compatibility summary; side-specific labels are authoritative. */
   xgSource: XgSource;
+  homeXgSource: XgSource;
+  awayXgSource: XgSource;
 }
 
 /**
@@ -160,51 +204,443 @@ export function resolveRealXg(
   enrichment?: XgEnrichmentLike | null,
 ): ResolvedXg {
   // xG grounding preference (highest to lowest):
-  //   1. Real xG from Bzzoiro (sum.__homeXg / sum.__awayXg; __homeXgSource for logging)
-  //   2. Real xG from stats aggregator (stats.home.xg / stats.away.xg)
-  //   3. Shot-based proxy from mesh distributions
-  //   4. League-anchor fallback (existing behaviour)
+  //   1. Provider xG attached to the summary (Bzzoiro in the standard contract)
+  //   2. Provider xG from canonical stats / the legacy enrichment
+  //   3. Explicitly labelled shot-based proxy from observed profile data
+  //   4. No xG input; the model stays on form/league anchors
   const sumXg = (sum as unknown as
     | {
         __homeXg?: number | null;
         __awayXg?: number | null;
         __homeXgSource?: string | null;
         __awayXgSource?: string | null;
+        __homeXgSamples?: number | null;
+        __awayXgSamples?: number | null;
       }
     | null) ?? null;
-  let realHomeXG: number | null =
-    sumXg?.__homeXg ?? stats?.home.xg ?? enrichment?.data.homeXG ?? null;
-  let realAwayXG: number | null =
-    sumXg?.__awayXg ?? stats?.away.xg ?? enrichment?.data.awayXG ?? null;
-  let xgSource: XgSource =
-    asXgSource(sumXg?.__homeXgSource) ??
-    (sumXg?.__homeXg != null ? "bzzoiro"
-    : stats?.home.xg != null ? "aggregator"
-    : "anchor");
+  const rawSummaryHomeXg = sumXg?.__homeXg;
+  const rawSummaryAwayXg = sumXg?.__awayXg;
+  const rawCanonicalHomeXg = stats?.home.xg;
+  const rawCanonicalAwayXg = stats?.away.xg;
+  const rawEnrichmentHomeXg = enrichment?.data.homeXG;
+  const rawEnrichmentAwayXg = enrichment?.data.awayXG;
+  const summaryHomeXg = isFiniteNonnegative(rawSummaryHomeXg) ? rawSummaryHomeXg : null;
+  const summaryAwayXg = isFiniteNonnegative(rawSummaryAwayXg) ? rawSummaryAwayXg : null;
+  const canonicalHomeXg = isFiniteNonnegative(rawCanonicalHomeXg) ? rawCanonicalHomeXg : null;
+  const canonicalAwayXg = isFiniteNonnegative(rawCanonicalAwayXg) ? rawCanonicalAwayXg : null;
+  const enrichmentHomeXg = isFiniteNonnegative(rawEnrichmentHomeXg) ? rawEnrichmentHomeXg : null;
+  const enrichmentAwayXg = isFiniteNonnegative(rawEnrichmentAwayXg) ? rawEnrichmentAwayXg : null;
+  let realHomeXG = summaryHomeXg ?? canonicalHomeXg ?? enrichmentHomeXg;
+  let realAwayXG = summaryAwayXg ?? canonicalAwayXg ?? enrichmentAwayXg;
 
-  // Layer 3 — shot-based proxy from mesh distributions
-  // (uses the same conversion used by academic xG proxies:
-  //  xG ≈ (Shots - SOT) × 0.05 + SOT × 0.30)
-  if (realHomeXG == null && profiles?.home?.shots?.mean != null
-      && profiles.home.sot?.mean != null) {
-    const shots = profiles.home.shots.mean;
-    const sot   = profiles.home.sot.mean;
+  let homeXgSource: XgSource = summaryHomeXg !== null
+    ? asXgSource(sumXg?.__homeXgSource) ?? "bzzoiro"
+    : canonicalHomeXg !== null
+      ? "aggregator"
+      : enrichmentHomeXg !== null
+        ? "enrichment"
+        : "anchor";
+  let awayXgSource: XgSource = summaryAwayXg !== null
+    ? asXgSource(sumXg?.__awayXgSource) ?? "bzzoiro"
+    : canonicalAwayXg !== null
+      ? "aggregator"
+      : enrichmentAwayXg !== null
+        ? "enrichment"
+        : "anchor";
+
+  const profileHasShotEvidence = (profile: ProfileWithProviders | null | undefined) =>
+    hasProfileSamples(profile?.shots) && hasProfileSamples(profile?.sot);
+
+  // Layer 3 is deliberately a proxy, not an observed xG value. Never build it
+  // from empty distributions (which use mean=0 as their neutral placeholder).
+  if (realHomeXG == null && profileHasShotEvidence(profiles?.home)) {
+    const shots = profiles!.home!.shots.mean;
+    const sot = profiles!.home!.sot.mean;
     realHomeXG = Math.max(0.15, Math.min(4.5,
-      (shots - sot) * 0.05 + sot * 0.30
+      (shots - sot) * 0.05 + sot * 0.30,
     ));
-    xgSource = "proxy";
+    homeXgSource = "proxy";
   }
-  if (realAwayXG == null && profiles?.away?.shots?.mean != null
-      && profiles.away.sot?.mean != null) {
-    const shots = profiles.away.shots.mean;
-    const sot   = profiles.away.sot.mean;
+  if (realAwayXG == null && profileHasShotEvidence(profiles?.away)) {
+    const shots = profiles!.away!.shots.mean;
+    const sot = profiles!.away!.sot.mean;
     realAwayXG = Math.max(0.15, Math.min(4.5,
-      (shots - sot) * 0.05 + sot * 0.30
+      (shots - sot) * 0.05 + sot * 0.30,
     ));
-    if (xgSource === "anchor") xgSource = "proxy";
+    awayXgSource = "proxy";
   }
 
-  return { realHomeXG, realAwayXG, xgSource };
+  const xgSource = homeXgSource !== "anchor" ? homeXgSource : awayXgSource;
+  return { realHomeXG, realAwayXG, xgSource, homeXgSource, awayXgSource };
+}
+
+function profileSources(
+  profile: ProfileWithProviders | null | undefined,
+  field: keyof NonNullable<ProfileWithProviders["fieldSources"]>,
+): string[] {
+  const exact = profile?.fieldSources?.[field] ?? [];
+  return cleanProviderNames(exact.filter((name) => name.trim().toLowerCase() !== "thesportsdb"));
+}
+
+function profileContributors(profile: ProfileWithProviders | null | undefined): string[] {
+  return cleanProviderNames((profile?.providers ?? []).filter((name) => name.trim().toLowerCase() !== "thesportsdb"));
+}
+
+function canonicalFieldSources(
+  stats: CanonicalMatchStats | null | undefined,
+  side: "home" | "away",
+  field: string,
+): string[] {
+  if (!stats) return [];
+  const exact = stats.metadata.fieldSources?.[side]?.[
+    field as keyof CanonicalMatchStats["home"]
+  ];
+  return typeof exact === "string" && isUsableProviderName(exact)
+    ? [exact.trim()]
+    : [];
+}
+
+interface ResolvedShotsInput {
+  value: number | null;
+  basis: "historical_average" | "provider_stat" | "model_estimate";
+  sourceNames: string[];
+  sampleSize: number | null;
+}
+
+function resolveShotsInput(
+  profile: ProfileWithProviders | null | undefined,
+  stats: CanonicalMatchStats | null | undefined,
+  side: "home" | "away",
+): ResolvedShotsInput {
+  const profileValue = hasProfileSamples(profile?.shots) ? profile.shots.mean : null;
+  const rawCanonicalValue = stats?.[side].shots;
+  const canonicalValue = isFiniteNonnegative(rawCanonicalValue) ? rawCanonicalValue : null;
+  const profileSourceNames = profileValue !== null ? profileSources(profile, "shots") : [];
+  const canonicalSourceNames = canonicalValue !== null
+    ? canonicalFieldSources(stats, side, "shots")
+    : [];
+
+  if (profileValue !== null && profileSourceNames.length > 0) {
+    return {
+      value: profileValue,
+      basis: "historical_average",
+      sourceNames: profileSourceNames,
+      sampleSize: profile?.shots.n ?? null,
+    };
+  }
+  if (canonicalValue !== null && canonicalSourceNames.length > 0) {
+    return { value: canonicalValue, basis: "provider_stat", sourceNames: canonicalSourceNames, sampleSize: null };
+  }
+  if (profileValue !== null) {
+    return {
+      value: profileValue,
+      basis: "historical_average",
+      sourceNames: [],
+      sampleSize: profile?.shots.n ?? null,
+    };
+  }
+  if (canonicalValue !== null) {
+    return { value: canonicalValue, basis: "provider_stat", sourceNames: [], sampleSize: null };
+  }
+  return { value: null, basis: "model_estimate", sourceNames: [], sampleSize: null };
+}
+
+function fieldLineage(
+  basis: DeepStatsFieldProvenance["basis"],
+  sourceNames: string[],
+  sampleSize: number | null,
+  note: string,
+): DeepStatsFieldProvenance {
+  return { basis, sourceNames: cleanProviderNames(sourceNames), sampleSize, note };
+}
+
+function buildDeepStatsProvenance(
+  fx: FixtureLite,
+  sum: MatchSummary | null,
+  profiles: RealProfiles | undefined,
+  stats: CanonicalMatchStats | null,
+  xg: ResolvedXg,
+  odds: MatchSummary["odds"] | FixtureLite["odds"] | null,
+  marketProbs: RealLambdaResult["marketProbs"],
+): {
+  provenance: DeepStatsProvenance;
+  sources: DeepStatsVector["sources"];
+  shots: { home: number | null; away: number | null };
+} {
+  const fields: DeepStatsProvenance["fields"] = { home: {}, away: {} };
+  const shots: { home: number | null; away: number | null } = { home: null, away: null };
+  const resolvedShots: { home: ResolvedShotsInput | null; away: ResolvedShotsInput | null } = {
+    home: null,
+    away: null,
+  };
+  const providers = new Map<string, Set<string>>();
+  const addSource = (name: string, coverage: string) => {
+    if (!isUsableProviderName(name)) return;
+    const normalized = name.trim();
+    const values = providers.get(normalized) ?? new Set<string>();
+    values.add(coverage);
+    providers.set(normalized, values);
+  };
+  const addLineageSources = (lineage: DeepStatsFieldProvenance, coverage: string) => {
+    for (const name of lineage.sourceNames) addSource(name, coverage);
+  };
+  const attachedXg = (sum as unknown as {
+    __homeXgSamples?: number | null;
+    __awayXgSamples?: number | null;
+  } | null) ?? null;
+
+  const xgLineage = (side: "home" | "away"): DeepStatsFieldProvenance => {
+    const source = side === "home" ? xg.homeXgSource : xg.awayXgSource;
+    const profile = profiles?.[side];
+    if (source === "proxy") {
+      const shotSources = profileSources(profile, "shots");
+      const sotSources = profileSources(profile, "sot");
+      const names = shotSources.length > 0 && sotSources.length > 0
+        ? [...new Set([...shotSources, ...sotSources])]
+        : [];
+      const sampleSize = Math.min(profile?.shots.n ?? 0, profile?.sot.n ?? 0) || null;
+      return fieldLineage(
+        "shot_proxy",
+        names,
+        sampleSize,
+        names.length > 0
+          ? `Model λ uses a shot-based xG proxy from ${names.join(" + ")} historical shots and SOT; this is not provider-reported xG.`
+          : "Model λ uses a shot-based xG proxy, but one or both input fields lack exact provider attribution; it does not count as verified xG evidence.",
+      );
+    }
+    if (source === "anchor") {
+      return fieldLineage(
+        "model_estimate",
+        [],
+        null,
+        "No source-reported xG was available; the model λ falls back to form and league anchors.",
+      );
+    }
+
+    const names = source.startsWith("bzzoiro")
+      ? ["Bzzoiro"]
+      : source === "aggregator"
+        ? canonicalFieldSources(stats, side, "xg")
+        : [];
+    const sampleSize = source === "bzzoiro-match"
+      ? 1
+      : source === "bzzoiro-team-avg"
+        ? (side === "home" ? attachedXg?.__homeXgSamples : attachedXg?.__awayXgSamples) ?? null
+        : null;
+    const sampleNote = sampleSize !== null
+      ? ` Source sample: ${sampleSize} completed match${sampleSize === 1 ? "" : "es"}.`
+      : "";
+    const attributionNote = names.length > 0
+      ? `Grounded by provider-reported xG from ${names.join(" + ")} (${source}); the displayed value is a model forecast, not observed target-match xG.${sampleNote}`
+      : `A non-null xG input was returned by ${source}, but field-level provider attribution is unavailable; the displayed value is a model forecast and does not count as source-qualified xG.${sampleNote}`;
+    return fieldLineage(
+      "model_estimate",
+      names,
+      sampleSize,
+      attributionNote,
+    );
+  };
+
+  for (const side of ["home", "away"] as const) {
+    const form = sum?.[side === "home" ? "homeForm" : "awayForm"] ?? null;
+    const profile = profiles?.[side] ?? null;
+    const xgField = xgLineage(side);
+    fields[side].xg = xgField;
+    addLineageSources(xgField, `${side} expected-goals input`);
+
+    const rawStatXga = stats?.[side].xga;
+    const statXga = isFiniteNonnegative(rawStatXga) ? rawStatXga : null;
+    const xgaSources = statXga === null ? [] : canonicalFieldSources(stats, side, "xga");
+    fields[side].xga = statXga !== null
+      ? fieldLineage(
+          "provider_stat",
+          xgaSources,
+          null,
+          xgaSources.length > 0
+            ? "Provider-supplied xGA statistic; measurement basis follows the source feed."
+            : "An xGA value was returned, but field-level source attribution is unavailable; it is not counted as verified advanced evidence.",
+        )
+      : fieldLineage("model_estimate", [], null, "No valid source-backed xGA value was available; xGA is not inferred here.");
+    if (statXga !== null) addLineageSources(fields[side].xga!, `${side} xGA`);
+
+    const shotsInput = resolveShotsInput(profile, stats, side);
+    resolvedShots[side] = shotsInput;
+    shots[side] = shotsInput.value;
+    const hasAnyShotValue = shotsInput.value !== null;
+    const shotsNote = shotsInput.basis === "historical_average"
+      ? shotsInput.sourceNames.length > 0
+        ? `Historical total-shots average from completed team matches; not the target fixture's stat. Source: ${shotsInput.sourceNames.join(" + ")}.`
+        : "A historical total-shots average exists, but field-level source attribution is unavailable; it is not counted as verified advanced evidence."
+      : shotsInput.basis === "provider_stat"
+        ? shotsInput.sourceNames.length > 0
+          ? `Provider-supplied total-shots statistic from ${shotsInput.sourceNames.join(" + ")}; measurement basis follows the source feed.`
+          : "A total-shots value was returned, but field-level source attribution is unavailable; it is not counted as verified advanced evidence."
+        : "No source-backed total-shots value was available.";
+    fields[side].shots = fieldLineage(
+      hasAnyShotValue ? shotsInput.basis : "model_estimate",
+      shotsInput.sourceNames,
+      shotsInput.sampleSize,
+      shotsNote,
+    );
+    if (shotsInput.sourceNames.length > 0) addLineageSources(fields[side].shots!, `${side} total shots`);
+
+    const formSources = form?.games.length ? [form.source ?? "ESPN"] : [];
+    const goalsForLineage = form?.games.length
+      ? fieldLineage("team_form", formSources, form.games.length, "Average goals scored in completed team-form matches; not a target-match observation.")
+      : fieldLineage("model_estimate", [], null, "Estimated from the model λ and league context; no sourced team-form average was available.");
+    const goalsAgainstLineage = form?.games.length
+      ? fieldLineage("team_form", formSources, form.games.length, "Average goals conceded in completed team-form matches; not a target-match observation.")
+      : fieldLineage("model_estimate", [], null, "Estimated from the model λ and league context; no sourced team-form average was available.");
+    fields[side].goalsFor = goalsForLineage;
+    fields[side].goalsAgainst = goalsAgainstLineage;
+    addLineageSources(goalsForLineage, `${side} recent form`);
+
+    const addProfileLineage = (
+      key: "shotsOnTarget" | "corners" | "cards" | "fouls",
+      profileKey: "sot" | "corners" | "cards" | "fouls",
+      label: string,
+    ) => {
+      const distribution = profile?.[profileKey];
+      const hasSamples = Boolean(distribution && distribution.n > 0);
+      const names = hasSamples ? profileSources(profile, profileKey) : [];
+      const lineage = fieldLineage(
+        "model_estimate",
+        names,
+        hasSamples ? distribution!.n : null,
+        hasSamples && names.length > 0
+          ? `Displayed ${label} value is a model estimate blended with a ${distribution!.n}-match historical average from ${names.join(" + ")}; not a target-fixture observation.`
+          : hasSamples
+            ? `Displayed ${label} value uses a historical sample, but exact provider attribution is unavailable; treat this as derived, not verified source evidence.`
+            : `Displayed ${label} value is a model estimate from league/context baselines; no source sample is available.`,
+      );
+      fields[side][key] = lineage;
+      addLineageSources(lineage, `${side} ${label}`);
+    };
+    addProfileLineage("shotsOnTarget", "sot", "shots on target");
+    addProfileLineage("corners", "corners", "corners");
+    addProfileLineage("cards", "cards", "cards");
+    addProfileLineage("fouls", "fouls", "fouls");
+
+    const marketSource = odds?.provider ? [odds.provider] : odds ? ["ESPN"] : [];
+    const shareLineage = fieldLineage(
+      "model_estimate",
+      marketProbs && odds ? marketSource : [],
+      null,
+      marketProbs && odds
+        ? "Displayed share is a model output informed by de-vigged 1X2 prices; it is not a possession observation."
+        : "Displayed share is a model baseline; no source-backed possession statistic was available.",
+    );
+    fields[side].possession = shareLineage;
+    addLineageSources(shareLineage, `${side} model share`);
+  }
+
+  const sourceBackedXg = (source: XgSource, value: number | null) =>
+    source !== "anchor" && source !== "proxy" && isFiniteNonnegative(value);
+  const sourceBackedShots = (input: ResolvedShotsInput | null) =>
+    Boolean(input && input.value !== null && input.basis !== "model_estimate" && input.sourceNames.length > 0);
+  const advancedEvidence = buildAdvancedEvidence({
+    home: {
+      xg: sourceBackedXg(xg.homeXgSource, xg.realHomeXG) && fields.home.xg!.sourceNames.length > 0,
+      xga: isFiniteNonnegative(stats?.home.xga) &&
+        fields.home.xga!.basis === "provider_stat" && fields.home.xga!.sourceNames.length > 0,
+      shots: sourceBackedShots(resolvedShots.home),
+    },
+    away: {
+      xg: sourceBackedXg(xg.awayXgSource, xg.realAwayXG) && fields.away.xg!.sourceNames.length > 0,
+      xga: isFiniteNonnegative(stats?.away.xga) &&
+        fields.away.xga!.basis === "provider_stat" && fields.away.xga!.sourceNames.length > 0,
+      shots: sourceBackedShots(resolvedShots.away),
+    },
+  });
+
+  const formEvidence = [sum?.homeForm, sum?.awayForm].some((form) => Boolean(form?.games.length));
+  const h2hEvidence = Boolean(sum?.h2h?.length);
+  const lineupEvidence = Boolean(sum?.lineupAvailable && sum.homeLineup.length + sum.awayLineup.length > 0);
+  const oddsEvidence = Boolean(odds && [odds.homeML, odds.drawML, odds.awayML].some((value) => value != null));
+  const profileEvidence = ([profiles?.home, profiles?.away] as const).some((profile) =>
+    profile && profile.samples > 0 && profileContributors(profile).length > 0,
+  );
+  const hasAttributedXg = (side: "home" | "away", source: XgSource, value: number | null) =>
+    source !== "anchor" && source !== "proxy" && isFiniteNonnegative(value) &&
+    (fields[side].xg?.sourceNames.length ?? 0) > 0;
+  const sourcedXgEvidence =
+    hasAttributedXg("home", xg.homeXgSource, xg.realHomeXG) ||
+    hasAttributedXg("away", xg.awayXgSource, xg.realAwayXG);
+  const fieldSourceNames = stats?.metadata.fieldSources
+    ? [
+        ...Object.values(stats.metadata.fieldSources.home),
+        ...Object.values(stats.metadata.fieldSources.away),
+      ].filter((name): name is string => typeof name === "string")
+    : [];
+  const canonicalSources = stats
+    ? cleanProviderNames([
+        ...(stats.metadata.sources ?? []),
+        ...(stats.metadata.source ? [stats.metadata.source] : []),
+        ...fieldSourceNames,
+      ])
+    : [];
+  const hasSourcedCanonicalValue = (side: "home" | "away") =>
+    Object.values(stats?.[side] ?? {}).some((value) =>
+      isFiniteNonnegative(value) || typeof value === "boolean",
+    );
+  const statsEvidence = Boolean(stats && canonicalSources.length > 0 &&
+    (hasSourcedCanonicalValue("home") || hasSourcedCanonicalValue("away")));
+  const hasUsableEvidence =
+    formEvidence || h2hEvidence || lineupEvidence || oddsEvidence || profileEvidence || statsEvidence || sourcedXgEvidence;
+  const dataQuality = advancedEvidence.qualified ? "Real" : hasUsableEvidence ? "Mixed" : "Synthetic";
+  const status = advancedEvidence.qualified ? "qualified" : hasUsableEvidence ? "rank-only" : "no-data";
+  const missingDescription = advancedEvidence.missing.join(", ");
+  const reason = advancedEvidence.qualified
+    ? null
+    : hasUsableEvidence
+      ? `Rank-only: advanced-source gate requires at least ${MIN_ADVANCED_EVIDENCE_PER_TEAM} of xG, xGA, and total shots for each team (${advancedEvidence.observedTotal}/${REQUIRED_ADVANCED_EVIDENCE_TOTAL} slots observed). Missing: ${missingDescription}.`
+      : "No usable source-backed inputs were found beyond fixture identity; model-generated picks must be withheld.";
+
+  // Canonical-source metadata records contributors to the merged stats. When
+  // exact field lineage exists, use it; otherwise disclose that mapping gap.
+  if (stats) {
+    for (const side of ["home", "away"] as const) {
+      for (const [field, value] of Object.entries(stats[side])) {
+        if (value === null) continue;
+        const exact = stats.metadata.fieldSources?.[side]?.[
+          field as keyof CanonicalMatchStats["home"]
+        ];
+        if (exact) addSource(exact, `${side} ${field}`);
+        else {
+          const names = stats.metadata.sources?.length
+            ? stats.metadata.sources
+            : stats.metadata.source ? [stats.metadata.source] : [];
+          for (const name of names) {
+            addSource(name, "Contributed canonical stats; field-level mapping unavailable for this result.");
+          }
+        }
+      }
+    }
+  }
+  for (const side of ["home", "away"] as const) {
+    for (const name of profileContributors(profiles?.[side])) {
+      addSource(name, `${side} team profile contributed; exact field coverage is shown only where attributed`);
+    }
+  }
+  if (h2hEvidence) addSource("ESPN", "Head-to-head results used in model context");
+  if (lineupEvidence) addSource("ESPN", "Confirmed lineup/context data");
+  if (oddsEvidence) addSource(odds?.provider ?? "ESPN", "Bookmaker prices used as market context");
+
+  const actualSources = [...providers.entries()]
+    .map(([name, coverage]) => ({ name, coverage: [...coverage].sort().join(", ") }))
+    .sort((first, second) => first.name.localeCompare(second.name));
+  return {
+    sources: actualSources,
+    shots,
+    provenance: {
+      fields,
+      advancedEvidence,
+      hasUsableEvidence,
+      dataQuality,
+      status,
+      reason,
+    },
+  };
 }
 
 export function buildRealLambdas(
@@ -360,7 +796,8 @@ export function buildRealLambdas(
   // the scanner, then the stats aggregator / legacy enrichment); layer 3 is
   // the shot-based proxy from mesh distributions; the anchor fallback leaves
   // nulls and the goal computation below runs exactly as before.
-  const { realHomeXG, realAwayXG, xgSource } = resolveRealXg(sum, stats, profiles, enrichment);
+  const { realHomeXG, realAwayXG, xgSource, homeXgSource, awayXgSource } =
+    resolveRealXg(sum, stats, profiles, enrichment);
   console.log(
     `[engine] xG source for ${fx.home.name} vs ${fx.away.name}: ${xgSource} ` +
     `(${realHomeXG?.toFixed(2) ?? "anchor"} / ${realAwayXG?.toFixed(2) ?? "anchor"})`
@@ -530,37 +967,46 @@ export function buildRealLambdas(
   // ── Step 4: Blend real per-team stat distributions (65% real / 35% model) ─
   // Corners are the exception: they use sample-size-aware shrinkage with a
   // per-team ceiling instead of the fixed 65% weight (see shrinkCorners).
-  const blend = (model: number, real: number | undefined, w = 0.65) =>
-    real && real > 0 ? model * (1 - w) + real * w : model;
+  const blend = (model: number, distribution: StatDistribution | undefined, w = 0.65, scale = 1) => {
+    if (!distribution || distribution.n <= 0 || !Number.isFinite(distribution.mean) || distribution.mean < 0) {
+      return model;
+    }
+    const observed = distribution.mean * scale;
+    return model * (1 - w) + observed * w;
+  };
+  const showDistribution = (distribution: StatDistribution) =>
+    distribution.n > 0
+      ? `${distribution.mean.toFixed(1)}±${distribution.std.toFixed(1)} (${distribution.n} samples)`
+      : "N/A (not reported)";
 
   if (profiles?.home?.samples) {
     const p = profiles.home;
-    sec.homeShots    = blend(sec.homeShots,    p.shots.mean);
-    sec.homeSot      = blend(sec.homeSot,      p.sot.mean);
-    sec.homeCorners  = shrinkCorners(sec.homeCorners, p.corners.mean, p.samples);
-    sec.homeCards    = blend(sec.homeCards,    p.cards.mean);
-    sec.homeFouls    = blend(sec.homeFouls,    p.fouls.mean);
-    sec.homeOffsides = blend(sec.homeOffsides, p.offsides.mean);
-    sec.homeSaves    = blend(sec.homeSaves,    p.saves.mean);
-    if (p.interceptions?.mean) sec.interceptionsHome = blend(sec.interceptionsHome, p.interceptions.mean);
-    if (p.passes?.mean)        sec.passesTotal        = blend(sec.passesTotal, p.passes.mean * 2);
+    sec.homeShots    = blend(sec.homeShots,    p.shots);
+    sec.homeSot      = blend(sec.homeSot,      p.sot);
+    sec.homeCorners  = shrinkCorners(sec.homeCorners, p.corners.mean, p.corners.n);
+    sec.homeCards    = blend(sec.homeCards,    p.cards);
+    sec.homeFouls    = blend(sec.homeFouls,    p.fouls);
+    sec.homeOffsides = blend(sec.homeOffsides, p.offsides);
+    sec.homeSaves    = blend(sec.homeSaves,    p.saves);
+    if (p.interceptions?.n) sec.interceptionsHome = blend(sec.interceptionsHome, p.interceptions);
+    if (p.passes?.n)        sec.passesTotal        = blend(sec.passesTotal, p.passes, 0.65, 2);
     completeness += 12;
-    const src = (profiles.home as ProfileWithProviders).providers?.join(" + ") ?? "ESPN";
-    notes.push(`REAL DATA [${src}]: ${fx.home.name} last-${p.samples} spreads (shots ${p.shots.mean.toFixed(1)}±${p.shots.std.toFixed(1)}, corners ${p.corners.mean.toFixed(1)}±${p.corners.std.toFixed(1)}, cards ${p.cards.mean.toFixed(1)}±${p.cards.std.toFixed(1)}).`);
+    const src = (profiles.home as ProfileWithProviders).providers?.join(" + ") || "unattributed profile";
+    notes.push(`REAL DATA [${src}]: ${fx.home.name} recent profile — shots ${showDistribution(p.shots)}, corners ${showDistribution(p.corners)}, cards ${showDistribution(p.cards)}.`);
   }
   if (profiles?.away?.samples) {
     const p = profiles.away;
-    sec.awayShots    = blend(sec.awayShots,    p.shots.mean);
-    sec.awaySot      = blend(sec.awaySot,      p.sot.mean);
-    sec.awayCorners  = shrinkCorners(sec.awayCorners, p.corners.mean, p.samples);
-    sec.awayCards    = blend(sec.awayCards,    p.cards.mean);
-    sec.awayFouls    = blend(sec.awayFouls,    p.fouls.mean);
-    sec.awayOffsides = blend(sec.awayOffsides, p.offsides.mean);
-    sec.awaySaves    = blend(sec.awaySaves,    p.saves.mean);
-    if (p.interceptions?.mean) sec.interceptionsAway = blend(sec.interceptionsAway, p.interceptions.mean);
+    sec.awayShots    = blend(sec.awayShots,    p.shots);
+    sec.awaySot      = blend(sec.awaySot,      p.sot);
+    sec.awayCorners  = shrinkCorners(sec.awayCorners, p.corners.mean, p.corners.n);
+    sec.awayCards    = blend(sec.awayCards,    p.cards);
+    sec.awayFouls    = blend(sec.awayFouls,    p.fouls);
+    sec.awayOffsides = blend(sec.awayOffsides, p.offsides);
+    sec.awaySaves    = blend(sec.awaySaves,    p.saves);
+    if (p.interceptions?.n) sec.interceptionsAway = blend(sec.interceptionsAway, p.interceptions);
     completeness += 12;
-    const src = (profiles.away as ProfileWithProviders).providers?.join(" + ") ?? "ESPN";
-    notes.push(`REAL DATA [${src}]: ${fx.away.name} last-${p.samples} spreads (shots ${p.shots.mean.toFixed(1)}±${p.shots.std.toFixed(1)}, corners ${p.corners.mean.toFixed(1)}±${p.corners.std.toFixed(1)}, cards ${p.cards.mean.toFixed(1)}±${p.cards.std.toFixed(1)}).`);
+    const src = (profiles.away as ProfileWithProviders).providers?.join(" + ") || "unattributed profile";
+    notes.push(`REAL DATA [${src}]: ${fx.away.name} recent profile — shots ${showDistribution(p.shots)}, corners ${showDistribution(p.corners)}, cards ${showDistribution(p.cards)}.`);
   }
 
   // ── Step 4b: total corners ceiling ─────────────────────────────────────────
@@ -634,9 +1080,22 @@ export function buildRealLambdas(
     playerGoalBoostHome === 1.0 && playerGoalBoostAway === 1.0 ? "No exceptional individual form detected." : null,
   ].filter(Boolean).join(" ");
 
+  const { provenance, sources, shots } = buildDeepStatsProvenance(
+    fx,
+    sum,
+    profiles,
+    stats ?? null,
+    { realHomeXG, realAwayXG, xgSource, homeXgSource, awayXgSource },
+    odds,
+    marketProbs,
+  );
   const deepStats: DeepStatsVector = {
     homeXg:            Number(homeGoals.toFixed(2)),
     awayXg:            Number(awayGoals.toFixed(2)),
+    homeXga:           isFiniteNonnegative(stats?.home.xga) ? stats!.home.xga : null,
+    awayXga:           isFiniteNonnegative(stats?.away.xga) ? stats!.away.xga : null,
+    homeShotsAvg:      shots.home,
+    awayShotsAvg:      shots.away,
     homeGfAvg:         Number((hf?.gfAvg ?? (homeGoals / homeAdv)).toFixed(2)),
     homeGaAvg:         Number((hf?.gaAvg ?? (anchors.avgGoals - homeGoals)).toFixed(2)),
     awayGfAvg:         Number((af?.gfAvg ?? awayGoals).toFixed(2)),
@@ -654,14 +1113,8 @@ export function buildRealLambdas(
     marketHomeProb:    marketProbs ? Number((marketProbs.home * 100).toFixed(1)) : null,
     marketDrawProb:    marketProbs ? Number((marketProbs.draw * 100).toFixed(1)) : null,
     marketAwayProb:    marketProbs ? Number((marketProbs.away * 100).toFixed(1)) : null,
-    sources: [
-      { name: "FBref",              trust: 95, coverage: "SOT, interceptions, aerials, xG" },
-      { name: "FootyStats",         trust: 90, coverage: "Corners, cards, 1,500+ leagues" },
-      { name: "WhoScored / Opta",   trust: 90, coverage: "Shots, fouls, offsides, saves" },
-      { name: "SofaScore",          trust: 85, coverage: "xG, xA, big chances, possession" },
-      { name: "Understat",          trust: 85, coverage: "Expected Goals (xG) specialist" },
-      { name: "ESPN Public API",    trust: 90, coverage: "Real fixtures, rosters, live odds, H2H" },
-    ],
+    sources,
+    provenance,
     matchContext: {
       tactics:        tacticsInsight,
       importance:     importanceInsight,

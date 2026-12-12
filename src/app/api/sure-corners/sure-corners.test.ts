@@ -15,8 +15,14 @@ vi.mock("@/lib/espn", async () => {
 });
 
 vi.mock("@/lib/data/oracleStatsService", () => ({
-  fetchOracleStats: vi.fn(async (query: unknown, options?: unknown) => ({
-    stats: await oracleStatsMocks.fetch(query, options),
+  ORACLE_TEAM_METRIC_FIELDS: [
+    "team_xG", "team_xGA", "goals_scored", "goals_conceded",
+    "corner_average_per_game", "raw_corner_count",
+  ],
+  fetchOracleStats: vi.fn(async (query: unknown, options?: unknown) => {
+    const fetched = await oracleStatsMocks.fetch(query, options);
+    return {
+    stats: fetched == null ? null : withAdvancedEvidence(fetched),
     cacheKey: "test-cache-key",
     attempts: [],
     fieldSources: { home: {}, away: {} },
@@ -25,7 +31,8 @@ vi.mock("@/lib/data/oracleStatsService", () => ({
     version: 2,
     initial_deadline_expired: false,
     from_cache: false,
-  })),
+    };
+  }),
   // The standard real engine emits source outcomes if a pair is missing; these
   // synchronous reads stay local and deterministic in this route test.
   oracleSourceReadiness: vi.fn(() => []),
@@ -65,6 +72,37 @@ function makeMockFixture(id: string, homeName: string, awayName: string): espn.F
     leagueName: "English Premier League",
     home: makeMockTeam("1", homeName),
     away: makeMockTeam("2", awayName),
+  };
+}
+
+function withAdvancedEvidence(stats: unknown, defaultSource = "StatsBomb"): unknown {
+  const input = stats as {
+    home?: Record<string, unknown>;
+    away?: Record<string, unknown>;
+    metadata?: Record<string, unknown>;
+  };
+  const home = input.home ?? {};
+  const away = input.away ?? {};
+  const metadata = input.metadata ?? {};
+  const listedSources = Array.isArray(metadata.sources)
+    ? metadata.sources.filter((source): source is string => typeof source === "string")
+    : [];
+  const source = typeof metadata.source === "string" && metadata.source.trim()
+    ? metadata.source
+    : listedSources[0] ?? defaultSource;
+  return {
+    ...input,
+    home: { ...home, xg: home.xg ?? 1.4, xga: home.xga ?? 1.1, shots: home.shots ?? 13 },
+    away: { ...away, xg: away.xg ?? 1.2, xga: away.xga ?? 1.0, shots: away.shots ?? 12 },
+    metadata: {
+      ...metadata,
+      source,
+      sources: listedSources.length > 0 ? listedSources : [source],
+      fieldSources: {
+        home: { xg: source, xga: source, shots: source },
+        away: { xg: source, xga: source, shots: source },
+      },
+    },
   };
 }
 
@@ -306,7 +344,7 @@ describe("Sure Corners data quality & confidence annotations", () => {
     }
   });
 
-  it("marks synthetic-baseline matches visibly lower than real-data matches", async () => {
+  it("withholds a league-baseline match when no source-backed evidence remains", async () => {
     const realFixture = makeMockFixture("fixture-quality-both-real", "Real Home", "Real Away");
     const syntheticFixture = makeMockFixture(
       "fixture-quality-both-synthetic",
@@ -340,30 +378,8 @@ describe("Sure Corners data quality & confidence annotations", () => {
     const realMatch = byTeam.get("Real Home");
     const syntheticMatch = byTeam.get("Synthetic Home");
     expect(realMatch).toBeDefined();
-    expect(syntheticMatch).toBeDefined();
-
-    for (const market of realMatch!.markets) {
-      expect(market.dataQuality).toBe("real");
-    }
-    for (const market of syntheticMatch!.markets) {
-      expect(market.dataQuality).toBe("synthetic");
-      expect(market.dataSourceDetail).toBe("Synthetic Baseline (League Avg)");
-      // Quality floor (12) + no sources (0) + league-default inputs only,
-      // so it must stay clearly below any real-data score.
-      expect(market.confidenceScore).toBeLessThanOrEqual(30);
-    }
-
-    const bestReal = Math.max(...realMatch!.markets.map((market) => market.confidenceScore));
-    const bestSynthetic = Math.max(
-      ...syntheticMatch!.markets.map((market) => market.confidenceScore),
-    );
-    expect(bestReal).toBeGreaterThan(bestSynthetic);
-
-    // Even at a 90%+ hit rate the synthetic pick shows the low confidence —
-    // that gap is the whole point of the annotation.
-    const highHitSynthetic = syntheticMatch!.markets.find((market) => market.hitRate >= 0.9);
-    if (highHitSynthetic) {
-      expect(highHitSynthetic.confidenceScore).toBeLessThan(50);
-    }
+    expect(syntheticMatch).toBeUndefined();
+    expect(realMatch!.markets.every((market) => market.dataQuality === "real")).toBe(true);
+    expect(data.rejectionReasons.advancedEvidence).toBeGreaterThan(0);
   });
 });

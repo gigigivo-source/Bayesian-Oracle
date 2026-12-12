@@ -38,6 +38,7 @@ import { LEAGUES, LEAGUE_MAP } from "@/lib/leagues";
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
 import { resilientJson } from "@/lib/httpClient";
 import { fetchOracleStats } from "@/lib/data/oracleStatsService";
+import { canonicalStatsAdvancedEvidence } from "@/lib/engine/advancedEvidence";
 import type { CanonicalMatchStats, TeamStats } from "@/lib/data/types";
 import { GET as fixturesGET } from "@/app/api/fixtures/core";
 
@@ -501,22 +502,30 @@ export async function fetchEspnBoxscore(slug: string, eventId: string): Promise<
   if (!teams || teams.length < 2) return null;
   const parse = (stats: EspnStatEntry[]) => {
     const m: Record<string, number> = {};
-    for (const s of stats) m[s.name] = parseFloat(s.displayValue) || 0;
+    for (const s of stats) {
+      const value = Number.parseFloat(s.displayValue);
+      if (Number.isFinite(value) && value >= 0) m[s.name] = value;
+    }
     return m;
   };
   const h = parse(teams[0]?.statistics ?? []);
   const a = parse(teams[1]?.statistics ?? []);
-  return {
-    homeShots:         h.totalShots ?? 0,      awayShots:         a.totalShots ?? 0,
-    homeSot:           h.shotsOnTarget ?? 0,   awaySot:           a.shotsOnTarget ?? 0,
-    homeCorners:       h.wonCorners ?? 0,      awayCorners:       a.wonCorners ?? 0,
-    homeCards:         h.yellowCards ?? 0,     awayCards:         a.yellowCards ?? 0,
-    homeOffsides:      h.offsides ?? 0,        awayOffsides:      a.offsides ?? 0,
-    homeSaves:         h.saves ?? 0,           awaySaves:         a.saves ?? 0,
-    homeInterceptions: h.interceptions ?? 0,   awayInterceptions: a.interceptions ?? 0,
-    homeFouls:         h.foulsCommitted ?? 0,  awayFouls:         a.foulsCommitted ?? 0,
-    homeRedCards:      h.redCards ?? 0,        awayRedCards:      a.redCards ?? 0,
-  };
+  const fields: Array<[string, number | undefined]> = [
+    ["homeShots", h.totalShots], ["awayShots", a.totalShots],
+    ["homeSot", h.shotsOnTarget], ["awaySot", a.shotsOnTarget],
+    ["homeCorners", h.wonCorners], ["awayCorners", a.wonCorners],
+    ["homeCards", h.yellowCards], ["awayCards", a.yellowCards],
+    ["homeOffsides", h.offsides], ["awayOffsides", a.offsides],
+    ["homeSaves", h.saves], ["awaySaves", a.saves],
+    ["homeInterceptions", h.interceptions], ["awayInterceptions", a.interceptions],
+    ["homeFouls", h.foulsCommitted], ["awayFouls", a.foulsCommitted],
+    ["homeRedCards", h.redCards], ["awayRedCards", a.redCards],
+  ];
+  const boxscore: Record<string, number> = {};
+  for (const [key, value] of fields) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) boxscore[key] = value;
+  }
+  return Object.keys(boxscore).length > 0 ? boxscore : null;
 }
 
 // ─── Result resolution helpers (shared with settle + backfill) ────────────────
@@ -689,8 +698,9 @@ export async function saveValueBets(
   pred: OracleResult,
   odds: BookmakerOdds | null,
   rankingMode: RankingMode = "B",
+  bettingEvidenceQualified = false,
 ): Promise<number> {
-  if (!odds) return 0;
+  if (!bettingEvidenceQualified || !odds) return 0;
   const valueBets = findValueBets(pred.markets, odds, fx.home.name, fx.away.name)
     .filter((v) => v.valueEdge > 0.02 && v.bookDecimalOdds > 1.01);
   const result = resultFromFixture(fx);
@@ -878,7 +888,7 @@ export function statsToBoxscore(stats: CanonicalMatchStats | null): Record<strin
   if (!stats) return null;
   const out: Record<string, number> = {};
   const add = (key: string, value: number | null) => {
-    if (value !== null) out[key] = value;
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) out[key] = value;
   };
   const team = (s: TeamStats, prefix: "home" | "away") => {
     add(`${prefix}Shots`, s.shots);
@@ -905,6 +915,7 @@ interface ProcessOutcome {
   valueBets: number;
   skipped: number;
   lowConfidence: number;
+  evidenceRejectedMatches: number;
   errors: string[];
 }
 
@@ -915,7 +926,14 @@ export async function processCompetition(
   opts?: { verifyFinished?: boolean },
 ): Promise<ProcessOutcome> {
   const out: ProcessOutcome = {
-    matches: 0, verified: 0, tracked: 0, valueBets: 0, skipped: 0, lowConfidence: 0, errors: [],
+    matches: 0,
+    verified: 0,
+    tracked: 0,
+    valueBets: 0,
+    skipped: 0,
+    lowConfidence: 0,
+    evidenceRejectedMatches: 0,
+    errors: [],
   };
   const verifyFinished = opts?.verifyFinished ?? VERIFY_FINISHED();
 
@@ -944,7 +962,18 @@ export async function processCompetition(
 
       // Part 5 — warm the shared stats cache before persisting anything, so the
       // settlement engine can resolve stat markets instantly once the match ends.
+      // Exact per-field lineage also decides whether this result may enter
+      // betting ledgers; rank-only predictions cannot create betting picks,
+      // value bets, or auto-slip legs.
       const canonicalStats = await prefetchStats(fx);
+      const bettingEvidence = canonicalStatsAdvancedEvidence(canonicalStats);
+      if (!bettingEvidence.qualified) {
+        out.evidenceRejectedMatches++;
+        console.info(
+          `[Cron] ${fx.home.name} vs ${fx.away.name}: betting outputs withheld; ` +
+          `advanced evidence missing ${bettingEvidence.missing.join(", ") || "field attribution"}.`,
+        );
+      }
 
       if (finished) {
         // Verify + write the settled result into performance_log (one row per mode).
@@ -957,19 +986,30 @@ export async function processCompetition(
             if (await savePerformanceLog(fx, comp.competitionName, pred, boxscore, mode)) out.verified++;
           }
         }
-      } else {
-        // Upcoming/live match — record the prediction for later settlement.
+      } else if (bettingEvidence.qualified) {
+        // Upcoming/live match — only betting-qualified picks enter the daily
+        // tracking ledger; rank-only predictions stay out of the bet feed.
         if (await saveDailyPickRow(fx, comp.competitionName, canonical)) out.tracked++;
       }
 
-      // Value bets — recorded per mode (and, when finished, settled) either way.
+      // Value bets — recorded per mode (and, when finished, settled) only when
+      // exact provider-attributed advanced evidence met the shared threshold.
       const odds = oddsFromFixture(fx);
-      for (const [mode, pred] of preds) {
-        out.valueBets += await saveValueBets(fx, comp.competitionName, pred, odds, mode);
+      if (bettingEvidence.qualified) {
+        for (const [mode, pred] of preds) {
+          out.valueBets += await saveValueBets(
+            fx,
+            comp.competitionName,
+            pred,
+            odds,
+            mode,
+            bettingEvidence.qualified,
+          );
+        }
       }
 
       // High-confidence value legs feed the competition's auto slip.
-      if (!lowConfidence && odds) {
+      if (bettingEvidence.qualified && !lowConfidence && odds) {
         const vbs = findValueBets(canonical.markets, odds, fx.home.name, fx.away.name)
           .filter((v) => v.valueEdge > 0.02 && v.bookDecimalOdds > 1.01);
         for (const vb of vbs.slice(0, 2)) {
@@ -1012,6 +1052,7 @@ export interface DailyPicksSweepSummary {
   matchesTracked: number;
   valueBetsLogged: number;
   lowConfidence: number;
+  evidenceRejectedMatches: number;
   skippedUnplayable: number;
   failures: Array<{ leagueSlug: string; competitionName: string; error: string }>;
   ranAt: string;
@@ -1040,6 +1081,7 @@ export async function runDailyPicksSweep(): Promise<DailyPicksSweepSummary> {
     matchesTracked: 0,
     valueBetsLogged: 0,
     lowConfidence: 0,
+    evidenceRejectedMatches: 0,
     skippedUnplayable: 0,
     failures: [],
     ranAt: new Date().toISOString(),
@@ -1059,6 +1101,7 @@ export async function runDailyPicksSweep(): Promise<DailyPicksSweepSummary> {
       summary.matchesTracked += outcome.tracked;
       summary.valueBetsLogged += outcome.valueBets;
       summary.lowConfidence += outcome.lowConfidence;
+      summary.evidenceRejectedMatches += outcome.evidenceRejectedMatches;
       summary.skippedUnplayable += outcome.skipped;
       for (const e of outcome.errors) console.error(`[Cron] ${comp.competitionName} — ${e}`);
       if (outcome.matches > 0 && outcome.errors.length === outcome.matches) {
@@ -1081,7 +1124,8 @@ export async function runDailyPicksSweep(): Promise<DailyPicksSweepSummary> {
   console.log(
     `[Cron] Sweep finished: ${summary.leaguesProcessed} competitions, ${summary.matchesProcessed} matches, ` +
     `${summary.verifiedLogged} verified, ${summary.matchesTracked} tracked, ${summary.valueBetsLogged} value bets, ` +
-    `${summary.lowConfidence} low-confidence flagged, ${summary.leaguesFailed} failed`,
+    `${summary.evidenceRejectedMatches} betting-evidence gated, ${summary.lowConfidence} low-confidence flagged, ` +
+    `${summary.leaguesFailed} failed`,
   );
 
   return summary;

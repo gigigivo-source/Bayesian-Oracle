@@ -214,6 +214,24 @@ function makeMeshProfile(opts: {
     interceptions: dist(10, n),
     blockedShots: dist(4, n),
     providers: ["ESPN Boxscore"],
+    fieldSources: {
+      shots: ["ESPN Boxscore"],
+      sot: ["ESPN Boxscore"],
+      corners: ["ESPN Boxscore"],
+      cards: ["ESPN Boxscore"],
+      fouls: ["ESPN Boxscore"],
+      offsides: ["ESPN Boxscore"],
+      saves: ["ESPN Boxscore"],
+      possession: ["ESPN Boxscore"],
+      passes: ["ESPN Boxscore"],
+      passAccuracy: ["ESPN Boxscore"],
+      crosses: ["ESPN Boxscore"],
+      longBalls: ["ESPN Boxscore"],
+      tackles: ["ESPN Boxscore"],
+      clearances: ["ESPN Boxscore"],
+      interceptions: ["ESPN Boxscore"],
+      blockedShots: ["ESPN Boxscore"],
+    },
     providerCount: 1,
   };
 }
@@ -222,6 +240,7 @@ function makeForm(gfAvg: number, games: number): espn.MatchSummary["homeForm"] {
   return {
     teamId: "1",
     teamName: "Team",
+    source: "ESPN",
     games: Array.from({ length: games }, (_, i) => ({
       date: `2026-09-${String(10 + i).padStart(2, "0")}`,
       opponent: "Opponent",

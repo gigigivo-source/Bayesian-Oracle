@@ -30,21 +30,28 @@ async function fetchBoxscore(
 
     const parse = (stats: EspnStatEntry[]): Record<string, number> => {
       const m: Record<string, number> = {};
-      for (const s of stats) m[s.name] = parseFloat(s.displayValue) || 0;
+      for (const s of stats) {
+        const value = Number.parseFloat(s.displayValue);
+        if (Number.isFinite(value) && value >= 0) m[s.name] = value;
+      }
       return m;
     };
 
     const home = parse(teams[0]?.statistics ?? []);
     const away = parse(teams[1]?.statistics ?? []);
-
-    return {
-      homeShots:   home.totalShots    ?? 0, awayShots:   away.totalShots    ?? 0,
-      homeSot:     home.shotsOnTarget ?? 0, awaySot:     away.shotsOnTarget ?? 0,
-      homeCorners: home.wonCorners    ?? 0, awayCorners: away.wonCorners    ?? 0,
-      homeCards:   home.yellowCards   ?? 0, awayCards:   away.yellowCards   ?? 0,
-      homeOffsides:home.offsides      ?? 0, awayOffsides:away.offsides      ?? 0,
-      homeSaves:   home.saves         ?? 0, awaySaves:   away.saves         ?? 0,
-    };
+    const fields: Array<[string, number | undefined]> = [
+      ["homeShots", home.totalShots], ["awayShots", away.totalShots],
+      ["homeSot", home.shotsOnTarget], ["awaySot", away.shotsOnTarget],
+      ["homeCorners", home.wonCorners], ["awayCorners", away.wonCorners],
+      ["homeCards", home.yellowCards], ["awayCards", away.yellowCards],
+      ["homeOffsides", home.offsides], ["awayOffsides", away.offsides],
+      ["homeSaves", home.saves], ["awaySaves", away.saves],
+    ];
+    const boxscore: Record<string, number> = {};
+    for (const [key, value] of fields) {
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) boxscore[key] = value;
+    }
+    return boxscore;
   } catch {
     return null;
   }

@@ -181,6 +181,7 @@ export async function GET(req: Request) {
   }
 
   const matchPicks: Array<{ fixture: FixtureLite; picks: AccaPick[] }> = [];
+  let sourceRejectedMatches = 0;
 
   // Hard ceiling on the analysis phase. The engine can run on null summaries
   // (that is the fail-soft path), so spending 90s fetching summaries that will
@@ -196,6 +197,12 @@ export async function GET(req: Request) {
           ? await fetchSummary(fx.leagueSlug, fx.id)
           : null;
       const prediction = await runEngineFromRealWithProfiles(fx, summary, null, rankingMode);
+      // Accumulator legs are advertised as betting picks; rank-only evidence
+      // is intentionally insufficient for a leg.
+      if (!prediction.deepStats?.provenance?.advancedEvidence.qualified) {
+        sourceRejectedMatches++;
+        continue;
+      }
       const isElite = ELITE_SLUGS.has(fx.leagueSlug);
 
       const odds: BookmakerOdds | null = summary?.odds
@@ -253,7 +260,14 @@ export async function GET(req: Request) {
   }
 
   if (matchPicks.length < 2) {
-    return Response.json({ accumulators: [], totalMatchesAnalysed: matchPicks.length });
+    return Response.json({
+      accumulators: [],
+      totalMatchesAnalysed: matchPicks.length,
+      sourceRejectedMatches,
+      message: sourceRejectedMatches > 0
+        ? "No accumulator legs: the available matches did not meet the field-attributed advanced-stat evidence gate."
+        : "Not enough eligible upcoming matches.",
+    });
   }
 
   const accumulators: Accumulator[] = [];
@@ -349,6 +363,7 @@ export async function GET(req: Request) {
   const payload = {
     accumulators,
     totalMatchesAnalysed: matchPicks.length,
+    sourceRejectedMatches,
     highHitCount: accumulators.filter((a) => a.type === "highhit").length,
     valueCount: accumulators.filter((a) => a.type === "value").length,
     // Non-empty means these slips were shown but not saved for tracking.

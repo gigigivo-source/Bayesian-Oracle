@@ -44,6 +44,7 @@ export async function GET() {
     .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
     .slice(0, 20);
 
+  let sourceRejectedMatches = 0;
   const picks: Array<{
     match: string;
     league: string;
@@ -58,6 +59,12 @@ export async function GET() {
     try {
       const sum  = await fetchSummary(fx.leagueSlug, fx.id);
       const pred = await runEngineFromRealWithProfiles(fx, sum);
+      // Daily Picks are a betting feed, not a rank-only preview. Require
+      // field-attributed xG/xGA/shots evidence for both teams.
+      if (!pred.deepStats?.provenance?.advancedEvidence.qualified) {
+        sourceRejectedMatches++;
+        continue;
+      }
 
       const odds: BookmakerOdds | null = sum?.odds
         ? {
@@ -131,5 +138,13 @@ export async function GET() {
   }
 
   const today = new Date().toISOString().slice(0, 10);
-  return Response.json({ date: today, totalMatches: picks.length, picks });
+  return Response.json({
+    date: today,
+    totalMatches: picks.length,
+    sourceRejectedMatches,
+    ...(picks.length === 0 && sourceRejectedMatches > 0
+      ? { message: "No betting picks: eligible matches lacked the required field-attributed xG/xGA/shots evidence." }
+      : {}),
+    picks,
+  });
 }

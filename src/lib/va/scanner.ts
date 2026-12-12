@@ -118,12 +118,16 @@ function attachXgToSummary(summary: MatchSummary | null, xg: VaXgAttachment): Ma
           __awayXg: xg.awayXg,
           __homeXgSource: xg.source,
           __awayXgSource: xg.source,
+          __homeXgSamples: xg.homeSamples,
+          __awayXgSamples: xg.awaySamples,
         })
       : {
           __homeXg: xg.homeXg,
           __awayXg: xg.awayXg,
           __homeXgSource: xg.source,
           __awayXgSource: xg.source,
+          __homeXgSamples: xg.homeSamples,
+          __awayXgSamples: xg.awaySamples,
         }
   ) as MatchSummary;
 }
@@ -722,6 +726,11 @@ async function runScan(
     } catch {
       continue;
     }
+    if (!engineResult.deepStats?.provenance?.advancedEvidence.qualified) {
+      const missing = engineResult.deepStats?.provenance?.advancedEvidence.missing.join(", ") || "source attribution";
+      console.log(`[VA] Skipping ${fx.home.name} vs ${fx.away.name}: betting evidence gate not met (${missing})`);
+      continue;
+    }
     const markets = engineResult.markets ?? [];
     marketsEvaluated += markets.length;
 
@@ -1289,6 +1298,11 @@ export async function runBacktestScan(
         engineResult = legacyEngine(fx, null);
       }
     } catch {
+      continue;
+    }
+    if (!engineResult.deepStats?.provenance?.advancedEvidence.qualified) {
+      const missing = engineResult.deepStats?.provenance?.advancedEvidence.missing.join(", ") || "source attribution";
+      console.log(`[VA] Skipping ${fx.home.name} vs ${fx.away.name}: betting evidence gate not met (${missing})`);
       continue;
     }
     const markets = engineResult.markets ?? [];

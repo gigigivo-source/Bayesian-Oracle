@@ -46,21 +46,29 @@ async function fetchBoxscore(slug: string, eventId: string): Promise<Record<stri
     if (!teams || teams.length < 2) return null;
     const parse = (stats: BoxstatEntry[] = []) => {
       const m: Record<string, number> = {};
-      for (const s of stats) m[s.name] = parseFloat(s.displayValue) || 0;
+      for (const s of stats) {
+        const value = Number.parseFloat(s.displayValue);
+        if (Number.isFinite(value) && value >= 0) m[s.name] = value;
+      }
       return m;
     };
     const h = parse(teams[0]?.statistics); const a = parse(teams[1]?.statistics);
-    return {
-      homeShots: h.totalShots ?? 0, awayShots: a.totalShots ?? 0,
-      homeSot: h.shotsOnTarget ?? 0, awaySot: a.shotsOnTarget ?? 0,
-      homeCorners: h.wonCorners ?? 0, awayCorners: a.wonCorners ?? 0,
-      homeCards: h.yellowCards ?? 0, awayCards: a.yellowCards ?? 0,
-      homeOffsides: h.offsides ?? 0, awayOffsides: a.offsides ?? 0,
-      homeSaves: h.saves ?? 0, awaySaves: a.saves ?? 0,
-      homeInterceptions: h.interceptions ?? 0, awayInterceptions: a.interceptions ?? 0,
-      homeFouls: h.foulsCommitted ?? 0, awayFouls: a.foulsCommitted ?? 0,
-      homeRedCards: h.redCards ?? 0, awayRedCards: a.redCards ?? 0,
-    };
+    const fields: Array<[string, number | undefined]> = [
+      ["homeShots", h.totalShots], ["awayShots", a.totalShots],
+      ["homeSot", h.shotsOnTarget], ["awaySot", a.shotsOnTarget],
+      ["homeCorners", h.wonCorners], ["awayCorners", a.wonCorners],
+      ["homeCards", h.yellowCards], ["awayCards", a.yellowCards],
+      ["homeOffsides", h.offsides], ["awayOffsides", a.offsides],
+      ["homeSaves", h.saves], ["awaySaves", a.saves],
+      ["homeInterceptions", h.interceptions], ["awayInterceptions", a.interceptions],
+      ["homeFouls", h.foulsCommitted], ["awayFouls", a.foulsCommitted],
+      ["homeRedCards", h.redCards], ["awayRedCards", a.redCards],
+    ];
+    const boxscore: Record<string, number> = {};
+    for (const [key, value] of fields) {
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) boxscore[key] = value;
+    }
+    return boxscore;
   } catch { return null; }
 }
 
