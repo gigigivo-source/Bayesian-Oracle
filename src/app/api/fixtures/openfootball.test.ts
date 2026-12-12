@@ -33,6 +33,7 @@ vi.mock("@/lib/espn", async () => {
 });
 
 vi.mock("@/lib/httpClient", () => ({
+  ESPN_REQUEST_BUDGET_MS: 15_000,
   resilientJson: vi.fn(),
 }));
 

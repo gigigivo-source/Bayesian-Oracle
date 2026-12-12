@@ -23,6 +23,7 @@ import {
   createUniversalAskOrchestrator,
   MAX_SOURCE_TIMEOUT_MS,
   type MockSourceAdapter,
+  type OracleAskHandle,
   type OracleVersionedResult,
   type OracleOrchestratorEvent,
 } from "./oracleOrchestrator";
@@ -136,6 +137,10 @@ export interface OracleStatsFetchOptions {
   force?: boolean;
   /** Initial-response deadline; all adapters still have a 3000 ms hard cap. */
   global_deadline_ms?: number;
+  /** Return after the first validated provider observation instead of waiting for completion. */
+  return_initial_on_first_result?: boolean;
+  /** Register the remaining bounded provider walk as post-response background work. */
+  on_background_task?: (task: Promise<void>) => void;
   /** Offline/test source mesh; when present, no registered provider or Academy adapter is constructed. */
   provider_adapters?: readonly OracleStatsProviderAdapter[];
   /** Owning route deadline; aborts active provider HTTP calls and preserves deferred lifecycle. */
@@ -811,7 +816,9 @@ export async function fetchOracleStats(
   options: OracleStatsFetchOptions = {},
 ): Promise<OracleStatsFetchResult> {
   const cacheKey = oracleStatsCacheKey(match, options);
-  const cacheEnabled = options.provider_adapters === undefined && options.signal === undefined;
+  const cacheEnabled = options.provider_adapters === undefined &&
+    options.signal === undefined &&
+    options.return_initial_on_first_result !== true;
   if (cacheEnabled && !options.force) {
     const cached = peekOracleStats(match, options);
     if (cached) return cached;
@@ -883,20 +890,24 @@ async function runOracleStatsAsk(
     ...(academyAdapter ? [academyAdapter] : []),
   ];
 
-  let versioned: OracleVersionedResult;
   const orchestratorStartedAt = Date.now();
   console.log("[DIAGNOSTIC] oracleOrchestrator.ask starting", {
     eventId: identity.canonical_event_id,
     requestedFields: ORACLE_TEAM_METRIC_FIELDS,
     sources: adapters.map((adapter) => adapter.source_name),
     initialDeadlineMs: Math.max(1, options.global_deadline_ms ?? DEFAULT_INITIAL_DEADLINE_MS),
+    returnInitialOnFirstResult: options.return_initial_on_first_result === true,
   });
+  let handle: OracleAskHandle;
   try {
-    const handle = oracleOrchestrator.ask(
+    handle = oracleOrchestrator.ask(
       { fixture: identity, requested_fields: ORACLE_TEAM_METRIC_FIELDS },
       adapters,
       {
         global_deadline_ms: Math.max(1, options.global_deadline_ms ?? DEFAULT_INITIAL_DEADLINE_MS),
+        ...(options.return_initial_on_first_result
+          ? { resolve_initial_on_first_observation: true }
+          : {}),
         signal: options.signal,
         on_event: (event) => {
           events.push(event);
@@ -912,17 +923,6 @@ async function runOracleStatsAsk(
     );
     console.log("[DIAGNOSTIC] oracleOrchestrator.ask returned handle", {
       eventId: identity.canonical_event_id,
-      durationMs: Date.now() - orchestratorStartedAt,
-    });
-    // Wait for every eligible bounded wave so the public/UI response never
-    // confuses an interim Deferred state with exhausted/N/A. `initial` remains
-    // available for future streaming endpoints that can publish v1 immediately.
-    versioned = await handle.completion;
-    console.log("[DIAGNOSTIC] oracleOrchestrator completion resolved", {
-      eventId: identity.canonical_event_id,
-      version: versioned.version,
-      initialDeadlineExpired: versioned.initial_deadline_expired,
-      requestedFields: versioned.requested_fields,
       durationMs: Date.now() - orchestratorStartedAt,
     });
   } catch (error) {
@@ -956,45 +956,106 @@ async function runOracleStatsAsk(
     };
   }
 
-  const merged = mergeLegacyPayloads(match, identity, payloads, versioned.fields, priority);
-  const academyWasConsidered = events.some((event) =>
-    (event.type === "source-started" || event.type === "source-skipped") &&
-    event.source_name === ORACLE_ACADEMY_SOURCE,
-  );
-  const attemptOrder = academyWasConsidered ? [...priority, ORACLE_ACADEMY_SOURCE] : priority;
-  const attempts = buildAttempts(
-    attemptOrder,
-    adapters,
-    events,
-    runtimeBySource,
-    payloads,
-    merged.selectedSourceFields,
-  );
-  updateHealth(priority, attempts);
-  recordDiagnostics(cacheKey, merged.stats, attempts);
+  const buildResult = (
+    versioned: OracleVersionedResult,
+    final: boolean,
+  ): OracleStatsFetchResult => {
+    const merged = mergeLegacyPayloads(match, identity, payloads, versioned.fields, priority);
+    const academyWasConsidered = events.some((event) =>
+      (event.type === "source-started" || event.type === "source-skipped") &&
+      event.source_name === ORACLE_ACADEMY_SOURCE,
+    );
+    const attemptOrder = academyWasConsidered ? [...priority, ORACLE_ACADEMY_SOURCE] : priority;
+    const visibleAttemptOrder = final
+      ? attemptOrder
+      : attemptOrder.filter((source) => events.some((event) =>
+          (event.type === "source-succeeded" || event.type === "source-failed" || event.type === "source-skipped") &&
+          event.source_name === source,
+        ));
+    const attempts = buildAttempts(
+      visibleAttemptOrder,
+      adapters,
+      events,
+      runtimeBySource,
+      payloads,
+      merged.selectedSourceFields,
+    );
+    if (final) {
+      updateHealth(priority, attempts);
+      recordDiagnostics(cacheKey, merged.stats, attempts);
+    }
 
-  const fieldFetchMethods = fieldFetchMethodsFor(providerAdapters, merged.fieldSources);
-  const result: OracleStatsFetchResult = {
-    stats: merged.stats,
-    cacheKey,
-    attempts,
-    fieldSources: merged.fieldSources,
-    ...(fieldFetchMethods ? { fieldFetchMethods } : {}),
-    lifecycle: versioned.fields,
-    requested_fields: versioned.requested_fields,
-    version: versioned.version,
-    initial_deadline_expired: versioned.initial_deadline_expired,
-    from_cache: false,
+    const fieldFetchMethods = fieldFetchMethodsFor(providerAdapters, merged.fieldSources);
+    const result: OracleStatsFetchResult = {
+      stats: merged.stats,
+      cacheKey,
+      attempts,
+      fieldSources: merged.fieldSources,
+      ...(fieldFetchMethods ? { fieldFetchMethods } : {}),
+      lifecycle: versioned.fields,
+      requested_fields: versioned.requested_fields,
+      version: versioned.version,
+      initial_deadline_expired: versioned.initial_deadline_expired,
+      from_cache: false,
+    };
+
+    if (final && result.stats && injectedAdapters === undefined && !options.signal?.aborted) {
+      resultCache.set(cacheKey, {
+        result: cloneResult(result, false),
+        expires_at: Date.now() + CACHE_TTL_MS,
+      });
+      pruneCache();
+    }
+    return result;
   };
 
-  if (result.stats && injectedAdapters === undefined && options.signal === undefined) {
-    resultCache.set(cacheKey, {
-      result: cloneResult(result, false),
-      expires_at: Date.now() + CACHE_TTL_MS,
+  if (options.return_initial_on_first_result) {
+    const backgroundTask = handle.completion
+      .then((completed) => {
+        buildResult(completed, true);
+        console.log("[DIAGNOSTIC] oracleOrchestrator background completion resolved", {
+          eventId: identity.canonical_event_id,
+          version: completed.version,
+          initialDeadlineExpired: completed.initial_deadline_expired,
+          requestedFields: completed.requested_fields,
+          durationMs: Date.now() - orchestratorStartedAt,
+        });
+      })
+      .catch((error: unknown) => {
+        console.error("[DIAGNOSTIC] oracleOrchestrator background completion failed", {
+          eventId: identity.canonical_event_id,
+          durationMs: Date.now() - orchestratorStartedAt,
+          error,
+        });
+      });
+    try {
+      options.on_background_task?.(backgroundTask);
+    } catch (error) {
+      console.error("[DIAGNOSTIC] oracle background task registration failed", error);
+    }
+
+    const initial = await handle.initial;
+    const initialResult = buildResult(initial, false);
+    console.log("[DIAGNOSTIC] oracleOrchestrator first real result returned", {
+      eventId: identity.canonical_event_id,
+      version: initial.version,
+      deadlineExpired: initial.initial_deadline_expired,
+      hasStats: initialResult.stats !== null,
+      sources: initialResult.stats?.metadata.sources ?? [],
+      durationMs: Date.now() - orchestratorStartedAt,
     });
-    pruneCache();
+    return initialResult;
   }
-  return result;
+
+  const completed = await handle.completion;
+  console.log("[DIAGNOSTIC] oracleOrchestrator completion resolved", {
+    eventId: identity.canonical_event_id,
+    version: completed.version,
+    initialDeadlineExpired: completed.initial_deadline_expired,
+    requestedFields: completed.requested_fields,
+    durationMs: Date.now() - orchestratorStartedAt,
+  });
+  return buildResult(completed, true);
 }
 
 function pruneCache(): void {

@@ -1,3 +1,4 @@
+import { after } from "next/server";
 import { db } from "@/db";
 import {
   predictions,
@@ -8,6 +9,7 @@ import {
   type NewValueBet,
 } from "@/db/schema";
 import { fetchSummary, type FixtureLite } from "@/lib/espn";
+import { ESPN_REQUEST_BUDGET_MS, resilientJson } from "@/lib/httpClient";
 import type { RankingMode } from "@/lib/engine/selector";
 import { resolveRankingMode } from "@/lib/engine/selector";
 import { runEngineFromRealWithProfiles, evaluateFinishedMatch } from "@/lib/engine";
@@ -28,7 +30,7 @@ export const dynamic = "force-dynamic";
 /** Application-level cutoff returns partial data at 15 seconds; this is the platform hard ceiling. */
 export const maxDuration = 60;
 
-const MATCH_ROUTE_DEADLINE_MS = 15_000;
+const MATCH_ROUTE_DEADLINE_MS = ESPN_REQUEST_BUDGET_MS;
 
 type RouteFieldStatus = "complete" | "deferred" | "failed";
 interface RouteFieldLifecycle {
@@ -152,13 +154,18 @@ async function fetchBoxscore(
 ): Promise<Record<string, number> | null> {
   if (signal?.aborted) return null;
   try {
-    const res = await fetch(`${ESPN_BASE}/${slug}/summary?event=${eventId}`, {
-      next: { revalidate: 300 },
-      signal,
-    });
-    if (!res.ok || signal?.aborted) return null;
-    const data = await res.json() as EspnBoxscoreResponse;
-    if (signal?.aborted) return null;
+    const data = await resilientJson<EspnBoxscoreResponse>(
+      `${ESPN_BASE}/${slug}/summary?event=${eventId}`,
+      {
+        revalidate: 300,
+        cacheTtlMs: 300_000,
+        retries: 0,
+        timeoutMs: ESPN_REQUEST_BUDGET_MS,
+        totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
+        signal,
+      },
+    );
+    if (!data || signal?.aborted) return null;
     const teams = data.boxscore?.teams;
     if (!teams || teams.length < 2) return null;
 
@@ -237,6 +244,7 @@ async function runEngineForMode(
   rankingMode: RankingMode,
   enrichment: RealMatchEnrichment,
   signal?: AbortSignal,
+  onBackgroundTask?: (task: Promise<void>) => void,
 ): Promise<EngineResult> {
   return runEngineFromRealWithProfiles(
     fixture,
@@ -244,7 +252,7 @@ async function runEngineForMode(
     liveStats,
     rankingMode,
     undefined,
-    { signal, enrichment },
+    { signal, enrichment, onBackgroundTask },
   );
 }
 
@@ -474,12 +482,18 @@ async function enrichBookmakerOdds(
 
   // ── Bookmaker odds — layer 2: ESPN pickcenter (richer, line history) ─────────
   try {
-    const summaryRes = signal?.aborted ? null : await fetch(
+    const raw = signal?.aborted ? null : await resilientJson<EspnSummaryWithPickcenter>(
       `${ESPN_BASE}/${fixture.leagueSlug}/summary?event=${fixture.id}`,
-      { next: { revalidate: 300 }, signal },
+      {
+        revalidate: 300,
+        cacheTtlMs: 300_000,
+        retries: 0,
+        timeoutMs: ESPN_REQUEST_BUDGET_MS,
+        totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
+        signal,
+      },
     );
-    if (summaryRes?.ok) {
-      const raw = await summaryRes.json() as EspnSummaryWithPickcenter;
+    if (raw) {
       const pc  = raw.pickcenter?.[0];
       if (pc) {
         bookOdds = {
@@ -1312,7 +1326,15 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
       const modeStartedAt = Date.now();
       console.log("[DIAGNOSTIC] /api/match engine mode started", { eventId: fixture.id, mode });
       try {
-        const result = await runEngineForMode(fixture, summary, liveStats, mode, sharedEnrichment, signal);
+        const result = await runEngineForMode(
+          fixture,
+          summary,
+          liveStats,
+          mode,
+          sharedEnrichment,
+          signal,
+          (task) => after(() => task),
+        );
         if (signal.aborted) return;
         predictions.set(mode, result);
         console.log("[DIAGNOSTIC] /api/match engine mode completed", {

@@ -146,6 +146,8 @@ export interface OracleVersionedResult {
 export interface OracleAskOptions {
   /** Initial-response budget in milliseconds; background enrichment continues. */
   global_deadline_ms: number;
+  /** Resolve the initial snapshot as soon as the first source returns valid real evidence. */
+  resolve_initial_on_first_observation?: boolean;
   /** Optional owning request deadline; aborts active adapters and defers unresolved fields. */
   signal?: AbortSignal;
   on_event?: (event: OracleOrchestratorEvent) => void;
@@ -153,7 +155,7 @@ export interface OracleAskOptions {
 }
 
 export interface OracleAskHandle {
-  /** Resolves at the end of the first wave or the global initial-response budget. */
+  /** Resolves on the first validated observation when opted in; otherwise at wave end/deadline. */
   initial: Promise<OracleVersionedResult>;
   /** Resolves after all eligible waves finish; it may be the v1 object or v2. */
   completion: Promise<OracleVersionedResult>;
@@ -587,6 +589,22 @@ export function createUniversalAskOrchestrator(
         };
       };
 
+      let initialResult: OracleVersionedResult | undefined;
+      const publishInitial = (initialDeadlineExpired: boolean): OracleVersionedResult => {
+        if (initialResult) return initialResult;
+        const result = buildSnapshot(1, initialDeadlineExpired);
+        initialResult = result;
+        safeEmit(askOptions, {
+          type: "initial-result",
+          version: 1,
+          deadline_expired: initialDeadlineExpired,
+          field_statuses: fieldStatusMap(result.fields, requestedFields),
+        });
+        safePublish(askOptions, result);
+        resolveInitial(result);
+        return result;
+      };
+
       const runSource = async (
         scheduled: ScheduledSource,
         waveNumber: number,
@@ -753,6 +771,9 @@ export function createUniversalAskOrchestrator(
               source_name: adapter.source_name,
               fields: validFields,
             });
+            if (askOptions.resolve_initial_on_first_observation) {
+              publishInitial(false);
+            }
           } else {
             const uniqueReasons = [...new Set(fieldFailureReasons.values())];
             const reason = uniqueReasons.length === 1 ? uniqueReasons[0] : "provider-no-data";
@@ -905,10 +926,25 @@ export function createUniversalAskOrchestrator(
       const execute = async (): Promise<void> => {
         const requestSignal = askOptions.signal;
         let deadlineExpired = false;
-        let firstWavePromise: Promise<void> = Promise.resolve();
+        let firstResult: OracleVersionedResult;
 
-        if (waves.length > 0) {
-          firstWavePromise = runWave(waves[0], 1);
+        if (askOptions.resolve_initial_on_first_observation) {
+          // In early-render mode, keep walking ordered waves until the first
+          // validated observation, the initial budget, or the owning request
+          // deadline. A fast failure in wave one must not hide later real data.
+          const sourceWalk = async (): Promise<void> => {
+            for (let index = 0; index < waves.length; index += 1) {
+              if (requestSignal?.aborted) break;
+              await runWave(waves[index], index + 1);
+            }
+            if (!requestSignal?.aborted) {
+              for (let index = 0; index < fallbackSources.length; index += 1) {
+                if (requestSignal?.aborted) break;
+                await runFallback(fallbackSources[index], waves.length + index + 1);
+              }
+            }
+          };
+          const sourceWalkPromise = sourceWalk();
           let deadlineHandle: ReturnType<typeof setTimeout> | undefined;
           let removeGlobalDeadlineListener = () => {};
           const configuredDeadline = new Promise<"deadline">((resolve) => {
@@ -922,41 +958,65 @@ export function createUniversalAskOrchestrator(
                 if (requestSignal.aborted) onAbort();
               })
             : new Promise<never>(() => {});
-          const firstWaveFinished = firstWavePromise.then(() => "wave-finished" as const);
-          const winner = await Promise.race([firstWaveFinished, configuredDeadline, globalDeadline]);
+          const sourceWalkFinished = sourceWalkPromise.then(() => "walk-finished" as const);
+          const initialPublished = initial.then(() => "initial-published" as const);
+          const winner = await Promise.race([
+            sourceWalkFinished,
+            configuredDeadline,
+            globalDeadline,
+            initialPublished,
+          ]);
           deadlineExpired = winner === "deadline" || Boolean(requestSignal?.aborted);
           if (deadlineHandle !== undefined) clearTimeout(deadlineHandle);
           removeGlobalDeadlineListener();
-        }
+          deadlineExpired = deadlineExpired || Boolean(requestSignal?.aborted);
+          firstResult = initialResult ?? publishInitial(deadlineExpired);
+          await sourceWalkPromise;
+        } else {
+          let firstWavePromise: Promise<void> = Promise.resolve();
+          if (waves.length > 0) {
+            firstWavePromise = runWave(waves[0], 1);
+            let deadlineHandle: ReturnType<typeof setTimeout> | undefined;
+            let removeGlobalDeadlineListener = () => {};
+            const configuredDeadline = new Promise<"deadline">((resolve) => {
+              deadlineHandle = setTimeout(() => resolve("deadline"), askOptions.global_deadline_ms);
+            });
+            const globalDeadline = requestSignal
+              ? new Promise<"deadline">((resolve) => {
+                  const onAbort = () => resolve("deadline");
+                  removeGlobalDeadlineListener = () => requestSignal.removeEventListener("abort", onAbort);
+                  requestSignal.addEventListener("abort", onAbort, { once: true });
+                  if (requestSignal.aborted) onAbort();
+                })
+              : new Promise<never>(() => {});
+            const firstWaveFinished = firstWavePromise.then(() => "wave-finished" as const);
+            const winner = await Promise.race([firstWaveFinished, configuredDeadline, globalDeadline]);
+            deadlineExpired = winner === "deadline" || Boolean(requestSignal?.aborted);
+            if (deadlineHandle !== undefined) clearTimeout(deadlineHandle);
+            removeGlobalDeadlineListener();
+          }
 
-        deadlineExpired = deadlineExpired || Boolean(askOptions.signal?.aborted);
-        const initialResult = buildSnapshot(1, deadlineExpired);
-        safeEmit(askOptions, {
-          type: "initial-result",
-          version: 1,
-          deadline_expired: deadlineExpired,
-          field_statuses: fieldStatusMap(initialResult.fields, requestedFields),
-        });
-        safePublish(askOptions, initialResult);
-        resolveInitial(initialResult);
+          deadlineExpired = deadlineExpired || Boolean(requestSignal?.aborted);
+          firstResult = initialResult ?? publishInitial(deadlineExpired);
 
-        // The orchestrator's initial-response budget may allow later bounded
-        // waves, but an owning route abort stops all outstanding provider work.
-        await firstWavePromise;
-        for (let index = 1; index < waves.length; index += 1) {
-          if (askOptions.signal?.aborted) break;
-          await runWave(waves[index], index + 1);
-        }
-        if (!askOptions.signal?.aborted) {
-          for (let index = 0; index < fallbackSources.length; index += 1) {
-            if (askOptions.signal?.aborted) break;
-            await runFallback(fallbackSources[index], waves.length + index + 1);
+          // The ordinary initial-response budget may allow later bounded waves,
+          // but an owning route abort stops all outstanding provider work.
+          await firstWavePromise;
+          for (let index = 1; index < waves.length; index += 1) {
+            if (requestSignal?.aborted) break;
+            await runWave(waves[index], index + 1);
+          }
+          if (!requestSignal?.aborted) {
+            for (let index = 0; index < fallbackSources.length; index += 1) {
+              if (requestSignal?.aborted) break;
+              await runFallback(fallbackSources[index], waves.length + index + 1);
+            }
           }
         }
 
-        const finalState = buildSnapshot(2, deadlineExpired || Boolean(askOptions.signal?.aborted));
-        if (!statesDiffer(initialResult, finalState)) {
-          resolveCompletion(initialResult);
+        const finalState = buildSnapshot(2, deadlineExpired || Boolean(requestSignal?.aborted));
+        if (!statesDiffer(firstResult, finalState)) {
+          resolveCompletion(firstResult);
           return;
         }
 

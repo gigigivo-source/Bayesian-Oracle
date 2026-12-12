@@ -9,6 +9,8 @@ const harness = vi.hoisted(() => ({
   calls: [] as string[],
   failAll: false,
   failWith403: false,
+  understatResponse: undefined as Promise<Response> | undefined,
+  onUnderstatRequest: undefined as (() => void) | undefined,
   payloads: {
     SportScore: {
       home: {
@@ -94,12 +96,19 @@ beforeEach(() => {
   harness.calls.length = 0;
   harness.failAll = false;
   harness.failWith403 = false;
+  harness.understatResponse = undefined;
+  harness.onUnderstatRequest = undefined;
   historyMocks.loadHistoricalMatches.mockReset().mockResolvedValue({ matches: [] });
   vi.stubEnv("SOCCERDATA_BYPASS_URL", "");
   vi.stubEnv("QIUXIAOCE_BYPASS_URL", "");
-  vi.stubGlobal("fetch", vi.fn(async () => harness.failWith403
-    ? new Response("Forbidden", { status: 403 })
-    : new Response("{\"ok\":true}", { status: 200 })));
+  vi.stubGlobal("fetch", vi.fn(async (input) => {
+    if (harness.failWith403) return new Response("Forbidden", { status: 403 });
+    if (String(input).includes("Understat") && harness.understatResponse) {
+      harness.onUnderstatRequest?.();
+      return harness.understatResponse;
+    }
+    return new Response("{\"ok\":true}", { status: 200 });
+  }));
 });
 
 afterEach(() => {
@@ -164,6 +173,37 @@ describe("oracleStatsService production compatibility path", () => {
       .toBe("no-historical-baseline");
     expect(harness.calls.sort()).toEqual(["SportScore", "Understat"]);
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns first real stats to the Oracle and caches later source enrichment in background", async () => {
+    let notifyUnderstatStarted!: () => void;
+    const understatStarted = new Promise<void>((resolve) => { notifyUnderstatStarted = resolve; });
+    let resolveUnderstat!: (response: Response) => void;
+    harness.understatResponse = new Promise<Response>((resolve) => { resolveUnderstat = resolve; });
+    harness.onUnderstatRequest = notifyUnderstatStarted;
+    let backgroundTask: Promise<void> | undefined;
+
+    const initial = await fetchOracleStats(QUERY, {
+      force: true,
+      return_initial_on_first_result: true,
+      on_background_task: (task) => { backgroundTask = task; },
+    });
+    await understatStarted;
+
+    expect(initial.stats?.home.xg).toBe(1.3);
+    expect(initial.stats?.away.xg).toBe(0.9);
+    expect(initial.lifecycle.team_xG?.status).toBe("observed");
+    expect(initial.attempts.map(({ source }) => source)).toEqual(["SportScore"]);
+    expect(backgroundTask).toBeDefined();
+    expect(harness.calls).toContain("Understat");
+
+    resolveUnderstat(new Response("{\"ok\":true}", { status: 200 }));
+    if (!backgroundTask) throw new Error("Expected the background completion task to be registered.");
+    await backgroundTask;
+
+    const completed = peekOracleStats(QUERY);
+    expect(completed?.attempts.map(({ source }) => source)).toContain("Understat");
+    expect(completed?.lifecycle.team_xG?.status).toBe("conflicting");
   });
 
   it("reorders historical priority without excluding sources and keeps cache reads isolated", async () => {
