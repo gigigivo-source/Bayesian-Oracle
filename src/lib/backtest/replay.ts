@@ -337,17 +337,6 @@ function resultStatsFromBoxScore(
   return stats;
 }
 
-function asRealMarketPrices(quotes: readonly HistoricalOddsQuote[]) {
-  return quotes.map((quote) => ({
-    source: quote.source,
-    bookmaker: quote.bookmaker,
-    marketLabel: quote.market_label,
-    selection: quote.selection,
-    line: quote.line,
-    decimalOdds: quote.decimal_odds,
-  }));
-}
-
 function resultAfterSettlementGrace(fixture: HistoricalFixture): number {
   const knownFinishedMatchCutoff = Date.parse(fixture.kickoff_at) + 28 * 60 * 60 * 1_000;
   return Math.max(Date.now(), knownFinishedMatchCutoff);
@@ -408,11 +397,10 @@ export async function runBacktest(
   for (const fixture of dataset.fixtures) {
     const lifecycle = await askForHistoricalData(fixture, options);
     oracleRequests += 1;
-    const { stats, field_sources: fieldSources } = oracleStatsFromLifecycle(fixture, lifecycle);
+    const { stats } = oracleStatsFromLifecycle(fixture, lifecycle);
     const fixtureQuotes = quotesByFixture.get(fixture.id) ?? [];
     const decisionQuotes = latestQuotesByMarket(fixtureQuotes.filter((quote) => quote.phase === "decision"));
     const closingQuotes = latestQuotesByMarket(fixtureQuotes.filter((quote) => quote.phase === "closing"));
-    const decisionPrices = asRealMarketPrices(decisionQuotes);
     const oracleFixture = asFixtureLite(fixture);
 
     const prediction = options.prediction_adapter
@@ -425,9 +413,6 @@ export async function runBacktest(
         })
       : runOracle(oracleFixture, undefined, null, stats, {
           rankingMode: options.ranking_mode,
-          marketPrices: decisionPrices,
-          statsFieldSources: fieldSources,
-          statsFieldLifecycle: lifecycle.fields,
         });
 
     const picks = qualifiedPicks(prediction);

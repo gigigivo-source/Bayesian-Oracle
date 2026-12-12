@@ -175,8 +175,8 @@ export const DEFAULT_SEASONS = 3;
 export const MIN_USEFUL_MATCHES = 100;
 const DEFAULT_MAX_MATCHES = 6_000;
 const DEFAULT_ESPN_LOOKBACK_DAYS = 400;
-const CSV_TIMEOUT_MS = 15_000;
-const GITHUB_TIMEOUT_MS = 15_000;
+const CSV_TIMEOUT_MS = 25_000;
+const GITHUB_TIMEOUT_MS = 20_000;
 const CSV_MAX_ROWS = 20_000;
 const CACHE_TTL_MS = 30 * 60_000;
 
@@ -811,7 +811,6 @@ export function fullTimeScore(score: unknown): [number, number] | null {
 export async function loadMatchesFromOpenfootball(
   leagueSlug: string | null,
   seasons: string[],
-  signal?: AbortSignal,
 ): Promise<{ matches: HistoricalMatch[]; notes: string[] }> {
   const repo = process.env.HISTORICAL_OPENFOOTBALL_REPO ?? OPENFOOTBALL_REPO;
   const code = leagueSlug ? OPENFOOTBALL_CODES[leagueSlug] : undefined;
@@ -822,13 +821,11 @@ export async function loadMatchesFromOpenfootball(
   const matches: HistoricalMatch[] = [];
   const notes: string[] = [];
   for (const season of seasons) {
-    if (signal?.aborted) break;
     const url = `https://api.github.com/repos/${repo}/contents/${season}/${code}.json`;
     const response = await fetchWithTimeout(url, {
       text: true,
       timeoutMs: GITHUB_TIMEOUT_MS,
       headers: { Accept: "application/vnd.github.raw+json" },
-      signal,
     });
     if (response.status !== "ok" || typeof response.data !== "string") {
       notes.push(`${season}: ${response.status}`);

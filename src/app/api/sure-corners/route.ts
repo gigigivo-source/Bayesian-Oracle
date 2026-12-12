@@ -1961,7 +1961,7 @@ export async function GET(req: Request): Promise<Response> {
         const enrichedMatch: SureCornerMatch | null = evaluation.match
           ? {
               ...evaluation.match,
-              statsFieldLifecycle: prediction.statsFieldLifecycle ?? statsBundle.lifecycle,
+              statsFieldLifecycle: statsBundle.lifecycle,
             }
           : null;
         return enrichedMatch;

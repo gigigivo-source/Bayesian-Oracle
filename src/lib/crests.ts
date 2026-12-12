@@ -200,8 +200,8 @@ async function crestsForLeague(leagueSlug: string): Promise<Map<string, string>>
       headers: { "x-apisports-key": apifKey() },
       revalidate: 86_400,
       cacheTtlMs: LEAGUE_CREST_TTL_MS,
-      timeoutMs: 15_000,
-      totalTimeoutMs: 15_000,
+      timeoutMs: 8_000,
+      totalTimeoutMs: 12_000,
     },
   );
 
@@ -251,7 +251,7 @@ async function lookupTheSportsDb(teamName: string): Promise<string | null> {
   await waitForTsdbSlot();
   const data = await resilientJson<TsdbTeamSearch>(
     `${TSDB_BASE()}/api/v1/json/${TSDB_KEY()}/searchteams.php?t=${encodeURIComponent(teamName)}`,
-    { revalidate: 86_400, cacheTtlMs: TSDB_TTL_MS, timeoutMs: 15_000, totalTimeoutMs: 15_000 },
+    { revalidate: 86_400, cacheTtlMs: TSDB_TTL_MS, timeoutMs: 8_000, totalTimeoutMs: 10_000 },
   );
 
   const badge =

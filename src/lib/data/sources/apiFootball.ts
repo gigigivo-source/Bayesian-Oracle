@@ -975,7 +975,7 @@ export async function checkApiFootballKey(opts?: {
   const url = `${base()}/status`;
   const res = await fetchWithTimeout(url, {
     headers: { "x-apisports-key": key },
-    timeoutMs: opts?.timeoutMs ?? 15_000,
+    timeoutMs: opts?.timeoutMs ?? 10_000,
   });
 
   if (res.status === "ok") {
@@ -1006,7 +1006,7 @@ export async function checkApiFootballKey(opts?: {
   }
 
   // Got an HTTP answer (403 / 401 / other) — log the exact body.
-  const body = await fetchErrorBody(url, { "x-apisports-key": key }, 15_000);
+  const body = await fetchErrorBody(url, { "x-apisports-key": key }, 8_000);
   const { errors, resultsCount } = body ? parseApiFootballBody(body) : { errors: [], resultsCount: null };
   log(`[API-Football] key check: REJECTED — HTTP ${httpStatus ?? "?"}, body: ${body ?? "<empty>"}`);
   if (errors.length) log(`[API-Football] key check: API errors: ${errors.join("; ")}`);

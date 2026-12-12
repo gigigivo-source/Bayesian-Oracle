@@ -12,13 +12,7 @@
 //
 // Each source is fail-soft: if one is down/missing, the mesh uses the rest.
 
-import {
-  buildTeamStatProfile,
-  type TeamStatField,
-  type TeamStatFieldSources,
-  type TeamStatProfile,
-  type StatDistribution,
-} from "./sofascore";
+import { buildTeamStatProfile, type TeamStatProfile, type StatDistribution } from "./sofascore";
 import { resilientJson } from "./httpClient";
 import { db } from "@/db";
 import { teamProfiles } from "@/db/schema";
@@ -31,8 +25,8 @@ function fdKey(): string {
   return process.env.FOOTBALL_DATA_KEY ?? "";
 }
 
-async function j<T>(url: string, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<T | null> {
-  return resilientJson<T>(url, { headers, revalidate: 3600, cacheTtlMs: 3600 * 1000, signal });
+async function j<T>(url: string, headers: Record<string, string> = {}): Promise<T | null> {
+  return resilientJson<T>(url, { headers, revalidate: 3600, cacheTtlMs: 3600 * 1000 });
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -51,15 +45,7 @@ export interface ProviderStat {
 export interface MeshProfile extends TeamStatProfile {
   providers:     string[]; // which real sources contributed
   providerCount: number;
-  /** Per-stat contributors; avoids implying every provider filled every field. */
-  fieldProviders: TeamStatFieldSources;
 }
-
-const PROFILE_STAT_FIELDS: TeamStatField[] = [
-  "shots", "sot", "corners", "cards", "fouls", "offsides", "saves", "possession",
-  "passes", "passAccuracy", "crosses", "longBalls", "tackles", "clearances",
-  "interceptions", "blockedShots",
-];
 
 // ─── Provider 2: ESPN Core season per-game aggregates ────────────────────────
 
@@ -75,15 +61,11 @@ interface EspnCoreStats {
 async function espnCoreSeasonStats(
   leagueSlug: string,
   teamId: string,
-  signal?: AbortSignal,
 ): Promise<ProviderStat | null> {
   const yr = new Date().getFullYear();
   for (const season of [yr, yr - 1]) {
-    if (signal?.aborted) return null;
     const d = await j<EspnCoreStats>(
       `${ESPN_CORE}/leagues/${leagueSlug}/seasons/${season}/types/1/teams/${teamId}/statistics/0`,
-      {},
-      signal,
     );
     const cats = d?.splits?.categories;
     if (!cats) continue;
@@ -99,7 +81,7 @@ async function espnCoreSeasonStats(
     const fouls = pick("general",   "foulsCommitted");
     const saves = pick("goalKeeping", "saves");
 
-    if ([shots, sot, fouls, saves].some((value) => value != null && Number.isFinite(value))) {
+    if (shots || sot || fouls || saves) {
       return { provider: "ESPN Core (season)", shots, sot, fouls, saves };
     }
   }
@@ -114,13 +96,9 @@ interface TsdbTeam {
 
 async function tsdbResolve(
   teamName: string,
-  signal?: AbortSignal,
 ): Promise<{ tsdbId?: string; espnId?: string } | null> {
-  if (signal?.aborted) return null;
   const d = await j<TsdbTeam>(
     `${TSDB}/searchteams.php?t=${encodeURIComponent(teamName)}`,
-    {},
-    signal,
   );
   const t = d?.teams?.[0];
   if (!t) return null;
@@ -136,14 +114,11 @@ function blendInto(
   value: number | undefined,
   weight: number,
 ): StatDistribution {
-  if (value === undefined || !Number.isFinite(value)) return dist;
-  if (dist.n <= 0 || dist.mean === null) {
-    return { mean: value, std: Math.abs(value) * 0.3, n: 1 };
-  }
+  if (value === undefined || value <= 0) return dist;
+  if (dist.n === 0) return { mean: value, std: value * 0.3, n: 1 };
   const totalW = 1 + weight;
-  const mean   = (dist.mean + value * weight) / totalW;
-  const std    = dist.std ?? Math.abs(value) * 0.3;
-  return { mean, std, n: dist.n + 1 };
+  const mean   = (dist.mean * 1 + value * weight) / totalW;
+  return { mean, std: dist.std, n: dist.n + 1 };
 }
 
 // ─── Main mesh builder ────────────────────────────────────────────────────────
@@ -157,35 +132,29 @@ export async function buildMeshProfile(
   teamName:   string,
   leagueSlug: string,
   beforeDate?: string,
-  signal?: AbortSignal,
 ): Promise<MeshProfile | null> {
   const providers: string[] = [];
-  if (signal?.aborted) return null;
 
   // Provider 1: ESPN per-match boxscore distributions (primary).
-  const base = await buildTeamStatProfile(teamName, leagueSlug, beforeDate, signal).catch(() => null);
-  if (signal?.aborted) return null;
+  const base = await buildTeamStatProfile(teamName, leagueSlug, beforeDate).catch(() => null);
   if (base) providers.push("ESPN Boxscore");
 
-  // Provider 4: resolve cross-provider IDs via TheSportsDB. Resolution alone
-  // does not contribute match statistics, so it is deliberately not listed in
-  // `providers` (which is reserved for sources that supplied profile data).
-  const ids = await tsdbResolve(teamName, signal).catch(() => null);
-  if (signal?.aborted) return null;
+  // Provider 4: resolve cross-provider IDs via TheSportsDB.
+  const ids = await tsdbResolve(teamName).catch(() => null);
+  if (ids?.espnId || ids?.tsdbId) providers.push("TheSportsDB");
 
   // Provider 2: ESPN Core season aggregates (second independent ESPN signal).
   const espnId = base?.teamId ?? ids?.espnId;
   let core: ProviderStat | null = null;
   // Current season aggregates cannot be reconstructed as of a past cutoff.
   if (espnId && beforeDate === undefined) {
-    core = await espnCoreSeasonStats(leagueSlug, espnId, signal).catch(() => null);
-    if (signal?.aborted) return null;
+    core = await espnCoreSeasonStats(leagueSlug, espnId).catch(() => null);
     if (core) providers.push(core.provider);
   }
 
   if (!base && !core) return null;
 
-  const empty: StatDistribution = { mean: null, std: null, n: 0 };
+  const empty: StatDistribution = { mean: 0, std: 0, n: 0 };
   const start: TeamStatProfile = base ?? {
     teamId:        espnId ?? "",
     samples:       0,
@@ -210,46 +179,17 @@ export async function buildMeshProfile(
       }
     : start;
 
-  const fieldProviders: TeamStatFieldSources = {};
-  const addFieldProvider = (field: TeamStatField, provider: string) => {
-    const sources = fieldProviders[field] ?? [];
-    if (!sources.includes(provider)) fieldProviders[field] = [...sources, provider];
-  };
-  if (base) {
-    for (const field of PROFILE_STAT_FIELDS) {
-      const distribution = base[field];
-      if (distribution.mean !== null && Number.isFinite(distribution.mean) && distribution.n > 0) {
-        addFieldProvider(field, "ESPN Boxscore");
-      }
-    }
-  }
-  if (core) {
-    for (const [field, value] of [
-      ["shots", core.shots], ["sot", core.sot], ["fouls", core.fouls], ["saves", core.saves],
-    ] as const) {
-      if (typeof value === "number" && Number.isFinite(value)) addFieldProvider(field, core.provider);
-    }
-  }
-
   return {
     ...merged,
     samples:       Math.max(merged.samples, core ? 1 : 0),
     providers,
     providerCount: providers.length,
-    fieldProviders,
   };
 }
 
 // ─── DB-cached mesh profile (6-hour TTL) ─────────────────────────────────────
 
 const PROFILE_TTL_MS = 6 * 60 * 60 * 1000;
-
-/**
- * In-process cache used when no database is configured. One entry per
- * (league, team) key, dropped lazily on read — the same 6-hour TTL the
- * Postgres-backed cache uses, with no persistence across restarts.
- */
-const memoryCache = new Map<string, { profile: MeshProfile; expires: number }>();
 
 /**
  * Cached wrapper around buildMeshProfile.
@@ -261,29 +201,17 @@ export async function getCachedMeshProfile(
   teamName:   string,
   leagueSlug: string,
   beforeDate?: string,
-  signal?: AbortSignal,
 ): Promise<MeshProfile | null> {
-  if (signal?.aborted) return null;
   // The persistent profile cache is optional. Without DATABASE_URL the old
   // module-level connection throw made this whole module fail to load; keep the
-  // same fail-soft behaviour now that `@/db` is lazy. The provider walk still
-  // happens — it is cached in-process instead of in Postgres, so a DB-less
-  // deployment (Termux) gets the same 6-hour reuse the DB cache provides.
-  // Bump the cache namespace so profiles without per-stat lineage are rebuilt
-  // rather than being displayed as if their provider list applied to every field.
-  const key = `v2-field-sources|${leagueSlug}|${teamName}`.toLowerCase().trim();
+  // same fail-soft behaviour now that `@/db` is lazy, instead of starting a
+  // provider-network walk that has nowhere to cache its result.
+  if (!process.env.DATABASE_URL) return null;
 
   // Current cache entries are not point-in-time snapshots. Never read or
   // overwrite them for a cutoff request.
-  if (beforeDate !== undefined) return buildMeshProfile(teamName, leagueSlug, beforeDate, signal);
-
-  if (!process.env.DATABASE_URL) {
-    const hit = memoryCache.get(key);
-    if (hit && Date.now() < hit.expires) return hit.profile;
-    const fresh = await buildMeshProfile(teamName, leagueSlug, undefined, signal);
-    if (fresh && !signal?.aborted) memoryCache.set(key, { profile: fresh, expires: Date.now() + PROFILE_TTL_MS });
-    return fresh;
-  }
+  if (beforeDate !== undefined) return buildMeshProfile(teamName, leagueSlug, beforeDate);
+  const key = `${leagueSlug}|${teamName}`.toLowerCase().trim();
 
   // 1. Try cache.
   try {
@@ -293,7 +221,6 @@ export async function getCachedMeshProfile(
       .where(eq(teamProfiles.teamKey, key))
       .orderBy(desc(teamProfiles.updatedAt))
       .limit(1);
-    if (signal?.aborted) return null;
     const row = rows[0];
     if (row && Date.now() - new Date(row.updatedAt).getTime() < PROFILE_TTL_MS) {
       return row.profile as MeshProfile;
@@ -303,9 +230,8 @@ export async function getCachedMeshProfile(
   }
 
   // 2. Fetch fresh from the provider mesh.
-  if (signal?.aborted) return null;
-  const fresh = await buildMeshProfile(teamName, leagueSlug, undefined, signal);
-  if (!fresh || signal?.aborted) return null;
+  const fresh = await buildMeshProfile(teamName, leagueSlug);
+  if (!fresh) return null;
 
   // 3. Persist — best-effort upsert by team key.
   try {
@@ -314,7 +240,6 @@ export async function getCachedMeshProfile(
       .from(teamProfiles)
       .where(eq(teamProfiles.teamKey, key))
       .limit(1);
-    if (signal?.aborted) return null;
 
     if (existing[0]) {
       await db

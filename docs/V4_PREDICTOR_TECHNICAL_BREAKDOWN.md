@@ -116,7 +116,7 @@ There are **three distinct ingestion paths**, and they are not equivalent.
  └─ map to { home, away } short names                       (:265-268)
 ```
 
-The CSV source is `brysonhen/football_matchup_predictor…/E0_2627.csv` fetched from `api.github.com` with `Accept: application/vnd.github.raw+json`, optional `GITHUB_TOKEN`, `AbortSignal.timeout(15_000)`, **30-minute in-process cache** (`RESULTS_TTL_MS`). Parsed by `parseCsv`; columns located **by header name** (`Div`, `Date`, `Time`, `HomeTeam`, `AwayTeam`, `FTHG`, `FTAG`), `Div` filtered to `E0`. Rows with blank or non-integer goals are dropped rather than coerced to 0-0. Dates go through `parseHistoricalDate`, and the date is rebuilt as `${day}T${HH:MM}:00Z` with `15:00` as the default time.
+The CSV source is `brysonhen/football_matchup_predictor…/E0_2627.csv` fetched from `api.github.com` with `Accept: application/vnd.github.raw+json`, optional `GITHUB_TOKEN`, `AbortSignal.timeout(8_000)`, **30-minute in-process cache** (`RESULTS_TTL_MS`). Parsed by `parseCsv`; columns located **by header name** (`Div`, `Date`, `Time`, `HomeTeam`, `AwayTeam`, `FTHG`, `FTAG`), `Div` filtered to `E0`. Rows with blank or non-integer goals are dropped rather than coerced to 0-0. Dates go through `parseHistoricalDate`, and the date is rebuilt as `${day}T${HH:MM}:00Z` with `15:00` as the default time.
 
 A `dns.setDefaultResultOrder("ipv4first")` + merged CA-certificate shim runs at module load (`:24–40`) — a sandbox/CI workaround.
 

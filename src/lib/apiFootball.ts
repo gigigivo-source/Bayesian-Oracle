@@ -5,15 +5,13 @@ function getKey(): string {
   return process.env.API_FOOTBALL_KEY ?? process.env.FOOTBALL_API_KEY ?? "";
 }
 
-async function apiFetch<T>(path: string, signal?: AbortSignal): Promise<T | null> {
-  if (signal?.aborted) return null;
+async function apiFetch<T>(path: string): Promise<T | null> {
   const key = getKey();
   if (!key) return null; // no API-Football key configured → skip (fail-soft)
   try {
     const res = await fetch(`${BASE}${path}`, {
       headers: { "x-apisports-key": key },
       next: { revalidate: 300 },
-      signal,
     });
     if (!res.ok) return null;
     return await res.json() as T;
@@ -80,13 +78,11 @@ interface AfOddsResponse {
 const dateIndexCache = new Map<string, { at: number; fixtures: AfFixtureResponse["response"] }>();
 const DATE_INDEX_TTL_MS = 10 * 60_000;
 
-async function fixturesOnDate(date: string, signal?: AbortSignal): Promise<AfFixtureResponse["response"]> {
-  if (signal?.aborted) return [];
+async function fixturesOnDate(date: string): Promise<AfFixtureResponse["response"]> {
   const hit = dateIndexCache.get(date);
   if (hit && Date.now() - hit.at < DATE_INDEX_TTL_MS) return hit.fixtures;
 
-  const data = await apiFetch<AfFixtureResponse>(`/fixtures?date=${date}`, signal);
-  if (signal?.aborted) return [];
+  const data = await apiFetch<AfFixtureResponse>(`/fixtures?date=${date}`);
   const fixtures = data?.response ?? [];
   if (fixtures.length > 0) dateIndexCache.set(date, { at: Date.now(), fixtures });
   return fixtures;
@@ -101,7 +97,6 @@ export async function searchFixture(
   home: string,
   away: string,
   date: string,
-  signal?: AbortSignal,
 ): Promise<number | null> {
   const wantedHome = normaliseTeamName(home);
   const wantedAway = normaliseTeamName(away);
@@ -111,7 +106,7 @@ export async function searchFixture(
   // the expected home/away orientation; if the provider's spelling differs or
   // the date contains duplicate candidates, fail closed rather than borrowing
   // odds from a plausible-looking but different fixture.
-  const fixtures = await fixturesOnDate(date, signal);
+  const fixtures = await fixturesOnDate(date);
   const matches = fixtures.filter(
     (fixture) =>
       normaliseTeamName(fixture.teams.home.name) === wantedHome &&
@@ -123,9 +118,8 @@ export async function searchFixture(
 /** Get multi-bookmaker odds for a fixture */
 export async function getMultiBookOdds(
   fixtureId: number,
-  signal?: AbortSignal,
 ): Promise<ApiFootballOddsResult | null> {
-  const data = await apiFetch<AfOddsResponse>(`/odds?fixture=${fixtureId}`, signal);
+  const data = await apiFetch<AfOddsResponse>(`/odds?fixture=${fixtureId}`);
   if (!data?.response?.[0]?.bookmakers) return null;
 
   const bookmakers: MultiBookOdds[]  = [];

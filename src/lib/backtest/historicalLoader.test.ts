@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalIdentityForStatsQuery } from "../data/oracleStatsService";
-import { assessAdvancedMetricQualification } from "../engine/qualification";
 import { loadHistoricalBacktestFiles, parseFootballDataCsv, parseStatsBombMatchesJson } from "./historicalLoader";
 import { runBacktest, type BacktestPredictionAdapter } from "./replay";
 
@@ -472,14 +471,14 @@ describe("Phase 8 local historical loader", () => {
       }),
     ]));
 
-    let qualification: ReturnType<typeof assessAdvancedMetricQualification> | null = null;
+    let lifecycleReachedPrediction = false;
     await runBacktest(loaded.dataset, {
       prediction_adapter: ({ stats_lifecycle }) => {
-        qualification = assessAdvancedMetricQualification({ statsFieldLifecycle: stats_lifecycle.fields });
+        lifecycleReachedPrediction = Object.keys(stats_lifecycle.fields).length > 0;
         return null;
       },
     });
-    expect(qualification).toMatchObject({ required: 1, observedCount: 2, qualifies: true });
+    expect(lifecycleReachedPrediction).toBe(true);
   });
 
   it("runs a 50-fixture mocked CSV-structure sample and separates it from verified performance", async () => {

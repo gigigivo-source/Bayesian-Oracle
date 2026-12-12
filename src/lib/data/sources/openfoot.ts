@@ -221,7 +221,7 @@ export const openfootSource: SourceHandler = {
     const url = `${BASE}/matches/${encodeURIComponent(matchId)}/xg`;
     const res = await ctx.http(url, {
       headers,
-      timeoutMs: Math.min(ctx.timeoutMs, 15_000),
+      timeoutMs: Math.min(ctx.timeoutMs, 8_000),
     });
     if (res.status !== "ok") {
       reportProviderFailure(res.status, "httpStatus" in res ? res.httpStatus : null, ctx, "xG lookup");

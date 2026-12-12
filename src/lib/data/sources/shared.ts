@@ -183,7 +183,7 @@ export function pct(numerator: number, denominator: number, dp = 2): number | nu
 export async function fetchErrorBody(
   url: string,
   headers: Record<string, string> = {},
-  timeoutMs = 15_000,
+  timeoutMs = 8_000,
 ): Promise<string | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

@@ -1,28 +1,11 @@
 "use client";
 
 import { useEffect, useMemo, useState, useCallback } from "react";
-import type {
-  AdvancedMetricKey,
-  EngineResult,
-  Market,
-  DeepStatsVector,
-  DeepStatsValueKey,
-} from "@/lib/engine/types";
-import type { CanonicalMetricKey } from "@/lib/data/oracleContract";
-import type { StatField } from "@/lib/data/types";
+import type { EngineResult, Market, DeepStatsVector } from "@/lib/engine/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
 import type { BookmakerOdds } from "@/lib/engine/value";
-import { formatStat } from "@/lib/utils";
-import {
-  ADVANCED_METRIC_COUNT,
-  assessAdvancedMetricQualification,
-  REQUIRED_ADVANCED_METRIC_COUNT,
-} from "@/lib/engine/qualification";
-import { OracleFieldLifecyclePanel } from "./OracleFieldLifecyclePanel";
 import {
   ConfidenceBar,
-  formatFixed,
-  formatPercentPoints,
   formatUtcDateTime,
   formatUtcTime,
   GradeBadge,
@@ -78,73 +61,11 @@ function getActualStat(
 
 // ─── Ranking factors toggle (additive — hidden when a pick has no factors) ───
 
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
 function factorBarColor(v: number): string {
   if (v >= 0.85) return "bg-emerald-400";
   if (v >= 0.70) return "bg-amber-400";
   if (v >= 0.55) return "bg-cyan-400";
   return "bg-rose-400";
-}
-
-function PickQualificationBadge({
-  qualified,
-  title,
-}: {
-  qualified: boolean;
-  title: string;
-}) {
-  return (
-    <span
-      data-testid="pick-qualification-badge"
-      data-qualification={qualified ? "betting-qualified" : "rank-only"}
-      title={title}
-      className={`inline-flex rounded-full border px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${
-        qualified
-          ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-200"
-          : "border-amber-400/40 bg-amber-400/10 text-amber-200"
-      }`}
-    >
-      {qualified ? "BETTING-QUALIFIED" : "RANK-ONLY / LOW CONFIDENCE"}
-    </span>
-  );
-}
-
-type DeepStatQualificationMetric = "xG" | "xGA" | "shots on target" | "goals" | "shots" | "form";
-
-interface DeepStatQualificationEvidence {
-  metric: DeepStatQualificationMetric;
-  sources: string[];
-}
-
-function deepStatMetricLabel(metric: AdvancedMetricKey): DeepStatQualificationMetric {
-  switch (metric) {
-    case "team_xG": return "xG";
-    case "team_xGA": return "xGA";
-    case "shots_on_target": return "shots on target";
-    case "goals": return "goals";
-    case "shots": return "shots";
-    case "form": return "form";
-  }
-}
-
-function deepStatQualificationEvidence(result: EnrichedEngineResult): DeepStatQualificationEvidence[] {
-  return assessAdvancedMetricQualification({
-    statsFieldLifecycle: result.statsFieldLifecycle,
-    deepStats: result.deepStats,
-    lambdaStatuses: result.lambdaStatuses,
-  }).metrics
-    .filter(({ status }) => status === "observed")
-    .map(({ metric, sources }) => ({ metric: deepStatMetricLabel(metric), sources }));
-}
-
-function formatDeepStatQualification(evidence: readonly DeepStatQualificationEvidence[]): string {
-  const qualifiedMetrics = evidence.map(({ metric, sources }) => `${metric} (${sources.join(", ")})`);
-  return `${evidence.length}/${ADVANCED_METRIC_COUNT} real-stat categories observed; ` +
-    `${REQUIRED_ADVANCED_METRIC_COUNT} required` +
-    (qualifiedMetrics.length ? `: ${qualifiedMetrics.join("; ")}` : ". No eligible real xG, xGA, goals, shots, shots-on-target, or form provenance was reported.");
 }
 
 function RankingFactorsToggle({ market }: { market: Market }) {
@@ -170,34 +91,27 @@ function RankingFactorsToggle({ market }: { market: Market }) {
         <div className="mt-3 rounded-lg border border-slate-700 bg-[#0F1117] p-3">
           <div className="mb-2 flex items-center justify-between font-mono text-[11px] uppercase tracking-wider text-slate-400">
             <span>{Object.keys(factors).length === 11 ? '11-Factor Classic Breakdown' : '12-Factor Ranking Breakdown'}</span>
-            {isFiniteNumber(composite) ? (
+            {composite !== undefined && (
               <span className="text-amber-300 font-bold">
-                Composite: {formatPercentPoints(composite, 0)}
+                Composite: {(composite * 100).toFixed(0)}%
               </span>
-            ) : null}
+            )}
           </div>
           <ul className="space-y-1.5">
-            {entries.map(([name, value]) => {
-              const finiteValue = isFiniteNumber(value)
-                ? Math.min(1, Math.max(0, value))
-                : null;
-              return (
-                <li key={name} className="flex items-center gap-2 text-xs">
-                  <span className="w-44 shrink-0 truncate text-slate-300 font-mono">{name}</span>
-                  <span className="flex-1 h-2 rounded-full bg-slate-800 overflow-hidden">
-                    {finiteValue !== null ? (
-                      <span
-                        className={`block h-full rounded-full ${factorBarColor(finiteValue)}`}
-                        style={{ width: `${Math.round(finiteValue * 100)}%` }}
-                      />
-                    ) : null}
-                  </span>
-                  <span className="w-12 shrink-0 text-right font-mono font-bold text-slate-200">
-                    {finiteValue !== null ? `${formatStat(finiteValue * 100, 0)}%` : "Insufficient Data"}
-                  </span>
-                </li>
-              );
-            })}
+            {entries.map(([name, value]) => (
+              <li key={name} className="flex items-center gap-2 text-xs">
+                <span className="w-44 shrink-0 truncate text-slate-300 font-mono">{name}</span>
+                <span className="flex-1 h-2 rounded-full bg-slate-800 overflow-hidden">
+                  <span
+                    className={`block h-full rounded-full ${factorBarColor(value)}`}
+                    style={{ width: `${Math.round(Math.min(1, Math.max(0, value)) * 100)}%` }}
+                  />
+                </span>
+                <span className="w-12 shrink-0 text-right font-mono font-bold text-slate-200">
+                  {(value * 100).toFixed(0)}%
+                </span>
+              </li>
+            ))}
           </ul>
           <p className="mt-2 text-[10px] text-slate-500 font-mono">
             Unavailable factors are excluded and their weight redistributed — real data only.
@@ -223,36 +137,16 @@ type Top10CriteriaPrediction = {
 };
 
 type MonteCarloPrediction = {
-  winner: PredictedWinnerLabel | null;
-  winnerProbability: number | null;
-  scoreline: string | null;
-  scorelineProbability: number | null;
+  winner: PredictedWinnerLabel;
+  winnerProbability: number;
+  scoreline: string;
+  scorelineProbability: number;
   dataQuality: PredictionDataQuality;
 };
 
 function formatProbPct(prob: number): string {
-  if (!isFiniteNumber(prob)) return "—";
-  return `${formatStat(Math.min(1, Math.max(0, prob)) * 100, 1)}%`;
-}
-
-function getVerificationSummary(result: EngineResult | null): {
-  hitCount: number;
-  evaluatedCount: number;
-  accuracy: number;
-} | null {
-  const hitCount = result?.hitCount;
-  const evaluatedCount = result?.evaluatedCount;
-  if (
-    !isFiniteNumber(hitCount) ||
-    !isFiniteNumber(evaluatedCount) ||
-    !Number.isInteger(hitCount) ||
-    !Number.isInteger(evaluatedCount) ||
-    hitCount < 0 ||
-    evaluatedCount <= 0 ||
-    hitCount > evaluatedCount
-  ) return null;
-  const accuracy = (hitCount / evaluatedCount) * 100;
-  return isFiniteNumber(accuracy) ? { hitCount, evaluatedCount, accuracy } : null;
+  if (!Number.isFinite(prob)) return "—";
+  return `${(Math.min(1, Math.max(0, prob)) * 100).toFixed(1)}%`;
 }
 
 function winnerDisplayName(
@@ -331,9 +225,7 @@ function fallbackMonteCarloFromMarkets(
     winnerProbability = a;
   }
 
-  // No 1-1 placeholder: the scoreline stays null (and the tile hidden) unless a
-  // Correct Score market actually carries probability mass.
-  let scoreline: string | null = null;
+  let scoreline = "1-1";
   let scorelineProbability = 0;
   for (const market of markets) {
     if (!market.name.startsWith("Correct Score ")) continue;
@@ -344,7 +236,7 @@ function fallbackMonteCarloFromMarkets(
       scorelineProbability = market.hitRate;
     }
   }
-  if (scoreline === null || scorelineProbability <= 0) return null;
+  if (scorelineProbability <= 0) return null;
 
   return {
     winner,
@@ -363,20 +255,20 @@ function resolveMonteCarloPrediction(
   if (
     nested &&
     (nested.winner === "Home Win" || nested.winner === "Draw" || nested.winner === "Away Win") &&
-    isFiniteNumber(nested.winnerProbability) &&
+    typeof nested.winnerProbability === "number" &&
     typeof nested.scoreline === "string" &&
     /^\d+-\d+$/.test(nested.scoreline) &&
-    isFiniteNumber(nested.scorelineProbability)
+    typeof nested.scorelineProbability === "number"
   ) {
     return nested;
   }
 
   if (
     (result.winningTeam === "Home Win" || result.winningTeam === "Draw" || result.winningTeam === "Away Win") &&
-    isFiniteNumber(result.winningTeamProbability) &&
+    typeof result.winningTeamProbability === "number" &&
     typeof result.expectedScoreline === "string" &&
     /^\d+-\d+$/.test(result.expectedScoreline) &&
-    isFiniteNumber(result.expectedScorelineProbability)
+    typeof result.expectedScorelineProbability === "number"
   ) {
     return {
       winner: result.winningTeam,
@@ -483,8 +375,8 @@ function Top10PredictionBanner({
     criteria.available &&
       criteria.winner &&
       criteria.scoreline &&
-      isFiniteNumber(criteria.winnerProbability) &&
-      isFiniteNumber(criteria.scorelineProbability),
+      criteria.winnerProbability !== null &&
+      criteria.scorelineProbability !== null,
   );
   if (!monteCarlo && !criteriaReady) return null;
 
@@ -523,8 +415,8 @@ function Top10PredictionBanner({
         {criteria.available &&
         criteria.winner &&
         criteria.scoreline &&
-        isFiniteNumber(criteria.winnerProbability) &&
-        isFiniteNumber(criteria.scorelineProbability) ? (
+        criteria.winnerProbability !== null &&
+        criteria.scorelineProbability !== null ? (
           <PredictionCards
             winner={criteria.winner}
             winnerProbability={criteria.winnerProbability}
@@ -544,8 +436,7 @@ function Top10PredictionBanner({
         )}
       </section>
 
-      {monteCarlo?.winner && monteCarlo.scoreline &&
-      monteCarlo.winnerProbability !== null && monteCarlo.scorelineProbability !== null ? (
+      {monteCarlo ? (
         <section aria-labelledby="monte-carlo-heading">
           <div className="px-4 pt-3 font-mono text-[10px] font-bold uppercase tracking-widest text-slate-400">
             <span id="monte-carlo-heading">MONTE CARLO</span>
@@ -609,37 +500,12 @@ interface RankingPayload {
  * (fixture, summary, bookOdds, multiBookOdds) live at the top level; the
  * per-mode prediction / boxscore / valueBets live under `rankings`.
  */
-interface RouteFieldLifecycle {
-  status: "complete" | "deferred" | "failed";
-  label: "Complete" | "Pending" | "Failed";
-  reason?: "global-deadline-expired";
-}
-
-interface MatchRouteLifecycle {
-  deadline_ms: number;
-  elapsed_ms: number;
-  deadline_expired: boolean;
-  fields: {
-    summary: RouteFieldLifecycle;
-    recent_form: RouteFieldLifecycle;
-    live_stats: RouteFieldLifecycle;
-    bookmaker_odds: RouteFieldLifecycle;
-    real_match_enrichment: RouteFieldLifecycle;
-    ranking_modes: Partial<Record<RankingMode, RouteFieldLifecycle>>;
-    persistence: RouteFieldLifecycle;
-  };
-}
-
-const MATCH_DETAIL_RANKING_MODES: readonly RankingMode[] = ["A", "B", "C", "D"];
-
 interface MatchAllRankingsResponse {
   fixture: FixtureLite;
   summary: MatchSummary | null;
   bookOdds: BookmakerOdds | null;
   multiBookOdds: Array<{ bookmaker: string; homeOdds: number; drawOdds: number; awayOdds: number }>;
-  rankings: Partial<Record<RankingMode, RankingPayload>>;
-  lifecycle?: MatchRouteLifecycle;
-  partial?: boolean;
+  rankings: Record<RankingMode, RankingPayload>;
 }
 
 // ─── In-memory cache (per-eventId, 30-minute TTL) ────────────────────────────
@@ -652,9 +518,7 @@ interface CachedRankings {
   summary: MatchSummary | null;
   bookOdds: BookmakerOdds | null;
   multiBookOdds: MatchAllRankingsResponse["multiBookOdds"];
-  rankings: Partial<Record<RankingMode, RankingPayload>>;
-  lifecycle?: MatchRouteLifecycle;
-  partial?: boolean;
+  rankings: Record<RankingMode, RankingPayload>;
   /** Epoch ms when this entry was last (re)hydrated from the API. */
   timestamp: number;
 }
@@ -725,9 +589,8 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
    * Chip-only view for the Consecutive Goals markets: when active, the Top-10
    * section is replaced by the 3 Consecutive Goals markets (scores, hit rates
    * and explanations). These markets are scored by the engine exactly like all
-   * others but are excluded from normal and evidence-backed Rank-Only arrays —
-   * this chip is their dedicated access point. Legacy unrestricted registry
-   * fallback may still expose one diagnostically with its flags preserved.
+   * others but are never ranked into top1/top3/top5/top10 — this chip is their
+   * dedicated access point.
    */
   const [consecutiveView, setConsecutiveView] = useState(false);
 
@@ -739,10 +602,6 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const loadRankings = useCallback((fx: FixtureLite, forceRefresh = false) => {
     const existing = forceRefresh ? null : getCachedRankings(fx.id);
     if (existing) {
-      console.log("[DIAGNOSTIC] MatchDetail rankings cache hit", {
-        eventId: fx.id,
-        cacheAgeMs: Date.now() - existing.timestamp,
-      });
       setCached(existing);
       setLoading(false);
       setError(null);
@@ -750,58 +609,16 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
       return;
     }
 
-    console.log("[DIAGNOSTIC] MatchDetail rankings cache miss; preparing request", {
-      eventId: fx.id,
-      leagueSlug: fx.leagueSlug,
-      forceRefresh,
-    });
     setLoading(true);
     setError(null);
-    const requestStartedAt = Date.now();
-    console.log("[DIAGNOSTIC] MatchDetail request sent", {
-      eventId: fx.id,
-      leagueSlug: fx.leagueSlug,
-      endpoint: "/api/match?ranking=all",
-      method: "POST",
-    });
     fetch(`/api/match?ranking=all`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fixture: fx }),
     })
-      .then((response) => {
-        console.log("[DIAGNOSTIC] MatchDetail HTTP response received", {
-          eventId: fx.id,
-          status: response.status,
-          ok: response.ok,
-          durationMs: Date.now() - requestStartedAt,
-        });
-        if (!response.ok) {
-          console.error("[DIAGNOSTIC] MatchDetail received non-2xx response", {
-            eventId: fx.id,
-            status: response.status,
-          });
-        }
-        return response.json();
-      })
+      .then((r) => r.json())
       .then((d: MatchAllRankingsResponse & { error?: string }) => {
-        console.log("[DIAGNOSTIC] MatchDetail response body parsed", {
-          eventId: fx.id,
-          hasRankings: Boolean(d.rankings),
-          rankingModes: Object.keys(d.rankings ?? {}),
-          error: d.error ?? null,
-          durationMs: Date.now() - requestStartedAt,
-        });
-        const receivedModes = MATCH_DETAIL_RANKING_MODES.filter((mode) => Boolean(d.rankings?.[mode]));
-        const partial = d.partial ?? d.lifecycle?.deadline_expired ?? false;
-        if (d.error || !d.rankings || (receivedModes.length === 0 && !partial)) {
-          console.error("[DIAGNOSTIC] MatchDetail API payload rejected", {
-            eventId: fx.id,
-            error: d.error ?? "Oracle returned no rankings.",
-            hasRankings: Boolean(d.rankings),
-            receivedModes,
-            partial,
-          });
+        if (d.error || !d.rankings) {
           setError(d.error ?? "Oracle returned no rankings.");
           setLoading(false);
           return;
@@ -812,28 +629,14 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           bookOdds: d.bookOdds ?? null,
           multiBookOdds: d.multiBookOdds ?? [],
           rankings: d.rankings,
-          lifecycle: d.lifecycle,
-          partial,
           timestamp: Date.now(),
         };
-        // A deferred response is useful to render but should not poison the
-        // 30-minute cache; the user can retry the unfinished ranking modes.
-        if (!partial) setCachedRankings(entry);
+        setCachedRankings(entry);
         setCached(entry);
         setDataSource("api");
         setLoading(false);
-        console.log("[DIAGNOSTIC] MatchDetail rankings loaded and cached", {
-          eventId: fx.id,
-          rankingModes: Object.keys(d.rankings),
-          durationMs: Date.now() - requestStartedAt,
-        });
       })
-      .catch((error: unknown) => {
-        console.error("[DIAGNOSTIC] MatchDetail request or JSON parsing failed", {
-          eventId: fx.id,
-          durationMs: Date.now() - requestStartedAt,
-          error,
-        });
+      .catch(() => {
         setError("Failed to reach oracle.");
         setLoading(false);
       });
@@ -846,60 +649,10 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
 
   // Derived view for the currently-selected ranking mode — purely client-side.
   const activePayload: RankingPayload | null = cached?.rankings[selectedMode] ?? null;
-  const selectedModeLifecycle = cached?.lifecycle?.fields.ranking_modes[selectedMode];
   const result = activePayload?.prediction ?? null;
-  // Keep the display Top-1 populated from the ranked list if an older or
-  // partial response omitted the dedicated top1 array.
-  const primaryTopPick = result?.top1[0];
-  const topPick = isRenderableTopPick(primaryTopPick)
-    ? primaryTopPick
-    : result?.top10.find(isRenderableTopPick) ?? null;
-  const serverAdvancedMetrics = result?.qualification?.advancedMetrics;
-  const deepStatEvidence = result
-    ? serverAdvancedMetrics
-      ? serverAdvancedMetrics.metrics
-          .filter(({ status }) => status === "observed")
-          .map(({ metric, sources }) => ({ metric: deepStatMetricLabel(metric), sources }))
-      : deepStatQualificationEvidence(result)
-    : [];
-  const deepStatEvidenceSummary = serverAdvancedMetrics?.reason ?? formatDeepStatQualification(deepStatEvidence);
-  const deepStatThresholdMet = serverAdvancedMetrics?.qualifies ??
-    deepStatEvidence.length >= REQUIRED_ADVANCED_METRIC_COUNT;
-  // Qualification is server-enforced. Cached/legacy payloads without explicit
-  // prediction and pick statuses remain Rank-Only; the client never promotes a
-  // pick by re-evaluating evidence locally.
-  const bettingQualifiedTopPick = Boolean(
-    result && topPick && topPick === primaryTopPick &&
-    result.qualification?.status === "betting-qualified" &&
-    topPick.qualification?.status === "betting-qualified",
-  );
-  const rankOnlyTopPick = Boolean(result && topPick && !bettingQualifiedTopPick);
-  const deepStatGateMessage = `Real-stat evidence gate: ${deepStatEvidenceSummary}.`;
-  const rankOnlyReason = topPick?.qualification?.reason ?? (result?.noUsableEvidence
-    ? `No usable evidence remains across the generated registry; no ranking was fabricated. ${deepStatGateMessage}`
-    : result?.rankOnlyRanking
-      ? `Normal market-quality gates rejected all conventional picks; this is an evidence-backed rank-only ranking. ${deepStatGateMessage}`
-      : result?.registryFallback
-        ? `Registry fallback status is visible for diagnosis only. ${deepStatGateMessage}`
-        : result?.match.fallbackMode
-          ? `The engine marked this match as fallback/low-confidence evidence. ${deepStatGateMessage}`
-          : result?.top10Criteria?.dataQuality !== "Real"
-            ? `The general stats-coverage gate is not Real. ${deepStatGateMessage}`
-            : !deepStatThresholdMet
-              ? `Real-stat evidence threshold not met. ${deepStatGateMessage}`
-              : topPick === primaryTopPick
-                ? `The server did not mark this primary Top-1 as betting-qualified. ${deepStatGateMessage}`
-                : `No betting-qualified primary Top-1 was supplied; this ranked market is visible for ranking only. ${deepStatGateMessage}`);
-  const qualificationTitle = bettingQualifiedTopPick
-    ? `Primary selector pick; real-stat evidence threshold met. ${deepStatEvidenceSummary}.`
-    : `Rank-only / low-confidence display. ${rankOnlyReason}`;
   const summary = cached?.summary ?? null;
   const valueBets = activePayload?.valueBets ?? [];
-  const availableValueBets = valueBets.filter((valueBet) =>
-    isFiniteNumber(valueBet?.valueEdge) && valueBet.valueEdge > 0,
-  );
   const boxscore = activePayload?.boxscore ?? null;
-  const verification = getVerificationSummary(result);
 
   const families = useMemo(() => (result ? Object.keys(result.familyCounts).sort() : []), [result]);
   const registry: Market[] = useMemo(() => {
@@ -908,7 +661,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
     return [...list].sort((a, b) => b.hitRate - a.hitRate);
   }, [result, familyFilter]);
 
-  /** The 3 Consecutive Goals chip markets, normally excluded from ranking. */
+  /** The 3 chip-only Consecutive Goals markets (scored, but never ranked). */
   const consecutiveMarkets: Market[] = useMemo(() => {
     if (!result) return [];
     return result.markets.filter((m) => m.family === "Consecutive Goals");
@@ -1017,7 +770,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                 { id: "sec-top-10", label: "Top 10 Picks" },
                 { id: "sec-safe-modes", label: "Safe Modes" },
                 { id: "sec-lineups", label: "Lineups & H2H" },
-                { id: "sec-registry", label: `Full Registry (${formatFixed(result.totalMarkets, 0)})` },
+                { id: "sec-registry", label: `Full Registry (${result.totalMarkets})` },
               ].map((s) => (
                 <button
                   key={s.id}
@@ -1027,8 +780,8 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                   {s.label}
                 </button>
               ))}
-              {/* Dedicated chip for Consecutive Goals markets — excluded from
-                  normal and evidence-backed Rank-Only Top-10 output. */}
+              {/* Dedicated chip for the chip-only Consecutive Goals markets —
+                  scored by every engine factor but never ranked into the Top 10. */}
               <button
                 onClick={() => {
                   setConsecutiveView((v) => !v);
@@ -1072,10 +825,6 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           ) : null}
         </div>
 
-        {!loading && cached?.partial ? (
-          <RouteLifecyclePanel lifecycle={cached.lifecycle} />
-        ) : null}
-
         {loading ? (
           <div className="rounded-lg bg-slate-900 p-10 text-center text-slate-200">
             <div className="mb-3 animate-pulse font-mono text-lg text-amber-300">
@@ -1090,12 +839,12 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
         ) : result ? (
           <div className="space-y-6">
             {/* POST MATCH VERIFICATION ACCURACY BANNER */}
-            {verification ? (
+            {result.evaluatedCount && result.evaluatedCount > 0 ? (
               <div className="rounded-xl border border-emerald-500/40 bg-gradient-to-r from-emerald-950/60 via-slate-900 to-emerald-950/60 p-5 shadow-2xl">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h3 className="text-lg font-extrabold text-emerald-300 font-mono">
-                      POST-MATCH ORACLE VERIFICATION: {verification.hitCount}/{verification.evaluatedCount} HIT ({formatStat(verification.accuracy, 0)}% ACCURACY)
+                      POST-MATCH ORACLE VERIFICATION: {result.hitCount}/{result.evaluatedCount} HIT ({((result.hitCount! / result.evaluatedCount!) * 100).toFixed(0)}% ACCURACY)
                     </h3>
                     <p className="text-xs text-slate-300 mt-1 font-mono">
                       Final Score: {fixture.home.name} {fixture.home.score} - {fixture.away.score} {fixture.away.name}. Evaluated against Bayesian Top 10 Picks.
@@ -1103,7 +852,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                   </div>
                   <div className="rounded-lg bg-emerald-500/20 border border-emerald-500/40 px-4 py-2 font-mono text-center">
                     <div className="text-2xl font-extrabold text-emerald-300">
-                      {verification.hitCount}/{verification.evaluatedCount}
+                      {result.hitCount}/{result.evaluatedCount}
                     </div>
                     <div className="text-[10px] text-emerald-200 font-bold uppercase">SUCCESS SCORE</div>
                   </div>
@@ -1120,16 +869,10 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               >
                 <DeepStatsDashboard
                   stats={result.deepStats}
-                  fieldSources={result.fieldSources}
-                  statsFieldLifecycle={result.statsFieldLifecycle}
                   homeName={fixture.home.name}
                   awayName={fixture.away.name}
                 />
               </Section>
-            ) : null}
-
-            {result.statsFieldLifecycle !== undefined ? (
-              <OracleFieldLifecyclePanel fields={result.statsFieldLifecycle} />
             ) : null}
 
             {/* MATCH INTELLIGENCE CONTEXT */}
@@ -1175,100 +918,43 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             </div>
 
             {/* Top Pick */}
-            {topPick ? (
+            {result.top1[0] ? (
               <Section
                 id="sec-top-pick"
-                title={rankOnlyTopPick ? "RANKED MARKET — VERIFY STATUS" : "BETTING-QUALIFIED TOP PICK"}
-                subtitle={`Data Completeness ${formatFixed(result.match.dataCompletenessScore, 0)}% · ${formatFixed(result.qualifiedMarkets, 0)}/${formatFixed(result.totalMarkets, 0)} Markets Scanned`}
+                title="HIGH-LIKELIHOOD TOP PICK"
+                subtitle={`Data Completeness ${result.match.dataCompletenessScore}% · ${result.qualifiedMarkets}/${result.totalMarkets} Markets Scanned`}
               >
                 <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 p-5 shadow-inner">
-                  <div className="mb-3 flex flex-wrap items-center gap-2">
-                    <PickQualificationBadge qualified={bettingQualifiedTopPick} title={qualificationTitle} />
-                    {rankOnlyTopPick ? (
-                      <p role="status" className="text-xs text-amber-200">
-                        {rankOnlyReason} Not betting approval.
-                        {topPick.verifiable === false ? " The market is not verifiable from the available result feed." : ""}
-                        {topPick.rejected ? ` Rejected: ${topPick.rejectReason ?? "insufficient evidence"}.` : ""}
-                      </p>
-                    ) : (
-                      <p role="status" className="text-xs text-emerald-200">
-                        {deepStatEvidenceSummary}
-                      </p>
-                    )}
-                  </div>
                   <div className="flex flex-wrap items-center gap-3">
-                    <GradeBadge grade={topPick.grade} />
-                    <span className="text-xl font-bold text-amber-200">{topPick.name}</span>
+                    <GradeBadge grade={result.top1[0].grade} />
+                    <span className="text-xl font-bold text-amber-200">{result.top1[0].name}</span>
                     <span className="rounded bg-emerald-500/20 px-2.5 py-1 text-xs font-bold text-emerald-300 border border-emerald-500/30">
-                      {topPick.selection}
+                      {result.top1[0].selection}
                     </span>
                   </div>
                   <div className="mt-3">
-                    <ConfidenceBar value={topPick.hitRate} lower={topPick.ciLower} upper={topPick.ciUpper} />
+                    <ConfidenceBar value={result.top1[0].hitRate} lower={result.top1[0].ciLower} upper={result.top1[0].ciUpper} />
                   </div>
                   <div className="mt-3 text-sm text-slate-300 flex flex-wrap gap-4 font-mono">
-                    <span>Fair Odds (Worst Case): <strong className="text-amber-300">{formatFixed(topPick.fairOddsWorst, 2)}</strong></span>
-                    <span>MQS: <strong className="text-slate-100">{formatFixed(topPick.mqs, 1)}/10</strong></span>
-                    <span>Disagreement Index: <strong className="text-slate-100">{formatPercentPoints(topPick.disagreementIndex)}</strong></span>
+                    <span>Fair Odds (Worst Case): <strong className="text-amber-300">{result.top1[0].fairOddsWorst.toFixed(2)}</strong></span>
+                    <span>MQS: <strong className="text-slate-100">{result.top1[0].mqs.toFixed(1)}/10</strong></span>
+                    <span>Disagreement Index: <strong className="text-slate-100">{(result.top1[0].disagreementIndex * 100).toFixed(1)}%</strong></span>
                   </div>
                 </div>
               </Section>
-            ) : (
-              <div role="status" className="rounded-lg border border-slate-700 bg-slate-900 p-4 text-sm text-slate-400">
-                Insufficient Data — no eligible top pick is available for this match.
-              </div>
-            )}
+            ) : null}
 
             {/* Lambda Vector */}
-            <Section title="CONDITIONAL λ VALUES (EXPECTED EVENT RATES)" subtitle="Only evidence-backed rates are published; unavailable inputs stay null.">
+            <Section title="CONDITIONAL λ VALUES (EXPECTED EVENT RATES)" subtitle="Grounded strictly in deep statistics & de-vigged market odds">
               <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4 font-mono">
-                {Object.entries(result.lambdas).map(([k, v]) => {
-                  const status = result.lambdaStatuses?.[k];
-                  const hasValue = typeof v === "number" && Number.isFinite(v);
-                  return (
-                    <div key={k} title={status?.reason} className="rounded-md border border-slate-700 px-3 py-2">
-                      <div className="text-[11px] text-slate-400">{k}</div>
-                      <div className={`text-base font-bold ${hasValue ? "text-amber-300" : "text-slate-500"}`}>
-                        {hasValue ? v : "Insufficient Data"}
-                      </div>
-                      {status ? (
-                        <div className={`mt-1 text-[10px] uppercase tracking-wide ${
-                          status.status === "observed" ? "text-emerald-300" :
-                          status.status === "form-derived" ? "text-sky-300" : "text-rose-300"
-                        }`}>
-                          {status.status.replace("_", " ")}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
+                {Object.entries(result.lambdas).map(([k, v]) => (
+                  <div key={k} className="rounded-md border border-slate-700 px-3 py-2">
+                    <div className="text-[11px] text-slate-400">{k}</div>
+                    <div className="text-base font-bold text-amber-300">{v}</div>
+                  </div>
+                ))}
               </div>
             </Section>
-
-            {result.omittedMarketFamilies?.length ? (
-              <Section
-                title="UNAVAILABLE MARKET FAMILIES"
-                subtitle="Markets are omitted when their required real-data lambdas are unavailable."
-              >
-                <ul className="space-y-2">
-                  {result.omittedMarketFamilies.map((omission, index) => (
-                    <li
-                      key={`${omission.family}-${omission.marketGroup ?? ""}-${index}`}
-                      className="rounded-md border border-slate-700 bg-slate-800/60 px-3 py-2"
-                    >
-                      <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-200">
-                        <span>{omission.family}</span>
-                        {omission.marketGroup ? <span className="text-slate-400">· {omission.marketGroup}</span> : null}
-                        <span className="rounded bg-rose-500/10 px-1.5 py-0.5 text-[10px] uppercase text-rose-300">
-                          {omission.status.replace("_", " ")}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-400">{omission.reason}</p>
-                    </li>
-                  ))}
-                </ul>
-              </Section>
-            ) : null}
 
             {/* Ranking debug panel — always visible so modes can be compared without switching */}
             <RankingDebugPanel
@@ -1278,13 +964,13 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               dataSource={dataSource}
             />
 
-            {/* Top 10 — or the dedicated Consecutive Goals chip view */}
+            {/* Top 10 — or the chip-only Consecutive Goals view (never ranked) */}
             <Section
               id="sec-top-10"
               title={consecutiveView ? "🎯 CONSECUTIVE GOALS MARKETS" : "TOP 10 HIGHEST HIT RATE MARKETS"}
               subtitle={
                 consecutiveView
-                  ? "3 goals in a row without opponent scoring in between — excluded from normal and evidence-backed Rank-Only arrays"
+                  ? "3 goals in a row without opponent scoring in between — scored by every engine factor, but never ranked into the Top 10"
                   : "Every pick contains rationale: Why Qualified · Why Selected · Why Outcome is Possible"
               }
             >
@@ -1294,31 +980,19 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               <MarketTable
                 markets={consecutiveView ? consecutiveMarkets : result.top10}
                 showDeepExplanation={true}
-                renderPickFooter={(m) => {
-                  const isPrimaryPick = m.id === topPick?.id;
-                  const pickIsBettingQualified = bettingQualifiedTopPick && isPrimaryPick && !consecutiveView;
-                  const badgeTitle = isPrimaryPick
-                    ? qualificationTitle
-                    : "Secondary ranked markets are rank-only; only the primary Top-1 can be Betting-Qualified.";
-                  return (
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <PickQualificationBadge qualified={pickIsBettingQualified} title={badgeTitle} />
-                      <RankingFactorsToggle market={m} />
-                    </div>
-                  );
-                }}
+                renderPickFooter={(m) => <RankingFactorsToggle market={m} />}
               />
             </Section>
 
             {/* VALUE BETS */}
-            {availableValueBets.length > 0 && fixture.state === "pre" && (
+            {valueBets && valueBets.length > 0 && fixture.state === "pre" && (
               <Section
                 id="sec-value"
                 title="VALUE BETS — Edge Over Bookmaker"
                 subtitle={`Markets where oracle probability exceeds bookmaker implied probability`}
               >
                 <div className="space-y-2">
-                  {availableValueBets.slice(0, 8).map((v, i) => (
+                  {valueBets.filter(v => v.valueEdge > 0).slice(0, 8).map((v, i) => (
                     <div key={i} className="bg-slate-800 rounded-lg p-3 border border-emerald-500/20">
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                         <div>
@@ -1328,37 +1002,37 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                           </span>
                         </div>
                         <div className="text-right">
-                          <div className="text-lg font-extrabold font-mono text-emerald-300">+{formatPercentPoints(v.valueEdge, 1)}</div>
+                          <div className="text-lg font-extrabold font-mono text-emerald-300">+{(v.valueEdge * 100).toFixed(1)}%</div>
                           <div className="text-[10px] text-slate-400">value edge</div>
                         </div>
                       </div>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
                         <div className="bg-slate-800 rounded p-2">
                           <div className="text-[10px] text-slate-400 font-mono">ORACLE</div>
-                          <div className="font-mono font-bold text-amber-300">{formatPercentPoints(v.oracleProbability, 1)}</div>
+                          <div className="font-mono font-bold text-amber-300">{(v.oracleProbability * 100).toFixed(1)}%</div>
                         </div>
                         <div className="bg-slate-800 rounded p-2">
                           <div className="text-[10px] text-slate-400 font-mono">BOOK IMPLIED</div>
-                          <div className="font-mono font-bold text-slate-300">{formatPercentPoints(v.bookImpliedProbability, 1)}</div>
+                          <div className="font-mono font-bold text-slate-300">{(v.bookImpliedProbability * 100).toFixed(1)}%</div>
                         </div>
                         <div className="bg-slate-800 rounded p-2">
                           <div className="text-[10px] text-slate-400 font-mono">BOOK ODDS</div>
-                          <div className="font-mono font-bold text-white">{formatFixed(v.bookDecimalOdds, 2)}</div>
+                          <div className="font-mono font-bold text-white">{v.bookDecimalOdds.toFixed(2)}</div>
                         </div>
                         <div className="bg-slate-800 rounded p-2">
                           <div className="text-[10px] text-slate-400 font-mono">KELLY STAKE</div>
-                          <div className="font-mono font-bold text-cyan-300">{formatPercentPoints(v.kellyStake, 1)}</div>
+                          <div className="font-mono font-bold text-cyan-300">{(v.kellyStake * 100).toFixed(1)}%</div>
                         </div>
                       </div>
                       <div className="mt-2 flex items-center justify-between text-[10px] font-mono text-slate-400">
-                        <span>Expected ROI: <strong className={isFiniteNumber(v.expectedROI) && v.expectedROI > 0 ? "text-emerald-300" : "text-slate-300"}>{isFiniteNumber(v.expectedROI) && v.expectedROI > 0 ? "+" : ""}{formatPercentPoints(v.expectedROI, 1)}</strong></span>
+                        <span>Expected ROI: <strong className={v.expectedROI > 0 ? "text-emerald-300" : "text-rose-300"}>{v.expectedROI > 0 ? "+" : ""}{(v.expectedROI * 100).toFixed(1)}%</strong></span>
                         <span>{v.provider}</span>
                       </div>
-                      {isFiniteNumber(v.kellyStake) && v.kellyStake > 0 && isFiniteNumber(v.bookDecimalOdds) ? (
+                      {v.kellyStake > 0 && (
                         <div className="mt-2 bg-emerald-500/5 border border-emerald-500/20 rounded p-2 text-xs text-emerald-300 font-mono">
-                          Bankroll $1000 → Recommended stake: <strong>${formatFixed(v.kellyStake * 1000, 2)}</strong> at {formatFixed(v.bookDecimalOdds, 2)} odds → Potential return: <strong>${formatFixed(v.kellyStake * 1000 * v.bookDecimalOdds, 2)}</strong>
+                          Bankroll $1000 → Recommended stake: <strong>${(v.kellyStake * 1000).toFixed(2)}</strong> at {v.bookDecimalOdds.toFixed(2)} odds → Potential return: <strong>${(v.kellyStake * 1000 * v.bookDecimalOdds).toFixed(2)}</strong>
                         </div>
-                      ) : null}
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1412,7 +1086,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             ) : null}
 
             {/* POST-MATCH TOP 10 VERIFICATION */}
-            {(fixture.state === "post" || (fixture.home.score !== null && fixture.away.score !== null)) && verification ? (
+            {(fixture.state === "post" || (fixture.home.score !== null && fixture.away.score !== null)) && result.evaluatedCount && result.evaluatedCount > 0 ? (
               <Section
                 id="sec-verified"
                 title="POST-MATCH TOP 10 VERIFICATION"
@@ -1423,18 +1097,18 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                     <div>
                       <div className="text-sm text-slate-300 font-mono">Accuracy Score</div>
                       <div className="text-3xl font-extrabold font-mono text-emerald-300">
-                        {verification.hitCount}/{verification.evaluatedCount}
+                        {result.hitCount}/{result.evaluatedCount}
                         <span className="text-lg ml-2 text-emerald-400">
-                          ({formatStat(verification.accuracy, 0)}%)
+                          ({((result.hitCount! / result.evaluatedCount!) * 100).toFixed(0)}%)
                         </span>
                       </div>
                     </div>
                     <div className={`rounded-lg px-4 py-2 text-center font-mono text-sm font-bold ${
-                      verification.hitCount === verification.evaluatedCount
+                      result.hitCount === result.evaluatedCount
                         ? "bg-emerald-500/20 border border-emerald-500/40 text-emerald-300"
                         : "bg-amber-500/20 border border-amber-500/40 text-amber-300"
                     }`}>
-                      {verification.hitCount === verification.evaluatedCount ? "PERFECT" : "VERIFIED"}
+                      {result.hitCount === result.evaluatedCount ? "PERFECT" : "VERIFIED"}
                     </div>
                   </div>
                 </div>
@@ -1464,11 +1138,11 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                           <div className="bg-slate-800 rounded-md p-2">
                             <div className="text-[10px] text-slate-500 font-mono uppercase">Predicted</div>
                             <div className="font-mono font-bold text-amber-300 text-sm">{m.selection}</div>
-                            <div className="text-[10px] text-slate-500">Hit Rate: {formatPercentPoints(m.hitRate, 1)}</div>
+                            <div className="text-[10px] text-slate-500">Hit Rate: {(m.hitRate * 100).toFixed(1)}%</div>
                           </div>
                           <div className="bg-slate-800 rounded-md p-2">
                             <div className="text-[10px] text-slate-500 font-mono uppercase">Line</div>
-                            <div className="font-mono font-bold text-white text-sm">{isFiniteNumber(line) ? formatStat(line, 1, "—") : "—"}</div>
+                            <div className="font-mono font-bold text-white text-sm">{!isNaN(line) ? line.toFixed(1) : "—"}</div>
                             <div className="text-[10px] text-slate-500">Threshold</div>
                           </div>
                           <div className="bg-slate-800 rounded-md p-2">
@@ -1517,7 +1191,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                     familyFilter === "ALL" ? CHIP_ON_AMBER : CHIP_OFF
                   }`}
                 >
-                  All ({formatFixed(result.totalMarkets, 0)})
+                  All ({result.totalMarkets})
                 </button>
                 {families.map((f) => (
                   <button
@@ -1527,7 +1201,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                       familyFilter === f ? CHIP_ON_AMBER : CHIP_OFF
                     }`}
                   >
-                    {f} ({formatFixed(result.familyCounts[f], 0)})
+                    {f} ({result.familyCounts[f]})
                   </button>
                 ))}
               </div>
@@ -1563,26 +1237,6 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               </Section>
             </div>
           </div>
-        ) : cached?.partial ? (
-          <div role="status" className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-6 text-sm text-amber-100">
-            <div className="mb-2 font-mono font-bold">
-              {selectedModeLifecycle?.label ?? "Pending"} — ranking {selectedMode}
-            </div>
-            <p className="text-amber-100/80">
-              {selectedModeLifecycle?.reason === "global-deadline-expired"
-                ? "The 15-second match deadline was reached before this ranking mode finished. Completed modes and shared data are still available above."
-                : selectedModeLifecycle?.status === "failed"
-                  ? "This ranking mode did not finish successfully. Other completed modes remain available; refresh to retry."
-                  : "No prediction for this ranking mode was returned yet. Refresh to retry the unfinished work."}
-            </p>
-            <button
-              type="button"
-              onClick={() => loadRankings(fixture, true)}
-              className={`${IX_BASE} mt-3 rounded-full border border-amber-400/40 bg-amber-400/10 px-3 py-1.5 font-mono text-xs font-bold text-amber-100 hover:bg-amber-400/20`}
-            >
-              Retry pending analysis
-            </button>
-          </div>
         ) : null}
       </div>
     </div>
@@ -1597,61 +1251,6 @@ const MODE_LABEL: Record<RankingMode, string> = {
   C: "C (Hybrid)",
   D: "D (Consensus)",
 };
-
-function RouteLifecyclePanel({ lifecycle }: { lifecycle?: MatchRouteLifecycle }) {
-  if (!lifecycle) {
-    return (
-      <div role="status" className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">
-        Partial response received. Some match enrichment or ranking work is still pending; use Refresh All to retry.
-      </div>
-    );
-  }
-
-  const sharedFields: Array<[string, RouteFieldLifecycle]> = [
-    ["Summary", lifecycle.fields.summary],
-    ["Recent form", lifecycle.fields.recent_form],
-    ["Live stats", lifecycle.fields.live_stats],
-    ["Bookmaker odds", lifecycle.fields.bookmaker_odds],
-    ["Match enrichment", lifecycle.fields.real_match_enrichment],
-    ["Persistence", lifecycle.fields.persistence],
-  ];
-  const statusClass = (field?: RouteFieldLifecycle) => field?.status === "complete"
-    ? "text-emerald-300"
-    : field?.status === "failed"
-      ? "text-rose-300"
-      : "text-amber-200";
-
-  return (
-    <div role="status" className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-mono">
-        <strong>Partial match response · {lifecycle.deadline_expired ? "deadline reached" : "some work incomplete"}</strong>
-        <span className="text-amber-100/70">{lifecycle.elapsed_ms} ms / {lifecycle.deadline_ms} ms</span>
-      </div>
-      <div className="flex flex-wrap gap-x-3 gap-y-1">
-        {sharedFields.map(([label, field]) => (
-          <span key={label} className={statusClass(field)}>{label}: {field.label}</span>
-        ))}
-        {MATCH_DETAIL_RANKING_MODES.map((mode) => {
-          const field = lifecycle.fields.ranking_modes[mode];
-          return (
-            <span key={mode} className={statusClass(field)}>
-              Ranking {mode}: {field?.label ?? "Not reported"}
-            </span>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-function isRenderableTopPick(market: Market | undefined): market is Market {
-  return !!market && (
-    market.rejected === false || market.qualification?.status === "rank-only"
-  ) &&
-    typeof market.id === "string" && market.id.trim().length > 0 &&
-    typeof market.name === "string" && market.name.trim().length > 0 &&
-    typeof market.selection === "string" && market.selection.trim().length > 0;
-}
 
 function pickLabel(m: Market | undefined): string {
   if (!m) return "—";
@@ -1674,10 +1273,7 @@ function RankingDebugPanel({
   cached: CachedRankings | null;
   dataSource: "cache" | "api";
 }) {
-  const primaryTop1 = result.top1[0];
-  const top1 = isRenderableTopPick(primaryTop1)
-    ? primaryTop1
-    : result.top10.find(isRenderableTopPick);
+  const top1 = result.top1[0];
   const cachedAt = cached ? formatUtcTime(cached.timestamp) : null;
   const sourceLabel =
     dataSource === "cache" && cachedAt
@@ -1701,26 +1297,13 @@ function RankingDebugPanel({
           Ranking: {MODE_LABEL[selectedMode]}
         </span>
         <span className="text-amber-200">
-          Top 1: {top1 ? pickLabel(top1) : "No eligible non-rejected market"}
+          Top 1: {top1 ? pickLabel(top1) : "—"}
         </span>
         <span className="text-slate-300">
-          Score: {isFiniteNumber(top1?.compositeScore) ? formatStat(top1.compositeScore, 3, "Insufficient Data") : "Insufficient Data"}
+          Score: {top1?.compositeScore != null ? top1.compositeScore.toFixed(3) : "—"}
         </span>
         <span className="text-slate-400">{sourceLabel}</span>
       </div>
-      {result.noUsableEvidence ? (
-        <p role="status" className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-200">
-          No usable evidence exists across the registry. No ranking was fabricated.
-        </p>
-      ) : result.rankOnlyRanking ? (
-        <p role="status" className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">
-          Rank-only evidence pool: picks retain their original market rejection and verifiability flags. This is not betting approval.
-        </p>
-      ) : result.registryFallback ? (
-        <p role="status" className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">
-          Legacy registry fallback: use for diagnostic ranking only; original rejection and verifiability status is preserved. This is not betting approval.
-        </p>
-      ) : null}
 
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
         {(["A", "B", "C", "D"] as RankingMode[]).map((mode) => (
@@ -1797,116 +1380,11 @@ function RankingChip({
 const IX_BASE =
   "cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60 active:scale-95";
 
-function DeepStatsDashboard({
-  stats,
-  fieldSources,
-  statsFieldLifecycle,
-  homeName,
-  awayName,
-}: {
-  stats: DeepStatsVector;
-  fieldSources?: EngineResult["fieldSources"];
-  statsFieldLifecycle?: EngineResult["statsFieldLifecycle"];
-  homeName: string;
-  awayName: string;
-}) {
-  const missingValueLabel = (metric?: CanonicalMetricKey): string => {
-    // Lifecycle details are shown in the source panel below. A missing scalar
-    // in the statistics table always has one plain, unambiguous label.
-    void metric;
-    return "N/A";
-  };
-  const format = (
-    value: unknown,
-    metric?: CanonicalMetricKey,
-    digits = 1,
-    suffix = "",
-  ): string => {
-    if (value === null || value === undefined) return missingValueLabel(metric);
-    const numericValue = typeof value === "number"
-      ? value
-      : typeof value === "string" && value.trim() !== ""
-        ? Number(value)
-        : Number.NaN;
-    if (!Number.isFinite(numericValue)) return "Insufficient Data";
-    return `${numericValue.toFixed(digits)}${suffix}`;
-  };
-  const sourceText = (
-    side: "home" | "away",
-    key: DeepStatsValueKey,
-    fallbackFields: StatField[] = [],
-  ) => {
-    const provenance = stats.provenance?.[key];
-    const source = provenance?.source ?? fallbackFields
-      .map((field) => fieldSources?.[side]?.[field])
-      .find((value): value is string => Boolean(value));
-    if (!source) return "Source not reported";
-    return `${source}${provenance?.samples !== undefined ? ` · n=${provenance.samples}` : ""}`;
-  };
-  const rows: Array<{
-    home: string;
-    label: string;
-    away: string;
-    homeSource: string;
-    awaySource: string;
-  }> = [
-    {
-      home: format(stats.homeXg, "team_xG", 2),
-      label: "Expected Goals (xG)",
-      away: format(stats.awayXg, "team_xG", 2),
-      homeSource: sourceText("home", "homeXg", ["xg"]),
-      awaySource: sourceText("away", "awayXg", ["xg"]),
-    },
-    {
-      home: format(stats.homeXga, "team_xGA", 2),
-      label: "Expected Goals Against (xGA)",
-      away: format(stats.awayXga, "team_xGA", 2),
-      homeSource: sourceText("home", "homeXga", ["xga"]),
-      awaySource: sourceText("away", "awayXga", ["xga"]),
-    },
-    {
-      home: `${format(stats.homeGfAvg, "goals_scored", 2)} / ${format(stats.homeGaAvg, "goals_conceded", 2)}`,
-      label: "Goals Scored / Conceded per 90",
-      away: `${format(stats.awayGfAvg, "goals_scored", 2)} / ${format(stats.awayGaAvg, "goals_conceded", 2)}`,
-      homeSource: `GF: ${sourceText("home", "homeGfAvg")} · GA: ${sourceText("home", "homeGaAvg")}`,
-      awaySource: `GF: ${sourceText("away", "awayGfAvg")} · GA: ${sourceText("away", "awayGaAvg")}`,
-    },
-    {
-      home: format(stats.homeShotsAvg), label: "Shots per match", away: format(stats.awayShotsAvg),
-      homeSource: sourceText("home", "homeShotsAvg", ["shots"]),
-      awaySource: sourceText("away", "awayShotsAvg", ["shots"]),
-    },
-    {
-      home: format(stats.homeSotAvg), label: "SOT per match", away: format(stats.awaySotAvg),
-      homeSource: sourceText("home", "homeSotAvg", ["shotsOnTarget"]),
-      awaySource: sourceText("away", "awaySotAvg", ["shotsOnTarget"]),
-    },
-    {
-      home: format(stats.homeCornersAvg, "corner_average_per_game"), label: "Corners per match", away: format(stats.awayCornersAvg, "corner_average_per_game"),
-      homeSource: sourceText("home", "homeCornersAvg", ["avgCornersPerGame"]),
-      awaySource: sourceText("away", "awayCornersAvg", ["avgCornersPerGame"]),
-    },
-    {
-      home: format(stats.homeCardsAvg), label: "Yellow Cards per match", away: format(stats.awayCardsAvg),
-      homeSource: sourceText("home", "homeCardsAvg", ["avgCardsPerGame"]),
-      awaySource: sourceText("away", "awayCardsAvg", ["avgCardsPerGame"]),
-    },
-    {
-      home: format(stats.homeFoulsAvg), label: "Fouls Committed per match", away: format(stats.awayFoulsAvg),
-      homeSource: sourceText("home", "homeFoulsAvg", ["fouls"]),
-      awaySource: sourceText("away", "awayFoulsAvg", ["fouls"]),
-    },
-    {
-      home: format(stats.homePossessionPct, undefined, 0, "%"), label: "Possession Share Baseline", away: format(stats.awayPossessionPct, undefined, 0, "%"),
-      homeSource: sourceText("home", "homePossessionPct", ["possession"]),
-      awaySource: sourceText("away", "awayPossessionPct", ["possession"]),
-    },
-  ];
-
+function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVector; homeName: string; awayName: string }) {
   return (
     <div className="space-y-4">
       <div className="overflow-x-auto rounded-lg border border-slate-700 bg-slate-800 p-4">
-        <table className="w-full min-w-[600px] text-center text-xs font-mono">
+        <table className="w-full min-w-[420px] text-center text-xs font-mono">
           <thead>
             <tr className="border-b border-slate-700 text-slate-400 text-[11px] uppercase">
               <th className="py-2 text-left font-sans text-amber-300">{homeName}</th>
@@ -1915,57 +1393,48 @@ function DeepStatsDashboard({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-700 text-slate-200">
-            {rows.map((row) => (
-              <tr key={row.label}>
-                <td className="py-2 pr-2 text-left font-bold text-amber-300">
-                  <div>{row.home}</div>
-                  <div className="mt-0.5 break-words text-[9px] font-normal leading-tight text-slate-500">Source: {row.homeSource}</div>
-                </td>
-                <td className="py-2 px-3 text-slate-400 font-sans">{row.label}</td>
-                <td className="py-2 pl-2 text-right font-bold text-amber-300">
-                  <div>{row.away}</div>
-                  <div className="mt-0.5 break-words text-[9px] font-normal leading-tight text-slate-500">Source: {row.awaySource}</div>
-                </td>
+            {[
+              [stats.homeXg.toFixed(2), "Expected Goals (xG)", stats.awayXg.toFixed(2)],
+              [`${stats.homeGfAvg.toFixed(2)} / ${stats.homeGaAvg.toFixed(2)}`, "Goals Scored / Conceded per 90", `${stats.awayGfAvg.toFixed(2)} / ${stats.awayGaAvg.toFixed(2)}`],
+              [stats.homeSotAvg.toFixed(1), "SOT per match", stats.awaySotAvg.toFixed(1)],
+              [stats.homeCornersAvg.toFixed(1), "Corners per match", stats.awayCornersAvg.toFixed(1)],
+              [stats.homeCardsAvg.toFixed(1), "Yellow Cards per match", stats.awayCardsAvg.toFixed(1)],
+              [stats.homeFoulsAvg.toFixed(1), "Fouls Committed per match", stats.awayFoulsAvg.toFixed(1)],
+              [`${stats.homePossessionPct}%`, "Possession Share Baseline", `${stats.awayPossessionPct}%`],
+            ].map(([h, label, a], i) => (
+              <tr key={i}>
+                <td className="py-2 text-left font-bold text-amber-300">{h}</td>
+                <td className="py-2 px-3 text-slate-400 font-sans">{label}</td>
+                <td className="py-2 text-right font-bold text-amber-300">{a}</td>
               </tr>
             ))}
-            {isFiniteNumber(stats.marketHomeProb) &&
-              isFiniteNumber(stats.marketDrawProb) &&
-              isFiniteNumber(stats.marketAwayProb) ? (
-                <tr className="bg-amber-400/5">
-                  <td className="py-2 text-left font-bold text-emerald-300">{stats.marketHomeProb}%</td>
-                  <td className="py-2 px-3 text-slate-300 font-sans font-medium">
-                    De-vigged Bookmaker Implied Probs (1X2)
-                    <div className="mt-0.5 text-[9px] font-normal text-slate-500">Source: {stats.marketOddsSource ?? "Source not reported"}</div>
-                  </td>
-                  <td className="py-2 text-right font-bold text-emerald-300">{stats.marketAwayProb}% (X: {stats.marketDrawProb}%)</td>
-                </tr>
-              ) : null}
+            {stats.marketHomeProb !== null && (
+              <tr className="bg-amber-400/5">
+                <td className="py-2 text-left font-bold text-emerald-300">{stats.marketHomeProb}%</td>
+                <td className="py-2 px-3 text-slate-300 font-sans font-medium">De-vigged Bookmaker Implied Probs (1X2)</td>
+                <td className="py-2 text-right font-bold text-emerald-300">{stats.marketAwayProb}% (X: {stats.marketDrawProb}%)</td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
       <div>
         <div className="mb-2 text-xs font-semibold text-slate-300 uppercase tracking-wider">
-          Observed Source Provenance
+          Autonomous Multi-Source Data Mesh (100% Fetched — Zero Simulation)
         </div>
-        {stats.sources.length > 0 ? (
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 text-xs font-mono">
-            {stats.sources.map((src) => (
-              <div key={src.name} className="rounded-md border border-slate-700 p-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-slate-200">{src.name}</span>
-                  {isFiniteNumber(src.trust) ? (
-                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300 font-bold">
-                      Trust {formatFixed(src.trust, 1)}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="mt-1 text-[10px] text-slate-400">{src.coverage}</div>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 text-xs font-mono">
+          {stats.sources.map((src) => (
+            <div key={src.name} className="rounded-md border border-slate-700 p-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-slate-200">{src.name}</span>
+                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300 font-bold">
+                  Trust {src.trust}
+                </span>
               </div>
-            ))}
-          </div>
-        ) : (
-          <p className="text-xs text-slate-500">No per-field source provenance was available for this run.</p>
-        )}
+              <div className="mt-1 text-[10px] text-slate-400 truncate">{src.coverage}</div>
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   );
@@ -1985,10 +1454,10 @@ function OddsView({ odds, home, away }: { odds: FixtureLite["odds"]; home: strin
           <span className="font-bold text-slate-200">{odds.details}</span>
         </div>
       ) : null}
-      {isFiniteNumber(odds.overUnder) ? (
+      {odds.overUnder ? (
         <div className="flex justify-between">
           <span className="text-slate-400 font-sans text-xs">Total Goals (O/U)</span>
-          <span className="font-bold text-amber-300">{formatFixed(odds.overUnder, 1)}</span>
+          <span className="font-bold text-amber-300">{odds.overUnder}</span>
         </div>
       ) : null}
       <div className="grid grid-cols-3 gap-2 pt-1 text-center">
@@ -2005,7 +1474,7 @@ function MlBox({ label, ml }: { label: string; ml: number | null | undefined }) 
     <div className="rounded-md border border-slate-700 px-2 py-2">
       <div className="text-[10px] uppercase text-slate-400 font-sans">{label}</div>
       <div className="font-mono text-slate-200 font-bold">
-        {!isFiniteNumber(ml) ? "—" : ml > 0 ? `+${ml}` : ml}
+        {ml === null || ml === undefined ? "—" : ml > 0 ? `+${ml}` : ml}
       </div>
     </div>
   );
@@ -2013,7 +1482,7 @@ function MlBox({ label, ml }: { label: string; ml: number | null | undefined }) 
 
 function FormPanel({ title, form }: { title: string; form: TeamForm | null }) {
   return (
-    <Section title={`Form · ${title}`} subtitle={form ? `Last ${form.games.length} · ${formatFixed(form.points, 0)} pts` : "Recent matches"}>
+    <Section title={`Form · ${title}`} subtitle={form ? `Last ${form.games.length} · ${form.points} pts` : "Recent matches"}>
       {form && form.games.length ? (
         <div className="space-y-2">
           <div className="flex gap-1.5">
@@ -2032,7 +1501,7 @@ function FormPanel({ title, form }: { title: string; form: TeamForm | null }) {
             ))}
           </div>
           <div className="text-xs text-slate-400 font-mono">
-            GF Avg: <strong className="text-slate-200">{formatFixed(form.gfAvg, 2)}</strong> · GA Avg: <strong className="text-slate-200">{formatFixed(form.gaAvg, 2)}</strong>
+            GF Avg: <strong className="text-slate-200">{form.gfAvg.toFixed(2)}</strong> · GA Avg: <strong className="text-slate-200">{form.gaAvg.toFixed(2)}</strong>
           </div>
         </div>
       ) : (

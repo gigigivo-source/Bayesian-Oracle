@@ -1,19 +1,9 @@
-import { after } from "next/server";
 import { db } from "@/db";
-import {
-  predictions,
-  performanceLog,
-  valueBetLog,
-  type NewPrediction,
-  type NewPerformance,
-  type NewValueBet,
-} from "@/db/schema";
+import { predictions, performanceLog, valueBetLog } from "@/db/schema";
 import { fetchSummary, type FixtureLite } from "@/lib/espn";
-import { ESPN_REQUEST_BUDGET_MS, resilientJson } from "@/lib/httpClient";
 import type { RankingMode } from "@/lib/engine/selector";
 import { resolveRankingMode } from "@/lib/engine/selector";
 import { runEngineFromRealWithProfiles, evaluateFinishedMatch } from "@/lib/engine";
-import { loadOpenFootballRecentForm } from "@/lib/engine/openFootballForm";
 import { findValueBets, type BookmakerOdds, type ValueBet } from "@/lib/engine/value";
 import { evaluateLeg } from "@/lib/settlement/evaluate";
 import { searchFixture, getMultiBookOdds } from "@/lib/apiFootball";
@@ -21,94 +11,10 @@ import { LEAGUE_MAP } from "@/lib/leagues";
 import { withMonitoring } from "@/lib/monitoring";
 import { simulateMatch } from "@/lib/data/monteCarlo";
 import { getRhoForLeague } from "@/lib/data/dixonColes";
-import type { DeepStatsValueKey, DeepStatsVector, PredictionQualification } from "@/lib/engine/types";
-import {
-  assessAdvancedMetricQualification,
-  hasTrustedRealDeepStatValue,
-} from "@/lib/engine/qualification";
+import type { DeepStatsVector } from "@/lib/engine/types";
 import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
-import { fetchRealMatchEnrichment, mergeMarketOdds, missingOddsSides, type RealMatchEnrichment } from "@/lib/data/matchEnrichment";
 
 export const dynamic = "force-dynamic";
-/** Keep the platform ceiling at 60 seconds and reserve five seconds for finalization. */
-export const maxDuration = 60;
-
-const MATCH_ROUTE_DEADLINE_MS = 55_000;
-const MODE_FINALIZATION_GRACE_MS = 4_000;
-
-type RouteFieldStatus = "complete" | "deferred" | "failed";
-interface RouteFieldLifecycle {
-  status: RouteFieldStatus;
-  label: "Complete" | "Pending" | "Failed";
-  reason?: "global-deadline-expired";
-}
-
-interface MatchRouteLifecycle {
-  deadline_ms: number;
-  elapsed_ms: number;
-  deadline_expired: boolean;
-  fields: {
-    summary: RouteFieldLifecycle;
-    recent_form: RouteFieldLifecycle;
-    live_stats: RouteFieldLifecycle;
-    bookmaker_odds: RouteFieldLifecycle;
-    real_match_enrichment: RouteFieldLifecycle;
-    ranking_modes: Partial<Record<RankingMode, RouteFieldLifecycle>>;
-    persistence: RouteFieldLifecycle;
-  };
-}
-
-interface RouteDeadline {
-  readonly signal: AbortSignal;
-  readonly startedAt: number;
-  remainingMs(): number;
-  run<T>(work: (signal: AbortSignal) => Promise<T>, fallback: T): Promise<{
-    value: T;
-    status: RouteFieldStatus;
-  }>;
-  dispose(): void;
-}
-
-function createRouteDeadline(deadlineMs = MATCH_ROUTE_DEADLINE_MS): RouteDeadline {
-  const controller = new AbortController();
-  const startedAt = Date.now();
-  const timer = setTimeout(() => controller.abort(), deadlineMs);
-  return {
-    signal: controller.signal,
-    startedAt,
-    remainingMs: () => Math.max(0, deadlineMs - (Date.now() - startedAt)),
-    async run<T>(work: (signal: AbortSignal) => Promise<T>, fallback: T) {
-      if (controller.signal.aborted) return { value: fallback, status: "deferred" as const };
-      let removeAbortListener = () => {};
-      const deadline = new Promise<{ value: T; status: "deferred" }>((resolve) => {
-        const onAbort = () => resolve({ value: fallback, status: "deferred" });
-        removeAbortListener = () => controller.signal.removeEventListener("abort", onAbort);
-        controller.signal.addEventListener("abort", onAbort, { once: true });
-        if (controller.signal.aborted) onAbort();
-      });
-      const task = Promise.resolve()
-        .then(() => work(controller.signal))
-        .then((value) => ({ value, status: "complete" as const }))
-        .catch((error: unknown) => {
-          if (controller.signal.aborted) return { value: fallback, status: "deferred" as const };
-          console.error("[DIAGNOSTIC] /api/match bounded stage failed", error);
-          return { value: fallback, status: "failed" as const };
-        });
-      try {
-        return await Promise.race([task, deadline]);
-      } finally {
-        removeAbortListener();
-      }
-    },
-    dispose: () => clearTimeout(timer),
-  };
-}
-
-function routeFieldLifecycle(status: RouteFieldStatus): RouteFieldLifecycle {
-  return status === "deferred"
-    ? { status, label: "Pending", reason: "global-deadline-expired" }
-    : { status, label: status === "failed" ? "Failed" : "Complete" };
-}
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 
@@ -154,22 +60,13 @@ interface EspnSummaryWithPickcenter {
 async function fetchBoxscore(
   slug: string,
   eventId: string,
-  signal?: AbortSignal,
 ): Promise<Record<string, number> | null> {
-  if (signal?.aborted) return null;
   try {
-    const data = await resilientJson<EspnBoxscoreResponse>(
-      `${ESPN_BASE}/${slug}/summary?event=${eventId}`,
-      {
-        revalidate: 300,
-        cacheTtlMs: 300_000,
-        retries: 0,
-        timeoutMs: ESPN_REQUEST_BUDGET_MS,
-        totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
-        signal,
-      },
-    );
-    if (!data || signal?.aborted) return null;
+    const res = await fetch(`${ESPN_BASE}/${slug}/summary?event=${eventId}`, {
+      next: { revalidate: 300 },
+    });
+    if (!res.ok) return null;
+    const data = await res.json() as EspnBoxscoreResponse;
     const teams = data.boxscore?.teams;
     if (!teams || teams.length < 2) return null;
 
@@ -198,8 +95,7 @@ async function fetchBoxscore(
       homeRedCards:      home.redCards              ?? 0, awayRedCards:      away.redCards              ?? 0,
       homePenaltyGoals:  home.penaltyKickGoals      ?? 0, awayPenaltyGoals:  away.penaltyKickGoals      ?? 0,
     };
-  } catch (error) {
-    console.error("[DIAGNOSTIC] /api/match fetchBoxscore failed", { slug, eventId, error });
+  } catch {
     return null;
   }
 }
@@ -233,74 +129,43 @@ type EngineResult = Awaited<ReturnType<typeof runEngineFromRealWithProfiles>>;
 type MatchSummaryLite = Awaited<ReturnType<typeof fetchSummary>>;
 
 /**
- * Run the engine for a single ranking mode.
- *
- * The mode travels as an argument (`opts.rankingMode` → `resolveRankingMode`)
- * and NOT through `process.env.RANKING_MODE`. The old env mutation was only
- * safe because the four modes ran one after another; once they run
- * concurrently it would be a data race that could silently hand mode A's
- * request mode B's ranking.
+ * Run the engine for a single ranking mode. Sets RANKING_MODE for the duration
+ * of the call so the selector picks up the requested mode via
+ * `resolveRankingMode`. The env var is restored in a `finally` block.
  */
 async function runEngineForMode(
   fixture: FixtureLite,
   summary: MatchSummaryLite,
   liveStats: Record<string, number> | null,
   rankingMode: RankingMode,
-  enrichment: RealMatchEnrichment,
-  signal?: AbortSignal,
-  onBackgroundTask?: (task: Promise<void>) => void,
-  statsDeadlineMs?: number,
 ): Promise<EngineResult> {
-  return runEngineFromRealWithProfiles(
-    fixture,
-    summary,
-    liveStats,
-    rankingMode,
-    undefined,
-    { signal, enrichment, onBackgroundTask, statsDeadlineMs },
-  );
+  const prevRankingEnv = process.env.RANKING_MODE;
+  process.env.RANKING_MODE = rankingMode;
+  try {
+    return await runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode);
+  } finally {
+    if (prevRankingEnv === undefined) delete process.env.RANKING_MODE;
+    else process.env.RANKING_MODE = prevRankingEnv;
+  }
 }
 
 /**
- * Everything one ranking mode wants written, collected in memory.
- *
- * Persistence used to run inline, inside the per-mode loop: up to four modes ×
- * (performance row + N value-bet rows + prediction row) awaited one after
- * another — a dozen sequential round-trips on the request path. The rows are
- * now built per mode and written in ONE transaction after the loop.
+ * Persist one prediction + performance log row, and evaluate the post-match
+ * top-10 against the real boxscore when applicable. Wraps the side effects the
+ * single-mode route has always performed, so the engine output reaches the
+ * DB unchanged. Failures here are logged and swallowed — they must never
+ * fail the request.
  */
-interface PendingWrites {
-  performance: NewPerformance | null;
-  valueBets:   NewValueBet[];
-  prediction:  NewPrediction | null;
-}
-
-function emptyWrites(): PendingWrites {
-  return { performance: null, valueBets: [], prediction: null };
-}
-
-/**
- * Evaluate the post-match top-10 against the real boxscore and build the rows
- * for one ranking mode. No I/O other than the boxscore fetch; nothing is
- * written here.
- */
-async function buildPersistRows(
+async function persistAndEvaluate(
   fixture: FixtureLite,
   prediction: EngineResult,
   rankingMode: RankingMode,
   valueBets: ValueBet[] = [],
-  signal?: AbortSignal,
-): Promise<{ writes: PendingWrites; boxscore: Record<string, number> | null }> {
-  const writes = emptyWrites();
-  // ── Post-match: fetch real boxscore, verify Top-10 ──────────────────────────
+): Promise<Record<string, number> | null> {
+  // ── Post-match: fetch real boxscore, verify Top-10, log performance ──────────
   let boxscore: Record<string, number> | null = null;
-  if (
-    fixture.state === "post" && fixture.home.score !== null &&
-    !prediction.registryFallback && !prediction.rankOnlyRanking &&
-    prediction.qualification?.status === "betting-qualified"
-  ) {
-    boxscore = await fetchBoxscore(fixture.leagueSlug, fixture.id, signal);
-    if (signal?.aborted) return { writes, boxscore: null };
+  if (fixture.state === "post" && fixture.home.score !== null) {
+    boxscore = await fetchBoxscore(fixture.leagueSlug, fixture.id);
     evaluateFinishedMatch(fixture, prediction, boxscore);
 
     const h     = prediction.hitCount ?? 0;
@@ -308,49 +173,53 @@ async function buildPersistRows(
     const miss  = prediction.top10.filter((m) => m.outcome === "MISS").length;
     const pend  = prediction.top10.filter((m) => m.outcome === "PENDING" || !m.outcome).length;
 
-    // The partial unique index `performance_log_event_mode_idx`
-    // (event_id, ranking_mode) WHERE feature IS NULL is the real idempotency
-    // guard — /api/cron and /api/cron/settle write the same rows. A no-op
-    // insert means the match is already logged for this mode.
-    writes.performance = {
-      eventId:         fixture.id,
-      matchLabel:      `${fixture.home.name} vs ${fixture.away.name}`,
-      homeTeam:        fixture.home.name,
-      awayTeam:        fixture.away.name,
-      league:          fixture.leagueName,
-      leagueSlug:      fixture.leagueSlug,
-      competitionName: fixture.leagueName,
-      matchDate:       fixture.date.slice(0, 10),
-      homeScore:       Number(fixture.home.score) || 0,
-      awayScore:       Number(fixture.away.score) || 0,
-      totalPicks:      prediction.top10.length,
-      hits:            h,
-      misses:          miss,
-      pending:         pend,
-      accuracy:        evalC > 0 ? h / evalC : 0,
-      top10Detail:     prediction.top10.map((m) => {
-        const odds = m.marketOdds ?? m.fairOdds ?? null;
-        return {
-          name:      m.name,
-          selection: m.selection,
-          hitRate:   m.hitRate,
-          outcome:   m.outcome,
-          family:    m.family,
-          reason:    m.reason,
-          odds,
-          // Edge vs market (hitRate × odds − 1); null when no market price.
-          ev:        odds !== null ? Math.round((m.hitRate * odds - 1) * 1000) / 1000 : null,
-          // Per-pick ranking-factor breakdown (factor label → 0..1
-          // contribution) so the dashboard's factor analysis uses the REAL
-          // weights the selector applied, not derived family buckets.
-          factors:   m.factors ?? null,
-        };
-      }),
-      rankingMode,
-    };
+    try {
+      // The partial unique index `performance_log_event_mode_idx`
+      // (event_id, ranking_mode) WHERE feature IS NULL is the real idempotency
+      // guard — /api/cron and /api/cron/settle write the same rows. A no-op
+      // insert means the match is already logged for this mode.
+      await db.insert(performanceLog).values({
+        eventId:         fixture.id,
+        matchLabel:      `${fixture.home.name} vs ${fixture.away.name}`,
+        homeTeam:        fixture.home.name,
+        awayTeam:        fixture.away.name,
+        league:          fixture.leagueName,
+        leagueSlug:      fixture.leagueSlug,
+        competitionName: fixture.leagueName,
+        matchDate:       fixture.date.slice(0, 10),
+        homeScore:       Number(fixture.home.score) || 0,
+        awayScore:       Number(fixture.away.score) || 0,
+        totalPicks:      prediction.top10.length,
+        hits:            h,
+        misses:          miss,
+        pending:         pend,
+        accuracy:        evalC > 0 ? h / evalC : 0,
+        top10Detail:     prediction.top10.map((m) => {
+          const odds = m.marketOdds ?? m.fairOdds ?? null;
+          return {
+            name:      m.name,
+            selection: m.selection,
+            hitRate:   m.hitRate,
+            outcome:   m.outcome,
+            family:    m.family,
+            reason:    m.reason,
+            odds,
+            // Edge vs market (hitRate × odds − 1); null when no market price.
+            ev:        odds !== null ? Math.round((m.hitRate * odds - 1) * 1000) / 1000 : null,
+            // Per-pick ranking-factor breakdown (factor label → 0..1
+            // contribution) so the dashboard's factor analysis uses the REAL
+            // weights the selector applied, not derived family buckets.
+            factors:   m.factors ?? null,
+          };
+        }),
+        rankingMode,
+      }).onConflictDoNothing();
+    } catch (e) {
+      console.error("performance log failed", e);
+    }
   }
 
-  // ── Value bets for this ranking mode ────────────────────────────────────────
+  // ── Persist value bets for this ranking mode ─────────────────────────────────
   if (valueBets.length > 0) {
     const isPost = fixture.state === "post" && fixture.home.score !== null;
     const result = isPost ? {
@@ -364,43 +233,42 @@ async function buildPersistRows(
     } : null;
 
     for (const vb of valueBets) {
-      const stake = 10;
-      const outcome = result
-        ? evaluateLeg({ marketName: vb.market.name, selection: vb.market.selection }, result)
-        : "pending";
-      const actualReturn =
-        outcome === "won" ? stake * vb.bookDecimalOdds : outcome === "void" ? stake : outcome === "lost" ? 0 : null;
+      try {
+        const stake = 10;
+        const outcome = result
+          ? evaluateLeg({ marketName: vb.market.name, selection: vb.market.selection }, result)
+          : "pending";
+        const actualReturn =
+          outcome === "won" ? stake * vb.bookDecimalOdds : outcome === "void" ? stake : outcome === "lost" ? 0 : null;
 
-      writes.valueBets.push({
-        eventId:         fixture.id,
-        leagueSlug:      fixture.leagueSlug,
-        competitionName: fixture.leagueName,
-        match:           `${fixture.home.name} vs ${fixture.away.name}`,
-        matchDate:       fixture.date.slice(0, 10),
-        marketName:      vb.market.name,
-        selection:       vb.market.selection,
-        oracleProb:      vb.oracleProbability,
-        bookOdds:        vb.bookDecimalOdds,
-        valueEdge:       vb.valueEdge,
-        kellyStake:      vb.kellyStake,
-        stake,
-        potentialReturn: parseFloat((stake * vb.bookDecimalOdds).toFixed(2)),
-        outcome,
-        actualReturn,
-        pnl:             actualReturn !== null ? actualReturn - stake : null,
-        rankingMode,
-      });
+        await db.insert(valueBetLog).values({
+          eventId:         fixture.id,
+          leagueSlug:      fixture.leagueSlug,
+          competitionName: fixture.leagueName,
+          match:           `${fixture.home.name} vs ${fixture.away.name}`,
+          matchDate:       fixture.date.slice(0, 10),
+          marketName:      vb.market.name,
+          selection:       vb.market.selection,
+          oracleProb:      vb.oracleProbability,
+          bookOdds:        vb.bookDecimalOdds,
+          valueEdge:       vb.valueEdge,
+          kellyStake:      vb.kellyStake,
+          stake,
+          potentialReturn: parseFloat((stake * vb.bookDecimalOdds).toFixed(2)),
+          outcome,
+          actualReturn,
+          pnl:             actualReturn !== null ? actualReturn - stake : null,
+          rankingMode,
+        });
+      } catch (e) {
+        console.error("value bet log failed", e);
+      }
     }
   }
 
-  // Rank-only and no-data outputs are visible for diagnosis, but must not be
-  // persisted as ordinary prediction rows that downstream consumers could
-  // mistake for betting-qualified picks.
-  if (
-    !prediction.registryFallback && !prediction.rankOnlyRanking && !prediction.noUsableEvidence &&
-    prediction.qualification?.status === "betting-qualified"
-  ) {
-    writes.prediction = {
+  // ── Persist the full prediction (all states) ─────────────────────────────────
+  try {
+    await db.insert(predictions).values({
       matchLabel:       `${fixture.home.name} vs ${fixture.away.name}`,
       homeTeam:         fixture.home.name,
       awayTeam:         fixture.away.name,
@@ -415,48 +283,12 @@ async function buildPersistRows(
       qualifiedMarkets: prediction.qualifiedMarkets,
       dataCompleteness: prediction.match.dataCompletenessScore,
       result:           prediction,
-    };
-  }
-
-  return { writes, boxscore };
-}
-
-/**
- * Write every mode's rows in ONE transaction (3 statements total, not 3 × modes).
- * Failures are logged and swallowed — a write must never fail the request.
- */
-async function persistBatch(perMode: Map<RankingMode, PendingWrites>, signal?: AbortSignal): Promise<boolean> {
-  if (signal?.aborted) return false;
-  const performance = [...perMode.values()].map((w) => w.performance).filter((r): r is NewPerformance => r !== null);
-  const valueBets   = [...perMode.values()].flatMap((w) => w.valueBets);
-  const prediction  = [...perMode.values()].map((w) => w.prediction).filter((r): r is NewPrediction => r !== null);
-
-  if (!performance.length && !valueBets.length && !prediction.length) return true;
-
-  const assertActive = () => {
-    if (signal?.aborted) throw new Error("Match route deadline expired during persistence.");
-  };
-  try {
-    await db.transaction(async (tx) => {
-      assertActive();
-      if (performance.length) {
-        await tx.insert(performanceLog).values(performance).onConflictDoNothing();
-        assertActive();
-      }
-      if (valueBets.length) {
-        await tx.insert(valueBetLog).values(valueBets);
-        assertActive();
-      }
-      if (prediction.length) {
-        await tx.insert(predictions).values(prediction);
-        assertActive();
-      }
     });
-    return !signal?.aborted;
   } catch (e) {
-    if (!signal?.aborted) console.error("[DIAGNOSTIC] /api/match persistBatch failed", e);
-    return false;
+    console.error("persist match prediction failed", e);
   }
+
+  return boxscore;
 }
 
 /**
@@ -467,7 +299,6 @@ async function persistBatch(perMode: Map<RankingMode, PendingWrites>, signal?: A
 async function enrichBookmakerOdds(
   fixture: FixtureLite,
   summary: MatchSummaryLite,
-  signal?: AbortSignal,
 ): Promise<{
   bookOdds: BookmakerOdds | null;
   multiBookOdds: Array<{ bookmaker: string; homeOdds: number; drawOdds: number; awayOdds: number }>;
@@ -487,18 +318,12 @@ async function enrichBookmakerOdds(
 
   // ── Bookmaker odds — layer 2: ESPN pickcenter (richer, line history) ─────────
   try {
-    const raw = signal?.aborted ? null : await resilientJson<EspnSummaryWithPickcenter>(
+    const summaryRes = await fetch(
       `${ESPN_BASE}/${fixture.leagueSlug}/summary?event=${fixture.id}`,
-      {
-        revalidate: 300,
-        cacheTtlMs: 300_000,
-        retries: 0,
-        timeoutMs: ESPN_REQUEST_BUDGET_MS,
-        totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
-        signal,
-      },
+      { next: { revalidate: 300 } },
     );
-    if (raw) {
+    if (summaryRes.ok) {
+      const raw = await summaryRes.json() as EspnSummaryWithPickcenter;
       const pc  = raw.pickcenter?.[0];
       if (pc) {
         bookOdds = {
@@ -520,12 +345,7 @@ async function enrichBookmakerOdds(
         };
       }
     }
-  } catch (error) {
-    console.error("[DIAGNOSTIC] /api/match ESPN pickcenter fetch failed", {
-      eventId: fixture.id,
-      leagueSlug: fixture.leagueSlug,
-      error,
-    });
+  } catch {
     // keep whatever odds we already have
   }
 
@@ -537,10 +357,9 @@ async function enrichBookmakerOdds(
         fixture.home.name,
         fixture.away.name,
         fixture.date.slice(0, 10),
-        signal,
       );
       if (apiFootballId) {
-        const multiOdds = await getMultiBookOdds(apiFootballId, signal);
+        const multiOdds = await getMultiBookOdds(apiFootballId);
         if (multiOdds) {
           multiBookOdds.push(...multiOdds.bookmakers);
           // Prefer Pinnacle (sharpest market); fall back to first bookmaker
@@ -559,11 +378,7 @@ async function enrichBookmakerOdds(
           }
         }
       }
-    } catch (error) {
-      console.error("[DIAGNOSTIC] /api/match API-Football odds enrichment failed", {
-        eventId: fixture.id,
-        error,
-      });
+    } catch {
       // API-Football is optional enrichment — never fail the request
     }
   }
@@ -577,13 +392,7 @@ function computeValueBets(
   bookOdds: BookmakerOdds | null,
   fixture: FixtureLite,
 ): ValueBet[] {
-  // Rank-only and no-data outputs are never treated as value bets, even if a
-  // rejected row elsewhere in the registry happens to match bookmaker odds.
-  if (
-    !bookOdds || fixture.state !== "pre" || prediction.registryFallback ||
-    prediction.rankOnlyRanking || prediction.noUsableEvidence ||
-    prediction.qualification?.status !== "betting-qualified"
-  ) return [];
+  if (!bookOdds || fixture.state !== "pre") return [];
   return findValueBets(
     prediction.markets,
     bookOdds,
@@ -609,10 +418,10 @@ export interface Top10CriteriaPrediction {
 }
 
 export interface MonteCarloPrediction {
-  winner: PredictedWinner | null;
-  winnerProbability: number | null;
-  scoreline: string | null;
-  scorelineProbability: number | null;
+  winner: PredictedWinner;
+  winnerProbability: number;
+  scoreline: string;
+  scorelineProbability: number;
   dataQuality: PredictionDataQuality;
 }
 
@@ -622,10 +431,9 @@ export interface MonteCarloPrediction {
  * consumed by the match-detail panel.
  */
 export interface MatchPredictionExtras {
-  /** Null when the model published no 1X2 markets to report from. */
-  winningTeam: PredictedWinner | null;
-  winningTeamProbability: number | null;
-  expectedScoreline: string | null;
+  winningTeam: PredictedWinner;
+  winningTeamProbability: number;
+  expectedScoreline: string;
   expectedScorelineProbability: number;
   /** Existing Monte Carlo quality label. */
   dataQuality: "Real" | "Synthetic";
@@ -638,16 +446,11 @@ function round4(value: number): number {
   return Math.round(Math.min(1, Math.max(0, value)) * 10000) / 10000;
 }
 
-/**
- * A usable goal λ for the simulation, or null. There is no default: a missing
- * λ means the engine produced nothing to simulate, and the caller must publish
- * an empty state rather than simulate 1.35 v 1.15 and label the result.
- */
-function finiteLambda(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-    return Math.min(5, value);
+function finiteLambda(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return Math.min(5, Math.max(0.05, value));
   }
-  return null;
+  return fallback;
 }
 
 const TOP10_UNAVAILABLE_REASON = "No reliable prediction available — data quality insufficient.";
@@ -660,24 +463,25 @@ const TOP10_UNAVAILABLE_REASON = "No reliable prediction available — data qual
 const POST_MATCH_ONLY_FIELDS = ["cleanSheet"] as const;
 
 /**
- * Pre-match fields the Top-10 banner gate inspects. These are real canonical
- * observations or sufficiently sampled team-profile means (xG, goals, shots,
- * SOT, corners, goals conceded, cards, fouls). Partial real coverage is
- * accepted: two populated home/away fields are enough; missing values stay null.
+ * Pre-match fields the Top-10 banner gate inspects. These are historical /
+ * season-average inputs API-Football can supply before kickoff — the same
+ * metrics the match-detail stats table displays (xG, goals, SOT, corners,
+ * cards, fouls, possession). One or two optional gaps must not kill the
+ * whole prediction, so the gate requires ≥ 80% of these slots (home+away).
  */
 const PRE_MATCH_GATE_FIELDS: readonly StatKey[] = [
   "xg",
   "goals",
   "goalsConceded",
-  "shots",
   "shotsOnTarget",
   "corners",
   "yellowCards",
   "fouls",
+  "possession",
 ];
 
-/** Minimum real home/away stat fields required for a partial Top-10 response. */
-const TOP10_MIN_REAL_FIELDS = 2;
+/** Fraction of applicable (pre-match or in/post) slots that must be filled. */
+const TOP10_COMPLETENESS_THRESHOLD = 0.8;
 
 interface Top10FieldInspection {
   present: number;
@@ -710,10 +514,8 @@ function deepStatsFieldValue(
   const values = side === "home"
     ? {
         xg: stats.homeXg,
-        xga: stats.homeXga,
         goals: stats.homeGfAvg,
         goalsConceded: stats.homeGaAvg,
-        shots: stats.homeShotsAvg,
         shotsOnTarget: stats.homeSotAvg,
         corners: stats.homeCornersAvg,
         yellowCards: stats.homeCardsAvg,
@@ -722,10 +524,8 @@ function deepStatsFieldValue(
       }
     : {
         xg: stats.awayXg,
-        xga: stats.awayXga,
         goals: stats.awayGfAvg,
         goalsConceded: stats.awayGaAvg,
-        shots: stats.awayShotsAvg,
         shotsOnTarget: stats.awaySotAvg,
         corners: stats.awayCornersAvg,
         yellowCards: stats.awayCardsAvg,
@@ -737,39 +537,8 @@ function deepStatsFieldValue(
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function deepStatsValueKey(side: "home" | "away", field: StatKey | "cleanSheet"): DeepStatsValueKey | null {
-  const fields: Partial<Record<StatKey | "cleanSheet", DeepStatsValueKey>> = side === "home"
-    ? {
-        xg: "homeXg",
-        xga: "homeXga",
-        goals: "homeGfAvg",
-        goalsConceded: "homeGaAvg",
-        shots: "homeShotsAvg",
-        shotsOnTarget: "homeSotAvg",
-        corners: "homeCornersAvg",
-        yellowCards: "homeCardsAvg",
-        fouls: "homeFoulsAvg",
-        possession: "homePossessionPct",
-      }
-    : {
-        xg: "awayXg",
-        xga: "awayXga",
-        goals: "awayGfAvg",
-        goalsConceded: "awayGaAvg",
-        shots: "awayShotsAvg",
-        shotsOnTarget: "awaySotAvg",
-        corners: "awayCornersAvg",
-        yellowCards: "awayCardsAvg",
-        fouls: "awayFoulsAvg",
-        possession: "awayPossessionPct",
-      };
-  return fields[field] ?? null;
-}
-
 function teamFieldFilled(stats: DeepStatsVector, side: "home" | "away", field: StatKey | "cleanSheet"): boolean {
-  const key = deepStatsValueKey(side, field);
-  return key !== null && deepStatsFieldValue(stats, side, field) !== null &&
-    hasTrustedRealDeepStatValue(stats, key);
+  return deepStatsFieldValue(stats, side, field) !== null;
 }
 
 /**
@@ -778,7 +547,7 @@ function teamFieldFilled(stats: DeepStatsVector, side: "home" | "away", field: S
  *
  * Pre-match: 8 core fields × 2 teams = 16 slots; cleanSheet (and any other
  * post-match-only field) is excluded. In/post: every per-match numeric field
- * plus cleanSheet. Pass mark is two populated real-stat slots.
+ * plus cleanSheet. Pass mark is ≥ 80% of those slots — not 100%.
  */
 function inspectTop10CriteriaFields(
   stats: DeepStatsVector | null,
@@ -818,8 +587,9 @@ function inspectTop10CriteriaFields(
     }
   }
 
+  const ratio = total === 0 ? 0 : present / total;
   const quality: PredictionDataQuality =
-    present >= TOP10_MIN_REAL_FIELDS ? "Real" : present > 0 ? "Mixed" : "Synthetic";
+    ratio >= TOP10_COMPLETENESS_THRESHOLD ? "Real" : present > 0 ? "Mixed" : "Synthetic";
 
   return { present, total, missing, quality, preMatch };
 }
@@ -831,7 +601,6 @@ function logTop10CriteriaGateSource(stats: DeepStatsVector | null): void {
       `home.xg=${stats?.homeXg ?? null}, away.xg=${stats?.awayXg ?? null}, ` +
       `home.goals=${stats?.homeGfAvg ?? null}, away.goals=${stats?.awayGfAvg ?? null}, ` +
       `home.goalsConceded=${stats?.homeGaAvg ?? null}, away.goalsConceded=${stats?.awayGaAvg ?? null}, ` +
-      `home.shots=${stats?.homeShotsAvg ?? null}, away.shots=${stats?.awayShotsAvg ?? null}, ` +
       `home.shotsOnTarget=${stats?.homeSotAvg ?? null}, away.shotsOnTarget=${stats?.awaySotAvg ?? null}, ` +
       `home.corners=${stats?.homeCornersAvg ?? null}, away.corners=${stats?.awayCornersAvg ?? null}, ` +
       `home.yellowCards=${stats?.homeCardsAvg ?? null}, away.yellowCards=${stats?.awayCardsAvg ?? null}, ` +
@@ -844,12 +613,12 @@ function logTop10CriteriaGate(inspection: Top10FieldInspection): void {
   const fieldLabel = inspection.preMatch ? "pre-match fields" : "fields";
   if (inspection.quality === "Real") {
     console.log(
-      `[Match] top10Criteria gate: accepted (${inspection.present}/${inspection.total} ${fieldLabel} present)`,
+      `[Match] top10Criteria accepted: ${inspection.present}/${inspection.total} ${fieldLabel} present`,
     );
     return;
   }
   console.log(
-    `[Match] top10Criteria gate: rejected (${inspection.present}/${inspection.total} ${fieldLabel} present; missing [${inspection.missing.join(", ")}])`,
+    `[Match] top10Criteria rejected: missing fields [${inspection.missing.join(", ")}]`,
   );
 }
 
@@ -926,8 +695,9 @@ function buildTop10Criteria(
   rankingMode: RankingMode,
   inspection?: Top10FieldInspection,
 ): Top10CriteriaPrediction {
-  // Partial real coverage is accepted once two applicable home/away fields
-  // are present. Mixed/Synthetic means the gate failed — log missing fields.
+  // The banner may only claim a prediction when ≥ 80% of the applicable
+  // (pre-match or in/post) fields are present. Mixed/Synthetic means the
+  // gate failed — log the exact missing field names.
   if (dataQuality !== "Real") {
     const missing = inspection?.missing ?? [];
     const reason = missing.length
@@ -1004,27 +774,23 @@ function fallbackExtrasFromMarkets(
     return typeof hit === "number" && Number.isFinite(hit) ? hit : null;
   };
 
-  // No 0.33/0.34 defaults: when the model published no 1X2 lines there is
-  // nothing to report, and the banner must stay empty.
-  const pHome = findHit((n) => n === `Match Result: ${homeName} Win`);
-  const pDraw = findHit((n) => n === "Match Result: Draw");
-  const pAway = findHit((n) => n === `Match Result: ${awayName} Win`);
+  const pHome =
+    findHit((n) => n === `Match Result: ${homeName} Win`) ?? 0.33;
+  const pDraw = findHit((n) => n === "Match Result: Draw") ?? 0.33;
+  const pAway =
+    findHit((n) => n === `Match Result: ${awayName} Win`) ?? 0.34;
 
-  let winningTeam: PredictedWinner | null = null;
-  let winningTeamProbability: number | null = null;
-  if (pHome !== null && pDraw !== null && pAway !== null) {
-    winningTeam = "Home Win";
-    winningTeamProbability = pHome;
-    if (pDraw >= pHome && pDraw >= pAway) {
-      winningTeam = "Draw";
-      winningTeamProbability = pDraw;
-    } else if (pAway >= pHome && pAway >= pDraw) {
-      winningTeam = "Away Win";
-      winningTeamProbability = pAway;
-    }
+  let winningTeam: PredictedWinner = "Home Win";
+  let winningTeamProbability = pHome;
+  if (pDraw >= pHome && pDraw >= pAway) {
+    winningTeam = "Draw";
+    winningTeamProbability = pDraw;
+  } else if (pAway >= pHome && pAway >= pDraw) {
+    winningTeam = "Away Win";
+    winningTeamProbability = pAway;
   }
 
-  let expectedScoreline: string | null = null;
+  let expectedScoreline = "1-1";
   let expectedScorelineProbability = 0;
   for (const m of markets) {
     if (!m.name.startsWith("Correct Score ")) continue;
@@ -1038,7 +804,7 @@ function fallbackExtrasFromMarkets(
 
   return {
     winningTeam,
-    winningTeamProbability: winningTeamProbability === null ? null : round4(winningTeamProbability),
+    winningTeamProbability: round4(winningTeamProbability),
     expectedScoreline,
     expectedScorelineProbability: round4(expectedScorelineProbability),
     dataQuality,
@@ -1051,72 +817,6 @@ function fallbackExtrasFromMarkets(
  * winner + most likely scoreline. Purely additive — the input prediction is
  * never mutated; a new object is returned.
  */
-function applyApiPickQualification<T extends EngineResult>(
-  prediction: T,
-  top10Criteria: Top10CriteriaPrediction,
-): T {
-  const advancedMetrics = prediction.qualification?.advancedMetrics ?? assessAdvancedMetricQualification({
-    statsFieldLifecycle: prediction.statsFieldLifecycle,
-    deepStats: prediction.deepStats,
-    lambdaStatuses: prediction.lambdaStatuses,
-  });
-  const primaryTop1 = prediction.top1[0];
-  const primaryInputEvidenceEligible = Boolean(
-    primaryTop1 &&
-    (primaryTop1.inputEvidence?.status === "observed" || primaryTop1.inputEvidence?.status === "form-derived"),
-  );
-  const primaryBettingQualified = Boolean(
-    primaryTop1 &&
-    primaryInputEvidenceEligible &&
-    !primaryTop1.rejected &&
-    !prediction.registryFallback &&
-    !prediction.rankOnlyRanking &&
-    top10Criteria.dataQuality === "Real" &&
-    advancedMetrics.qualifies,
-  );
-
-  for (const pick of prediction.top10) {
-    const bettingQualified = primaryBettingQualified && pick.id === primaryTop1?.id;
-    const reasons = [
-      prediction.rankOnlyRanking
-        ? "Normal market-quality gates left no conventional picks; this list is ranked from evidence-backed markets only."
-        : null,
-      prediction.registryFallback
-        ? "Usable evidence is zero across the registry; no betting-qualified pick is available."
-        : null,
-      prediction.match.fallbackMode ? "The match is marked fallback/low-confidence by the engine." : null,
-      pick.inputEvidence?.status !== "observed" && pick.inputEvidence?.status !== "form-derived"
-        ? "This market lacks observed or form-derived lambda lineage."
-        : null,
-      top10Criteria.dataQuality !== "Real" ? "The route-level Top-10 stats-coverage gate is not Real." : null,
-      !advancedMetrics.qualifies ? `Real-stat evidence threshold not met: ${advancedMetrics.reason}` : null,
-      pick.rejected ? `Market quality gate rejected this pick: ${pick.rejectReason ?? "insufficient confidence evidence"}.` : null,
-      pick.id !== primaryTop1?.id ? "Only the primary Top-1 may be betting-qualified." : null,
-    ].filter((reason): reason is string => reason !== null);
-    pick.qualification = {
-      status: bettingQualified ? "betting-qualified" : "rank-only",
-      reason: bettingQualified
-        ? `Primary Top-1 passed the route and deep-stat gates: ${advancedMetrics.reason}`
-        : reasons.join(" ") || "Rank-only display; not betting approval.",
-    };
-  }
-
-  const status = prediction.top10.length === 0
-    ? "no-data"
-    : primaryBettingQualified
-      ? "betting-qualified"
-      : "rank-only";
-  const reason = status === "no-data"
-    ? prediction.noUsableEvidence
-      ? "No usable evidence exists across the generated registry; ranking was withheld."
-      : prediction.qualification?.reason ?? "No Top-10 pick is available after qualification and safety gates."
-    : status === "betting-qualified"
-      ? prediction.top1[0]?.qualification?.reason ?? "Primary Top-1 passed all qualification gates."
-      : prediction.top10[0]?.qualification?.reason ?? "Rank-only output; not betting approval.";
-  const qualification: PredictionQualification = { status, reason, advancedMetrics };
-  return { ...prediction, qualification };
-}
-
 function enrichPredictionWithMonteCarlo(
   prediction: EngineResult,
   fixture: FixtureLite,
@@ -1128,19 +828,15 @@ function enrichPredictionWithMonteCarlo(
       ? "Synthetic"
       : "Real";
 
-  // No goal λ available ⇒ no simulation. Simulating invented 1.35 v 1.15 λ and
-  // publishing the result as the match's most likely scoreline is exactly the
-  // fabrication the constitution forbids, so this falls through to the
-  // market-derived extras (which themselves stay empty without 1X2 data).
-  // An explicit null lambda means the real-data builder had insufficient
-  // evidence. Do not bypass that status through a deep-stats fallback.
-  const homeLambda = finiteLambda(prediction.lambdas?.["λ Home Goals"]);
-  const awayLambda = finiteLambda(prediction.lambdas?.["λ Away Goals"]);
-
   try {
-    if (homeLambda === null || awayLambda === null) {
-      throw new Error("no goal λ to simulate");
-    }
+    const homeLambda = finiteLambda(
+      prediction.lambdas?.["λ Home Goals"] ?? prediction.deepStats?.homeXg,
+      1.35,
+    );
+    const awayLambda = finiteLambda(
+      prediction.lambdas?.["λ Away Goals"] ?? prediction.deepStats?.awayXg,
+      1.15,
+    );
     const rho = getRhoForLeague(fixture.leagueSlug);
 
     const simulation = simulateMatch({
@@ -1173,16 +869,14 @@ function enrichPredictionWithMonteCarlo(
     const extras: MatchPredictionExtras = {
       winningTeam,
       winningTeamProbability: round4(winningTeamProbability),
-      // The simulation always returns a modal scoreline; if it somehow does
-      // not, publish nothing rather than the 1-1 placeholder.
-      expectedScoreline: top?.score ?? null,
+      expectedScoreline: top?.score ?? "1-1",
       expectedScorelineProbability: round4(top?.probability ?? 0),
       dataQuality,
       top10Criteria,
       monteCarlo: {
         winner: winningTeam,
         winnerProbability: round4(winningTeamProbability),
-        scoreline: top?.score ?? null,
+        scoreline: top?.score ?? "1-1",
         scorelineProbability: round4(top?.probability ?? 0),
         dataQuality,
       },
@@ -1205,229 +899,49 @@ function enrichPredictionWithMonteCarlo(
   }
 }
 
-async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Promise<Response> {
+async function handlePost(req: Request): Promise<Response> {
   // Ranking mode: ?ranking=A|B|C|D|all — A = Classic 11-factor, B = 12-Factor,
   // C = Hybrid (A+B averaged), D = Consensus, "all" returns every mode in a single response.
   const rankingRequest = parseRankingMode(req);
   const isAll = rankingRequest === 'all';
   const rankingMode: RankingMode = isAll ? 'B' : rankingRequest;
-  console.log("[DIAGNOSTIC] /api/match handler started", {
-    rankingRequest,
-    rankingModes: isAll ? ["A", "B", "C", "D"] : [rankingMode],
-  });
 
   let fixture: FixtureLite;
   try {
     const body = await req.json() as { fixture?: FixtureLite };
     fixture = body.fixture as FixtureLite;
-  } catch (error) {
-    console.error("[DIAGNOSTIC] /api/match could not parse request JSON", error);
+  } catch {
     return Response.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
   if (!fixture?.id || !fixture?.leagueSlug || !fixture?.home || !fixture?.away) {
-    console.error("[DIAGNOSTIC] /api/match rejected missing fixture data", {
-      hasFixture: Boolean(fixture),
-      hasId: Boolean(fixture?.id),
-      hasLeagueSlug: Boolean(fixture?.leagueSlug),
-      hasHome: Boolean(fixture?.home),
-      hasAway: Boolean(fixture?.away),
-    });
     return Response.json({ error: "Missing fixture data." }, { status: 400 });
   }
-  console.log("[DIAGNOSTIC] /api/match fixture accepted", {
-    eventId: fixture.id,
-    leagueSlug: fixture.leagueSlug,
-    state: fixture.state,
-  });
   // Fixtures discovered through ESPN's comprehensive global scoreboard carry
   // the special `all` slug. ESPN supports it for summary/boxscore requests, so
   // accept it even though it is not a browsable league in our local catalog.
   if (fixture.leagueSlug !== "all" && !LEAGUE_MAP[fixture.leagueSlug]) {
-    console.error("[DIAGNOSTIC] /api/match rejected unknown league", {
-      eventId: fixture.id,
-      leagueSlug: fixture.leagueSlug,
-    });
     return Response.json({ error: "Unknown league." }, { status: 400 });
   }
 
-  const fields: MatchRouteLifecycle["fields"] = {
-    summary: routeFieldLifecycle("complete"),
-    recent_form: routeFieldLifecycle("complete"),
-    live_stats: routeFieldLifecycle("complete"),
-    bookmaker_odds: routeFieldLifecycle("complete"),
-    real_match_enrichment: routeFieldLifecycle("complete"),
-    ranking_modes: {},
-    persistence: routeFieldLifecycle("complete"),
-  };
-  const lifecycle = (): MatchRouteLifecycle => ({
-    deadline_ms: MATCH_ROUTE_DEADLINE_MS,
-    elapsed_ms: Date.now() - budget.startedAt,
-    deadline_expired: budget.signal.aborted,
-    fields,
-  });
+  const summary = await fetchSummary(fixture.leagueSlug, fixture.id);
 
-  const summaryStartedAt = Date.now();
-  console.log("[DIAGNOSTIC] /api/match fetching ESPN summary", { eventId: fixture.id, leagueSlug: fixture.leagueSlug });
-  const summaryOutcome = await budget.run(
-    (signal) => fetchSummary(fixture.leagueSlug, fixture.id, { signal }),
-    null,
-  );
-  const fetchedSummary = summaryOutcome.value;
-  if (summaryOutcome.status !== "complete") fields.summary = routeFieldLifecycle(summaryOutcome.status);
-  console.log("[DIAGNOSTIC] /api/match ESPN summary fetch completed", {
-    eventId: fixture.id,
-    found: Boolean(fetchedSummary),
-    status: summaryOutcome.status,
-    durationMs: Date.now() - summaryStartedAt,
-  });
+  // For LIVE matches, fetch current in-play stats so the engine can calibrate
+  // against live reality
+  let liveStats: Record<string, number> | null = null;
+  if (fixture.state === "in") {
+    liveStats = await fetchBoxscore(fixture.leagueSlug, fixture.id);
+  }
 
-  const initialOdds = mergeMarketOdds(fetchedSummary?.odds ?? null, fixture.odds ?? null);
-  const deferredEnrichment: RealMatchEnrichment = {
-    odds: initialOdds,
-    xg: null,
-    marketPrices: [],
-    attempts: [],
-  };
-  const formStartedAt = Date.now();
-  console.log("[DIAGNOSTIC] /api/match starting form, live-stat, odds, and shared match enrichment", {
-    eventId: fixture.id,
-    leagueSlug: fixture.leagueSlug,
-  });
-
-  // These fixture-level enrichments can progress independently after summary.
-  // Each races the same request deadline, so completed values are retained while
-  // unfinished work is explicitly returned as Deferred/Pending.
-  const [formOutcome, liveStatsOutcome, oddsOutcome, enrichmentOutcome] = await Promise.all([
-    budget.run(
-      (signal) => loadOpenFootballRecentForm(fixture, fetchedSummary, fixture.date, { signal }),
-      fetchedSummary,
-    ),
-    fixture.state === "in"
-      ? budget.run((signal) => fetchBoxscore(fixture.leagueSlug, fixture.id, signal), null)
-      : Promise.resolve({ value: null, status: "complete" as const }),
-    budget.run(
-      (signal) => enrichBookmakerOdds(fixture, fetchedSummary, signal),
-      { bookOdds: null, multiBookOdds: [] },
-    ),
-    budget.run(
-      (signal) => fetchRealMatchEnrichment(fixture, initialOdds, {
-        needXg: true,
-        needOdds: missingOddsSides(initialOdds).length > 0,
-        pointInTime: false,
-        signal,
-      }),
-      deferredEnrichment,
-    ),
-  ]);
-
-  const summary = formOutcome.value;
-  const liveStats = liveStatsOutcome.value;
-  const { bookOdds, multiBookOdds } = oddsOutcome.value;
-  const sharedEnrichment = enrichmentOutcome.value;
-  if (formOutcome.status !== "complete") fields.recent_form = routeFieldLifecycle(formOutcome.status);
-  if (liveStatsOutcome.status !== "complete") fields.live_stats = routeFieldLifecycle(liveStatsOutcome.status);
-  if (oddsOutcome.status !== "complete") fields.bookmaker_odds = routeFieldLifecycle(oddsOutcome.status);
-  if (enrichmentOutcome.status !== "complete") fields.real_match_enrichment = routeFieldLifecycle(enrichmentOutcome.status);
-  console.log("[DIAGNOSTIC] /api/match fixture enrichment completed", {
-    eventId: fixture.id,
-    foundSummary: Boolean(summary),
-    foundLiveStats: Boolean(liveStats),
-    hasBookOdds: Boolean(bookOdds),
-    multiBookCount: multiBookOdds.length,
-    enrichmentAttempts: sharedEnrichment.attempts.length,
-    statuses: {
-      form: formOutcome.status,
-      liveStats: liveStatsOutcome.status,
-      odds: oddsOutcome.status,
-      matchEnrichment: enrichmentOutcome.status,
-    },
-    durationMs: Date.now() - formStartedAt,
-  });
+  // Bookmaker odds are ranking-independent — fetched once and shared.
+  const { bookOdds, multiBookOdds } = await enrichBookmakerOdds(fixture, summary);
 
   // ── Run the engine for one (single mode) or four (all) ranking modes ────────
-  // One fixture-scoped enrichment object is ready before any selector mode starts.
   const modes: RankingMode[] = isAll ? ['A', 'B', 'C', 'D'] : [rankingMode];
   const predictions = new Map<RankingMode, EngineResult>();
-  const failedModes = new Set<RankingMode>();
-  console.log("[DIAGNOSTIC] /api/match starting engine modes", {
-    eventId: fixture.id,
-    modes,
-    sharedEnrichmentAttempts: sharedEnrichment.attempts.length,
-  });
-  let acceptLateModeResults = true;
-  const modeTasks = modes.map(async (mode): Promise<void> => {
-    const modeStartedAt = Date.now();
-    console.log("[DIAGNOSTIC] /api/match engine mode started", { eventId: fixture.id, mode });
-    try {
-      const result = await runEngineForMode(
-        fixture,
-        summary,
-        liveStats,
-        mode,
-        sharedEnrichment,
-        budget.signal,
-        (task) => after(() => task),
-        budget.remainingMs(),
-      );
-      // The shared signal stops new provider work at 55 seconds. A mode that
-      // finishes during finalization still contains useful markets built from
-      // already-acquired real data, so do not discard it just because the
-      // request signal has fired.
-      if (acceptLateModeResults) predictions.set(mode, result);
-      console.log("[DIAGNOSTIC] /api/match engine mode completed", {
-        eventId: fixture.id,
-        mode,
-        durationMs: Date.now() - modeStartedAt,
-        marketCount: result.markets.length,
-        top10Count: result.top10.length,
-        hasDeepStats: Boolean(result.deepStats),
-        partialAfterDeadline: budget.signal.aborted,
-      });
-    } catch (error) {
-      if (acceptLateModeResults) failedModes.add(mode);
-      console.error("[DIAGNOSTIC] /api/match engine mode failed", {
-        eventId: fixture.id,
-        mode,
-        durationMs: Date.now() - modeStartedAt,
-        error,
-      });
-    }
-  });
-  const modeWork = Promise.all(modeTasks);
-  const modesOutcome = await budget.run(async () => {
-    await modeWork;
-    return true;
-  }, false);
-  if (modesOutcome.status === "deferred" && predictions.size < modes.length) {
-    // Providers have already been aborted by the global deadline. Allow only a
-    // short local finalization window for selectors to turn the partial stats,
-    // form, and odds snapshot into real-data-only markets.
-    let graceTimer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      modeWork,
-      new Promise<void>((resolve) => {
-        graceTimer = setTimeout(resolve, MODE_FINALIZATION_GRACE_MS);
-      }),
-    ]);
-    if (graceTimer) clearTimeout(graceTimer);
-    acceptLateModeResults = false;
-  }
   for (const mode of modes) {
-    fields.ranking_modes[mode] = predictions.has(mode)
-      ? routeFieldLifecycle("complete")
-      : failedModes.has(mode)
-        ? routeFieldLifecycle("failed")
-        : modesOutcome.status === "deferred"
-          ? routeFieldLifecycle("deferred")
-          : routeFieldLifecycle("failed");
+    predictions.set(mode, await runEngineForMode(fixture, summary, liveStats, mode));
   }
-  console.log("[DIAGNOSTIC] /api/match engine mode stage returned", {
-    eventId: fixture.id,
-    completedModes: [...predictions.keys()],
-    deferredModes: modes.filter((mode) => fields.ranking_modes[mode]?.status === "deferred"),
-    failedModes: [...failedModes],
-  });
 
   // The Deep Statistics dashboard renders `prediction.deepStats` directly.
   // Gate the Top-10 banner from that same object; a separate aggregator-cache
@@ -1438,127 +952,50 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
   logTop10CriteriaGate(statsInspection);
   const statsDataQuality = statsInspection.quality;
 
-  // ── Server qualification (per ranking mode) ────────────────────────────────
-  // Finalise route-level Top-10 quality and Rank-Only flags before value-bet
-  // detection or persistence can consume a pick.
-  const top10CriteriaByMode = new Map<RankingMode, Top10CriteriaPrediction>();
-  const qualifiedByMode = new Map<RankingMode, EngineResult>();
-  for (const mode of modes) {
-    const pred = predictions.get(mode);
-    if (!pred) {
-      console.error("[DIAGNOSTIC] /api/match prediction missing during qualification", { eventId: fixture.id, mode });
-      continue;
-    }
-    const top10Criteria = buildTop10Criteria(pred, fixture, statsDataQuality, mode, statsInspection);
-    top10CriteriaByMode.set(mode, top10Criteria);
-    const qualified = applyApiPickQualification(pred, top10Criteria);
-    qualifiedByMode.set(mode, qualified);
-    console.log("[DIAGNOSTIC] /api/match mode qualification completed", {
-      eventId: fixture.id,
-      mode,
-      dataQuality: top10Criteria.dataQuality,
-      predictionStatus: qualified.qualification?.status,
-      top1Count: qualified.top1.length,
-      top10Count: qualified.top10.length,
-    });
-  }
-
-  // ── Value bet detection (per mode; rank-only picks are never actionable) ────
+  // ── Value bet detection (per mode; markets differ per ranking) ───────────────
   const valueBetsByMode = new Map<RankingMode, ValueBet[]>();
   for (const mode of modes) {
-    const pred = qualifiedByMode.get(mode);
+    const pred = predictions.get(mode);
     if (!pred) continue;
-    const valueBets = computeValueBets(pred, bookOdds, fixture);
-    valueBetsByMode.set(mode, valueBets);
-    console.log("[DIAGNOSTIC] /api/match value-bet calculation completed", {
-      eventId: fixture.id,
-      mode,
-      valueBetCount: valueBets.length,
-    });
+    valueBetsByMode.set(mode, computeValueBets(pred, bookOdds, fixture));
   }
 
-  // ── Side effects (post-match evaluation + DB writes) per ranking mode ──────
-  // Same behaviour as before — one row per (eventId, rankingMode) — but the
-  // rows are BUILT here and written once, in a single transaction. Only a
-  // server-qualified primary Top-1 can enter the ordinary prediction log.
-  const writesByMode = new Map<RankingMode, PendingWrites>();
+  // ── Side effects (DB writes + post-match evaluation) per ranking mode ───────
+  // We keep the same behaviour as the single-mode route: every mode's result
+  // is evaluated against the boxscore and persisted, so DB consumers see one
+  // row per (eventId, rankingMode).
   const boxscores = new Map<RankingMode, Record<string, number> | null>();
   for (const mode of modes) {
-    const pred = qualifiedByMode.get(mode);
+    const pred = predictions.get(mode);
     if (!pred) continue;
-    console.log("[DIAGNOSTIC] /api/match building persistence rows", { eventId: fixture.id, mode });
     const vbs = valueBetsByMode.get(mode) ?? [];
-    const rowsOutcome = await budget.run(
-      (signal) => buildPersistRows(fixture, pred, mode, vbs, signal),
-      { writes: emptyWrites(), boxscore: null },
-    );
-    if (rowsOutcome.status !== "complete") {
-      fields.persistence = routeFieldLifecycle(rowsOutcome.status);
-      break;
-    }
-    const { writes, boxscore } = rowsOutcome.value;
-    writesByMode.set(mode, writes);
-    boxscores.set(mode, boxscore);
-    console.log("[DIAGNOSTIC] /api/match persistence rows built", {
-      eventId: fixture.id,
-      mode,
-      valueBetRows: writes.valueBets.length,
-      hasPredictionRow: Boolean(writes.prediction),
-      hasPerformanceRow: Boolean(writes.performance),
-      hasBoxscore: Boolean(boxscore),
-    });
-  }
-  if (!budget.signal.aborted && fields.persistence.status === "complete") {
-    console.log("[DIAGNOSTIC] /api/match persisting batch", { eventId: fixture.id, modes: [...writesByMode.keys()] });
-    const persistenceOutcome = await budget.run(
-      (signal) => persistBatch(writesByMode, signal),
-      false,
-    );
-    if (persistenceOutcome.status !== "complete") fields.persistence = routeFieldLifecycle(persistenceOutcome.status);
-    else if (!persistenceOutcome.value) fields.persistence = routeFieldLifecycle("failed");
-    console.log("[DIAGNOSTIC] /api/match persistence batch returned", {
-      eventId: fixture.id,
-      status: persistenceOutcome.status,
-    });
-  } else if (budget.signal.aborted) {
-    fields.persistence = routeFieldLifecycle("deferred");
+    boxscores.set(mode, await persistAndEvaluate(fixture, pred, mode, vbs));
   }
 
-  // Monte Carlo is response-only, as before. Apply it after qualification and
-  // persistence so its presentation fields never become part of an ordinary
-  // prediction row in the database.
+  // ── Monte Carlo enrichment (additive, response-only) ────────────────────────
+  // Ranking + markets are already finalised + persisted above; this only
+  // attaches winningTeam / expectedScoreline derived from the same goal λ
+  // via the existing Monte Carlo simulation. The input predictions are never
+  // mutated.
   const enrichedByMode = new Map<RankingMode, EngineResult & MatchPredictionExtras>();
   for (const mode of modes) {
-    const pred = qualifiedByMode.get(mode);
-    const top10Criteria = top10CriteriaByMode.get(mode);
-    if (!pred || !top10Criteria) continue;
+    const pred = predictions.get(mode);
+    if (!pred) continue;
+    const top10Criteria = buildTop10Criteria(pred, fixture, statsDataQuality, mode, statsInspection);
     enrichedByMode.set(mode, enrichPredictionWithMonteCarlo(pred, fixture, top10Criteria));
   }
 
-  // ── ?ranking=all — completed modes are returned; unfinished modes stay Pending. ──
-  const responseLifecycle = lifecycle();
-  const partial = responseLifecycle.deadline_expired || [
-    fields.summary,
-    fields.recent_form,
-    fields.live_stats,
-    fields.bookmaker_odds,
-    fields.real_match_enrichment,
-    fields.persistence,
-    ...Object.values(fields.ranking_modes),
-  ].some((field) => field?.status !== "complete");
-
+  // ── ?ranking=all — return every mode in a single payload ────────────────────
   if (isAll) {
-    const rankings: Partial<Record<RankingMode, {
+    const rankings = {} as Record<RankingMode, {
       prediction: EngineResult & Partial<MatchPredictionExtras>;
       boxscore: Record<string, number> | null;
       valueBets: ValueBet[];
       rankingMode: RankingMode;
-    }>> = {};
+    }>;
     for (const mode of modes) {
-      const prediction = enrichedByMode.get(mode) ?? predictions.get(mode);
-      if (!prediction) continue;
       rankings[mode] = {
-        prediction,
+        prediction:  enrichedByMode.get(mode) ?? predictions.get(mode)!,
         boxscore:    boxscores.get(mode) ?? null,
         valueBets:   valueBetsByMode.get(mode) ?? [],
         rankingMode: mode,
@@ -1571,8 +1008,6 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
       bookOdds,
       multiBookOdds,
       rankings,
-      lifecycle: responseLifecycle,
-      partial,
       // The UI consumes the per-mode copies above. These default-B aliases keep
       // the response contract convenient for non-mode-aware API consumers.
       top10Criteria: defaultPrediction && "top10Criteria" in defaultPrediction
@@ -1590,7 +1025,7 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
   return Response.json({
     fixture,
     summary,
-    prediction: singlePrediction ?? null,
+    prediction: singlePrediction,
     top10Criteria: enrichedByMode.get(singleMode)?.top10Criteria ?? null,
     monteCarlo: enrichedByMode.get(singleMode)?.monteCarlo ?? null,
     boxscore:   boxscores.get(singleMode) ?? null,
@@ -1598,50 +1033,7 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
     valueBets:  valueBetsByMode.get(singleMode) ?? [],
     multiBookOdds,
     rankingMode: singleMode,
-    lifecycle: responseLifecycle,
-    partial,
   });
 }
 
-async function handlePost(req: Request): Promise<Response> {
-  const budget = createRouteDeadline();
-  try {
-    return await handlePostWithDeadline(req, budget);
-  } finally {
-    budget.dispose();
-  }
-}
-
-const monitoredHandlePost = withMonitoring("api/match", handlePost);
-
-export async function POST(req: Request): Promise<Response> {
-  const requestStartedAt = Date.now();
-  const ranking = new URL(req.url).searchParams.get("ranking") ?? "default";
-  console.log("[DIAGNOSTIC] /api/match request received", {
-    method: req.method,
-    ranking,
-  });
-
-  try {
-    const response = await monitoredHandlePost(req);
-    const responseDetails = {
-      status: response.status,
-      ok: response.ok,
-      ranking,
-      durationMs: Date.now() - requestStartedAt,
-    };
-    if (!response.ok) {
-      console.error("[DIAGNOSTIC] /api/match returned non-success response", responseDetails);
-    } else {
-      console.log("[DIAGNOSTIC] /api/match response returned", responseDetails);
-    }
-    return response;
-  } catch (error) {
-    console.error("[DIAGNOSTIC] /api/match POST wrapper threw", {
-      ranking,
-      durationMs: Date.now() - requestStartedAt,
-      error,
-    });
-    throw error;
-  }
-}
+export const POST = withMonitoring("api/match", handlePost);

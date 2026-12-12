@@ -1,7 +1,7 @@
 // ĞIGI GIVØ — Real football data layer (ESPN public API, no key required).
 import type { InjuryContext, WeatherContext } from "./engine/selector";
 import { LEAGUE_MAP } from "./leagues";
-import { ESPN_REQUEST_BUDGET_MS, resilientJson } from "./httpClient";
+import { resilientJson } from "./httpClient";
 import { deriveWeek } from "./matchweek";
 import {
   OPENFOOTBALL_CODES,
@@ -28,14 +28,12 @@ const OPENFOOTBALL_TTL_MS = 30 * 60_000;
 async function espnFetch<T>(
   url: string,
   cacheTtlMs = 60_000,
-  opts?: { retries?: number; timeoutMs?: number; totalTimeoutMs?: number; signal?: AbortSignal },
+  opts?: { retries?: number; timeoutMs?: number; totalTimeoutMs?: number },
 ): Promise<T | null> {
   try {
     return await resilientJson<T>(url, {
       revalidate: Math.max(1, Math.ceil(cacheTtlMs / 1000)),
       cacheTtlMs,
-      timeoutMs: ESPN_REQUEST_BUDGET_MS,
-      totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
       ...opts,
     });
   } catch (error) {
@@ -531,8 +529,8 @@ async function fetchMatchweekFixtures(
     // (negative-cached in httpClient) before concluding ESPN is unreachable.
     espnData = await espnFetch<EspnScoreboard>(`${BASE}/${slug}/scoreboard?limit=1`, 60_000, {
       retries: 0,
-      timeoutMs: ESPN_REQUEST_BUDGET_MS,
-      totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
+      timeoutMs: 3000,
+      totalTimeoutMs: 3500,
     });
   }
 
@@ -683,8 +681,8 @@ async function fetchScoreboardUnsafe(
     const probeUrl = `${BASE}/${slug}/scoreboard?week=${week}&limit=50`;
     const probeData = await espnFetch<EspnScoreboard>(probeUrl, 60_000, {
       retries: 1,
-      timeoutMs: ESPN_REQUEST_BUDGET_MS,
-      totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
+      timeoutMs: 4000,
+      totalTimeoutMs: 6000,
     });
 
     const hasExplicitWeek =
@@ -933,27 +931,19 @@ function parseSummaryBoxscore(data: EspnSummary): EspnBoxscoreStats | null {
 
 // ─── Public: match summary ────────────────────────────────────────────────────
 
-export async function fetchSummary(
-  slug: string,
-  eventId: string,
-  options: { signal?: AbortSignal } = {},
-): Promise<MatchSummary | null> {
+export async function fetchSummary(slug: string, eventId: string): Promise<MatchSummary | null> {
   // Safe wrapper — see `fetchScoreboard`. `null` is the documented "no data"
   // answer and every caller already handles it; a rejected promise is not.
   try {
-    return await fetchSummaryUnsafe(slug, eventId, options.signal);
+    return await fetchSummaryUnsafe(slug, eventId);
   } catch (error) {
     console.warn(`[espn] summary failed for ${slug}/${eventId}: ${String(error)}`);
     return null;
   }
 }
 
-async function fetchSummaryUnsafe(
-  slug: string,
-  eventId: string,
-  signal?: AbortSignal,
-): Promise<MatchSummary | null> {
-  const data = await espnFetch<EspnSummary>(`${BASE}/${slug}/summary?event=${eventId}`, 60_000, { signal });
+async function fetchSummaryUnsafe(slug: string, eventId: string): Promise<MatchSummary | null> {
+  const data = await espnFetch<EspnSummary>(`${BASE}/${slug}/summary?event=${eventId}`);
   if (!data) return null;
 
   const homeEntry = data.lastFiveGames?.[0];

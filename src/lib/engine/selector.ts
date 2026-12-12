@@ -105,8 +105,8 @@
 
 import { poissonPmf, clamp } from "./stats";
 import { marketReliability, type MatchVolatility } from "./calibration";
-import type { LambdaStatusDetail, Market } from "./types";
-import type { NullableLambdaSet } from "./lambdas";
+import type { Market } from "./types";
+import type { LambdaSet } from "./lambdas";
 import { LEAGUE_ANCHORS, getAnchors } from "./statisticalAnchors";
 import { analyseFormationMismatch } from "./players";
 import type { OddsInfo } from "../espn";
@@ -265,59 +265,19 @@ const VERIFIABLE = new Set([
   "Match Result", "Double Chance", "Draw No Bet / Asian Handicap",
 ]);
 
-// ─── Chip-only markets (excluded from normal rankings) ─────────────────────────
+// ─── Chip-only markets (never ranked) ─────────────────────────────────────────
 //
 // Markets in these families are scored EXACTLY like every other market (they
 // pass through the same 12-factor composite in `scoreMarket`) but are excluded
-// from normal Top-N output. Evidence-backed Rank-Only pools exclude these
-// chip-only markets; the legacy unrestricted fallback can still surface them
-// for diagnostics, preserving rejection/verifiability flags. The factor
-// breakdown and composite score remain attached for the dedicated chip view.
+// from ALL ranked output arrays — top1 / top3 / top5 / top10 in every ranking
+// mode. They are only reachable through the dedicated UI chip (🎯 Consecutive
+// Goals) in the match detail panel. The factor breakdown and composite score
+// are still attached to every scored market so the chip view can render them.
 export const RANKING_EXCLUDED_FAMILIES = ["Consecutive Goals"] as const;
 
-/** True when a market is excluded from normal ranking and penalized in fallback ranking. */
+/** True when a market must never occupy a Top-N / ranked output slot. */
 export function isRankingExcluded(m: Market): boolean {
   return (RANKING_EXCLUDED_FAMILIES as readonly string[]).includes(m.family);
-}
-
-/** Emit the concrete market-level causes when a ranking stage has no candidates. */
-function logNoQualifiedMarkets(
-  mode: string,
-  markets: readonly Market[],
-  gaps: readonly string[],
-): void {
-  const reasons = new Map<string, { count: number; markets: Array<{ id: string; name: string; family: string }> }>();
-  const recordReason = (reason: string, market?: Market) => {
-    const current = reasons.get(reason) ?? { count: 0, markets: [] };
-    current.count++;
-    if (market && current.markets.length < 5) {
-      current.markets.push({ id: market.id, name: market.name, family: market.family });
-    }
-    reasons.set(reason, current);
-  };
-
-  if (markets.length === 0) {
-    recordReason("No markets were generated for the selector.");
-  } else {
-    for (const market of markets) {
-      if (market.rejected) {
-        recordReason(
-          market.rejectReason?.trim() || "Market was marked rejected without a rejectReason.",
-          market,
-        );
-      } else if (isRankingExcluded(market)) {
-        recordReason(`Ranking-excluded family: ${market.family}.`, market);
-      } else {
-        recordReason("Market did not survive the selector's rankability stage.", market);
-      }
-    }
-  }
-
-  console.warn(`[selector][rejection] ${mode}: No qualified markets to rank.`, {
-    inputMarketCount: markets.length,
-    rejectionReasons: [...reasons].map(([reason, detail]) => ({ reason, ...detail })),
-    gaps: [...gaps],
-  });
 }
 
 const GIANT_CLUBS = new Set([
@@ -610,36 +570,29 @@ export function statFellBack(m: Market, stats: CanonicalMatchStats | null | unde
   return statConfidenceFor(m, stats) === 0.5;
 }
 
-function isFiniteLambda(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
-
-/** Override a NullableLambdaSet with real canonical stats where available. */
+/** Override a LambdaSet with real canonical stats where available. */
 export function effectiveLambdas(
-  lam: NullableLambdaSet,
+  lam: LambdaSet,
   stats: CanonicalMatchStats | null | undefined,
-  lambdaStatuses?: Record<string, LambdaStatusDetail>,
-): NullableLambdaSet {
-  // A real run's lambda vector is already built from the selected evidence and
-  // carries explicit availability status. Do not let this legacy scorer-side
-  // convenience path replace an unavailable/form-derived input with a separate
-  // canonical value after markets have been gated. Manual/simulator runs do not
-  // pass provenance and retain their historical behavior.
-  if (!stats || lambdaStatuses) return lam;
+): LambdaSet {
+  if (!stats) return lam;
   const h = stats.home;
   const a = stats.away;
 
   const resolvePair = (
     realH: number | null,
     realA: number | null,
-    modelH: number | null,
-    modelA: number | null,
+    modelH: number,
+    modelA: number,
     avgH: number | null = null,
     avgA: number | null = null,
-  ): [number | null, number | null] => {
-    const hh = isFiniteLambda(realH) ? realH : isFiniteLambda(avgH) ? avgH : null;
-    const aa = isFiniteLambda(realA) ? realA : isFiniteLambda(avgA) ? avgA : null;
-    return [hh ?? modelH, aa ?? modelA];
+  ): [number, number] => {
+    const hh = realH ?? avgH ?? null;
+    const aa = realA ?? avgA ?? null;
+    if (hh !== null && aa !== null) return [hh, aa];
+    if (hh !== null) return [hh, modelA];
+    if (aa !== null) return [modelH, aa];
+    return [modelH, modelA];
   };
 
   const [homeGoals, awayGoals] = resolvePair(h.xg ?? h.goals, a.xg ?? a.goals, lam.homeGoals, lam.awayGoals);
@@ -664,7 +617,7 @@ export function effectiveLambdas(
   const [dribblingHome, dribblingAway] = resolvePair(
     h.dribbling, a.dribbling, lam.dribblingHome, lam.dribblingAway,
   );
-  const passesTotal = isFiniteLambda(h.passes) && isFiniteLambda(a.passes)
+  const passesTotal = h.passes !== null && a.passes !== null
     ? h.passes + a.passes
     : lam.passesTotal;
 
@@ -688,33 +641,28 @@ export function effectiveLambdas(
 
 // ─── λ resolver ───────────────────────────────────────────────────────────────
 
-function lambdaFor(m: Market, lam: NullableLambdaSet, homeName: string, awayName: string): number | null {
-  const n = m.name;
-  const value = (rate: number | null): number | null => isFiniteLambda(rate) ? rate : null;
-  const sum = (home: number | null, away: number | null): number | null => {
-    const h = value(home);
-    const a = value(away);
-    return h !== null && a !== null ? h + a : null;
-  };
-  if (n.includes("Total Goals")) return sum(lam.homeGoals, lam.awayGoals);
-  if (teamMentions(n, homeName) && n.includes("Goals")) return value(lam.homeGoals);
-  if (teamMentions(n, awayName) && n.includes("Goals")) return value(lam.awayGoals);
-  if (n.includes("Total Corners")) return sum(lam.homeCorners, lam.awayCorners);
-  if (teamMentions(n, homeName) && n.includes("Corners")) return value(lam.homeCorners);
-  if (teamMentions(n, awayName) && n.includes("Corners")) return value(lam.awayCorners);
-  if (n.includes("Total Cards")) return sum(lam.homeCards, lam.awayCards);
-  if (teamMentions(n, homeName) && n.includes("Cards")) return value(lam.homeCards);
-  if (teamMentions(n, awayName) && n.includes("Cards")) return value(lam.awayCards);
-  if (n.includes("Total SOT")) return sum(lam.homeSot, lam.awaySot);
-  if (teamMentions(n, homeName) && n.includes("SOT")) return value(lam.homeSot);
-  if (teamMentions(n, awayName) && n.includes("SOT")) return value(lam.awaySot);
-  if (n.includes("Total Shots")) return sum(lam.homeShots, lam.awayShots);
-  if (teamMentions(n, homeName) && n.includes("Shots")) return value(lam.homeShots);
-  if (teamMentions(n, awayName) && n.includes("Shots")) return value(lam.awayShots);
-  if (n.includes("Total Offsides")) return sum(lam.homeOffsides, lam.awayOffsides);
-  if (n.includes("Total Saves")) return sum(lam.homeSaves, lam.awaySaves);
-  if (teamMentions(n, homeName) && n.includes("GK Saves")) return value(lam.homeSaves);
-  if (teamMentions(n, awayName) && n.includes("GK Saves")) return value(lam.awaySaves);
+function lambdaFor(m: Market, lam: LambdaSet, homeName: string, awayName: string): number | null {
+  const n   = m.name;
+  const sum = (a: number, b: number) => a + b;
+  if (n.includes("Total Goals"))          return sum(lam.homeGoals,    lam.awayGoals);
+  if (teamMentions(n, homeName) && n.includes("Goals")) return lam.homeGoals;
+  if (teamMentions(n, awayName) && n.includes("Goals")) return lam.awayGoals;
+  if (n.includes("Total Corners"))        return sum(lam.homeCorners,  lam.awayCorners);
+  if (teamMentions(n, homeName) && n.includes("Corners")) return lam.homeCorners;
+  if (teamMentions(n, awayName) && n.includes("Corners")) return lam.awayCorners;
+  if (n.includes("Total Cards"))          return sum(lam.homeCards,    lam.awayCards);
+  if (teamMentions(n, homeName) && n.includes("Cards")) return lam.homeCards;
+  if (teamMentions(n, awayName) && n.includes("Cards")) return lam.awayCards;
+  if (n.includes("Total SOT"))            return sum(lam.homeSot,      lam.awaySot);
+  if (teamMentions(n, homeName) && n.includes("SOT")) return lam.homeSot;
+  if (teamMentions(n, awayName) && n.includes("SOT")) return lam.awaySot;
+  if (n.includes("Total Shots"))          return sum(lam.homeShots,    lam.awayShots);
+  if (teamMentions(n, homeName) && n.includes("Shots")) return lam.homeShots;
+  if (teamMentions(n, awayName) && n.includes("Shots")) return lam.awayShots;
+  if (n.includes("Total Offsides"))       return sum(lam.homeOffsides, lam.awayOffsides);
+  if (n.includes("Total Saves"))          return sum(lam.homeSaves,    lam.awaySaves);
+  if (teamMentions(n, homeName) && n.includes("GK Saves")) return lam.homeSaves;
+  if (teamMentions(n, awayName) && n.includes("GK Saves")) return lam.awaySaves;
   return null;
 }
 
@@ -780,7 +728,7 @@ function isResultMarket(m: Market): boolean {
  * market has no direct λ-pair mapping). Always [home, away] — consumers pick
  * the relevant side themselves. Feeds the deep-vector factor.
  */
-function lambdaPairFor(m: Market, lam: NullableLambdaSet): [number | null, number | null] | null {
+function lambdaPairFor(m: Market, lam: LambdaSet): [number, number] | null {
   const n = m.name;
   if (n.includes("Goal Kick"))                     return [lam.homeGoalKicks, lam.awayGoalKicks];
   if (n.includes("Goals"))                         return [lam.homeGoals,     lam.awayGoals];
@@ -793,24 +741,6 @@ function lambdaPairFor(m: Market, lam: NullableLambdaSet): [number | null, numbe
   if (n.includes("Throw-ins"))                     return [lam.homeThrowIns,  lam.awayThrowIns];
   if (n.includes("Fouls"))                         return [lam.homeFouls,     lam.awayFouls];
   return null;
-}
-
-function matchVolatilityFor(
-  lam: NullableLambdaSet,
-  lambdaStatuses?: Record<string, LambdaStatusDetail>,
-): MatchVolatility | null {
-  if (
-    lambdaStatuses?.homeGoals?.status === "insufficient_data" ||
-    lambdaStatuses?.awayGoals?.status === "insufficient_data"
-  ) return null;
-  const home = isFiniteLambda(lam.homeGoals) ? lam.homeGoals : null;
-  const away = isFiniteLambda(lam.awayGoals) ? lam.awayGoals : null;
-  if (home === null || away === null) return null;
-  const totalGoals = home + away;
-  return {
-    totalGoals,
-    evenness: 1 - Math.min(1, Math.abs(home - away) / Math.max(0.5, totalGoals)),
-  };
 }
 
 // ─── Ranking context (optional enrichment data) ───────────────────────────────
@@ -883,10 +813,6 @@ export interface WeatherContext {
   condition?:     string | null;
   pitch?:         string | null;
   score?:         number | null;
-  temperatureC?:  number | null;
-  precipitationProbability?: number | null;
-  windKph?:       number | null;
-  asOf?:          string | null;
 }
 
 /** Optional enrichment passed into the selector (all fields optional). */
@@ -981,8 +907,6 @@ export interface SelectOptions {
    * each market's λ-factor weight is multiplied by its stat-confidence.
    */
   stats?:         CanonicalMatchStats | null;
-  /** Internal real-lambda provenance; disables scorer-side lambda substitution. */
-  lambdaStatuses?: Record<string, LambdaStatusDetail>;
   /**
    * Match-explosion risk inputs for the contextual Top-1 ban (Part 1). When
    * provided, Total/Team Goals "Under X.5" (X ≥ 4) markets are demoted out of
@@ -1024,13 +948,13 @@ const TOTAL_CANONICAL_FIELDS = STAT_FIELDS.length * 2 + 2;
 
 /** Advanced-metric fields driving the deep-statistical factors. */
 const DEEP_VECTOR_FIELDS: StatKey[] = [
-  "xg", "xga", "xgPerShot", "shots", "shotsOnTarget", "corners",
+  "xg", "xgPerShot", "shots", "shotsOnTarget", "corners",
   "yellowCards", "possession", "passes", "saves",
 ];
 
 /** Factor 11 — Poisson: P(selection wins) under the Poisson model. */
 function scorePoisson(
-  m: Market, lam: NullableLambdaSet, homeName: string, awayName: string,
+  m: Market, lam: LambdaSet, homeName: string, awayName: string,
 ): FactorResult {
   const lambda = lambdaFor(m, lam, homeName, awayName);
   if (lambda === null) {
@@ -1048,7 +972,7 @@ function scorePoisson(
 /** Factor 10 — Conditional λ values: margin of the real-stat-conditioned λ. */
 function scoreConditionalLambda(
   m: Market,
-  effLam: NullableLambdaSet,
+  effLam: LambdaSet,
   stats: CanonicalMatchStats | null,
   homeName: string,
   awayName: string,
@@ -1263,7 +1187,7 @@ function scoreAllDataMesh(
  */
 function scoreStats(
   m: Market,
-  ctx: MatchVolatility | null,
+  ctx: MatchVolatility,
   effectiveHitRate: number,
   stats: CanonicalMatchStats | null,
   homeName: string,
@@ -1275,7 +1199,7 @@ function scoreStats(
   const calibrationComponent =
     effectiveHitRate !== m.hitRate
       ? clamp(effectiveHitRate, 0, 1)
-      : clamp(marketReliability(m, ctx ?? undefined), 0, 1);
+      : clamp(marketReliability(m, ctx), 0, 1);
 
   const field = statFieldFor(m);
   if (stats && field) {
@@ -1359,12 +1283,7 @@ function scoreForm(
 
 /** Factor 4 — Tactical analysis (home/away, H2H, formation). */
 function scoreTactical(
-  m: Market,
-  lam: NullableLambdaSet,
-  homeName: string,
-  awayName: string,
-  context: RankingContext | null,
-  lambdaStatuses?: Record<string, LambdaStatusDetail>,
+  m: Market, lam: LambdaSet, homeName: string, awayName: string, context: RankingContext | null,
 ): FactorResult {
   const tac = context?.tactical ?? null;
   let score = 0.5;
@@ -1380,20 +1299,15 @@ function scoreTactical(
 
   // H2H scoring history — adjusts goal markets toward the historical pattern.
   const h2hUsable = !!tac && (tac.h2hGames ?? 0) >= 3;
-  const homeGoalLambda = isFiniteLambda(lam.homeGoals) ? lam.homeGoals : null;
-  const awayGoalLambda = isFiniteLambda(lam.awayGoals) ? lam.awayGoals : null;
-  if (
-    h2hUsable && tac?.h2hGoalsAvg != null && isGoals &&
-    lambdaStatuses?.homeGoals?.status !== "insufficient_data" &&
-    lambdaStatuses?.awayGoals?.status !== "insufficient_data" &&
-    homeGoalLambda !== null && awayGoalLambda !== null
-  ) {
+  if (h2hUsable && tac?.h2hGoalsAvg != null) {
     hasSignal = true;
-    const modelTotal = homeGoalLambda + awayGoalLambda;
+    const modelTotal = lam.homeGoals + lam.awayGoals;
     const ratio = tac.h2hGoalsAvg / Math.max(0.5, modelTotal);
     const adj = clamp(ratio - 1, -0.4, 0.4); // + = historically higher scoring
-    if (over) score += adj * 0.5;
-    if (under) score -= adj * 0.5;
+    if (isGoals) {
+      if (over) score += adj * 0.5;
+      if (under) score -= adj * 0.5;
+    }
   }
   // H2H result dominance (real W/D/L strings from the multi-source aggregator,
   // from the perspective of the current fixture's home team).
@@ -1483,32 +1397,14 @@ function scoreImportance(context: RankingContext | null, opts?: SelectOptions): 
 
 /** Factor 8 — Zero bias (neutralise home/away favouritism). */
 function scoreBias(
-  m: Market,
-  lam: NullableLambdaSet,
-  homeName: string,
-  awayName: string,
-  context: RankingContext | null,
-  lambdaStatuses?: Record<string, LambdaStatusDetail>,
+  m: Market, lam: LambdaSet, homeName: string, awayName: string, context: RankingContext | null,
 ): FactorResult {
   const neutral = context?.tactical?.neutralSite ?? false;
   const side = marketSide(m, homeName, awayName);
   // Total/neutral markets and neutral-venue fixtures carry no home/away exposure.
   if (side === "total" || neutral) return { score: 1.0 };
-  const homeGoalLambda = isFiniteLambda(lam.homeGoals) ? lam.homeGoals : null;
-  const awayGoalLambda = isFiniteLambda(lam.awayGoals) ? lam.awayGoals : null;
-  if (
-    lambdaStatuses?.homeGoals?.status === "insufficient_data" ||
-    lambdaStatuses?.awayGoals?.status === "insufficient_data" ||
-    homeGoalLambda === null || awayGoalLambda === null
-  ) {
-    return {
-      score: 0.5,
-      available: false,
-      gap: "goal lambdas unavailable — zero-bias factor excluded, weight redistributed",
-    };
-  }
 
-  const h = homeGoalLambda, a = awayGoalLambda;
+  const h = lam.homeGoals, a = lam.awayGoals;
   const sum = Math.max(0.5, h + a);
   const homeAdv = clamp((h - a) / sum, -1, 1);
   // A team-specific market aligned with the home/away asymmetry inherits venue
@@ -1671,13 +1567,15 @@ function scorePlayerVsPlayerForms(
 
 function scoreCalibrationClassic(
   m: Market,
-  _effLam: NullableLambdaSet,
+  effLam: LambdaSet,
   _homeName: string,
   _awayName: string,
   stats: CanonicalMatchStats | null | undefined,
-  ctx: MatchVolatility | null,
 ): FactorResult {
-  let raw = marketReliability(m, ctx ?? undefined);
+  const totalGoals = effLam.homeGoals + effLam.awayGoals;
+  const evenness = 1 - Math.min(1, Math.abs(effLam.homeGoals - effLam.awayGoals) / Math.max(0.5, totalGoals));
+  const ctx: MatchVolatility = { totalGoals, evenness };
+  let raw = marketReliability(m, ctx);
   // Under-4.5 penalty: Goals market, Under, line >=4.5, raw >0.93
   if (isUnderSelection(m)) {
     const line = lineOf(m);
@@ -1691,7 +1589,7 @@ function scoreCalibrationClassic(
 
 function scorePoissonClassic(
   m: Market,
-  effLam: NullableLambdaSet,
+  effLam: LambdaSet,
   homeName: string,
   awayName: string,
 ): FactorResult {
@@ -1781,19 +1679,8 @@ function scoreMarketConfidenceClassic(
       return { score: clamp(v, 0, 1) };
     }
   }
-  if (typeof m.marketOdds === "number" && Number.isFinite(m.marketOdds) && m.marketOdds > 1) {
-    // Oracle marketOdds is attached only after an exact real quote match on
-    // provider market, selection, and line. It is stronger evidence than the
-    // fixture-level odds-presence fallback below.
-    return { score: 0.8 };
-  }
   const odds = context?.odds ?? null;
-  const hasMoneyLine = [odds?.homeML, odds?.drawML, odds?.awayML].some(
-    (value) => typeof value === "number" && Number.isFinite(value) && value !== 0,
-  );
-  const hasTotalLine = typeof odds?.overUnder === "number" &&
-    Number.isFinite(odds.overUnder) && odds.overUnder > 0;
-  if (!odds || (!hasMoneyLine && !hasTotalLine)) {
+  if (!odds) {
     return {
       score: 0.5,
       available: false,
@@ -1878,7 +1765,7 @@ export interface ClassicMarketScore {
 
 export function scoreMarketClassic(
   m:             Market,
-  lam:           NullableLambdaSet,
+  lam:           LambdaSet,
   homeName:      string,
   awayName:      string,
   confidenceMap?: Record<string, number>,
@@ -1887,24 +1774,25 @@ export function scoreMarketClassic(
   const context = opts?.context ?? null;
   const stats   = opts?.stats ?? null;
 
-  const effLam = effectiveLambdas(lam, stats, opts?.lambdaStatuses);
+  const effLam = effectiveLambdas(lam, stats);
   const statConfidence = statConfidenceFor(m, stats);
   const statField = statFieldFor(m);
   const statFallback = statFellBack(m, stats);
 
-  const volatilityContext = matchVolatilityFor(effLam, opts?.lambdaStatuses);
+  const totalGoals = effLam.homeGoals + effLam.awayGoals;
+  const evenness = 1 - Math.min(1, Math.abs(effLam.homeGoals - effLam.awayGoals) / Math.max(0.5, totalGoals));
 
   // 11-factor scorecard
-  const calibration      = scoreCalibrationClassic(m, effLam, homeName, awayName, stats, volatilityContext);
+  const calibration      = scoreCalibrationClassic(m, effLam, homeName, awayName, stats);
   const poisson          = scorePoissonClassic(m, effLam, homeName, awayName);
   const form             = scoreForm(m, homeName, awayName, context);
   const injury           = scoreInjuryComponent(m, homeName, awayName, context);
   const volatility       = scoreVolatilityClassic(m, context);
-  const tactical         = scoreTactical(m, effLam, homeName, awayName, context, opts?.lambdaStatuses);
+  const tactical         = scoreTactical(m, effLam, homeName, awayName, context);
   const importance       = scoreImportance(context, opts);
   const leagueDepth      = scoreLeagueDepthClassic(context);
   const marketConfidence = scoreMarketConfidenceClassic(m, confidenceMap, context);
-  const zeroBias         = scoreBias(m, effLam, homeName, awayName, context, opts?.lambdaStatuses);
+  const zeroBias         = scoreBias(m, effLam, homeName, awayName, context);
   const weather          = scoreWeatherClassic(context);
 
   const factorResults: Record<ClassicFactorKey, FactorResult> = {
@@ -2106,7 +1994,7 @@ function hardSafetyRejectReasonClassic(
 
 export function selectTopPicksClassic(
   markets:        Market[],
-  lam:            NullableLambdaSet,
+  lam:            LambdaSet,
   homeName:       string,
   awayName:       string,
   confidenceMap?: Record<string, number>,
@@ -2123,9 +2011,9 @@ export function selectTopPicksClassic(
       return s;
     });
 
-  // Chip-only families (Consecutive Goals) are scored like every other market,
-  // then excluded from this normal ranking function's Top-N arrays. The public
-  // selector wrapper may promote a valid non-rejected entry only in registry fallback.
+  // Chip-only families (Consecutive Goals) are scored exactly like every other
+  // market — factor breakdown + composite attached for the dedicated UI chip —
+  // then excluded from every ranked output array (top1/top3/top5/top10).
   for (const s of scored) {
     s.market.factors = labelledFactorsClassic(s);
     s.market.compositeScore = Math.round(s.composite * 100) / 100;
@@ -2133,7 +2021,6 @@ export function selectTopPicksClassic(
   const rankable = scored.filter((s) => !isRankingExcluded(s.market));
 
   if (rankable.length === 0) {
-    logNoQualifiedMarkets("A Classic", markets, [...gapLog]);
     return EMPTY_SELECTION("No qualified markets to rank.", [...gapLog]);
   }
 
@@ -2373,7 +2260,7 @@ export interface MarketScore {
  */
 export function scoreMarket(
   m:             Market,
-  lam:           NullableLambdaSet,
+  lam:           LambdaSet,
   homeName:      string,
   awayName:      string,
   confidenceMap?: Record<string, number>,
@@ -2385,12 +2272,14 @@ export function scoreMarket(
 
   // Ground λ in real canonical stats (Part 3), and compute the market's
   // stat-confidence (1.0 = real stat for both teams, 0.5 = fallback).
-  const effLam = effectiveLambdas(lam, stats, opts?.lambdaStatuses);
+  const effLam = effectiveLambdas(lam, stats);
   const statConfidence = statConfidenceFor(m, stats);
   const statField = statFieldFor(m);
   const statFallback = statFellBack(m, stats);
 
-  const ctx = matchVolatilityFor(effLam, opts?.lambdaStatuses);
+  const totalGoals = effLam.homeGoals + effLam.awayGoals;
+  const evenness = 1 - Math.min(1, Math.abs(effLam.homeGoals - effLam.awayGoals) / Math.max(0.5, totalGoals));
+  const ctx: MatchVolatility = { totalGoals, evenness };
 
   // Under 4.5 probability calibration: markets with a raw hit rate above 0.93
   // are ranked with the penalised hit rate (adjusted = raw − (raw − 0.93) × 0.4)
@@ -2406,11 +2295,11 @@ export function scoreMarket(
   const deepStatisticalAnalysis   = scoreDeepStatisticalAnalysis(m, stats, homeName, awayName);
   const allDataMesh               = scoreAllDataMesh(context, stats, opts);
   const statsFactor               = scoreStats(m, ctx, hitRateCal.effective, stats, homeName, awayName);
-  const tacticalAnalysis          = scoreTactical(m, effLam, homeName, awayName, context, opts?.lambdaStatuses);
+  const tacticalAnalysis          = scoreTactical(m, effLam, homeName, awayName, context);
   const matchImportance           = scoreImportance(context, opts);
   const playerVsPlayerForms       = scorePlayerVsPlayerForms(m, homeName, awayName, context);
   const deepStatisticalVector     = scoreDeepStatisticalVector(stats);
-  const zeroBias                  = scoreBias(m, effLam, homeName, awayName, context, opts?.lambdaStatuses);
+  const zeroBias                  = scoreBias(m, effLam, homeName, awayName, context);
   const form                      = scoreForm(m, homeName, awayName, context);
   const conditionalLambda         = scoreConditionalLambda(m, effLam, stats, homeName, awayName);
   const poisson                   = scorePoisson(m, effLam, homeName, awayName);
@@ -2641,8 +2530,8 @@ export interface MatchConfidence {
   level:          "HIGH" | "LOW" | "VERY_LOW";
   /** True when the score is below the configured threshold. */
   lowConfidence:  boolean;
-  /** What the gate did; registry-fallback and rank-only are never betting approval. */
-  action:         "full" | "reduced" | "skipped" | "registry-fallback" | "rank-only";
+  /** What the gate did: full Top-10, reduced pick set, or skipped match. */
+  action:         "full" | "reduced" | "skipped";
   /** Number of picks actually returned after the gate. */
   picksReturned:  number;
   threshold:      number;
@@ -2893,12 +2782,6 @@ export interface SelectionResult {
   confidence?:     MatchConfidence;
   /** Human-readable confidence lines for the per-match monitoring log. */
   confidenceLog?:  string[];
-  /** True for legacy unrestricted fallback or the explicit no-usable-evidence sentinel. */
-  registryFallback?: boolean;
-  /** True when a separately labelled, evidence-backed rank-only list was used. */
-  rankOnlyRanking?: boolean;
-  /** Explicit no-data result; no registry ranks were fabricated. */
-  noUsableEvidence?: boolean;
 }
 
 const EMPTY_SELECTION = (reason: string, gaps: string[] = []): SelectionResult => ({
@@ -2938,480 +2821,35 @@ function hardSafetyRejectReason(
   return null;
 }
 
-// ─── Full-registry fallback ranking ───────────────────────────────────────────
-
-interface RegistryFallbackCandidate {
-  market: Market;
-  classic: ClassicMarketScore;
-  balanced: MarketScore;
-  hybridComposite: number;
-  hybridHitRate: number;
-  hybridMarginUnits: number;
-  hybridFactorCoverage: number;
-}
-
-function scoreFullRegistry(
-  markets: Market[],
-  lam: NullableLambdaSet,
-  homeName: string,
-  awayName: string,
-  confidenceMap?: Record<string, number>,
-  opts?: SelectOptions,
-): RegistryFallbackCandidate[] {
-  return markets.map((market) => {
-    const classic = scoreMarketClassic(market, lam, homeName, awayName, confidenceMap, opts);
-    const balanced = scoreMarket(market, lam, homeName, awayName, confidenceMap, opts);
-    const classicCoverage = (ALL_CLASSIC_KEYS.length - classic.excludedFactors.length) / ALL_CLASSIC_KEYS.length;
-    const balancedCoverage = (ALL_FACTOR_KEYS.length - balanced.excludedFactors.length) / ALL_FACTOR_KEYS.length;
-    const hybridHitRate = (classic.effectiveHitRate + balanced.effectiveHitRate) / 2;
-    return {
-      market,
-      classic,
-      balanced,
-      hybridComposite: (classic.composite + balanced.composite) / 2,
-      hybridHitRate,
-      hybridMarginUnits: (classic.marginUnits + balanced.marginUnits) / 2,
-      hybridFactorCoverage: (classicCoverage + balancedCoverage) / 2,
-    };
-  });
-}
-
-function fallbackComposite(candidate: RegistryFallbackCandidate, mode: RankingMode): number {
-  if (mode === "A") return candidate.classic.composite;
-  if (mode === "C" || mode === "D") return candidate.hybridComposite;
-  return candidate.balanced.composite;
-}
-
-function fallbackHitRate(candidate: RegistryFallbackCandidate, mode: RankingMode): number {
-  if (mode === "A") return candidate.classic.effectiveHitRate;
-  if (mode === "C" || mode === "D") return candidate.hybridHitRate;
-  return candidate.balanced.effectiveHitRate;
-}
-
-function fallbackFactorCoverage(candidate: RegistryFallbackCandidate, mode: RankingMode): number {
-  if (mode === "A") {
-    return (ALL_CLASSIC_KEYS.length - candidate.classic.excludedFactors.length) / ALL_CLASSIC_KEYS.length;
-  }
-  if (mode === "C" || mode === "D") return candidate.hybridFactorCoverage;
-  return (ALL_FACTOR_KEYS.length - candidate.balanced.excludedFactors.length) / ALL_FACTOR_KEYS.length;
-}
-
-function fallbackVerifiable(candidate: RegistryFallbackCandidate): boolean {
-  return typeof candidate.market.verifiable === "boolean"
-    ? candidate.market.verifiable
-    : candidate.balanced.verifiable;
-}
-
-function isValidNonRejectedRegistryMarket(market: Market): boolean {
-  return market.rejected === false &&
-    typeof market.id === "string" && market.id.trim().length > 0 &&
-    typeof market.name === "string" && market.name.trim().length > 0 &&
-    typeof market.selection === "string" && market.selection.trim().length > 0;
-}
-
-/**
- * Registry fallback keeps the normal qualification, settlement and safety
- * rules as ranking preferences, not exclusion gates. That distinction means a
- * populated registry still yields a visible ranking when every market is
- * flagged, unverified, below the backfill floor, or fails the usual safety
- * filters. The original Market flags and rejection reasons are not changed.
- */
-function compareRegistryFallbackPriority(
-  a: RegistryFallbackCandidate,
-  b: RegistryFallbackCandidate,
-  mode: RankingMode,
-  homeName: string,
-  awayName: string,
-  context: RankingContext | null,
-): number {
-  const priority = (candidate: RegistryFallbackCandidate): number[] => [
-    Number(isRankingExcluded(candidate.market)),
-    Number(!fallbackVerifiable(candidate)),
-    Number(injurySeverityBlocksMarket(candidate.market, context, homeName, awayName)),
-    Number(isBlockedTeamSpecificUnder35Goals(candidate.market, homeName, awayName)),
-    Number(candidate.market.rejected),
-    Number(fallbackHitRate(candidate, mode) < MIN_BACKFILL_CALIBRATION_HIT_RATE),
-  ];
-  const aPriority = priority(a);
-  const bPriority = priority(b);
-  for (let i = 0; i < aPriority.length; i++) {
-    if (aPriority[i] !== bPriority[i]) return aPriority[i] - bPriority[i];
-  }
-
-  const coverageDiff = fallbackFactorCoverage(b, mode) - fallbackFactorCoverage(a, mode);
-  if (Math.abs(coverageDiff) > 1e-9) return coverageDiff;
-  const compositeDiff = fallbackComposite(b, mode) - fallbackComposite(a, mode);
-  if (Math.abs(compositeDiff) > 1e-6) return compositeDiff;
-  const hitDiff = fallbackHitRate(b, mode) - fallbackHitRate(a, mode);
-  if (Math.abs(hitDiff) > 1e-6) return hitDiff;
-  const marginA = mode === "A" ? a.classic.marginUnits : mode === "B" ? a.balanced.marginUnits : a.hybridMarginUnits;
-  const marginB = mode === "A" ? b.classic.marginUnits : mode === "B" ? b.balanced.marginUnits : b.hybridMarginUnits;
-  if (Math.abs(marginB - marginA) > 1e-6) return marginB - marginA;
-  return a.market.id.localeCompare(b.market.id);
-}
-
-function diversifyRegistryFallback<T extends { market: Market }>(ordered: T[]): T[] {
-  const seen = new Set<string>();
-  const distinct: T[] = [];
-  const repeats: T[] = [];
-  for (const candidate of ordered) {
-    const key = statKey(candidate.market);
-    if (seen.has(key)) repeats.push(candidate);
-    else {
-      seen.add(key);
-      distinct.push(candidate);
-    }
-  }
-  return [...distinct, ...repeats];
-}
-
-function selectFromFullRegistry(
-  markets: Market[],
-  lam: NullableLambdaSet,
-  homeName: string,
-  awayName: string,
-  confidenceMap: Record<string, number> | undefined,
-  opts: SelectOptions | undefined,
-  mode: RankingMode,
-  originalReason: string,
-  rankOnlyEvidence = false,
-): SelectionResult {
-  const scored = scoreFullRegistry(markets, lam, homeName, awayName, confidenceMap, opts);
-  const context = opts?.context ?? null;
-  const sortMode = (sortBy: RankingMode) => diversifyRegistryFallback(
-    [...scored].sort((a, b) =>
-      compareRegistryFallbackPriority(a, b, sortBy, homeName, awayName, context),
-    ),
-  );
-
-  let selected: RegistryFallbackCandidate[];
-  let consensusScores: Array<ConsensusScore & { candidate: RegistryFallbackCandidate }> = [];
-  let bestNonRejectedTop1: RegistryFallbackCandidate | undefined;
-  const rankedA = sortMode("A");
-  const rankedB = sortMode("B");
-  const rankedC = sortMode("C");
-  const rankMap = (ordered: RegistryFallbackCandidate[]) =>
-    new Map(ordered.map((candidate, index) => [candidate, index + 1]));
-  const ranksA = rankMap(rankedA);
-  const ranksB = rankMap(rankedB);
-  const ranksC = rankMap(rankedC);
-  if (mode === "A") {
-    selected = rankedA.slice(0, 10);
-    bestNonRejectedTop1 = rankedA.find((candidate) =>
-      isValidNonRejectedRegistryMarket(candidate.market),
-    );
-  } else if (mode === "B") {
-    selected = rankedB.slice(0, 10);
-    bestNonRejectedTop1 = rankedB.find((candidate) =>
-      isValidNonRejectedRegistryMarket(candidate.market),
-    );
-  } else if (mode === "C") {
-    selected = rankedC.slice(0, 10);
-    bestNonRejectedTop1 = rankedC.find((candidate) =>
-      isValidNonRejectedRegistryMarket(candidate.market),
-    );
-  } else {
-    consensusScores = scored.map((candidate) => {
-      const rankA = ranksA.get(candidate) ?? scored.length + 1;
-      const rankB = ranksB.get(candidate) ?? scored.length + 1;
-      const rankC = ranksC.get(candidate) ?? scored.length + 1;
-      return {
-        candidate,
-        market: candidate.market,
-        rankA,
-        rankB,
-        rankC,
-        avgRank: (rankA + rankB + rankC) / 3,
-        rankCComposite: candidate.hybridComposite,
-      };
-    });
-    const rankedConsensus = diversifyRegistryFallback(
-      consensusScores.sort((a, b) => {
-        const rankDiff = a.avgRank - b.avgRank;
-        if (Math.abs(rankDiff) > 1e-9) return rankDiff;
-        const compositeDiff = b.rankCComposite - a.rankCComposite;
-        if (Math.abs(compositeDiff) > 1e-9) return compositeDiff;
-        return compareRegistryFallbackPriority(
-          a.candidate,
-          b.candidate,
-          "D",
-          homeName,
-          awayName,
-          context,
-        );
-      }),
-    );
-    bestNonRejectedTop1 = rankedConsensus.find((entry) =>
-      isValidNonRejectedRegistryMarket(entry.candidate.market),
-    )?.candidate;
-    selected = rankedConsensus.slice(0, 10).map((entry) => entry.candidate);
-  }
-
-  // Promote the highest-ranked valid, non-rejected registry market for this
-  // mode when one exists. It may be a chip-only or unverifiable market, so
-  // preserve those flags and label the result as rank-only in the UI. If the
-  // registry has no such market, keep the ranked Top-10 but leave Top-1 empty.
-  if (bestNonRejectedTop1) {
-    selected = [
-      bestNonRejectedTop1,
-      ...selected.filter((candidate) => candidate !== bestNonRejectedTop1),
-    ].slice(0, 10);
-  }
-
-  // Keep the Top-10 visible from scored registry rows even if no valid,
-  // non-rejected candidate exists. In that case the dedicated Top-1 stays empty;
-  // no rejected market is relabeled as an eligible Top-1.
-  let picks = selected.map((candidate) => candidate.market);
-  picks = applyTop1ExplosionBan(picks, homeName, awayName, opts);
-  if (bestNonRejectedTop1 && !isValidNonRejectedRegistryMarket(picks[0])) {
-    const firstCleanNonRejected = picks.find((market) =>
-      isValidNonRejectedRegistryMarket(market) && !explosionRiskBlocked(market, opts),
-    );
-    const promoted = firstCleanNonRejected ?? bestNonRejectedTop1.market;
-    picks = [promoted, ...picks.filter((market) => market !== promoted)].slice(0, 10);
-  }
-  const selectedById = new Map(selected.map((candidate) => [candidate.market.id, candidate]));
-  for (const market of picks) {
-    const fallbackCandidate = selectedById.get(market.id);
-    if (fallbackCandidate && typeof market.verifiable !== "boolean") {
-      market.verifiable = fallbackCandidate.balanced.verifiable;
-    }
-    if (mode === "A") {
-      const candidate = selectedById.get(market.id);
-      if (!candidate) continue;
-      market.factors = labelledFactorsClassic(candidate.classic);
-      market.compositeScore = Math.round(candidate.classic.composite * 100) / 100;
-    } else if (mode === "B" || mode === "C") {
-      const candidate = selectedById.get(market.id);
-      if (!candidate) continue;
-      market.factors = labelledFactors(candidate.balanced);
-      market.compositeScore = Math.round(fallbackComposite(candidate, mode) * 100) / 100;
-    } else {
-      const candidate = consensusScores.find((entry) => entry.market.id === market.id);
-      if (!candidate) continue;
-      market.factors = {
-        "Consensus Avg Rank": Math.round(candidate.avgRank * 1000) / 1000,
-        "Rank A Position": candidate.rankA,
-        "Rank B Position": candidate.rankB,
-        "Rank C Position": candidate.rankC,
-        "Rank C Tiebreak Score": Math.round(candidate.rankCComposite * 1000) / 1000,
-      };
-      market.compositeScore = Math.round(candidate.avgRank * 1000) / 1000;
-    }
-  }
-
-  const selectedCandidates = picks
-    .map((market) => selectedById.get(market.id))
-    .filter((candidate): candidate is RegistryFallbackCandidate => candidate !== undefined);
-  const confidenceOptions = resolveConfidenceOptions(opts?.confidence);
-  const confidenceCandidatesA = mode === "D" ? rankedA.slice(0, 10) : selectedCandidates;
-  const confidenceCandidatesB = mode === "D" ? rankedB.slice(0, 10) : selectedCandidates;
-  const confidenceA = computeMatchConfidenceClassic(
-    confidenceCandidatesA.map((candidate) => candidate.classic),
-    opts,
-  );
-  const confidenceB = computeMatchConfidence(
-    confidenceCandidatesB.map((candidate) => candidate.balanced),
-    opts,
-  );
-  const confidenceC = averageMatchConfidence(confidenceA, confidenceB, confidenceOptions);
-  const confidence = mode === "A"
-    ? confidenceA
-    : mode === "B"
-      ? confidenceB
-      : mode === "D"
-        ? averageThreeMatchConfidence(confidenceA, confidenceB, confidenceC, confidenceOptions, picks.length)
-        : confidenceC;
-  if (confidence) {
-    confidence.action = rankOnlyEvidence ? "rank-only" : "registry-fallback";
-    confidence.picksReturned = picks.length;
-    confidence.summary = rankOnlyEvidence
-      ? `Rank-only evidence-backed ranking returned ${picks.length} market(s); confidence ${confidence.scorePct.toFixed(1)}% (${confidence.level}). This is not betting approval.`
-      : `Full-registry ranking returned ${picks.length} market(s) despite the normal qualification gates; ` +
-        `confidence ${confidence.scorePct.toFixed(1)}% (${confidence.level}) vs ` +
-        `${(confidence.threshold * 100).toFixed(0)}% threshold. This is a ranking fallback, not a betting approval.`;
-    confidence.reasons.unshift(rankOnlyEvidence
-      ? "Rank-only evidence-backed picks retain their original rejected, unverified, and safety flags; review them before use."
-      : "Full-registry fallback is rank-only: rejected, unverified, and safety-filtered markets are retained with their original flags; review them before use.",
-    );
-  }
-
-  const modeLabel = mode === "A" ? "Classic 11-factor" : mode === "B" ? "12-factor" : mode === "C" ? "Hybrid A+B" : "Consensus A+B+C";
-  const fallbackNote = rankOnlyEvidence
-    ? `Rank-only evidence-backed pool ranked ${markets.length} market(s) with ${modeLabel}; only markets carrying observed or form-derived lambda lineage were eligible. ` +
-      (bestNonRejectedTop1
-        ? "Top-1 is the highest-ranked non-rejected market in that evidence-backed pool."
-        : "No non-rejected conventional market was available for a betting-qualified Top-1.")
-    : `Full-registry fallback ranked ${markets.length} market(s) with ${modeLabel}; ` +
-      "qualification, verifiability, safety, calibration and chip-only rules were retained as ranking preferences, not exclusion filters. " +
-      (bestNonRejectedTop1
-        ? "Top-1 is the highest-ranked valid, non-rejected registry market for this mode; its original verifiability status is preserved."
-        : "No valid, non-rejected registry market was available for a Top-1.");
-  const gaps = new Set<string>([
-    `Normal selector returned no picks: ${originalReason}`,
-    fallbackNote,
-  ]);
-  const missingFactors = new Set<FactorKey | ClassicFactorKey>();
-  const rankingNotes: string[] = [];
-  const weightLog = [fallbackNote];
-  for (const candidate of selectedCandidates) {
-    candidate.classic.gaps.forEach((gap) => gaps.add(gap));
-    candidate.balanced.gaps.forEach((gap) => gaps.add(gap));
-    candidate.classic.excludedFactors.forEach((factor) => missingFactors.add(factor));
-    candidate.balanced.excludedFactors.forEach((factor) => missingFactors.add(factor));
-    if (mode === "A") rankingNotes.push(candidate.classic.notes);
-    else if (mode === "B") rankingNotes.push(candidate.balanced.notes);
-    else rankingNotes.push(
-      `hybrid composite=${candidate.hybridComposite.toFixed(3)} ` +
-      `(A Classic=${candidate.classic.composite.toFixed(3)} + B 12-Factor=${candidate.balanced.composite.toFixed(3)})`,
-    );
-  }
-  if (mode === "D") {
-    rankingNotes.splice(0, rankingNotes.length, ...picks.map((market) => {
-      const candidate = consensusScores.find((entry) => entry.market.id === market.id);
-      return candidate ? consensusNote(candidate) : `${market.name} · ${market.selection}`;
-    }));
-    weightLog.push(rankOnlyEvidence
-      ? "Consensus D uses the average rank position from the evidence-backed A, B and C rank-only pools; lower average rank wins."
-      : "Consensus D uses the average full-registry rank position from A, B and C; lower average rank wins.");
-  }
-  if (confidence) {
-    confidence.reasons.push(fallbackNote);
-  }
-  const confidenceLog = confidence
-    ? [confidence.summary, ...confidence.reasons.map((reason) => `· ${reason}`)]
-    : undefined;
-
-  console.warn(
-    `[selector][${rankOnlyEvidence ? "rank-only" : "registry-fallback"}] ${homeName} vs ${awayName} — ` +
-    `${mode} returned ${picks.length}/${Math.min(10, markets.length)} picks from ${markets.length} ${rankOnlyEvidence ? "evidence-backed markets" : "registry markets"}; ${originalReason}`,
-  );
-
-  return {
-    top1: isValidNonRejectedRegistryMarket(picks[0]) ? picks.slice(0, 1) : [],
-    top3: picks.slice(0, 3),
-    top5: picks.slice(0, 5),
-    top10: picks,
-    gaps: [...gaps],
-    rankingNotes,
-    weightLog,
-    missingFactors: [...missingFactors],
-    confidence,
-    confidenceLog,
-    registryFallback: !rankOnlyEvidence,
-    rankOnlyRanking: rankOnlyEvidence,
-    noUsableEvidence: false,
-  };
-}
-
 // ─── Main selector ────────────────────────────────────────────────────────────
 
 export function selectTopPicks(
   markets:        Market[],
-  lam:            NullableLambdaSet,
+  lam:            LambdaSet,
   homeName:       string,
   awayName:       string,
   confidenceMap?: Record<string, number>,
   opts?:          SelectOptions,
 ): SelectionResult {
+
   const rankingMode = resolveRankingMode(opts);
   console.log(rankingModeLogLine(rankingMode));
-  const hasLambdaEvidenceContract = opts?.lambdaStatuses !== undefined;
-  const evidenceBacked = hasLambdaEvidenceContract
-    ? markets.filter((market) =>
-        market.inputEvidence?.status === "observed" || market.inputEvidence?.status === "form-derived",
-      )
-    : markets;
-
-  if (hasLambdaEvidenceContract && evidenceBacked.length === 0) {
-    const reason = "No usable observed or form-derived lambda evidence remains across the generated registry; ranking withheld.";
-    return {
-      ...EMPTY_SELECTION(reason, [reason]),
-      registryFallback: true,
-      rankOnlyRanking: false,
-      noUsableEvidence: true,
-    };
+  if (rankingMode === 'A') {
+    return rankClassic(markets, lam, homeName, awayName, confidenceMap, opts);
   }
-
-  // In the real-lambda path, both conventional and Rank-Only selectors operate
-  // only on markets whose required lambda inputs carry eligible lineage. A
-  // populated but unproven registry is never allowed to seed even a normal pick.
-  const rankingMarkets = hasLambdaEvidenceContract ? evidenceBacked : markets;
-  const normalSelection = rankingMode === "A"
-    ? rankClassic(rankingMarkets, lam, homeName, awayName, confidenceMap, opts)
-    : rankingMode === "C"
-      ? rankHybrid(rankingMarkets, lam, homeName, awayName, confidenceMap, opts)
-      : rankingMode === "D"
-        ? rankConsensus(rankingMarkets, lam, homeName, awayName, confidenceMap, opts)
-        : rankNew(rankingMarkets, lam, homeName, awayName, confidenceMap, opts);
-
-  if (normalSelection.top10.length > 0) {
-    return hasLambdaEvidenceContract
-      ? {
-          ...normalSelection,
-          registryFallback: false,
-          rankOnlyRanking: false,
-          noUsableEvidence: false,
-        }
-      : normalSelection;
+  if (rankingMode === 'C') {
+    return rankHybrid(markets, lam, homeName, awayName, confidenceMap, opts);
   }
-
-  const originalReason = normalSelection.skipped ?? "no normal-qualified ranked market remained";
-  if (hasLambdaEvidenceContract) {
-    const normalQualificationPoolEmpty =
-      /No qualified markets to rank|No ranked markets available from A, B or C for consensus/i.test(originalReason);
-    if (!normalQualificationPoolEmpty) {
-      return {
-        ...normalSelection,
-        registryFallback: false,
-        rankOnlyRanking: false,
-        noUsableEvidence: false,
-      };
-    }
-
-    const conventionalEvidenceBacked = evidenceBacked.filter((market) => !isRankingExcluded(market));
-    if (conventionalEvidenceBacked.length === 0) {
-      const reason = "Usable evidence exists only in chip-only markets; no conventional rank-only market is available.";
-      return {
-        ...normalSelection,
-        skipped: reason,
-        gaps: [...new Set([...(normalSelection.gaps ?? []), reason])],
-        registryFallback: false,
-        rankOnlyRanking: true,
-        noUsableEvidence: false,
-      };
-    }
-
-    return selectFromFullRegistry(
-      conventionalEvidenceBacked,
-      lam,
-      homeName,
-      awayName,
-      confidenceMap,
-      opts,
-      rankingMode,
-      originalReason,
-      true,
-    );
+  if (rankingMode === 'D') {
+    return rankConsensus(markets, lam, homeName, awayName, confidenceMap, opts);
   }
-
-  if (markets.length === 0) return normalSelection;
-  return selectFromFullRegistry(
-    markets,
-    lam,
-    homeName,
-    awayName,
-    confidenceMap,
-    opts,
-    rankingMode,
-    originalReason,
-  );
+  return rankNew(markets, lam, homeName, awayName, confidenceMap, opts);
 }
 
 /** Rank B — balanced 12-factor engine (no mode dispatch). */
 export function rankNew(
   markets:        Market[],
-  lam:            NullableLambdaSet,
+  lam:            LambdaSet,
   homeName:       string,
   awayName:       string,
   confidenceMap?: Record<string, number>,
@@ -3431,9 +2869,8 @@ export function rankNew(
 
   // Chip-only families (Consecutive Goals) are scored EXACTLY like every other
   // market — the full 12-factor composite + factor breakdown is attached here
-  // so the dedicated UI chip can render scores — but this normal-ranking
-  // function excludes them from Top-N output. Registry fallback is handled by
-  // the public selector wrapper.
+  // so the dedicated UI chip can render scores — but they are then excluded
+  // from every ranked output array below (top1/top3/top5/top10).
   for (const s of scored) {
     s.market.factors = labelledFactors(s);
     s.market.compositeScore = Math.round(s.composite * 100) / 100;
@@ -3441,7 +2878,6 @@ export function rankNew(
   const rankable = scored.filter((s) => !isRankingExcluded(s.market));
 
   if (rankable.length === 0) {
-    logNoQualifiedMarkets("B 12-Factor", markets, [...gapLog]);
     return EMPTY_SELECTION("No qualified markets to rank.", [...gapLog]);
   }
 
@@ -3789,7 +3225,7 @@ function averageMatchConfidence(
 
 export function rankHybrid(
   markets:        Market[],
-  lam:            NullableLambdaSet,
+  lam:            LambdaSet,
   homeName:       string,
   awayName:       string,
   confidenceMap?: Record<string, number>,
@@ -3827,8 +3263,8 @@ export function rankHybrid(
 
   // Chip-only families (Consecutive Goals) are scored by BOTH engines exactly
   // like every other market — the averaged composite + 12-factor breakdown are
-  // attached here for the dedicated UI chip — then excluded from this normal
-  // ranking function's Top-N output. Registry fallback is handled by the wrapper.
+  // attached here for the dedicated UI chip — then excluded from every ranked
+  // output array (top1/top3/top5/top10).
   for (const s of scored) {
     s.market.factors = labelledFactors(s.balanced);
     s.market.compositeScore = Math.round(s.composite * 100) / 100;
@@ -3836,7 +3272,6 @@ export function rankHybrid(
   const rankable = scored.filter((s) => !isRankingExcluded(s.market));
 
   if (rankable.length === 0) {
-    logNoQualifiedMarkets("C Hybrid", markets, [...gapLog]);
     return EMPTY_SELECTION("No qualified markets to rank.", [...gapLog]);
   }
 
@@ -4152,7 +3587,7 @@ function consensusNote(s: ConsensusScore): string {
 
 export function rankConsensus(
   markets:        Market[],
-  lam:            NullableLambdaSet,
+  lam:            LambdaSet,
   homeName:       string,
   awayName:       string,
   confidenceMap?: Record<string, number>,
@@ -4176,14 +3611,6 @@ export function rankConsensus(
   ]);
 
   if (candidateIds.size === 0) {
-    logNoQualifiedMarkets("D Consensus", markets, [
-      `A Classic: ${resultA.skipped ?? "no rankable markets produced"}`,
-      `B 12-Factor: ${resultB.skipped ?? "no rankable markets produced"}`,
-      `C Hybrid: ${resultC.skipped ?? "no rankable markets produced"}`,
-      ...(resultA.gaps ?? []),
-      ...(resultB.gaps ?? []),
-      ...(resultC.gaps ?? []),
-    ]);
     return EMPTY_SELECTION("No ranked markets available from A, B or C for consensus.", [
       ...(resultA.gaps ?? []),
       ...(resultB.gaps ?? []),

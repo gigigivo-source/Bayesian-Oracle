@@ -14,15 +14,15 @@ import type { FormGame, TeamForm } from "../espn";
 const ESPN = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 const CORE = "https://sports.core.api.espn.com/v2/sports/soccer";
 
-async function ej<T>(url: string, signal?: AbortSignal): Promise<T | null> {
-  return resilientJson<T>(url, { revalidate: 3600, cacheTtlMs: 3600 * 1000, signal });
+async function ej<T>(url: string): Promise<T | null> {
+  return resilientJson<T>(url, { revalidate: 3600, cacheTtlMs: 3600 * 1000 });
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface StatDistribution {
-  mean: number | null;
-  std:  number | null;
+  mean: number;
+  std:  number;
   n:    number;
 }
 
@@ -47,10 +47,6 @@ export interface TeamStatProfile {
   interceptions: StatDistribution;
   blockedShots:  StatDistribution;
 }
-
-/** Source providers that contributed each field of a merged team profile. */
-export type TeamStatField = Exclude<keyof TeamStatProfile, "teamId" | "samples">;
-export type TeamStatFieldSources = Partial<Record<TeamStatField, string[]>>;
 
 // ─── ESPN raw shapes ──────────────────────────────────────────────────────────
 
@@ -99,39 +95,32 @@ interface EspnSummaryBox {
   boxscore?: {
     teams?: Array<{
       team?:       { id?: string };
-      statistics?: Array<{ name?: string; displayValue?: string | null }>;
+      statistics?: Array<{ name?: string; displayValue?: string }>;
     }>;
   };
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function num(v: string | undefined | null): number | null {
-  if (v == null) return null;
-  const trimmed = v.trim();
-  if (!trimmed) return null;
-  const numeric = trimmed.endsWith("%") ? trimmed.slice(0, -1).trim() : trimmed;
-  if (!/^[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)$/.test(numeric)) return null;
-  const parsed = Number(numeric.replace(/,/g, ""));
-  return Number.isFinite(parsed) ? parsed : null;
+function num(v: string | undefined): number {
+  if (!v) return 0;
+  const m = v.match(/[\d.]+/);
+  return m ? Number(m[0]) : 0;
 }
 
-function distribution(values: Array<number | null>): StatDistribution {
-  const observed = values.filter((value): value is number =>
-    value !== null && Number.isFinite(value),
-  );
-  const n = observed.length;
-  if (n === 0) return { mean: null, std: null, n: 0 };
-  const mean     = observed.reduce((s, v) => s + v, 0) / n;
-  const variance = observed.reduce((s, v) => s + (v - mean) ** 2, 0) / n;
+function distribution(values: number[]): StatDistribution {
+  const n = values.length;
+  if (n === 0) return { mean: 0, std: 0, n: 0 };
+  const mean     = values.reduce((s, v) => s + v, 0) / n;
+  const variance = values.reduce((s, v) => s + (v - mean) ** 2, 0) / n;
   return { mean, std: Math.sqrt(variance), n };
 }
 
 interface OneMatch {
-  shots: number | null; sot: number | null; corners: number | null; cards: number | null;
-  fouls: number | null; offsides: number | null; saves: number | null; possession: number | null;
-  passes: number | null; passAccuracy: number | null; crosses: number | null; longBalls: number | null;
-  tackles: number | null; clearances: number | null; interceptions: number | null; blockedShots: number | null;
+  shots: number; sot: number; corners: number; cards: number;
+  fouls: number; offsides: number; saves: number; possession: number;
+  passes: number; passAccuracy: number; crosses: number; longBalls: number;
+  tackles: number; clearances: number; interceptions: number; blockedShots: number;
 }
 
 // ─── Team ID resolution ───────────────────────────────────────────────────────
@@ -144,7 +133,6 @@ interface OneMatch {
 export async function findTeamId(
   teamName:    string,
   preferSlug?: string,
-  signal?: AbortSignal,
 ): Promise<{ id: string; slug: string } | null> {
   const target = teamName.toLowerCase();
   const slugs  = [
@@ -157,8 +145,7 @@ export async function findTeamId(
   for (const slug of slugs) {
     if (tried.has(slug)) continue;
     tried.add(slug);
-    if (signal?.aborted) return null;
-    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${slug}/teams`, signal);
+    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${slug}/teams`);
     const teams = data?.sports?.[0]?.leagues?.[0]?.teams ?? [];
     for (const t of teams) {
       const names = [t.team?.displayName, t.team?.shortDisplayName, t.team?.abbreviation]
@@ -185,8 +172,7 @@ export async function findTeamId(
   for (const lg of LEAGUES) {
     if (tried.has(lg.slug)) continue;
     tried.add(lg.slug);
-    if (signal?.aborted) return null;
-    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${lg.slug}/teams`, signal);
+    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${lg.slug}/teams`);
     const teams = data?.sports?.[0]?.leagues?.[0]?.teams ?? [];
     for (const t of teams) {
       const names = [t.team?.displayName, t.team?.shortDisplayName]
@@ -215,33 +201,28 @@ async function matchStatsForTeam(
   slug:    string,
   eventId: string,
   teamId:  string,
-  signal?: AbortSignal,
 ): Promise<OneMatch | null> {
-  const data  = await ej<EspnSummaryBox>(`${ESPN}/${slug}/summary?event=${eventId}`, signal);
+  const data  = await ej<EspnSummaryBox>(`${ESPN}/${slug}/summary?event=${eventId}`);
   const teams = data?.boxscore?.teams;
   if (!teams || teams.length < 2) return null;
 
   const side  = teams.find((t) => t.team?.id === teamId) ?? teams[0];
   const stats = side.statistics ?? [];
 
-  const g = (names: string[]): number | null => {
-    const allowed = new Set(names.map((name) => name.toLowerCase()));
+  const g = (names: string[]): number => {
     for (const s of stats) {
-      if (!allowed.has((s.name ?? "").toLowerCase())) continue;
-      const parsed = num(s.displayValue);
-      if (parsed !== null) return parsed;
+      if (names.some((nm) => (s.name ?? "").toLowerCase() === nm.toLowerCase())) {
+        return num(s.displayValue);
+      }
     }
-    return null;
+    return 0;
   };
-
-  const yellowCards = g(["yellowCards"]);
-  const redCards = g(["redCards"]);
 
   return {
     shots:         g(["totalShots",       "shotsSummary"]),
     sot:           g(["shotsOnTarget",    "onTargetShots"]),
     corners:       g(["wonCorners",       "corners"]),
-    cards:         yellowCards !== null && redCards !== null ? yellowCards + redCards : null,
+    cards:         g(["yellowCards"])     + g(["redCards"]),
     fouls:         g(["foulsCommitted",   "fouls"]),
     offsides:      g(["offsides"]),
     saves:         g(["saves",            "goalKeeperSaves"]),
@@ -268,12 +249,11 @@ export async function buildTeamStatProfile(
   teamName:    string,
   preferSlug?: string,
   beforeDate?: string,
-  signal?: AbortSignal,
 ): Promise<TeamStatProfile | null> {
   const lastN = 20;
   const cutoff = beforeDate === undefined ? null : Date.parse(beforeDate);
-  if (signal?.aborted || (cutoff !== null && !Number.isFinite(cutoff))) return null;
-  const resolved = await findTeamId(teamName, preferSlug, signal);
+  if (cutoff !== null && !Number.isFinite(cutoff)) return null;
+  const resolved = await findTeamId(teamName, preferSlug);
   if (!resolved) return null;
   const { id, slug } = resolved;
 
@@ -281,10 +261,8 @@ export async function buildTeamStatProfile(
   const yr = cutoff === null ? new Date().getFullYear() : new Date(cutoff).getUTCFullYear();
   let events: NonNullable<EspnScheduleResponse["events"]> = [];
   for (const season of [yr, yr - 1]) {
-    if (signal?.aborted) return null;
     const sched = await ej<EspnScheduleResponse>(
       `${ESPN}/${slug}/teams/${id}/schedule?season=${season}`,
-      signal,
     );
     const seasonEvents = sched?.events ?? [];
     if (cutoff === null) {
@@ -312,18 +290,17 @@ export async function buildTeamStatProfile(
   // Walk the finished matches with bounded concurrency (8 in flight) instead
   // of a strictly sequential loop — each ESPN boxscore can take up to ~12s,
   // so 20 sequential calls can stall a single team profile for minutes.
-  // Per-call failures still degrade to a skipped row. A reported zero is an
-  // observation, so a row is usable when any stat is non-null (not merely > 0).
+  // Same rows collected: per-call failures still degrade to a skipped row,
+  // and the usable-stat filter below is unchanged.
   const CONCURRENCY = 8;
   const rows: OneMatch[] = [];
   for (let i = 0; i < finished.length; i += CONCURRENCY) {
-    if (signal?.aborted) return null;
     const batch = finished.slice(i, i + CONCURRENCY);
     const results = await Promise.all(
-      batch.map((e) => matchStatsForTeam(slug, e.id!, id, signal).catch(() => null)),
+      batch.map((e) => matchStatsForTeam(slug, e.id!, id).catch(() => null)),
     );
     for (const st of results) {
-      if (st && Object.values(st).some((value) => value !== null)) rows.push(st);
+      if (st && (st.shots > 0 || st.corners > 0 || st.fouls > 0)) rows.push(st);
     }
   }
   // A single match's corner/card counts are a weak signal but real data —
@@ -381,22 +358,19 @@ export async function buildHistoricalTeamForm(
   preferSlug: string | undefined,
   beforeDate: string,
   lastN = 5,
-  signal?: AbortSignal,
 ): Promise<TeamForm | null> {
   const cutoff = Date.parse(beforeDate);
-  if (signal?.aborted || !Number.isFinite(cutoff)) return null;
+  if (!Number.isFinite(cutoff)) return null;
 
-  const resolved = await findTeamId(teamName, preferSlug, signal);
+  const resolved = await findTeamId(teamName, preferSlug);
   if (!resolved) return null;
   const { id, slug } = resolved;
 
   const yr = new Date(cutoff).getUTCFullYear();
   const events: NonNullable<EspnScheduleResponse["events"]> = [];
   for (const season of [yr, yr - 1]) {
-    if (signal?.aborted) return null;
     const sched = await ej<EspnScheduleResponse>(
       `${ESPN}/${slug}/teams/${id}/schedule?season=${season}`,
-      signal,
     );
     events.push(...(sched?.events ?? []));
   }

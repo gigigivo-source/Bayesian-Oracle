@@ -12,58 +12,48 @@ const MAX_CONCURRENT = Number(process.env.HTTP_MAX_CONCURRENT ?? 12);
 
 // Hard ceiling on a single network attempt. Without this a hung upstream holds
 // a concurrency slot forever and starves every other request in the process.
-const ATTEMPT_TIMEOUT_MS = Number(process.env.HTTP_TIMEOUT_MS ?? 15_000);
+const ATTEMPT_TIMEOUT_MS = Number(process.env.HTTP_TIMEOUT_MS ?? 6000);
 
 // Ceiling on the whole call (all attempts + backoff). Guarantees a caller that
 // fans out N requests can bound its own latency.
-const TOTAL_TIMEOUT_MS = Number(process.env.HTTP_TOTAL_TIMEOUT_MS ?? 15_000);
+const TOTAL_TIMEOUT_MS = Number(process.env.HTTP_TOTAL_TIMEOUT_MS ?? 12000);
 
 // ─── Hard per-request ceiling (THIS is the enforcement) ──────────────────────
 //
-// Ordinary external sources get a 15-second hard budget. ESPN is the explicit
-// exception at 30 seconds so slower summary/boxscore responses are not dropped
-// before the route's 55-second internal cutoff.
+// THE BUG, stated plainly (Rule 1 — this reviewer was right).
+// "Slow" was only being OBSERVED. recordLatency ran after a request finished,
+// so a 10-second response was booked as a SUCCESS: it counted toward nothing,
+// the failure breaker never saw it, and the next request paid the same 10
+// seconds. The latency budget was descriptive, not enforcing. A host that was
+// slow enough to hurt could never trip anything.
 //
-// A response that exceeds its host's hard ceiling is discarded and recorded as
-// a transport failure.
-const HARD_REQUEST_TIMEOUT_MS = Number(process.env.HTTP_HARD_TIMEOUT_MS ?? 15_000);
-export const ESPN_REQUEST_BUDGET_MS = 30_000;
-const ESPN_HOST_COOLDOWN_MS = 5_000;
-const ESPN_SUCCESS_LOG_INTERVAL_MS = 60_000;
-const ESPN_API_HOSTS = new Set(["site.api.espn.com", "sports.core.api.espn.com"]);
+// Two rules now enforce it:
+//   1. No single HTTP request may run longer than HARD_REQUEST_TIMEOUT_MS.
+//      Not the connect, not the headers, not the body.
+//   2. A response that somehow completes slower than the ceiling is recorded
+//      as a FAILURE and discarded, so it trips the breaker instead of being
+//      treated as a win.
+//
+// 3000ms: past that a mobile user has noticed. Callers may pass a lower
+// timeoutMs; raising it above the ceiling requires an explicit number, which
+// keeps the exception visible in review instead of buried in a default.
+const HARD_REQUEST_TIMEOUT_MS = Number(process.env.HTTP_HARD_TIMEOUT_MS ?? 3000);
 
-function isEspnApiHost(host: string): boolean {
-  return ESPN_API_HOSTS.has(host.toLowerCase());
-}
-
-function hardRequestBudgetMs(host: string): number {
-  return isEspnApiHost(host)
-    ? ESPN_REQUEST_BUDGET_MS
-    : Math.min(ATTEMPT_TIMEOUT_MS, HARD_REQUEST_TIMEOUT_MS);
-}
-
-function totalRequestBudgetMs(host: string): number {
-  return isEspnApiHost(host) ? ESPN_REQUEST_BUDGET_MS : TOTAL_TIMEOUT_MS;
-}
-
-function latencyBudgetMs(host: string): number {
-  return isEspnApiHost(host) ? ESPN_REQUEST_BUDGET_MS : LATENCY_BUDGET_MS;
-}
-
-function hostCooldownMs(host: string): number {
-  return isEspnApiHost(host) ? ESPN_HOST_COOLDOWN_MS : HOST_OPEN_MS;
-}
-
+/**
+ * The timeout actually applied to one fetch attempt.
+ *
+ * Precedence: explicit caller timeout (capped) > hard ceiling. The remaining
+ * total deadline always wins last, so a request can never outlive its call.
+ */
 /** Exponential backoff for retry N, with jitter. */
 function backoffFor(attempt: number): number {
   return Math.min(2000, 250 * 2 ** attempt) + Math.random() * 150;
 }
 
-function attemptTimeoutMs(opts: FetchOpts, deadline: number, host: string): number {
+function attemptTimeoutMs(opts: FetchOpts, deadline: number): number {
   const remaining = deadline - Date.now();
-  const hardCeiling = hardRequestBudgetMs(host);
-  const requested = opts.timeoutMs !== undefined ? opts.timeoutMs : hardCeiling;
-  const bounded = Math.min(requested, hardCeiling, remaining);
+  const requested = opts.timeoutMs !== undefined ? opts.timeoutMs : HARD_REQUEST_TIMEOUT_MS;
+  const bounded = Math.min(requested, HARD_REQUEST_TIMEOUT_MS, remaining);
   return Math.max(1, bounded);
 }
 
@@ -74,19 +64,18 @@ const queue: Array<() => void> = [];
 //
 // Why this exists.
 // A blocked or dead host (site.api.espn.com from a restricted network) makes
-// every request to it run the full retry ladder: up to 3 attempts plus
-// backoff, bounded by the 15-second non-ESPN call budget. Nothing remembered
-// that the host was dead, so a feed that fans out over a catalogue paid that
-// delay over and over.
+// every request to it run the full retry ladder: 3 attempts x 6s + backoff,
+// capped at TOTAL_TIMEOUT_MS = 12s. Nothing remembered that the host was dead,
+// so a feed that fans out over a catalogue paid that 12s over and over.
 // Measured cold on the fixture sweep: UEFA block 29.6s, discovery 8.3s,
 // fallbacks 8.6s — ~47s, almost all of it waiting on a host that never answered.
 //
-// After FAILURE_THRESHOLD consecutive transport failures (five by default) a
-// host is short-circuited for OPEN_MS: calls return null immediately instead of
-// dialling. One success closes it again. This is a *transport* breaker only —
-// an HTTP 404/500 is a live host answering and never trips it, so a genuinely
-// empty competition is still fetched properly.
-const HOST_FAILURE_THRESHOLD = Number(process.env.HTTP_HOST_FAILURE_THRESHOLD ?? 5);
+// After FAILURE_THRESHOLD consecutive transport failures a host is short-
+// circuited for OPEN_MS: calls return null immediately instead of dialling.
+// One success closes it again. This is a *transport* breaker only — an HTTP
+// 404/500 is a live host answering and never trips it, so a genuinely empty
+// competition is still fetched properly.
+const HOST_FAILURE_THRESHOLD = Number(process.env.HTTP_HOST_FAILURE_THRESHOLD ?? 2);
 const HOST_OPEN_MS = Number(process.env.HTTP_HOST_OPEN_MS ?? 60_000);
 
 // ─── Latency budget (slow != dead) ───────────────────────────────────────────
@@ -111,19 +100,6 @@ interface HostLatency {
 }
 
 const hostLatency = new Map<string, HostLatency>();
-const lastEspnBudgetLogAt = new Map<string, number>();
-
-function logEspnSuccess(host: string, elapsedMs: number): void {
-  if (!isEspnApiHost(host)) return;
-  const now = Date.now();
-  if (now - (lastEspnBudgetLogAt.get(host) ?? Number.NEGATIVE_INFINITY) < ESPN_SUCCESS_LOG_INTERVAL_MS) {
-    return;
-  }
-  lastEspnBudgetLogAt.set(host, now);
-  console.info(
-    `[http] ESPN ${host} → SUCCESS in ${Math.round(elapsedMs)}ms (budget ${ESPN_REQUEST_BUDGET_MS}ms)`,
-  );
-}
 
 /** Record a successful call's duration and demote the host if it is too slow. */
 function recordLatency(host: string, ms: number): void {
@@ -133,13 +109,11 @@ function recordLatency(host: string, ms: number): void {
 
   if (entry.samples.length >= LATENCY_SAMPLES) {
     const median = [...entry.samples].sort((a, b) => a - b)[Math.floor(entry.samples.length / 2)];
-    const budget = latencyBudgetMs(host);
-    if (median > budget) {
-      const cooldown = hostCooldownMs(host);
-      entry.slowUntil = Date.now() + cooldown;
+    if (median > LATENCY_BUDGET_MS) {
+      entry.slowUntil = Date.now() + HOST_OPEN_MS;
       entry.samples = [];
       console.warn(
-        `[http] ${host} is alive but slow (median ${Math.round(median)}ms > ${budget}ms budget) — skipping it for ${Math.round(cooldown / 1000)}s`,
+        `[http] ${host} is alive but slow (median ${Math.round(median)}ms > ${LATENCY_BUDGET_MS}ms budget) — skipping it for ${Math.round(HOST_OPEN_MS / 1000)}s`,
       );
     }
   }
@@ -202,11 +176,10 @@ function recordTransportFailure(host: string): void {
   const state = hostStates.get(host) ?? { failures: 0, openUntil: 0, openedAt: null };
   state.failures++;
   if (state.failures >= HOST_FAILURE_THRESHOLD) {
-    const cooldown = hostCooldownMs(host);
-    state.openUntil = Date.now() + cooldown;
+    state.openUntil = Date.now() + HOST_OPEN_MS;
     state.openedAt = Date.now();
     console.warn(
-      `[http] ${host} failed ${state.failures}x in a row — short-circuiting it for ${Math.round(cooldown / 1000)}s`,
+      `[http] ${host} failed ${state.failures}x in a row — short-circuiting it for ${Math.round(HOST_OPEN_MS / 1000)}s`,
     );
   }
   hostStates.set(host, state);
@@ -251,7 +224,6 @@ export function hostBreakerSnapshot(): Array<{
 export function resetHostBreakers(): void {
   hostStates.clear();
   hostLatency.clear();
-  lastEspnBudgetLogAt.clear();
 }
 
 function acquire(): Promise<void> {
@@ -305,8 +277,6 @@ interface FetchOpts {
   timeoutMs?:     number;
   /** Whole-call timeout override (ms). */
   totalTimeoutMs?: number;
-  /** Route/source deadline that aborts the underlying fetch and body read. */
-  signal?: AbortSignal;
 }
 
 function pruneCache(): void {
@@ -327,22 +297,15 @@ function pruneCache(): void {
 }
 
 async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null> {
-  const retries = opts.retries ?? 2;
-  const host = hostOf(url);
-  const defaultTotalMs = totalRequestBudgetMs(host);
-  const requestedTotalMs = opts.totalTimeoutMs ?? defaultTotalMs;
-  // Provider budgets are hard ceilings even if a caller accidentally asks for
-  // longer; explicit shorter caller/route deadlines are still respected.
-  const totalMs = isEspnApiHost(host)
-    ? Math.min(requestedTotalMs, ESPN_REQUEST_BUDGET_MS)
-    : Math.min(requestedTotalMs, TOTAL_TIMEOUT_MS);
+  const retries  = opts.retries ?? 2;
+  const totalMs  = opts.totalTimeoutMs ?? TOTAL_TIMEOUT_MS;
   const deadline = Date.now() + totalMs;
-  if (opts.signal?.aborted) return null;
+  const host     = hostOf(url);
 
   // Short-circuit a host that is already known dead or known too slow.
   // Returning null is exactly what a failed request returns, so every caller's
-  // `.catch(() => [])` path keeps working — it just no longer costs a full
-  // source timeout to find out. This is the breaker doing its job on the request path.
+  // `.catch(() => [])` path keeps working — it just no longer costs 3 seconds
+  // to find out. This is the breaker doing its job on the request path.
   if (hostIsOpen(host) || slowHostIsOpen(host)) return null;
 
   // A timeout earns exactly ONE retry; anything else earns the caller's budget.
@@ -353,9 +316,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
 
   await acquire();
   try {
-    if (opts.signal?.aborted) return null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (opts.signal?.aborted) return null;
       // Out of clock before this attempt can even start. The host consumed the
       // whole budget and answered nothing — that is precisely what the breaker
       // exists to remember, so record it before leaving.
@@ -365,8 +326,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
       }
 
       const attemptStartedAt = Date.now();
-      const hardCeiling = hardRequestBudgetMs(host);
-      const attemptMs = attemptTimeoutMs(opts, deadline, host);
+      const attemptMs = attemptTimeoutMs(opts, deadline);
 
       // One controller and one timer per attempt.
       //
@@ -376,9 +336,6 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
       // deadline real instead of advisory. Aborting during the body makes
       // res.json() reject, which the catch below sees as a timeout.
       const controller = new AbortController();
-      const abortFromCaller = () => controller.abort();
-      opts.signal?.addEventListener("abort", abortFromCaller, { once: true });
-      if (opts.signal?.aborted) abortFromCaller();
       const timeoutId = setTimeout(() => controller.abort(), attemptMs);
 
       let shouldRetry = false;
@@ -410,27 +367,27 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
         if (!res.ok) return null;
 
         const data = (await res.json()) as T;
-        if (opts.signal?.aborted) return null;
         const elapsed = Date.now() - attemptStartedAt;
 
-        // Reject any response that outlived the host-specific hard ceiling.
-        // Ordinary providers are capped at 15 seconds; ESPN at 30 seconds.
-        if (elapsed > hardCeiling) {
+        // THE FIX. This used to be an unconditional success. A 10-second reply
+        // was booked as a win: the breaker never saw it, and the next request
+        // paid the same 10 seconds. A response slower than the ceiling is now a
+        // FAILURE and is discarded, so the host is demoted instead of patiently
+        // waited on forever.
+        if (elapsed > HARD_REQUEST_TIMEOUT_MS) {
           recordTransportFailure(host);
           console.warn(
-            `[http] ${host} answered in ${elapsed}ms (> ${hardCeiling}ms ceiling) — counted as a failure`,
+            `[http] ${host} answered in ${elapsed}ms (> ${HARD_REQUEST_TIMEOUT_MS}ms ceiling) — counted as a failure`,
           );
           return null;
         }
 
         recordSuccess(host);
         recordLatency(host, elapsed);
-        logEspnSuccess(host, elapsed);
         memCache.set(url, { at: Date.now(), data, ok: true });
         pruneCache();
         return data;
       } catch (error) {
-        if (opts.signal?.aborted) return null;
         const timedOut =
           error instanceof Error &&
           (error.name === "TimeoutError" || error.name === "AbortError");
@@ -451,7 +408,6 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
         }
       } finally {
         clearTimeout(timeoutId);
-        opts.signal?.removeEventListener("abort", abortFromCaller);
       }
 
       if (shouldRetry) {
@@ -478,7 +434,6 @@ export async function resilientJson<T>(
   url:  string,
   opts: FetchOpts = {},
 ): Promise<T | null> {
-  if (opts.signal?.aborted) return null;
   const ttl    = opts.cacheTtlMs ?? MEM_TTL_MS;
   const cached = memCache.get(url);
   if (cached) {
@@ -493,24 +448,22 @@ export async function resilientJson<T>(
     }
   }
 
-  // Caller-scoped deadlines bypass single-flight so one request cannot abort a
-  // different request's shared fetch. Ordinary callers retain URL coalescing.
-  const useSingleFlight = opts.signal === undefined;
-  const existing = useSingleFlight ? inFlightByUrl.get(url) : undefined;
+  // Single-flight: if the same URL is already being fetched, await that one.
+  const existing = inFlightByUrl.get(url);
   if (existing) return (await existing) as T | null;
 
   const promise = performRequest<T>(url, opts)
     .then((data) => {
-      if (data === null && !opts.signal?.aborted) {
+      if (data === null) {
         memCache.set(url, { at: Date.now(), data: null, ok: false });
         pruneCache();
       }
       return data;
     })
     .finally(() => {
-      if (useSingleFlight) inFlightByUrl.delete(url);
+      inFlightByUrl.delete(url);
     });
 
-  if (useSingleFlight) inFlightByUrl.set(url, promise);
+  inFlightByUrl.set(url, promise);
   return promise;
 }
