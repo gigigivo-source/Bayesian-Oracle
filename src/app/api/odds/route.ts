@@ -1,5 +1,5 @@
 import { LEAGUE_MAP } from "@/lib/leagues";
-import { searchFixture, getMultiBookOdds } from "@/lib/apiFootball";
+import { fetchTheOddsApiBookPrices } from "@/lib/theOddsApiMarket";
 
 export const dynamic = "force-dynamic";
 
@@ -55,8 +55,7 @@ export async function GET(req: Request) {
   const eventId = searchParams.get("event");
   const home    = searchParams.get("home") ?? "";
   const away    = searchParams.get("away") ?? "";
-  const date    = searchParams.get("date") ?? new Date().toISOString().slice(0, 10);
-
+  const date    = searchParams.get("date") ?? new Date().toISOString();
   // Validate league if provided
   if (league && !LEAGUE_MAP[league]) {
     return Response.json({ error: "Unknown league slug." }, { status: 400 });
@@ -64,7 +63,7 @@ export async function GET(req: Request) {
 
   const lines: OddsLine[] = [];
 
-  // ── Layer 1: ESPN pickcenter (DraftKings / partner book) ─────────────────────
+  // ── Layer 1: ESPN pickcenter (keep the feed's named provider when present) ───
   if (league && eventId) {
     try {
       const res = await fetch(`${ESPN_BASE}/${league}/summary?event=${eventId}`, {
@@ -77,7 +76,7 @@ export async function GET(req: Request) {
           const ml    = pc.moneyline;
           const total = pc.total;
           lines.push({
-            provider: pc.provider?.name ?? "DraftKings",
+            provider: pc.provider?.name ?? "ESPN",
             homeOdds: mlToDecimal(Number(ml.home?.close?.odds)),
             drawOdds: ml?.draw?.close?.odds ? mlToDecimal(Number(ml.draw.close.odds)) : 0,
             awayOdds: ml?.away?.close?.odds ? mlToDecimal(Number(ml.away.close.odds)) : 0,
@@ -90,40 +89,20 @@ export async function GET(req: Request) {
     } catch { /* skip — not all fixtures have pickcenter */ }
   }
 
-  // ── Layer 2: API-Football — up to 11 bookmakers incl. Pinnacle, Betfair ──────
-  if (home && away) {
+  // ── Layer 2: The Odds API's quota-cached free-tier 1X2 prices ────────────────
+  if (league && home && away) {
     try {
-      const fixtureId = await searchFixture(home, away, date);
-      if (fixtureId) {
-        const multiOdds = await getMultiBookOdds(fixtureId);
-        if (multiOdds) {
-          // Add 1X2 lines, skip providers already covered by ESPN
-          for (const bm of multiOdds.bookmakers) {
-            const alreadyHave = lines.some((l) =>
-              l.provider.toLowerCase().includes(bm.bookmaker.toLowerCase().slice(0, 5)),
-            );
-            if (!alreadyHave) {
-              lines.push({
-                provider: bm.bookmaker,
-                homeOdds: bm.homeOdds,
-                drawOdds: bm.drawOdds,
-                awayOdds: bm.awayOdds,
-              });
-            }
-          }
-
-          // Merge O/U lines into existing entries (up to 5 lines)
-          for (const ou of multiOdds.overUnderLines.slice(0, 5)) {
-            const existing = lines.find((l) => l.provider === ou.bookmaker);
-            if (existing && !existing.overUnder) {
-              existing.overUnder = parseFloat(ou.line);
-              existing.overOdds  = ou.over;
-              existing.underOdds = ou.under;
-            }
-          }
-        }
+      const bookPrices = await fetchTheOddsApiBookPrices(league, home, away, date);
+      for (const price of bookPrices) {
+        if (lines.some((line) => line.provider.toLowerCase() === price.bookmaker.toLowerCase())) continue;
+        lines.push({
+          provider: price.bookmaker,
+          homeOdds: price.home,
+          drawOdds: price.draw,
+          awayOdds: price.away,
+        });
       }
-    } catch { /* API-Football is optional — never fail */ }
+    } catch { /* The Odds API is optional — retain any ESPN line */ }
   }
 
   // ── Best available odds ───────────────────────────────────────────────────────

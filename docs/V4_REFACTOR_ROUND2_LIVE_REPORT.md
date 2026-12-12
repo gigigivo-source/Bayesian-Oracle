@@ -1,7 +1,9 @@
-# V4 Predictor Refactor — Round 2: Enabling the Fixes in Production
+# V4 Predictor Refactor — Round 2: Historical Implementation Report
 
 **Branch:** `arena/3516e17a-bayesian-oracle` · **Base:** `77768c2` (`main`)
-**Status:** both fail-safe gates passed on **attempt 1**. Implemented, tested, wired.
+**Status at the time:** both fail-safe gates passed on **attempt 1**. Implemented, tested, wired.
+
+> **Historical data-path note (2026-12-12):** this report records an earlier CSV-backed research run and the V4 implementation as it stood on the branch/date above. The current production route uses ESPN/OpenFootball score history and no longer fetches Football-Data CSVs; those rows do not contain match xG, so the live route has no source-reported xG for its rolling-form gates. The scores and claims below are retained as historical measurements, not current production results. The checked-in historical archive remains unchanged.
 
 ---
 

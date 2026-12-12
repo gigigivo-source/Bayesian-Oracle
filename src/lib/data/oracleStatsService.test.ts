@@ -257,6 +257,60 @@ describe("oracleStatsService production compatibility path", () => {
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
   });
 
+  it("schedules a configured catalog source through the canonical stats lifecycle", async () => {
+    harness.failAll = true;
+    vi.stubEnv("ORACLE_SOURCE_FOTMOB_LIVE_API_URL", "https://sidecar.example.test/fotmob-stats");
+    vi.stubEnv("ORACLE_SOURCE_FOTMOB_LIVE_API_TOKEN", "private-token");
+    vi.stubEnv("ORACLE_SOURCE_FOTMOB_LIVE_API_METRICS", "team_xG");
+    const identity = canonicalIdentityForStatsQuery(QUERY);
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      if (String(input) === "https://sidecar.example.test/fotmob-stats") {
+        return Response.json({
+          source_id: "fotmob-live-api",
+          feed: "canonical-match-stats",
+          data: {
+            kind: "observations",
+            observations: [{
+              metric: "team_xG",
+              value: 1.25,
+              unit: "goals",
+              measurement_basis: "match_observation",
+              subject: {
+                entity_type: "team",
+                canonical_team_id: identity.canonical_home_team_id,
+                canonical_competition_id: identity.canonical_competition_id,
+                canonical_event_id: identity.canonical_event_id,
+                home_away_orientation: "home",
+              },
+              provenance: {
+                source_name: "sidecar-claimed-source",
+                timestamp: "2026-08-21T19:05:00.000Z",
+                as_of_date: "2026-08-21",
+                measurement_basis: "match_observation",
+                sample_size: 1,
+              },
+            }],
+          },
+        });
+      }
+      return Response.json({ ok: true });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await fetchOracleStats(QUERY, { force: true, global_deadline_ms: 500 });
+
+    expect(fetchMock).toHaveBeenCalledWith("https://sidecar.example.test/fotmob-stats", expect.objectContaining({
+      method: "POST",
+      headers: expect.objectContaining({ Authorization: "Bearer private-token" }),
+    }));
+    expect(result.stats?.home.xg).toBe(1.25);
+    expect(result.stats?.metadata.sources).toEqual(["fotmob-live-api"]);
+    expect(result.fieldSources.home.xg).toBe("fotmob-live-api");
+    expect(result.attempts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: "fotmob-live-api", status: "ok", fields: 1 }),
+    ]));
+  });
+
   it("launches the Soccerdata Python bypass after a REST 403 and retains python_scraper provenance", async () => {
     harness.failWith403 = true;
     const server = createServer((request, response) => {

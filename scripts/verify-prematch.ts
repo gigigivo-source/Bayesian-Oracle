@@ -8,7 +8,7 @@
  * has exact aggregator field-source attribution. This proves real ingestion
  * without requiring every optional field to be populated.
  *
- * Usage (run where API_FOOTBALL_KEY / FOOTBALL_API_KEY is configured):
+ * Usage (run where RAPIDAPI_KEY is configured; legacy aliases are accepted):
  *   npx tsx scripts/verify-prematch.ts
  *   npx tsx scripts/verify-prematch.ts --json
  *   npx tsx scripts/verify-prematch.ts --home "Arsenal" --away "Chelsea" --date 2026-09-19 --json
@@ -44,8 +44,14 @@ import {
 } from "../src/lib/data/types";
 
 const BASE =
-  (process.env.API_FOOTBALL_BASE ?? "").trim() || "https://v3.football.api-sports.io";
+  (process.env.API_FOOTBALL_BASE ?? "").trim() || "https://api-football-v1.p.rapidapi.com/v3";
 const LEAGUE_ID = 39; // Premier League
+
+function rapidApiHeaders(key: string): Record<string, string> {
+  let host = "api-football-v1.p.rapidapi.com";
+  try { host = new URL(BASE).host; } catch { /* retain standard RapidAPI host */ }
+  return { "x-rapidapi-key": key, "x-rapidapi-host": host };
+}
 
 interface CliArgs {
   home: string | null;
@@ -134,7 +140,7 @@ interface VerificationProof {
 
 async function nextPremierLeagueFixtures(key: string, season: number): Promise<AfFixture[]> {
   const res = await fetch(`${BASE}/fixtures?league=${LEAGUE_ID}&season=${season}&next=38`, {
-    headers: { "x-apisports-key": key },
+    headers: rapidApiHeaders(key),
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`/fixtures?next=38 → HTTP ${res.status}`);
@@ -263,7 +269,7 @@ async function main(): Promise<number> {
   const secrets = configuredSecretValues();
   const log = (message: string) =>
     (args.json ? console.error : console.log)(redactProofText(message, secrets));
-  const key = ((process.env.API_FOOTBALL_KEY ?? "") || (process.env.FOOTBALL_API_KEY ?? "")).trim();
+  const key = process.env.RAPIDAPI_KEY?.trim() || process.env.API_FOOTBALL_KEY?.trim() || process.env.FOOTBALL_API_KEY?.trim() || "";
   const proof = emptyProof({ configured: Boolean(key), valid: null, reachable: null, httpStatus: null, note: null });
   const manualFields = [args.home, args.away, args.date].filter(Boolean).length;
   const manual = manualFields === 3;
@@ -286,7 +292,7 @@ async function main(): Promise<number> {
   if (!key) {
     proof.status = "key-missing";
     proof.exitCode = 2;
-    proof.key.note = "Set API_FOOTBALL_KEY or FOOTBALL_API_KEY in .env.local.";
+    proof.key.note = "Set RAPIDAPI_KEY in .env.local; legacy API_FOOTBALL_KEY and FOOTBALL_API_KEY aliases are also recognized.";
     emit(proof, args.json);
     return proof.exitCode;
   }
@@ -421,7 +427,7 @@ main()
     console.error("verify-prematch crashed:", redactProofText(detail, configuredSecretValues()));
     process.exitCode = 1;
     if (process.argv.includes("--json")) {
-      const key = ((process.env.API_FOOTBALL_KEY ?? "") || (process.env.FOOTBALL_API_KEY ?? "")).trim();
+      const key = process.env.RAPIDAPI_KEY?.trim() || process.env.API_FOOTBALL_KEY?.trim() || process.env.FOOTBALL_API_KEY?.trim() || "";
       const proof = emptyProof({ configured: Boolean(key), valid: null, reachable: null, httpStatus: null, note: null });
       proof.status = "unexpected-error";
       proof.exitCode = 1;

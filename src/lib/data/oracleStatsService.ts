@@ -45,6 +45,7 @@ import {
 } from "./oracleSourceAdapters";
 import { createOracleAcademyAdapter, ORACLE_ACADEMY_SOURCE } from "./oracleAcademy";
 import { createConfiguredPythonBypassAdapters } from "./pythonScraperAdapters";
+import { createConfiguredOracleCanonicalStatsAdapters } from "./sources/canonical";
 import { SOURCE_HANDLERS, REGISTERED_SOURCES } from "./sources";
 import { fetchWithTimeout, type HttpResult } from "./http";
 import type { SourceContext } from "./sources/context";
@@ -88,8 +89,9 @@ const LIFECYCLE_STAT_FIELDS = new Set<StatField>(
 const SOURCE_CREDENTIAL_GROUPS: Partial<
   Record<StatSourceName, readonly (readonly string[])[]>
 > = {
-  "API-Football": [["API_FOOTBALL_KEY", "FOOTBALL_API_KEY"]],
-  OpenFootAPI: [["OPENFOOT_API_KEY"]],
+  "API-Football": [["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"]],
+  Bzzoiro: [["BZOOIRO_KEY"]],
+  "Football-Data.org": [["FOOTBALL_DATA_KEY"]],
   datafc: [["DATAFCC_ENDPOINT"]],
   Highlightly: [["HIGHLIGHTLY_KEY"]],
 };
@@ -223,7 +225,7 @@ function resolvedPriority(priority?: readonly string[]): StatSourceName[] {
   const requested = priority.filter((source): source is StatSourceName =>
     REGISTERED_SOURCES.includes(source as StatSourceName),
   );
-  // Historical overrides predate some feeds (e.g. OpenFootAPI). Append every
+  // Historical overrides predate some feeds. Append every
   // registered source omitted by the override so an override changes ordering,
   // never exhaustive eligible-source coverage.
   return [...new Set([...requested, ...REGISTERED_SOURCES.filter((source) => !requested.includes(source))])];
@@ -822,9 +824,16 @@ async function runOracleStatsAsk(
   const pythonBypassAdapters = injectedAdapters === undefined
     ? createConfiguredPythonBypassAdapters(match)
     : [];
+  const configuredCatalogStatsAdapters = injectedAdapters === undefined
+    ? createConfiguredOracleCanonicalStatsAdapters(match)
+    : [];
   const priority: string[] = injectedAdapters
     ? injectedAdapters.map((adapter) => adapter.source_name)
-    : [...resolvedPriority(options.priority), ...pythonBypassAdapters.map((adapter) => adapter.source_name)];
+    : [
+        ...resolvedPriority(options.priority),
+        ...pythonBypassAdapters.map((adapter) => adapter.source_name),
+        ...configuredCatalogStatsAdapters.map((adapter) => adapter.source_name),
+      ];
   const identity = canonicalIdentityForStatsQuery(match);
   const runtimeBySource = new Map<string, SourceRuntimeTrace>();
   const payloads = new Map<string, OracleSourcePayloadEvent>();
@@ -863,6 +872,7 @@ async function runOracleStatsAsk(
           on_payload: (event) => payloads.set(event.source_name, event),
         }),
         ...pythonBypassAdapters,
+        ...configuredCatalogStatsAdapters,
       ];
   const academyAdapter = injectedAdapters ? null : createOracleAcademyAdapter({ match });
   const adapters: MockSourceAdapter[] = [

@@ -278,7 +278,7 @@ export const SOURCE_PRIORITY: SourceId[] = [
   "LaLigaOfficial",     // registered; no integration yet → skipped until later
   "SerieAOfficial",     // legaseriea.it public classification JSON — no auth
   "TheSportsDB",        // free tier key (default test key, overridable via env)
-  "ApiFootball",        // api-sports.io free tier (requires key via env)
+  "ApiFootball",        // API-Football RapidAPI free plan (RAPIDAPI_KEY required)
   "FBref",              // via sportsdata-mcp — not integrated here yet
   "FootyStats",         // via sportsdata-mcp — not integrated here yet
   "WhoScored",          // via sportsdata-mcp — not integrated here yet
@@ -375,8 +375,13 @@ const PL_API_BASE          = () => env("PREMIERLEAGUE_API_BASE") || "https://foo
 const SERIEA_API_BASE      = () => env("SERIEA_API_BASE")      || "https://www.legaseriea.it";
 const TSDB_BASE            = () => env("THESPORTSDB_BASE")     || "https://www.thesportsdb.com";
 const TSDB_KEY             = () => env("THESPORTSDB_KEY")      || "3";  // free public test key (repo convention)
-const API_FOOTBALL_BASE    = () => env("API_FOOTBALL_BASE")    || "https://v3.football.api-sports.io";
-const API_FOOTBALL_KEY     = () => env("API_FOOTBALL_KEY")     || env("FOOTBALL_API_KEY");
+const API_FOOTBALL_BASE    = () => env("API_FOOTBALL_BASE")    || "https://api-football-v1.p.rapidapi.com/v3";
+const API_FOOTBALL_KEY     = () => env("RAPIDAPI_KEY") || env("API_FOOTBALL_KEY") || env("FOOTBALL_API_KEY");
+const API_FOOTBALL_HEADERS = () => {
+  let host = "api-football-v1.p.rapidapi.com";
+  try { host = new URL(API_FOOTBALL_BASE()).host; } catch { /* retain standard RapidAPI host */ }
+  return { "x-rapidapi-key": API_FOOTBALL_KEY(), "x-rapidapi-host": host };
+};
 
 /** Test/debug hook — comma-separated source ids to force-skip, e.g.
  *  ORACLE_BLOCK_SOURCES=ESPN to simulate ESPN being down. */
@@ -1124,12 +1129,12 @@ async function fetchTheSportsDb(fx: FixtureLite, deadline: number): Promise<Sour
   return { partial, hardStatus: hard.get() };
 }
 
-// ── Source 9: API-Football (keyed — injuries, real xG, odds) ────────────────
+// ── Source 9: API-Football (keyed — injuries and real xG) ───────────────────
 async function fetchApiFootball(fx: FixtureLite, deadline: number): Promise<SourceFetch> {
   const key = API_FOOTBALL_KEY();
-  if (!key) return { skip: "no API_FOOTBALL_KEY configured — source unavailable (not a failure)" };
+  if (!key) return { skip: "no RAPIDAPI_KEY configured — source unavailable (not a failure)" };
   const base = API_FOOTBALL_BASE();
-  const headers = { "x-apisports-key": key };
+  const headers = API_FOOTBALL_HEADERS();
   const hard = hardStatusTracker();
 
   const day = fx.date.slice(0, 10);

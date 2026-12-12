@@ -193,19 +193,20 @@ export interface TeamForm {
   recent: string[];
   /** Consecutive matches without a win, counted from the most recent. */
   winless: number;
-  /** Mean real xG created over the matches that had xG, else null. */
+  /** Mean source-reported xG created over matches with xG, else null. */
   xgFor: number | null;
-  /** Mean real xG conceded over the matches that had xG, else null. */
+  /** Mean source-reported xG conceded over matches with xG, else null. */
   xgAgainst: number | null;
   /**
-   * How many matches in the window actually carried real xG. Real HxG/AxG is
-   * only available for the current season, so this is often far below `n`; the
-   * xG-driven rules refuse to act on a thin sample sized by `minXgSamples`.
+   * Number of matches in the window carrying source-reported xG for both sides.
+   * The live V4 history currently comes from score-only OpenFootball rows, so
+   * this is zero there; callers may provide explicit xG rows for research.
+   * xG-driven rules refuse to act below `minXgSamples`.
    */
   xgSamples: number;
   /**
    * Venue-specific rolling xG: this side's xG created and conceded in its home
-   * matches. `null` when the window has no home match carrying real xG.
+   * matches. `null` when the window has no home match with source-reported xG.
    *
    * A fixture does not ask "how good is this side" — it asks how a team attacks
    * *here* against how its opponent defends *there*. Blending home and away form
@@ -216,7 +217,7 @@ export interface TeamForm {
   /** Venue-specific rolling xG for this side's away matches. */
   xgForAway: number | null;
   xgAgainstAway: number | null;
-  /** Matches in the window at each venue that carried real xG. */
+  /** Matches in the window at each venue that carried source-reported xG. */
   homeXgSamples: number;
   awayXgSamples: number;
   /** ISO date of the most recent match in the window, else null. */
@@ -255,7 +256,7 @@ export interface V4RefactorConfig {
   /** Minimum matches in the form window before a tier move is allowed. */
   minFormMatches: number;
   /**
-   * Minimum matches *carrying real xG* before the xG-driven rules may fire.
+   * Minimum matches *carrying source-reported xG* before xG-driven rules may fire.
    * Keeps a single match of evidence from vetoing a rule-tree pick.
    */
   minXgSamples: number;
@@ -274,7 +275,7 @@ export interface V4RefactorConfig {
   slumpXgDiff: number | null;
   /**
    * xG override for the Snipe pass. When a Snipe's tier rule picks a side whose
-   * *real* rolling xG is worse by more than this margin, the Snipe is refused and
+   * source-reported rolling xG is worse by more than this margin, the Snipe is refused and
    * the fixture falls through to the xG-aware Lock tree. `null` disables.
    */
   snipeXgOverride: number | null;
@@ -323,12 +324,16 @@ export const LEGACY_V4_CONFIG: V4RefactorConfig = {
 /**
  * The parameter set that survived the walk-forward sweep.
  *
- * Measured on the real 2026-27 season (Football-Data CSV + 4 openfootball
+ * Measured on the real 2026-27 season (local historical CSV + 4 openfootball
  * seasons), rolling walk-forward with a strictly pre-kickoff history slice:
  *
  *   legacy V2                    MW1–10 = 81.00   MW11 = 30/200
  *   + slump (winless >= 3)       MW1–10 = 82.00   MW11 = 30/200
  *   + snipe xG override (0.5)    MW1–10 = 77.00   MW11 = 40/200   <- shipped
+ *
+ * These are historical CSV-backed research measurements. The current live
+ * route uses score-only ESPN/OpenFootball history, so xG-form gates have no
+ * source-reported xG observations there and do not fire on that path.
  *
  * `demotePpg: 1.2` and `promotePpg` measured as neutral-to-negative alongside the
  * slump rule (77.00 / 40 either way), so they are left off: the slump rule is the
@@ -490,8 +495,8 @@ export function generateV2Predictions(
   };
 
   /**
-   * Rolling real-xG separation (home differential minus away differential),
-   * or `null` when either side lacks enough matches with real xG to judge.
+   * Source-reported rolling-xG separation (home differential minus away differential),
+   * or `null` when either side lacks enough xG observations to judge.
    * This is the single place `minXgSamples` is enforced, so every xG-driven
    * rule — the Deadlock refusal and the directional Snipe override — shares it.
    */
@@ -509,8 +514,8 @@ export function generateV2Predictions(
   /**
    * xG override for the Snipe pass.
    *
-   * Returns `true` when the Snipe should be *refused* because real rolling xG
-   * contradicts it. `favoured` is the side the tier rule wants to back.
+   * Returns `true` when the Snipe should be *refused* because available
+   * source-reported rolling xG contradicts it. `favoured` is the side the tier rule wants to back.
    */
   const snipeContradicted = (index: number, favoured: "home" | "away", home: string, away: string): boolean => {
     if (refactor.snipeXgOverride === null) return false;
@@ -579,7 +584,7 @@ export function generateV2Predictions(
       const midXg = resolveXg(i, home, away);
       if (midXg !== null && Math.abs(midXg[0] - midXg[1]) > MID_DEADLOCK_MAX_XG_GAP) continue;
       // xG override: two Mid sides who are only a "deadlock" on reputation, while
-      // real rolling xG separates them, are not a deadlock. Routed through the
+      // source-reported rolling xG separates them, are not a deadlock. Routed through the
       // shared helper so the `minXgSamples` guard applies here too.
       if (refactor.snipeXgOverride !== null) {
         const sep = formXgSeparation(i, home, away);
@@ -611,8 +616,8 @@ export function generateV2Predictions(
       const homeTier = resolvedTier(i, home);
       const awayTier = resolvedTier(i, away);
       if (!homeTier.top4 && awayTier.top4 && totalSnipes() < MAX_SNIPES) {
-        // xG override: do not back a visitor whose real rolling xG is worse than
-        // the host's — this is the MW11 Newcastle/Hull failure mode.
+        // xG override: do not back a visitor whose source-reported rolling xG
+        // is worse than the host's — this is the MW11 Newcastle/Hull failure mode.
         if (snipeContradicted(i, "away", home, away)) continue;
         eliteAwayUsed += 1;
         picks[i] = {

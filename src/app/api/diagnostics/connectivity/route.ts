@@ -22,8 +22,10 @@ interface Probe {
   url: string;
   /** Which data source / feature depends on this host. */
   usedBy: string;
-  /** Env var gating this source, if any. */
+  /** Primary env var gating this source, if any. */
   requiresKey?: string;
+  /** Legacy aliases accepted by the same provider integration. */
+  keyAliases?: readonly string[];
 }
 
 const PROBES: Probe[] = [
@@ -33,10 +35,39 @@ const PROBES: Probe[] = [
     usedBy: "SportScore (aggregator priority #1)",
   },
   {
-    host: "v3.football.api-sports.io",
-    url: "https://v3.football.api-sports.io/status",
-    usedBy: "API-Football (aggregator priority #2)",
-    requiresKey: "API_FOOTBALL_KEY",
+    host: "api-football-v1.p.rapidapi.com",
+    url: "https://api-football-v1.p.rapidapi.com/v3/status",
+    usedBy: "API-Football RapidAPI free plan",
+    requiresKey: "RAPIDAPI_KEY",
+    keyAliases: ["API_FOOTBALL_KEY", "FOOTBALL_API_KEY"],
+  },
+  {
+    host: "api.football-data.org",
+    url: "https://api.football-data.org/v4/competitions",
+    usedBy: "Football-Data.org free-tier results",
+    requiresKey: "FOOTBALL_DATA_KEY",
+  },
+  {
+    host: "api.open-meteo.com",
+    url: "https://api.open-meteo.com/v1/forecast?latitude=-15.4&longitude=28.3&current=temperature_2m",
+    usedBy: "Open-Meteo stadium weather context",
+  },
+  {
+    host: "archive-api.open-meteo.com",
+    url: "https://archive-api.open-meteo.com/v1/archive?latitude=-15.4&longitude=28.3&start_date=2026-01-01&end_date=2026-01-01&daily=temperature_2m_mean",
+    usedBy: "Open-Meteo historical weather context",
+  },
+  {
+    host: "fantasy.premierleague.com",
+    url: "https://fantasy.premierleague.com/api/bootstrap-static/",
+    usedBy: "Fantasy Premier League fixtures and player-form context",
+  },
+  {
+    host: "api.the-odds-api.com",
+    url: "https://api.the-odds-api.com/v4/sports",
+    usedBy: "The Odds API free-tier h2h/totals market prices",
+    requiresKey: "THE_ODDS_API_KEY",
+    keyAliases: ["ODDS_API_KEY"],
   },
   {
     host: "raw.githubusercontent.com",
@@ -67,12 +98,6 @@ const PROBES: Probe[] = [
     host: "understat.com",
     url: "https://understat.com/",
     usedBy: "Understat handler (xG)",
-  },
-  {
-    host: "openfootapi.com",
-    url: "https://openfootapi.com/v1/health",
-    usedBy: "OpenFootAPI match lookup and live/post xG shot maps",
-    requiresKey: "OPENFOOT_API_KEY",
   },
   {
     host: "api.openligadb.de",
@@ -123,7 +148,8 @@ export async function GET(req: Request) {
 
       const reachable = REACHED.has(res.status);
       const keyConfigured = probe.requiresKey
-        ? (process.env[probe.requiresKey] ?? "").length > 0
+        ? [probe.requiresKey, ...(probe.keyAliases ?? [])]
+            .some((key) => (process.env[key] ?? "").trim().length > 0)
         : null;
 
       return {

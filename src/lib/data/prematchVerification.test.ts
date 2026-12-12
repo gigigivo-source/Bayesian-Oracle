@@ -41,7 +41,7 @@ describe("pre-match advanced-stat proof", () => {
     stats.home.xg = 1.4;
     stats.away.xg = 0.9;
     const sources = fieldSources();
-    sources.home.xg = "OpenFootAPI";
+    sources.home.xg = "StatsBomb";
 
     const proof = buildAdvancedStatProof(stats, sources);
 
@@ -49,7 +49,7 @@ describe("pre-match advanced-stat proof", () => {
     expect(proof.field).toBeNull();
     expect(proof.candidates[0]).toMatchObject({
       field: "xg",
-      home: { value: 1.4, source: "OpenFootAPI" },
+      home: { value: 1.4, source: "StatsBomb" },
       away: { value: 0.9, source: null },
     });
   });

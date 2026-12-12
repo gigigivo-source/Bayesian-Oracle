@@ -127,6 +127,7 @@ export type XgSource =
   | "bzzoiro"
   | "bzzoiro-match"
   | "bzzoiro-team-avg"
+  | "summary"
   | "aggregator"
   | "enrichment"
   | "proxy"
@@ -136,16 +137,24 @@ const XG_SOURCES: readonly XgSource[] = [
   "bzzoiro",
   "bzzoiro-match",
   "bzzoiro-team-avg",
+  "summary",
   "aggregator",
   "enrichment",
   "proxy",
   "anchor",
 ];
 
-function asXgSource(v: unknown): XgSource | null {
-  return typeof v === "string" && (XG_SOURCES as readonly string[]).includes(v)
-    ? (v as XgSource)
+function asXgSource(value: unknown): XgSource | null {
+  return typeof value === "string" && (XG_SOURCES as readonly string[]).includes(value)
+    ? value as XgSource
     : null;
+}
+
+function providerName(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const name = value.trim();
+  if (/^bzzoiro(?:-|$)/i.test(name)) return "Bzzoiro";
+  return isUsableProviderName(name) ? name : null;
 }
 
 function isFiniteNonnegative(value: unknown): value is number {
@@ -182,18 +191,16 @@ export interface ResolvedXg {
   xgSource: XgSource;
   homeXgSource: XgSource;
   awayXgSource: XgSource;
+  homeXgProviderName: string | null;
+  awayXgProviderName: string | null;
 }
 
 /**
- * Resolve real xG through the three-layer preference chain (plus the
- * league-anchor fallback):
- *   1. Real xG from Bzzoiro (sum.__homeXg / sum.__awayXg; sum.__homeXgSource
- *      — "bzzoiro-match" for finished-match stats, "bzzoiro-team-avg" for the
- *      live scanner's rolling averages — names the layer for logging)
- *   2. Real xG from stats aggregator (stats.home.xg / stats.away.xg)
- *   3. Shot-based proxy from mesh distributions
- *      (xG ≈ (Shots − SOT) × 0.05 + SOT × 0.30 — the standard academic proxy)
- *   4. League-anchor fallback (nulls — existing behaviour downstream)
+ * Resolve xG inputs through summary-attached xG, canonical stats, explicit
+ * enrichment, a clearly marked shot proxy, then form/league anchors. Explicit
+ * provider labels travel separately from the layer name. For compatibility,
+ * an unlabeled legacy summary attachment retains the established Bzzoiro
+ * default; other explicit labels are not coerced into a Bzzoiro layer.
  *
  * Pure (no logging) so unit tests can pin the preference order exactly.
  */
@@ -204,8 +211,8 @@ export function resolveRealXg(
   enrichment?: XgEnrichmentLike | null,
 ): ResolvedXg {
   // xG grounding preference (highest to lowest):
-  //   1. Provider xG attached to the summary (Bzzoiro in the standard contract)
-  //   2. Provider xG from canonical stats / the legacy enrichment
+  //   1. Provider xG attached to the summary (attribution is optional but never guessed)
+  //   2. Provider xG from canonical stats / explicit enrichment
   //   3. Explicitly labelled shot-based proxy from observed profile data
   //   4. No xG input; the model stays on form/league anchors
   const sumXg = (sum as unknown as
@@ -233,20 +240,30 @@ export function resolveRealXg(
   let realHomeXG = summaryHomeXg ?? canonicalHomeXg ?? enrichmentHomeXg;
   let realAwayXG = summaryAwayXg ?? canonicalAwayXg ?? enrichmentAwayXg;
 
+  const summarySource = (value: unknown): XgSource => {
+    const knownLayer = asXgSource(value);
+    if (knownLayer) return knownLayer;
+    // The live scanner's summary attachment is historically Bzzoiro-backed.
+    // Preserve that default for unlabeled legacy summaries; an explicit
+    // provider name is retained separately below rather than coerced here.
+    return typeof value !== "string" || !value.trim() ? "bzzoiro" : "summary";
+  };
   let homeXgSource: XgSource = summaryHomeXg !== null
-    ? asXgSource(sumXg?.__homeXgSource) ?? "bzzoiro"
+    ? summarySource(sumXg?.__homeXgSource)
     : canonicalHomeXg !== null
       ? "aggregator"
       : enrichmentHomeXg !== null
         ? "enrichment"
         : "anchor";
   let awayXgSource: XgSource = summaryAwayXg !== null
-    ? asXgSource(sumXg?.__awayXgSource) ?? "bzzoiro"
+    ? summarySource(sumXg?.__awayXgSource)
     : canonicalAwayXg !== null
       ? "aggregator"
       : enrichmentAwayXg !== null
         ? "enrichment"
         : "anchor";
+  let homeXgProviderName = summaryHomeXg !== null ? providerName(sumXg?.__homeXgSource) : null;
+  let awayXgProviderName = summaryAwayXg !== null ? providerName(sumXg?.__awayXgSource) : null;
 
   const profileHasShotEvidence = (profile: ProfileWithProviders | null | undefined) =>
     hasProfileSamples(profile?.shots) && hasProfileSamples(profile?.sot);
@@ -260,6 +277,7 @@ export function resolveRealXg(
       (shots - sot) * 0.05 + sot * 0.30,
     ));
     homeXgSource = "proxy";
+    homeXgProviderName = null;
   }
   if (realAwayXG == null && profileHasShotEvidence(profiles?.away)) {
     const shots = profiles!.away!.shots.mean;
@@ -268,10 +286,19 @@ export function resolveRealXg(
       (shots - sot) * 0.05 + sot * 0.30,
     ));
     awayXgSource = "proxy";
+    awayXgProviderName = null;
   }
 
   const xgSource = homeXgSource !== "anchor" ? homeXgSource : awayXgSource;
-  return { realHomeXG, realAwayXG, xgSource, homeXgSource, awayXgSource };
+  return {
+    realHomeXG,
+    realAwayXG,
+    xgSource,
+    homeXgSource,
+    awayXgSource,
+    homeXgProviderName,
+    awayXgProviderName,
+  };
 }
 
 function profileSources(
@@ -417,15 +444,19 @@ function buildDeepStatsProvenance(
       );
     }
 
+    const summaryProvider = side === "home" ? xg.homeXgProviderName : xg.awayXgProviderName;
     const names = source.startsWith("bzzoiro")
-      ? ["Bzzoiro"]
-      : source === "aggregator"
-        ? canonicalFieldSources(stats, side, "xg")
-        : [];
+      ? summaryProvider ? [summaryProvider] : ["Bzzoiro"]
+      : source === "summary"
+        ? summaryProvider ? [summaryProvider] : []
+        : source === "aggregator"
+          ? canonicalFieldSources(stats, side, "xg")
+          : [];
+    const attachedSampleSize = (side === "home" ? attachedXg?.__homeXgSamples : attachedXg?.__awayXgSamples) ?? null;
     const sampleSize = source === "bzzoiro-match"
       ? 1
-      : source === "bzzoiro-team-avg"
-        ? (side === "home" ? attachedXg?.__homeXgSamples : attachedXg?.__awayXgSamples) ?? null
+      : source === "bzzoiro-team-avg" || source === "bzzoiro" || source === "summary"
+        ? attachedSampleSize
         : null;
     const sampleNote = sampleSize !== null
       ? ` Source sample: ${sampleSize} completed match${sampleSize === 1 ? "" : "es"}.`
@@ -792,12 +823,18 @@ export function buildRealLambdas(
   }
 
   // ── xG grounding: three-layer preference chain ───────────────────────────
-  // Layers 1-2 are REAL xG (Bzzoiro per-shot totals attached to the summary by
-  // the scanner, then the stats aggregator / legacy enrichment); layer 3 is
-  // the shot-based proxy from mesh distributions; the anchor fallback leaves
-  // nulls and the goal computation below runs exactly as before.
-  const { realHomeXG, realAwayXG, xgSource, homeXgSource, awayXgSource } =
-    resolveRealXg(sum, stats, profiles, enrichment);
+  // Summary-attached and canonical xG are kept distinct from the shot-based
+  // proxy. The resolver preserves explicit labels and the legacy Bzzoiro
+  // default for unlabeled summary attachments.
+  const {
+    realHomeXG,
+    realAwayXG,
+    xgSource,
+    homeXgSource,
+    awayXgSource,
+    homeXgProviderName,
+    awayXgProviderName,
+  } = resolveRealXg(sum, stats, profiles, enrichment);
   console.log(
     `[engine] xG source for ${fx.home.name} vs ${fx.away.name}: ${xgSource} ` +
     `(${realHomeXG?.toFixed(2) ?? "anchor"} / ${realAwayXG?.toFixed(2) ?? "anchor"})`
@@ -1085,7 +1122,7 @@ export function buildRealLambdas(
     sum,
     profiles,
     stats ?? null,
-    { realHomeXG, realAwayXG, xgSource, homeXgSource, awayXgSource },
+    { realHomeXG, realAwayXG, xgSource, homeXgSource, awayXgSource, homeXgProviderName, awayXgProviderName },
     odds,
     marketProbs,
   );

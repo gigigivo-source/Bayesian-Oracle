@@ -71,7 +71,8 @@ const DEFAULT_PROVIDER_PROFILE: Record<OracleProviderSourceName, {
 }> = {
   SportScore: { speed_tier: "fast", reliability: 0.82 },
   "API-Football": { speed_tier: "fast", reliability: 0.82 },
-  OpenFootAPI: { speed_tier: "fast", reliability: 0.82 },
+  Bzzoiro: { speed_tier: "standard", reliability: 0.82 },
+  ESPN: { speed_tier: "fast", reliability: 0.82 },
   StatsBomb: { speed_tier: "standard", reliability: 0.82 },
   datafc: { speed_tier: "standard", reliability: 0.82 },
   worldcup2026: { speed_tier: "standard", reliability: 0.82 },
@@ -81,6 +82,7 @@ const DEFAULT_PROVIDER_PROFILE: Record<OracleProviderSourceName, {
   OpenLigaDB: { speed_tier: "slow", reliability: 0.82 },
   Highlightly: { speed_tier: "slow", reliability: 0.82 },
   GitHubDatasets: { speed_tier: "slow", reliability: 0.82 },
+  "Football-Data.org": { speed_tier: "slow", reliability: 0.82 },
 };
 
 /**
@@ -90,8 +92,9 @@ const DEFAULT_PROVIDER_PROFILE: Record<OracleProviderSourceName, {
 const REQUIRED_CREDENTIAL_GROUPS: Partial<
   Record<OracleProviderSourceName, readonly (readonly string[])[]>
 > = {
-  "API-Football": [["API_FOOTBALL_KEY", "FOOTBALL_API_KEY"]],
-  OpenFootAPI: [["OPENFOOT_API_KEY"]],
+  "API-Football": [["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"]],
+  Bzzoiro: [["BZOOIRO_KEY"]],
+  "Football-Data.org": [["FOOTBALL_DATA_KEY"]],
   datafc: [["DATAFCC_ENDPOINT"]],
   Highlightly: [["HIGHLIGHTLY_KEY"]],
 };

@@ -144,7 +144,7 @@ Replace `u0_a371` with the output of `whoami`.
 > space becomes part of the password and produces an authentication error that
 > looks like a wrong password.
 
-The other keys in `.env.example` (`API_FOOTBALL_KEY`, etc.) can stay empty.
+The other keys in `.env.example` (`RAPIDAPI_KEY`, etc.) can stay empty unless you need those optional feeds.
 The app runs without them; only the DB is mandatory.
 
 ---

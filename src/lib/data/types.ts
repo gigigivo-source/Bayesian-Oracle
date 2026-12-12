@@ -1,9 +1,10 @@
 // ĞIGI GIVØ — Canonical match statistics.
 //
 // This module is the SINGLE SOURCE OF TRUTH for all stat consumption across
-// the ranking and settlement pipelines. Every data source (SportScore,
-// API-Football, StatsBomb, datafc, FBref, Understat, OpenLigaDB, Highlightly,
-// worldcup2026, TheSportsDB, GitHub Datasets) is normalised into the shapes
+// the ranking and settlement pipelines. Every active canonical handler
+// (SportScore, API-Football, Bzzoiro, ESPN, StatsBomb, datafc,
+// FBref, Understat, OpenLigaDB, Highlightly, worldcup2026, TheSportsDB,
+// GitHubDatasets, Football-Data.org) is normalised into the shapes
 // below before it ever reaches the engine.
 //
 // Integrity contract (no mock data — ever):
@@ -97,6 +98,8 @@ export interface CanonicalMatchStats {
 export type StatSourceName =
   | "SportScore"
   | "API-Football"
+  | "Bzzoiro"
+  | "ESPN"
   | "StatsBomb"
   | "datafc"
   | "FBref"
@@ -106,7 +109,7 @@ export type StatSourceName =
   | "worldcup2026"
   | "TheSportsDB"
   | "GitHubDatasets"
-  | "OpenFootAPI";
+  | "Football-Data.org";
 
 // ─── Query shape (what the aggregator needs to find a match) ──────────────────
 

@@ -71,9 +71,6 @@ const GITHUB_FIRST_PRIORITY = [
   "OpenLigaDB",
   "Highlightly",
   "Understat",
-  // Added after the original historical source order; it remains eligible but
-  // follows the GitHub-first sources because it primarily serves recent xG.
-  "OpenFootAPI",
 ];
 
 /** Read the (already cached) canonical stats for a fixture — populated by the

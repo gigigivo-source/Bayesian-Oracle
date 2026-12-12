@@ -540,7 +540,7 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
     }
   });
 
-  it("falls through from empty fixtures.csv to the Odds API and Bzzoiro using BZOOIRO_KEY", async () => {
+  it("uses the approved live-odds order: The Odds API, Bzzoiro consensus, then ESPN", async () => {
     const fixture = {
       id: "fallback-m1",
       leagueSlug: "eng.1",
@@ -549,6 +549,7 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
       state: "pre" as const,
       home: { name: "Arsenal FC", score: null, logo: null },
       away: { name: "Coventry City FC", score: null, logo: null },
+      odds: { homeML: 100, drawML: 300, awayML: 400, provider: "ESPN" },
     };
     const fetchEspnFixturesMock = vi.fn().mockResolvedValue({
       fixtures: [fixture],
@@ -560,33 +561,31 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
         detail: "week 8",
       },
     });
-    const fetchUpcomingFixtureOddsMock = vi.fn().mockResolvedValue([]);
     const fetchLeagueRealOddsMock = vi.fn().mockResolvedValue([]);
-    const priceFromBzzoiroMock = vi.fn().mockResolvedValue({ home: 2, draw: 3.4, away: 4 });
+    const priceFromBzzoiroMock = vi.fn().mockResolvedValue({ home: 2.1, draw: 3.3, away: 4.2 });
+    const applyMarketBlendMock = vi.fn((
+      predictions: Parameters<typeof applyMarketBlend>[0],
+      _odds: Parameters<typeof applyMarketBlend>[1],
+    ) => [...predictions]);
     const originalBzooIroKey = process.env.BZOOIRO_KEY;
     const originalTypoKey = process.env.BZZOIRO_KEY;
+    const loadOpenfootballMock = vi.fn().mockResolvedValue({ matches: [], notes: ["mocked"] });
+    const fetchMock = vi.fn<typeof fetch>();
     process.env.BZOOIRO_KEY = "test-key";
     delete process.env.BZZOIRO_KEY;
     vi.resetModules();
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 404 })));
+    vi.stubGlobal("fetch", fetchMock);
     vi.doMock("@/lib/v4-predictor-sources", () => ({
       fetchEspnFixtures: fetchEspnFixturesMock,
-      footballDataRowsToFixtures: vi.fn(() => []),
-      mergeFixtures: vi.fn((primary: unknown[], extra: unknown[]) => [...primary, ...extra]),
       priceFromBzzoiro: priceFromBzzoiroMock,
-    }));
-    vi.doMock("@/lib/football-data-fixtures", () => ({
-      fetchUpcomingFixtureOdds: fetchUpcomingFixtureOddsMock,
     }));
     vi.doMock("@/lib/va/realOddsFetcher", () => ({
       fetchLeagueRealOdds: fetchLeagueRealOddsMock,
     }));
     vi.doMock("@/lib/data/historical", () => ({
-      loadMatchesFromOpenfootball: vi.fn().mockResolvedValue({ matches: [], notes: ["mocked"] }),
+      loadMatchesFromOpenfootball: loadOpenfootballMock,
       matchesBefore: vi.fn(() => []),
-      parseHistoricalDate: vi.fn(() => null),
       seasonCodes: vi.fn(() => ["2022-23", "2023-24", "2024-25", "2025-26", "2026-27"]),
-      seasonOf: vi.fn(() => "2026-27"),
     }));
     vi.doMock("@/lib/v4-predictor-server", () => ({
       createMatchXgResolver: () => null,
@@ -597,25 +596,65 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
       const actual = await vi.importActual<typeof import("@/lib/v4-predictor")>("@/lib/v4-predictor");
       return {
         ...actual,
+        applyMarketBlend: applyMarketBlendMock,
         MARKET_BLEND_CONFIG: { ...actual.MARKET_BLEND_CONFIG, enabled: true },
       };
     });
 
     try {
       const { GET } = await import("@/app/api/v4-predictor/auto/route");
-      const response = await GET(new Request("http://localhost/api/v4-predictor/auto?week=8"));
+      const run = async () => {
+        const response = await GET(new Request("http://localhost/api/v4-predictor/auto?week=8"));
+        expect(response.status).toBe(200);
+      };
 
-      expect(response.status).toBe(200);
-      expect(fetchUpcomingFixtureOddsMock).toHaveBeenCalledTimes(2);
+      // The Odds API missed: Bzzoiro wins even though ESPN already has a price.
+      await run();
       expect(fetchLeagueRealOddsMock).toHaveBeenCalledWith("eng.1", expect.any(Date));
       expect(priceFromBzzoiroMock).toHaveBeenCalledWith({
         date: fixture.date,
         home: { name: "Arsenal FC" },
         away: { name: "Coventry City FC" },
       });
+      expect(applyMarketBlendMock).toHaveBeenLastCalledWith(
+        expect.any(Array),
+        [{ home: 2.1, draw: 3.3, away: 4.2 }],
+        expect.any(Object),
+      );
+
+      // A complete same-book API line outranks both Bzzoiro and ESPN.
+      fetchLeagueRealOddsMock.mockResolvedValue([
+        { fixtureHome: "Arsenal FC", fixtureAway: "Coventry City FC", bookmaker: "Book A", marketLabel: "h2h", line: null, selection: "Home", odds: 1.9 },
+        { fixtureHome: "Arsenal FC", fixtureAway: "Coventry City FC", bookmaker: "Book A", marketLabel: "h2h", line: null, selection: "Draw", odds: 3.2 },
+        { fixtureHome: "Arsenal FC", fixtureAway: "Coventry City FC", bookmaker: "Book A", marketLabel: "h2h", line: null, selection: "Away", odds: 4.1 },
+      ]);
+      priceFromBzzoiroMock.mockClear();
+      applyMarketBlendMock.mockClear();
+      await run();
+      expect(priceFromBzzoiroMock).not.toHaveBeenCalled();
+      expect(applyMarketBlendMock).toHaveBeenLastCalledWith(
+        expect.any(Array),
+        [{ home: 1.9, draw: 3.2, away: 4.1 }],
+        expect.any(Object),
+      );
+
+      // If both approved API and Bzzoiro lack a price, use ESPN's embedded moneyline.
+      fetchLeagueRealOddsMock.mockResolvedValue([]);
+      priceFromBzzoiroMock.mockResolvedValue(null);
+      applyMarketBlendMock.mockClear();
+      await run();
+      expect(applyMarketBlendMock).toHaveBeenLastCalledWith(
+        expect.any(Array),
+        [{ home: 2, draw: 4, away: 5 }],
+        expect.any(Object),
+      );
+
+      // Current-season form comes from OpenFootball; the route performs no
+      // implicit remote CSV request for Football-Data data.
+      expect(loadOpenfootballMock).toHaveBeenCalledWith("eng.1", ["2026-27"]);
+      expect(fetchMock).not.toHaveBeenCalled();
     } finally {
       vi.doUnmock("@/lib/v4-predictor-sources");
-      vi.doUnmock("@/lib/football-data-fixtures");
       vi.doUnmock("@/lib/va/realOddsFetcher");
       vi.doUnmock("@/lib/data/historical");
       vi.doUnmock("@/lib/v4-predictor-server");

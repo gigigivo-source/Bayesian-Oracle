@@ -25,9 +25,9 @@ export interface XgHistoryMatch {
   homeGoals: number;
   awayGoals: number;
   leagueSlug?: string | null;
-  /** Real home xG, when the source provides it (Football-Data `HxG`). */
+  /** Source-reported home xG, when the history row provides it; never synthesized. */
   homeXg?: number | null;
-  /** Real away xG (Football-Data `AxG`). */
+  /** Source-reported away xG, when the history row provides it; never synthesized. */
   awayXg?: number | null;
 }
 
@@ -54,27 +54,26 @@ export interface MatchXgResolverOptions {
   /** Reference date for the decay. Defaults to `new Date()`. */
   now?: Date | string;
   /**
-   * Weight `[0,1]` on *real* rolling xG when it is available, blended with the
-   * goals-based attack/defence lambda.
+   * Weight `[0,1]` on source-reported rolling xG when available, blended with
+   * the goals-based attack/defence lambda. The live V4 history is currently
+   * score-only OpenFootball data, so it contributes no xG to this blend.
    *
-   * This is what makes the Lock tree read `HxG`/`AxG`: the attack/defence model
-   * is fitted on goals, so a club that creates 2.5 xG and scores 0.5 looks
-   * ordinary to it. With a weight of 0 the lambda is pure attack/defence
-   * (legacy); at 1 it is pure rolling xG. Defaults to 0.
+   * With a weight of 0 the lambda is pure attack/defence (legacy); at 1 it is
+   * pure rolling xG. Defaults to 0.
    */
   xgLambdaWeight?: number;
 }
 
-/** A completed match that may carry real xG (per-match expected goals). */
+/** A completed match that may carry source-reported xG (per-match expected goals). */
 export interface XgResultRow {
   homeTeam: string;
   awayTeam: string;
   matchDate: string;
   homeGoals: number;
   awayGoals: number;
-  /** Real home xG, when the source provides it (Football-Data `HxG`). */
+  /** Source-reported home xG, when the history row provides it; never synthesized. */
   homeXg?: number | null;
-  /** Real away xG (Football-Data `AxG`). */
+  /** Source-reported away xG, when the history row provides it; never synthesized. */
   awayXg?: number | null;
 }
 
@@ -91,7 +90,7 @@ export interface FormBuilderOptions {
  *
  * xG is taken from the row when present and ignored otherwise, so a side whose
  * recent matches predate the xG columns still gets a points/winless reading.
- * `xgFor`/`xgAgainst` stay `null` until at least one windowed match has real xG.
+ * `xgFor`/`xgAgainst` stay `null` until a windowed match has source-reported xG.
  */
 export function buildFormTable(options: FormBuilderOptions): Map<string, TeamForm> {
   const window = Math.max(1, Math.floor(options.window));
@@ -230,7 +229,7 @@ export function createMatchXgResolver(
     return null;
   }
 
-  // Rolling real-xG rate per side, from the rows that carry xG. Used only when
+  // Source-reported rolling-xG rate per side, from rows that carry xG. Used only when
   // `xgLambdaWeight > 0`; otherwise the attack/defence lambda is returned as-is.
   const xgWeight = Math.max(0, Math.min(1, xgLambdaWeight));
   const xgRates = new Map<string, { for: number; against: number; n: number }>();
@@ -267,7 +266,7 @@ export function createMatchXgResolver(
       }
       if (xgWeight === 0) return [homeExpectedGoals, awayExpectedGoals];
 
-      // Real rolling xG vs the goals-based lambda. A side with no xG rows keeps
+      // Source-reported rolling xG vs the goals-based lambda. A side with no xG rows keeps
       // the model figure, so the blend degrades to legacy rather than to zero.
       const homeRate = xgRates.get(translateTeamName(home));
       const awayRate = xgRates.get(translateTeamName(away));

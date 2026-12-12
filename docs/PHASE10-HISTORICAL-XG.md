@@ -1,5 +1,9 @@
 # Phase 10 — Historical xG ingestion and replay
 
+## Access and retention policy (audit 2026-12-12)
+
+The football-data.co.uk results/odds snapshot is governed by the publisher's terms even when retrieved through a public GitHub mirror. The terms describe private/personal betting or academic research, restrict commercial and AI-training use, and limit automated downloads to at most twice weekly. The existing Phase 10 archive remains unchanged and is for local private/research backtests only; no new snapshots are added by this audit. Production routes no longer fetch the `.co.uk` data. Follow the source terms and cadence for any future manual fetch, and obtain separate permission before commercial use, AI training, or redistribution. Understat-derived data also has no SPDX licence declared; its source attribution and limitations below remain in force.
+
 ## Commands
 
 ```sh

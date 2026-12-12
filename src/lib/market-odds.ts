@@ -29,7 +29,7 @@ export interface MarketPrice {
 /**
  * Alias table for the 27 clubs that have appeared in the Premier League across
  * 2022-23..2026-27, keyed by a canonical lower-case name. Covers the spellings
- * used by The Odds API, ESPN and football-data.co.uk.
+ * used by The Odds API and ESPN.
  */
 const CLUB_ALIASES: Record<string, string> = {
   arsenal: "arsenal",
@@ -92,17 +92,19 @@ export function sameTeam(a: string, b: string): boolean {
   return ka !== null && ka === kb;
 }
 
+export interface MarketBookPrice extends MarketPrice {
+  bookmaker: string;
+}
+
 /**
- * Pick one bookmaker's complete three-way price for a fixture. Completeness
- * wins over best price: a triple from one book is internally consistent, which
- * is what the de-vig maths assumes. Ties go to the shortest overround, whose
- * implied probabilities are closest to the truth.
+ * Return complete, internally consistent 1X2 prices from each bookmaker for a
+ * fixture. Unknown club names and incomplete or malformed lines are skipped.
  */
-export function priceForFixture(
+export function pricesForFixture(
   rows: readonly RealBookOdds[],
   home: string,
   away: string,
-): MarketPrice | null {
+): MarketBookPrice[] {
   const books = new Map<string, { home?: number; draw?: number; away?: number }>();
 
   for (const row of rows) {
@@ -116,21 +118,49 @@ export function priceForFixture(
     books.set(row.bookmaker, slot);
   }
 
-  let best: MarketPrice | null = null;
-  let bestSum = 0;
-  for (const slot of books.values()) {
+  const prices: MarketBookPrice[] = [];
+  for (const [bookmaker, slot] of books) {
     if (slot.home === undefined || slot.draw === undefined || slot.away === undefined) continue;
     if (slot.home <= 1 || slot.draw <= 1 || slot.away <= 1) continue;
     const sum = 1 / slot.home + 1 / slot.draw + 1 / slot.away;
     // A sane three-way line sums to just above 1.0; anything below 1 is an
-    // arbitrage artefact and anything far above is a malformed payload.
+    // arbitrage opportunity, while anything far above is malformed.
     if (sum <= 1 || sum > 1.30) continue;
+    prices.push({ bookmaker, home: slot.home, draw: slot.draw, away: slot.away });
+  }
+  return prices;
+}
+
+/**
+ * Pick the complete same-book line with the shortest overround. Ties retain
+ * source order, so the provider's original ordering stays deterministic.
+ */
+export function bestPriceForFixture(
+  rows: readonly RealBookOdds[],
+  home: string,
+  away: string,
+): MarketBookPrice | null {
+  const prices = pricesForFixture(rows, home, away);
+  let best: MarketBookPrice | null = null;
+  let bestSum = 0;
+  for (const price of prices) {
+    const sum = 1 / price.home + 1 / price.draw + 1 / price.away;
     if (best === null || sum < bestSum) {
-      best = { home: slot.home, draw: slot.draw, away: slot.away };
+      best = price;
       bestSum = sum;
     }
   }
   return best;
+}
+
+/** Backward-compatible market-overlay shape using the best complete book. */
+export function priceForFixture(
+  rows: readonly RealBookOdds[],
+  home: string,
+  away: string,
+): MarketPrice | null {
+  const best = bestPriceForFixture(rows, home, away);
+  return best ? { home: best.home, draw: best.draw, away: best.away } : null;
 }
 
 /**

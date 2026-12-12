@@ -93,10 +93,6 @@ function OutcomeColumn({
         <dd className="text-right font-mono text-sm font-semibold text-white/90">
           {formatOdds(side.fairOdds)}
         </dd>
-        <dt className="font-mono uppercase tracking-wider text-white/40">1xBet</dt>
-        <dd className="text-right font-mono text-sm font-bold text-white">
-          {formatOdds(side.odds1xBet)}
-        </dd>
       </dl>
       <span
         className={`mt-1 inline-flex w-fit rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider ${CONFIDENCE_TONE[side.confidence]}`}

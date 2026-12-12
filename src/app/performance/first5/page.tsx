@@ -9,9 +9,8 @@
 // Server component: rows are loaded straight from the database (fail-soft when
 // DATABASE_URL is unreachable), filtered via URL search params (window pills,
 // market-type chips + a plain GET form — no client JS required), and rendered
-// with the shared performance UI kit. A flat $10 stake is settled at the
-// pick-time 1xBet-ladder price stored with the pick, so P&L and ROI are
-// derived from stored data only.
+// with the shared performance UI kit. Any return figures are hypothetical
+// model-only calculations at fair odds, never bookmaker returns.
 //
 // Query parameters:
 //   days    7 | 30 | all   look-back window on the match date (default 30)
@@ -65,8 +64,8 @@ function signedCurrency(x: number | null | undefined, digits = 2): string {
 const PAGE_PATH = "/performance/first5";
 const FEATURE_HOME = "/first-5-minutes";
 const FEATURE_VALUE = "first5";
-/** Flat stake every pick is settled at (kept identical to the value-bet tracker default). */
-const FLAT_STAKE = 10;
+/** Hypothetical flat stake used only for the model-fair-odds simulation. */
+const MODEL_STAKE = 10;
 /** Upper bound on rows read per request. */
 const MAX_ROWS = 5000;
 
@@ -100,12 +99,12 @@ interface PickView {
   market: string;
   marketFamily: MarketFamily | null;
   selection: string;
-  odds: number | null;
+  modelFairOdds: number | null;
   hitRate: number | null;
   confidence: string | null;
   result: BetResult;
   resultLabel: string;
-  pnl: number | null;
+  modelPnl: number | null;
 }
 
 interface Metrics {
@@ -117,10 +116,10 @@ interface Metrics {
   pending: number;
   decided: number;
   hitRate: number | null;
-  totalPnl: number;
-  totalStaked: number;
-  roi: number | null;
-  avgOdds: number | null;
+  modelPnl: number;
+  modelStaked: number;
+  modelRoi: number | null;
+  avgFairOdds: number | null;
   streak: { count: number; type: "W" | "L" | null };
 }
 
@@ -172,17 +171,17 @@ function leagueNameFor(row: PerformanceRow): string {
 }
 
 /**
- * Decimal price at pick time — the 1xBet-ladder price stored with the pick
- * (top10Detail[0].odds), falling back to the fair price 1 / predicted hit rate
- * for rows persisted without one.
+ * Model fair odds for this pick. New rows store them explicitly with provenance;
+ * legacy rows are recomputed from hitRate because their old `odds` field was a
+ * synthetic ladder estimate, not a verified bookmaker quote.
  */
-function oddsFor(row: PerformanceRow): number | null {
+function modelFairOddsFor(row: PerformanceRow): number | null {
   const detail = Array.isArray(row.top10Detail)
-    ? (row.top10Detail as Array<{ odds?: unknown }>)[0]
+    ? (row.top10Detail as Array<{ modelFairOdds?: unknown; oddsSource?: unknown }>)[0]
     : null;
-  const stored = detail?.odds;
-  if (typeof stored === "number" && Number.isFinite(stored) && stored > 1) {
-    return Math.round(stored * 100) / 100;
+  const storedModelFairOdds = detail?.oddsSource === "model_fair" ? detail.modelFairOdds : null;
+  if (typeof storedModelFairOdds === "number" && Number.isFinite(storedModelFairOdds) && storedModelFairOdds > 1) {
+    return Math.round(storedModelFairOdds * 100) / 100;
   }
   const hitRate = row.hitRate;
   if (typeof hitRate === "number" && hitRate > 0 && hitRate < 1) {
@@ -191,10 +190,12 @@ function oddsFor(row: PerformanceRow): number | null {
   return null;
 }
 
-/** Flat-stake P&L: WIN pays stake × (odds − 1), LOSS loses the stake, pushes/voids refund. */
-function pnlFor(result: BetResult, odds: number | null): number | null {
-  if (result === "win") return Math.round(FLAT_STAKE * ((odds ?? 1) - 1) * 100) / 100;
-  if (result === "loss") return -FLAT_STAKE;
+/** Hypothetical flat-stake result at model fair odds; not sportsbook P&L. */
+function modelPnlFor(result: BetResult, modelFairOdds: number | null): number | null {
+  if (result === "win") {
+    return modelFairOdds === null ? null : Math.round(MODEL_STAKE * (modelFairOdds - 1) * 100) / 100;
+  }
+  if (result === "loss") return modelFairOdds === null ? null : -MODEL_STAKE;
   if (result === "push" || result === "void") return 0;
   return null;
 }
@@ -202,7 +203,7 @@ function pnlFor(result: BetResult, odds: number | null): number | null {
 function toPickView(row: PerformanceRow): PickView {
   const { result, label } = classifyOutcome(row.outcome);
   const market = row.market ?? "—";
-  const odds = oddsFor(row);
+  const modelFairOdds = modelFairOddsFor(row);
   return {
     id: row.id,
     date: (row.matchDate ?? "").slice(0, 10),
@@ -212,12 +213,12 @@ function toPickView(row: PerformanceRow): PickView {
     market,
     marketFamily: marketFamilyOf(market),
     selection: row.selection ?? "—",
-    odds,
+    modelFairOdds,
     hitRate: typeof row.hitRate === "number" ? row.hitRate : null,
     confidence: row.confidence ?? null,
     result,
     resultLabel: label,
-    pnl: pnlFor(result, odds),
+    modelPnl: modelPnlFor(result, modelFairOdds),
   };
 }
 
@@ -230,14 +231,15 @@ function computeMetrics(picks: PickView[]): Metrics {
   const decided = [...wins, ...losses];
   const hitRate = decided.length > 0 ? wins.length / decided.length : null;
 
-  const totalPnl = picks.reduce((sum, p) => sum + (p.pnl ?? 0), 0);
-  const totalStaked = decided.length * FLAT_STAKE;
-  const roi = totalStaked > 0 ? (totalPnl / totalStaked) * 100 : null;
+  const modelPricedDecided = decided.filter((p) => p.modelFairOdds !== null && p.modelPnl !== null);
+  const modelPnl = picks.reduce((sum, p) => sum + (p.modelPnl ?? 0), 0);
+  const modelStaked = modelPricedDecided.length * MODEL_STAKE;
+  const modelRoi = modelStaked > 0 ? (modelPnl / modelStaked) * 100 : null;
 
-  const withOdds = decided.filter((p) => p.odds !== null);
-  const avgOdds =
-    withOdds.length > 0
-      ? Math.round((withOdds.reduce((sum, p) => sum + (p.odds ?? 0), 0) / withOdds.length) * 100) / 100
+  const withModelOdds = modelPricedDecided.filter((p) => p.modelFairOdds !== null);
+  const avgFairOdds =
+    withModelOdds.length > 0
+      ? Math.round((withModelOdds.reduce((sum, p) => sum + (p.modelFairOdds ?? 0), 0) / withModelOdds.length) * 100) / 100
       : null;
 
   // Current streak over decided picks, newest first.
@@ -265,20 +267,20 @@ function computeMetrics(picks: PickView[]): Metrics {
     pending: pending.length,
     decided: decided.length,
     hitRate,
-    totalPnl: Math.round(totalPnl * 100) / 100,
-    totalStaked,
-    roi,
-    avgOdds,
+    modelPnl: Math.round(modelPnl * 100) / 100,
+    modelStaked,
+    modelRoi,
+    avgFairOdds,
     streak: { count: streakCount, type: streakType },
   };
 }
 
-/** Cumulative P&L over decided picks, one point per day (chronological). */
-function cumulativePnlPoints(picks: PickView[]): TrendPoint[] {
-  const decided = picks.filter((p) => p.pnl !== null);
+/** Cumulative hypothetical model P&L, one point per day (chronological). */
+function cumulativeModelPnlPoints(picks: PickView[]): TrendPoint[] {
+  const decided = picks.filter((p) => p.modelPnl !== null);
   const byDay = new Map<string, number>();
   for (const pick of decided) {
-    byDay.set(pick.date, (byDay.get(pick.date) ?? 0) + (pick.pnl ?? 0));
+    byDay.set(pick.date, (byDay.get(pick.date) ?? 0) + (pick.modelPnl ?? 0));
   }
   const points: TrendPoint[] = [];
   let running = 0;
@@ -355,7 +357,7 @@ function csvEscape(value: string): string {
 }
 
 function buildCsv(picks: PickView[]): string {
-  const header = ["Date", "Match", "League", "Market", "Selection", "Odds", "Result", "Profit/Loss", "Confidence"];
+  const header = ["Date", "Match", "League", "Market", "Selection", "Model Fair Odds", "Result", "Theoretical P/L", "Confidence"];
   const lines = picks.map((p) =>
     [
       p.date,
@@ -363,9 +365,9 @@ function buildCsv(picks: PickView[]): string {
       p.leagueName,
       p.market,
       p.selection,
-      p.odds !== null ? p.odds.toFixed(2) : "",
+      p.modelFairOdds !== null ? p.modelFairOdds.toFixed(2) : "",
       p.resultLabel,
-      p.pnl !== null ? p.pnl.toFixed(2) : "",
+      p.modelPnl !== null ? p.modelPnl.toFixed(2) : "",
       p.confidence ?? "",
     ]
       .map((cell) => csvEscape(String(cell)))
@@ -441,7 +443,7 @@ export default async function First5MinutesPerformancePage({
   return (
     <PerformanceShell
       title="First 5 Minutes Performance"
-      subtitle="Every First 5 Minutes pick (Goal / Corner / Card / Penalty — Yes or No) — settled from real first-5-minute event data, with hit rate, P&L and ROI tracked separately from the ranking modes. Flat $10 stake per pick at the pick-time price."
+      subtitle="Every First 5 Minutes pick, settled from real first-five-minute event data. Hit rate is observed; any P&L/ROI shown is a hypothetical model-only calculation at fair odds, not a bookmaker return."
     >
       <div className="flex flex-wrap items-center gap-2">
         <Link
@@ -530,7 +532,7 @@ function First5Content({
   }
 
   const metrics = computeMetrics(picks);
-  const trendPoints = cumulativePnlPoints(picks);
+  const trendPoints = cumulativeModelPnlPoints(picks);
   const hitRateDays = dailyHitRate(picks);
   const csv = buildCsv(picks);
 
@@ -651,7 +653,7 @@ function First5Content({
       {/* ── Summary cards ───────────────────────────────────────────────────── */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <StatCard
-          label="Total Bets"
+          label="Picks"
           value={metrics.total}
           sub={`${metrics.decided} settled · ${metrics.pending} pending`}
           tone="neutral"
@@ -677,21 +679,21 @@ function First5Content({
           }
         />
         <StatCard
-          label="P&L"
-          value={signedCurrency(metrics.totalPnl)}
-          sub={`flat $${FLAT_STAKE} stakes`}
-          tone={metrics.totalPnl >= 0 ? "positive" : "negative"}
+          label="Theoretical P&L"
+          value={signedCurrency(metrics.modelPnl)}
+          sub={`model fair odds · $${MODEL_STAKE} notional stake`}
+          tone={metrics.modelPnl >= 0 ? "positive" : "negative"}
         />
         <StatCard
-          label="ROI"
-          value={metrics.roi !== null ? `${metrics.roi >= 0 ? "+" : ""}${metrics.roi.toFixed(1)}%` : "—"}
-          sub={`${signedCurrency(metrics.totalStaked)} staked`}
-          tone={metrics.roi !== null && metrics.roi >= 0 ? "positive" : "negative"}
+          label="Model ROI"
+          value={metrics.modelRoi !== null ? `${metrics.modelRoi >= 0 ? "+" : ""}${metrics.modelRoi.toFixed(1)}%` : "—"}
+          sub={`${signedCurrency(metrics.modelStaked)} hypothetical stake`}
+          tone={metrics.modelRoi !== null && metrics.modelRoi >= 0 ? "positive" : "negative"}
         />
         <StatCard
-          label="Average Odds"
-          value={metrics.avgOdds !== null ? metrics.avgOdds.toFixed(2) : "—"}
-          sub="pick-time 1xBet price"
+          label="Average Fair Odds"
+          value={metrics.avgFairOdds !== null ? metrics.avgFairOdds.toFixed(2) : "—"}
+          sub="model estimate · no book quote"
           tone="info"
         />
         <div className="flex flex-col justify-between rounded-xl border border-slate-700 bg-slate-900 p-4">
@@ -708,19 +710,19 @@ function First5Content({
       {/* ── Trends ──────────────────────────────────────────────────────────── */}
       <Section
         title="Trends"
-        subtitle={`cumulative P&L and daily hit rate · ${windowLabel(windowCfg)}${activeLeagueName ? ` · ${activeLeagueName}` : ""}${wantedFamily ? ` · ${wantedFamily} markets` : ""}`}
+        subtitle={`cumulative model-only P&L at fair odds and daily hit rate · ${windowLabel(windowCfg)}${activeLeagueName ? ` · ${activeLeagueName}` : ""}${wantedFamily ? ` · ${wantedFamily} markets` : ""}`}
       >
         <div className="space-y-4">
           <div className="rounded-xl border border-slate-700 bg-slate-900 p-4">
             <div className="mb-3 flex items-center gap-3">
-              <span className="font-mono text-xs text-slate-400">Cumulative P&amp;L</span>
+              <span className="font-mono text-xs text-slate-400">Cumulative theoretical P&amp;L</span>
               <span
                 className={cn(
                   "font-mono text-lg font-extrabold",
-                  metrics.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300",
+                  metrics.modelPnl >= 0 ? "text-emerald-300" : "text-rose-300",
                 )}
               >
-                {signedCurrency(metrics.totalPnl)}
+                {signedCurrency(metrics.modelPnl)}
               </span>
             </div>
             <PnLTrendChart points={trendPoints} />
@@ -759,9 +761,9 @@ function First5Content({
                 <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">League</th>
                 <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Match / Market</th>
                 <th className="px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-400">Selection</th>
-                <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Odds</th>
+                <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Model Fair Odds</th>
                 <th className="px-3 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400">Result</th>
-                <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Profit/Loss</th>
+                <th className="px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-400">Theoretical P/L</th>
                 <th className="px-3 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400">Confidence</th>
               </tr>
             </thead>
@@ -806,15 +808,15 @@ function First5Content({
                       </span>
                     </td>
                     <td className="px-3 py-2 text-right font-mono text-slate-100">
-                      {pick.odds !== null ? pick.odds.toFixed(2) : "—"}
+                      {pick.modelFairOdds !== null ? pick.modelFairOdds.toFixed(2) : "—"}
                     </td>
                     <td className="px-3 py-2 text-center">
                       <ResultBadge result={pick.result} label={pick.resultLabel} />
                     </td>
                     <td className="px-3 py-2 text-right font-mono font-bold">
-                      {pick.pnl !== null ? (
-                        <span className={pick.pnl >= 0 ? "text-emerald-300" : "text-rose-300"}>
-                          {signedCurrency(pick.pnl)}
+                      {pick.modelPnl !== null ? (
+                        <span className={pick.modelPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>
+                          {signedCurrency(pick.modelPnl)}
                         </span>
                       ) : (
                         <span className="text-slate-500">—</span>

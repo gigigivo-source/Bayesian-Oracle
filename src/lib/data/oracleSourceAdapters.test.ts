@@ -63,6 +63,7 @@ type MockHttp = (url: string, options?: HttpRequestOptions) => Promise<HttpResul
 function makeContext(options: {
   http: MockHttp;
   apiKey?: string;
+  bzzoiroKey?: string;
 }): { context: SourceContext; calls: Array<{ url: string; options?: HttpRequestOptions }> } {
   const calls: Array<{ url: string; options?: HttpRequestOptions }> = [];
   const context: SourceContext = {
@@ -70,7 +71,11 @@ function makeContext(options: {
       calls.push({ url, options: requestOptions });
       return options.http(url, requestOptions);
     },
-    env: (name) => name === "API_FOOTBALL_KEY" ? options.apiKey ?? "" : "",
+    env: (name) => {
+      if (name === "API_FOOTBALL_KEY") return options.apiKey ?? "";
+      if (name === "BZOOIRO_KEY") return options.bzzoiroKey ?? "";
+      return "";
+    },
     timeoutMs: 3_000,
     now: () => NOW,
     log: vi.fn(),
@@ -146,8 +151,9 @@ describe("real provider adapters through Universal Ask", () => {
       data: {},
     })) });
     const expectedSources = [
-      "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc", "worldcup2026",
-      "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly", "GitHubDatasets",
+      "SportScore", "API-Football", "Bzzoiro", "ESPN", "StatsBomb", "datafc",
+      "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
+      "GitHubDatasets", "Football-Data.org",
     ];
     const options = {
       fixture: FIXTURE,
@@ -168,10 +174,64 @@ describe("real provider adapters through Universal Ask", () => {
     ]);
     expect(new Set(historicalFirst.map((adapter) => adapter.source_name))).toEqual(new Set(expectedSources));
     expect(byName.get("API-Football")?.credentials_available).toBe(false);
-    expect(byName.get("OpenFootAPI")?.credentials_available).toBe(false);
+    expect(byName.get("Bzzoiro")?.credentials_available).toBe(false);
     expect(byName.get("datafc")?.credentials_available).toBe(false);
     expect(byName.get("Highlightly")?.credentials_available).toBe(false);
     expect(byName.get("OpenLigaDB")?.supports).toEqual([]);
+
+    const keyedContext = makeContext({
+      bzzoiroKey: "mock-bzzoiro-key",
+      http: async () => ({ status: "empty", httpStatus: 200 }),
+    }).context;
+    const keyedBzzoiro = createOracleSourceAdapters({
+      ...options,
+      context_for_source: () => keyedContext,
+    }).find((adapter) => adapter.source_name === "Bzzoiro");
+    expect(keyedBzzoiro?.credentials_available).toBe(true);
+    expect(keyedBzzoiro?.supports).toContain("team_xG");
+    expect(keyedBzzoiro?.supports).toContain("team_xGA");
+  });
+
+  it("passes Bzzoiro match xG and xGA through a fully mocked HTTP boundary", async () => {
+    const { context, calls } = makeContext({
+      bzzoiroKey: "mock-bzzoiro-key",
+      http: async (url) => url.includes("/events/?")
+        ? {
+            status: "ok",
+            httpStatus: 200,
+            data: { results: [{
+              id: 771122,
+              event_date: API_MATCH.date,
+              home_team: { name: "Arsenal FC" },
+              away_team: { name: "Chelsea" },
+            }] },
+          }
+        : {
+            status: "ok",
+            httpStatus: 200,
+            data: { stats: {
+              home: { xg: { actual: 1.42 } },
+              away: { xg: { actual: 0.87 } },
+            } },
+          },
+    });
+    const adapter = adapterFor("Bzzoiro", API_MATCH, context);
+    const result = await ask(adapter, ["team_xG", "team_xGA"]);
+
+    expect(result.fields.team_xG?.status).toBe("observed");
+    expect(result.fields.team_xGA?.status).toBe("observed");
+    expect(observationsFor(result, "team_xG")?.map(({ value }) => value)).toEqual([1.42, 0.87]);
+    expect(observationsFor(result, "team_xGA")?.map(({ value }) => value)).toEqual([0.87, 1.42]);
+    expect(observationsFor(result, "team_xG")?.[0].provenance).toMatchObject({
+      source_name: "Bzzoiro",
+      measurement_basis: "match_observation",
+      timestamp: "2026-08-21T20:15:00.000Z",
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0].url).toContain("/events/?date_from=");
+    expect(calls[1].url).toContain("/events/771122/stats/");
+    expect(calls.every(({ options: requestOptions }) => requestOptions?.signal instanceof AbortSignal)).toBe(true);
+    expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
   });
 
   it("passes API-Football xG, xGA, and match corners through a fully mocked HTTP boundary", async () => {
@@ -233,8 +293,9 @@ describe("real provider adapters through Universal Ask", () => {
       apiKey: "mock-api-key",
       http: async (url) => {
         const parsed = new URL(url);
+        const path = parsed.pathname.replace(/^\/v3(?=\/|$)/, "");
         const search = parsed.searchParams;
-        if (parsed.pathname === "/teams") {
+        if (path === "/teams") {
           const name = search.get("search") ?? "";
           const id = name === "Arsenal" ? 35 : name === "Chelsea" ? 49 : 0;
           return {
@@ -243,7 +304,7 @@ describe("real provider adapters through Universal Ask", () => {
             data: { response: [{ team: { id, name } }] },
           };
         }
-        if (parsed.pathname === "/teams/statistics") {
+        if (path === "/teams/statistics") {
           const id = Number(search.get("team"));
           const name = id === 35 ? "Arsenal" : "Chelsea";
           const goals = id === 35 ? 10 : 8;
@@ -266,7 +327,7 @@ describe("real provider adapters through Universal Ask", () => {
             },
           };
         }
-        if (parsed.pathname === "/fixtures" && search.has("last")) {
+        if (path === "/fixtures" && search.has("last")) {
           return { status: "ok", httpStatus: 200, data: { response: [] } };
         }
         return { status: "not-found", httpStatus: 404 };

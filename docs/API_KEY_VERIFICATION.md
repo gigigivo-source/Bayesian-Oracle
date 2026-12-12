@@ -8,24 +8,11 @@ A `200` with `[]`, `null`, or mock data is a **fail**. That is the whole point.
 
 ---
 
-## Credentials required for live legacy-Oracle proof
+## Optional live-provider credentials
 
-A live proof requires configured upstream credentials and a reachable upcoming Tier-1 fixture. Put keys in the repository-root `.env.local` (recommended for local development) or `.env`. Both files are git-ignored. Never commit credentials or paste them into a PR or chat.
+`BZOOIRO_KEY` remains active for Bzzoiro xG enrichment and consensus-odds paths. The existing free-key odds response is explicitly attributed as consensus, not as a named bookmaker quote; provider coverage and quota depend on the account. The Value Accumulator uses a matching The Odds API bookmaker quote where available and retains the existing Bzzoiro consensus fallback for markets/fixtures without one.
 
-```dotenv
-BZOOIRO_KEY=your_bzzoiro_key
-THE_ODDS_API_KEY=your_the_odds_api_key
-```
-
-`THE_ODDS_API_KEY` is the preferred The Odds API variable; `ODDS_API_KEY` remains supported as a backward-compatible alias. Configure both Bzzoiro and The Odds API for full price-source coverage; the acceptance proof needs at least one to return a real quote. `API_FOOTBALL_KEY` (or `FOOTBALL_API_KEY`) is an optional additional stats/odds source. FBref, StatsBomb, Understat, and the public GitHub historical dataset do not require API keys, but have league/state coverage limits.
-
-After configuring keys and confirming provider access, run:
-
-```bash
-npx tsx scripts/verify-legacy-oracle.ts --days 14
-```
-
-The script emits its JSON proof only when it finds a real deep-source field attribution and a matching provider quote with positive edge and Kelly in `(0, 0.25]`. Missing providers, keys, or a qualifying fixture produce a non-zero exit and a reason, never fabricated proof. A configured key alone does not guarantee a proof payload.
+API-Football uses RapidAPI credentials (`RAPIDAPI_KEY`, with legacy `API_FOOTBALL_KEY` / `FOOTBALL_API_KEY` aliases). `THE_ODDS_API_KEY` (or `ODDS_API_KEY`) enables The Odds API. `FOOTBALL_DATA_KEY`, `HIGHLIGHTLY_KEY`, and the other keys in `.env.example` apply only to the feeds that explicitly use them. A configured key alone does not guarantee provider coverage or a successful response.
 
 ## 1. Start the app
 
@@ -58,7 +45,7 @@ Each check prints three things: a grade, the evidence, and the key behind it.
     Failed — HTTP 502 — upstream failed
       · HTTP 502 in 982ms
       · {"error":"Live scoreboard is temporarily unavailable."}
-    ↳ Verify API_FOOTBALL_KEY is not expired/rate-limited at https://dashboard.api-football.com
+      ↳ Verify RAPIDAPI_KEY is valid, subscribed to API-Football, and not quota-limited in the RapidAPI dashboard
 ```
 
 | Grade | Meaning |
@@ -78,9 +65,10 @@ Exit code is `1` if anything failed, `0` only when everything is ✅/⚠️ with
 | Key | Endpoints | Where to check it |
 |---|---|---|
 | `DATABASE_URL` | `/api/health`, `/api/slips`, `/api/performance`, `/api/value-bets` | Neon dashboard → connection string |
-| `API_FOOTBALL_KEY` (or `FOOTBALL_API_KEY`) | `/api/live`, `/api/accumulator`, arbitrage odds | dashboard.api-football.com |
+| `RAPIDAPI_KEY` (legacy aliases: `API_FOOTBALL_KEY`, `FOOTBALL_API_KEY`) | API-Football stats/fixtures helpers | RapidAPI dashboard |
 | `FOOTBALL_DATA_KEY` | `/api/standings` | football-data.org/client/register (10 req/min free) |
-| `THE_ODDS_API_KEY` (`ODDS_API_KEY` legacy alias) | `/api/accumulator`, `/api/arbitrage`, `/api/value-bets`, legacy Oracle proof | the-odds-api.com |
+| `BZOOIRO_KEY` | Value Accumulator / V4 consensus fallback and xG paths | sports.bzzoiro.com (free-key coverage/quota applies) |
+| `THE_ODDS_API_KEY` (`ODDS_API_KEY` legacy alias) | Value Accumulator live bookmaker quotes and other explicitly wired odds endpoints | the-odds-api.com |
 | `THESPORTSDB_KEY` | team crests in `/api/fixtures` | thesportsdb.com (falls back to public key `3`, ~30 req/min) |
 
 ## 4. Performance tuning (added after the 86s/81s report)

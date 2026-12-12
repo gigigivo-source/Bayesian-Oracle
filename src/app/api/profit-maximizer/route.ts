@@ -138,7 +138,7 @@ export interface ProfitMaximizerMarket {
   bookmakerOdds: number | null;
   /** "bookmaker" = priced by a real quote · "fair" = 1 / hitRate fallback (zero EV). */
   oddsSource: OddsSourceKind;
-  /** Who supplied the price (ESPN pickcenter book, 1xBet ladder, "Fair Odds"). */
+  /** Who supplied the price (approved fixture feed, or "Fair Odds" for model-only prices). */
   oddsProvider: string | null;
   /** 1 / hitRate. */
   fairOdds: number;
@@ -677,10 +677,8 @@ function first5Candidates(matches: First5MinutesResponse["matches"]): CandidateM
   const out: CandidateMarket[] = [];
   for (const match of matches) {
     for (const market of match.markets ?? []) {
-      // The selected side is the pick, and `odds.selected` is the real 1xBet
-      // ladder price stored on the market for exactly that side.
-      const selected = market.outcome === "No" ? market.no : market.yes;
-      const quoted = market.odds?.selected ?? selected?.odds1xBet ?? null;
+      // First-5 prices are model-derived fair odds, not bookmaker quotes.
+      // Let evaluateMarket() use its fair-odds fallback and keep EV at zero.
       out.push({
         eventId: match.fixtureId,
         leagueSlug: match.leagueSlug,
@@ -693,8 +691,8 @@ function first5Candidates(matches: First5MinutesResponse["matches"]): CandidateM
         selection: market.outcome,
         family: market.shortLabel,
         hitRate: market.hitRate,
-        bookmakerOdds: quoted,
-        oddsProvider: quoted != null ? "1xBet" : null,
+        bookmakerOdds: null,
+        oddsProvider: null,
         confidenceScore: market.confidenceScore,
         dataQuality: market.dataQuality,
         dataSourceDetail: market.dataSourceDetail ?? "",
@@ -1052,14 +1050,14 @@ function buildResponse(
       kellyFormula: "stake fraction = EV / (bookmakerOdds − 1), clamped to [0, 1]",
       fairOddsFormula: "fairOdds = 1 / hitRate",
       oddsPriority: [
-        "1. Real bookmaker odds stored on the market (1xBet ladder price, or the fixture's odds feed matched through the value engine)",
-        "2. Missing price → fairOdds = 1 / hitRate, tagged oddsSource: \"fair\" (zero EV by construction, so it never qualifies)",
+        "1. Real bookmaker odds from the approved fixture-price feeds, when a complete matched quote exists",
+        "2. Otherwise fairOdds = 1 / hitRate, tagged oddsSource: \"fair\" (model-only; zero EV by construction, so it never qualifies)",
         "3. Neither available → market skipped",
       ],
       notes: [
         "A market qualifies only when a REAL bookmaker price exists and the model edge over that price clears the MIN EV floor — the floor exists to overcome the book's margin.",
         "Sure Bet Corners publishes no bookmaker line, so its markets ride fair odds (zero EV) and are skipped until a book quotes them.",
-        "First 5 Minutes prices come from the 1xBet decimal ladder stored on each market; ranking-mode prices come from the fixture's bookmaker feed matched by the value engine.",
+        "First 5 Minutes provides model fair odds only and is never attributed to a bookmaker; ranking-mode bookmaker prices come from matched fixture-feed quotes.",
         "Stakes are FULL Kelly clamped to [0, 1] as specified. Real bettors scale that down (half or quarter Kelly) — full Kelly is the growth-optimal, not the risk-minimal, sizing.",
         `Markets below a ${round(MIN_HIT_RATE * 100, 0)}% hit rate are skipped outright: a longshot price would demand a nonsensical all-in Kelly stake.`,
         "Ranking-mode markets are withheld unless both teams have field-attributed provider observations for at least two of xG, xGA, and total shots (four observed slots overall).",

@@ -50,7 +50,7 @@ beforeEach(() => {
   for (const name of [
     "API_FOOTBALL_KEY",
     "FOOTBALL_API_KEY",
-    "OPENFOOT_API_KEY",
+    "BZOOIRO_KEY",
     "DATAFCC_ENDPOINT",
     "HIGHLIGHTLY_KEY",
   ]) vi.stubEnv(name, "");
@@ -115,7 +115,7 @@ describe("GET /api/stats/{leagueSlug}/{eventId} — Universal Ask integration", 
     ]);
     expect(firstBody.version).toBe(2);
     expect(firstBody.initialDeadlineExpired).toBe(false);
-    expect(firstBody.sourcePriority).toHaveLength(12);
+    expect(firstBody.sourcePriority).toHaveLength(14);
     expect(firstBody.attempts.find(({ source }) => source === "API-Football")).toMatchObject({
       status: "ok",
     });
@@ -145,12 +145,12 @@ describe("GET /api/stats/{leagueSlug}/{eventId} — Universal Ask integration", 
     expect(body.cacheKey).toBe(
       "stats:eng.1:apif:88001:post:asof:2026-08-21T19%3A00%3A00Z:" +
         "team:eng-1:arsenal:team:eng-1:chelsea:priority:" +
-        "Understat,SportScore,API-Football,OpenFootAPI,StatsBomb,datafc,worldcup2026," +
-        "FBref,TheSportsDB,OpenLigaDB,Highlightly,GitHubDatasets",
+        "Understat,SportScore,API-Football,Bzzoiro,ESPN,StatsBomb,datafc," +
+        "worldcup2026,FBref,TheSportsDB,OpenLigaDB,Highlightly,GitHubDatasets,Football-Data.org",
     );
     expect(body.sourcePriority[0]).toBe("Understat");
     expect(body.sourceReadiness[0]).toMatchObject({ source: "Understat", priority: 0 });
-    expect(body.sourceReadiness).toHaveLength(12);
+    expect(body.sourceReadiness).toHaveLength(14);
     // A priority hint reorders the full source chain; API-Football remains eligible.
     expect(body.stats.home.xg).toBe(1.42);
   });
