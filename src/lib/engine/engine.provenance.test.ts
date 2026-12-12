@@ -262,7 +262,7 @@ describe("runEngineFromRealWithProfiles — coverage-aware Oracle stats decision
       leagueSlug: "eng.1",
       eventId: "profile-coverage-1",
       state: "pre",
-    }), {});
+    }));
     expect(result.deepStats?.homeXg).toBe(1.2);
     expect(result.deepStats?.awayXg).toBe(0.8);
     expect(result.fieldSources).toMatchObject({
@@ -318,7 +318,7 @@ describe("runEngineFromRealWithProfiles — coverage-aware Oracle stats decision
     expect(fetchTrace).toHaveBeenCalledWith(expect.objectContaining({
       leagueSlug: "eng.1",
       eventId: "profile-coverage-1",
-    }), {});
+    }));
     expect(result.deepStats?.sources).toContainEqual({
       name: "SportScore",
       trust: null,
@@ -442,7 +442,6 @@ describe("runEngineFromRealWithProfiles — coverage-aware Oracle stats decision
       "Home FC",
       "eng.1",
       "2020-09-15T00:00:00Z",
-      undefined,
     );
     expect(matchEnrichment.fetch).toHaveBeenCalledWith(
       expect.objectContaining({

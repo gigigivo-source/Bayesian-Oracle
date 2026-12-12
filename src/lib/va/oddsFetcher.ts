@@ -122,8 +122,7 @@ export function isBzzoiroConfigured(): boolean {
 }
 
 /** Shared GET with 8s timeout. Returns parsed JSON or null on any failure (fail soft). */
-async function bzGet<T>(path: string, signal?: AbortSignal): Promise<T | null> {
-  if (signal?.aborted) return null;
+async function bzGet<T>(path: string): Promise<T | null> {
   const key = getApiKey();
   if (!key) {
     if (!warnedNoKey) {
@@ -134,9 +133,6 @@ async function bzGet<T>(path: string, signal?: AbortSignal): Promise<T | null> {
   }
   const url = `${BZOOIRO_BASE}${path}`;
   const controller = new AbortController();
-  const abortFromCaller = () => controller.abort();
-  signal?.addEventListener("abort", abortFromCaller, { once: true });
-  if (signal?.aborted) abortFromCaller();
   const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
     const res = await fetch(url, {
@@ -155,7 +151,6 @@ async function bzGet<T>(path: string, signal?: AbortSignal): Promise<T | null> {
     return null;
   } finally {
     clearTimeout(timeout);
-    signal?.removeEventListener("abort", abortFromCaller);
   }
 }
 
@@ -270,8 +265,7 @@ function shiftDate(dateKey: string, days: number): string {
  * Fetch Bzzoiro fixtures for an inclusive [dateFrom, dateTo] window
  * (follows pagination, cached per window, fail soft to []).
  */
-async function getEventsInRange(dateFrom: string, dateTo: string, signal?: AbortSignal): Promise<BzEventRow[]> {
-  if (signal?.aborted) return [];
+async function getEventsInRange(dateFrom: string, dateTo: string): Promise<BzEventRow[]> {
   const cacheKey = `${dateFrom}|${dateTo}`;
   const hit = cached(eventsByRange, cacheKey);
   if (hit) return hit;
@@ -279,11 +273,9 @@ async function getEventsInRange(dateFrom: string, dateTo: string, signal?: Abort
   const rows: BzEventRow[] = [];
   let offset = 0;
   for (let page = 0; page < 5; page++) {
-    if (signal?.aborted) return rows;
     const query = `date_from=${dateFrom}&date_to=${dateTo}`;
     const path = `/events/?${query}&limit=${PAGE_LIMIT}&offset=${offset}`;
-    const data = await bzGet<BzPage<BzEventRow>>(path, signal);
-    if (signal?.aborted) return rows;
+    const data = await bzGet<BzPage<BzEventRow>>(path);
     const batch = pageRows(data);
     rows.push(...batch);
     console.log(`[VA][Bzzoiro] GET /events/?${query} → ${batch.length} events`);
@@ -365,7 +357,7 @@ function pickEvent(
  * to ±5 days when nothing is found. Fails soft — `eventId` is null when no
  * confident match exists and the caller must skip the match.
  */
-export async function resolveBzzoiroEvent(fx: BzzoiroMatchRef, signal?: AbortSignal): Promise<BzzoiroResolution> {
+export async function resolveBzzoiroEvent(fx: BzzoiroMatchRef): Promise<BzzoiroResolution> {
   const homeName = fx.home?.name ?? "";
   const awayName = fx.away?.name ?? "";
   const kickoffDate = utcDateKey(fx.date ?? "");
@@ -388,22 +380,8 @@ export async function resolveBzzoiroEvent(fx: BzzoiroMatchRef, signal?: AbortSig
   let toleranceDays = BZ_RANGE_DAYS;
 
   for (const days of [BZ_RANGE_DAYS, BZ_WIDE_RANGE_DAYS]) {
-    if (signal?.aborted) return {
-      eventId: null,
-      status: "no-events",
-      eventsInRange: events.length,
-      relatedInRange: 0,
-      toleranceDays: days,
-    };
     toleranceDays = days;
-    events = await getEventsInRange(shiftDate(kickoffDate, -days), shiftDate(kickoffDate, days), signal);
-    if (signal?.aborted) return {
-      eventId: null,
-      status: "no-events",
-      eventsInRange: events.length,
-      relatedInRange: 0,
-      toleranceDays: days,
-    };
+    events = await getEventsInRange(shiftDate(kickoffDate, -days), shiftDate(kickoffDate, days));
     const best = pickEvent(events, homeName, awayName, kickoffMs, days);
     if (best) {
       const resolved: BzzoiroResolution = {
@@ -435,8 +413,8 @@ export async function resolveBzzoiroEvent(fx: BzzoiroMatchRef, signal?: AbortSig
 /**
  * Back-compat convenience wrapper: the resolved Bzzoiro event id, or null.
  */
-export async function resolveBzzoiroEventId(fx: BzzoiroMatchRef, signal?: AbortSignal): Promise<string | null> {
-  return (await resolveBzzoiroEvent(fx, signal)).eventId;
+export async function resolveBzzoiroEventId(fx: BzzoiroMatchRef): Promise<string | null> {
+  return (await resolveBzzoiroEvent(fx)).eventId;
 }
 
 // ─── Odds ─────────────────────────────────────────────────────────────────────
@@ -457,13 +435,12 @@ function lineFromMarketSlug(market: string): number | null {
  * Prefers consensus rows (the aggregate price) when present; otherwise falls
  * back to whatever bookmaker rows are available. Fails soft: [] on any error.
  */
-export async function fetchOddsForEvent(bzzoiroEventId: string, signal?: AbortSignal): Promise<VaBookmakerOdds[]> {
-  if (signal?.aborted) return [];
+export async function fetchOddsForEvent(bzzoiroEventId: string): Promise<VaBookmakerOdds[]> {
   const idTrim = bzzoiroEventId.trim();
   if (!idTrim || !/^\d+$/.test(idTrim)) return [];
 
   const path = `/odds/?event_id=${encodeURIComponent(idTrim)}&limit=${PAGE_LIMIT}`;
-  const data = await bzGet<BzPage<BzOddsRow> | BzOddsRow[]>(path, signal);
+  const data = await bzGet<BzPage<BzOddsRow> | BzOddsRow[]>(path);
   const rows = pageRows(data);
   console.log(`[VA][Bzzoiro] GET /odds/?event_id=${idTrim} → ${rows.length} rows`);
   if (rows.length === 0) return [];

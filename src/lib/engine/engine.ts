@@ -37,12 +37,7 @@ import {
   type OracleStatsFetchResult,
 } from "../data/oracleStatsService";
 import type { CanonicalFixtureFieldStates } from "../data/oracleContract";
-import {
-  fetchRealMatchEnrichment,
-  mergeMarketOdds,
-  missingOddsSides,
-  type RealMatchEnrichment,
-} from "../data/matchEnrichment";
+import { fetchRealMatchEnrichment, mergeMarketOdds, missingOddsSides } from "../data/matchEnrichment";
 import type { CanonicalMatchStats, MatchStatsQuery, StatField } from "../data/types";
 import type { TeamStatProfile } from "./sofascore";
 import type {
@@ -491,30 +486,17 @@ export function runEngineFromReal(
   );
 }
 
-/** In-flight mesh-profile fetch, keyed per (team, league, cutoff, request signal). */
-interface MeshInFlightEntry {
-  signal?: AbortSignal;
-  promise: Promise<Awaited<ReturnType<typeof getCachedMeshProfile>>>;
-}
-const meshInFlight = new Map<string, MeshInFlightEntry[]>();
+/** In-flight mesh-profile fetch, keyed per (team, league, cutoff). */
+const meshInFlight = new Map<string, Promise<Awaited<ReturnType<typeof getCachedMeshProfile>>>>();
 
-function meshProfileOnce(team: string, leagueSlug: string, beforeDate?: string, signal?: AbortSignal) {
+function meshProfileOnce(team: string, leagueSlug: string, beforeDate?: string) {
   const key = `${leagueSlug}|${team}|${beforeDate ?? ""}`;
-  const entries = meshInFlight.get(key) ?? [];
-  const existing = entries.find((entry) => entry.signal === signal);
-  if (existing) return existing.promise;
-
-  let entry: MeshInFlightEntry;
-  const walk = getCachedMeshProfile(team, leagueSlug, beforeDate, signal)
+  const existing = meshInFlight.get(key);
+  if (existing) return existing;
+  const walk = getCachedMeshProfile(team, leagueSlug, beforeDate)
     .catch(() => null)
-    .finally(() => {
-      const remaining = (meshInFlight.get(key) ?? []).filter((candidate) => candidate !== entry);
-      if (remaining.length > 0) meshInFlight.set(key, remaining);
-      else meshInFlight.delete(key);
-    });
-  entry = { signal, promise: walk };
-  entries.push(entry);
-  meshInFlight.set(key, entries);
+    .finally(() => meshInFlight.delete(key));
+  meshInFlight.set(key, walk);
   return walk;
 }
 
@@ -602,22 +584,16 @@ function logXgSourceTrace(fx: FixtureLite, trace: EngineStatsTrace | null): void
   }
 }
 
-/** In-flight stats query, shared by modes owned by the same request signal. */
-interface StatsInFlightEntry {
-  signal?: AbortSignal;
-  promise: Promise<OracleStatsFetchResult>;
-}
-const statsInFlight = new Map<string, StatsInFlightEntry[]>();
+/** In-flight orchestrated stats query, keyed per fixture (one walk, N waiters). */
+const statsInFlight = new Map<string, Promise<OracleStatsFetchResult>>();
 
-function fetchStatsOnce(fx: FixtureLite, signal?: AbortSignal): Promise<OracleStatsFetchResult> {
+function fetchStatsOnce(fx: FixtureLite): Promise<OracleStatsFetchResult> {
   const key = `${fx.leagueSlug}|${fx.id}|${fx.state ?? ""}`;
-  const entries = statsInFlight.get(key) ?? [];
-  const existing = entries.find((entry) => entry.signal === signal);
-  if (existing) return existing.promise;
+  const existing = statsInFlight.get(key);
+  if (existing) return existing;
 
   const query = statsQueryForFixture(fx);
-  let entry: StatsInFlightEntry;
-  const walk = fetchOracleStats(query, signal ? { signal } : {}).catch((): OracleStatsFetchResult => ({
+  const walk = fetchOracleStats(query).catch((): OracleStatsFetchResult => ({
     stats: null,
     cacheKey: oracleStatsCacheKey(query),
     attempts: [],
@@ -628,13 +604,10 @@ function fetchStatsOnce(fx: FixtureLite, signal?: AbortSignal): Promise<OracleSt
     initial_deadline_expired: false,
     from_cache: false,
   })).finally(() => {
-    const remaining = (statsInFlight.get(key) ?? []).filter((candidate) => candidate !== entry);
-    if (remaining.length > 0) statsInFlight.set(key, remaining);
-    else statsInFlight.delete(key);
+    statsInFlight.delete(key);
   });
-  entry = { signal, promise: walk };
-  entries.push(entry);
-  statsInFlight.set(key, entries);
+
+  statsInFlight.set(key, walk);
   return walk;
 }
 
@@ -645,13 +618,12 @@ export async function runEngineFromRealWithProfiles(
   liveStats?:  Record<string, number> | null,
   rankingMode?: RankingMode,
   beforeDate?: string,
-  options: { signal?: AbortSignal; enrichment?: RealMatchEnrichment } = {},
 ): Promise<EngineResult> {
   let profiles: RealProfiles | undefined;
   try {
     const [home, away] = await Promise.all([
-      meshProfileOnce(fx.home.name, fx.leagueSlug, beforeDate, options.signal),
-      meshProfileOnce(fx.away.name, fx.leagueSlug, beforeDate, options.signal),
+      meshProfileOnce(fx.home.name, fx.leagueSlug, beforeDate),
+      meshProfileOnce(fx.away.name, fx.leagueSlug, beforeDate),
     ]);
     if (home || away) profiles = { home, away };
   } catch {
@@ -730,7 +702,7 @@ export async function runEngineFromRealWithProfiles(
 
     // The full priority walk has no first-N cutoff. Partial results keep moving
     // through every registered source that could fill a still-null field.
-    statsTrace = await fetchStatsOnce(fx, options.signal);
+    statsTrace = await fetchStatsOnce(fx);
   } else {
     const skipReason = hasResolvedXgPair
       ? "reported/cached xG and profiles cover required inputs; no canonical-only source can fill a missing field"
@@ -747,11 +719,10 @@ export async function runEngineFromRealWithProfiles(
     ? null
     : mergeMarketOdds(summaryForPrediction?.odds ?? null, predictionFixtureBase.odds ?? null);
   const needOdds = missingOddsSides(initialOdds).length > 0;
-  const external = options.enrichment ?? await fetchRealMatchEnrichment(predictionFixtureBase, initialOdds, {
+  const external = await fetchRealMatchEnrichment(predictionFixtureBase, initialOdds, {
     needXg,
     needOdds,
     pointInTime,
-    signal: options.signal,
   });
   const finalOdds = pointInTime ? null : external.odds ?? initialOdds;
   const predictionFx = finalOdds ? { ...predictionFixtureBase, odds: finalOdds } : predictionFixtureBase;

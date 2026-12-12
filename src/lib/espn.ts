@@ -28,7 +28,7 @@ const OPENFOOTBALL_TTL_MS = 30 * 60_000;
 async function espnFetch<T>(
   url: string,
   cacheTtlMs = 60_000,
-  opts?: { retries?: number; timeoutMs?: number; totalTimeoutMs?: number; signal?: AbortSignal },
+  opts?: { retries?: number; timeoutMs?: number; totalTimeoutMs?: number },
 ): Promise<T | null> {
   try {
     return await resilientJson<T>(url, {
@@ -931,27 +931,19 @@ function parseSummaryBoxscore(data: EspnSummary): EspnBoxscoreStats | null {
 
 // ─── Public: match summary ────────────────────────────────────────────────────
 
-export async function fetchSummary(
-  slug: string,
-  eventId: string,
-  options: { signal?: AbortSignal } = {},
-): Promise<MatchSummary | null> {
+export async function fetchSummary(slug: string, eventId: string): Promise<MatchSummary | null> {
   // Safe wrapper — see `fetchScoreboard`. `null` is the documented "no data"
   // answer and every caller already handles it; a rejected promise is not.
   try {
-    return await fetchSummaryUnsafe(slug, eventId, options.signal);
+    return await fetchSummaryUnsafe(slug, eventId);
   } catch (error) {
     console.warn(`[espn] summary failed for ${slug}/${eventId}: ${String(error)}`);
     return null;
   }
 }
 
-async function fetchSummaryUnsafe(
-  slug: string,
-  eventId: string,
-  signal?: AbortSignal,
-): Promise<MatchSummary | null> {
-  const data = await espnFetch<EspnSummary>(`${BASE}/${slug}/summary?event=${eventId}`, 60_000, { signal });
+async function fetchSummaryUnsafe(slug: string, eventId: string): Promise<MatchSummary | null> {
+  const data = await espnFetch<EspnSummary>(`${BASE}/${slug}/summary?event=${eventId}`);
   if (!data) return null;
 
   const homeEntry = data.lastFiveGames?.[0];

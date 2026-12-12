@@ -65,8 +65,6 @@ export interface RealMatchEnrichmentOptions {
   includeMarketPrices?: boolean;
   /** Current feeds must not leak into a historical point-in-time run. */
   pointInTime?: boolean;
-  /** Request-level deadline shared by all external enrichment fetches. */
-  signal?: AbortSignal;
 }
 
 const ODDS_SIDES = ["homeML", "drawML", "awayML"] as const;
@@ -286,8 +284,7 @@ function queryForFixture(fixture: FixtureLite): MatchStatsQuery {
   };
 }
 
-async function fetchTheOddsLeagueRows(fixture: FixtureLite, signal?: AbortSignal): Promise<RealBookOdds[]> {
-  if (signal?.aborted) return [];
+async function fetchTheOddsLeagueRows(fixture: FixtureLite): Promise<RealBookOdds[]> {
   const key = fixture.leagueSlug;
   const now = Date.now();
   const cached = oddsRowsCache.get(key);
@@ -296,36 +293,33 @@ async function fetchTheOddsLeagueRows(fixture: FixtureLite, signal?: AbortSignal
     return cached.rows;
   }
   if (cached) oddsRowsCache.delete(key);
-  // A request-scoped abort signal must not cancel another fixture's shared call.
-  const pending = signal ? undefined : oddsRowsInFlight.get(key);
+  const pending = oddsRowsInFlight.get(key);
   if (pending) return pending;
 
   const request = fetchLeagueRealOdds(
     fixture.leagueSlug,
     new Date(fixture.date),
     false,
-    signal ? { usePersistentCache: false, signal } : { usePersistentCache: false },
+    { usePersistentCache: false },
   ).then((rows) => {
-    if (signal?.aborted) return rows;
     const ttl = rows.length > 0
       ? ttlForLeague(new Date(fixture.date))
       : EMPTY_ODDS_CACHE_TTL_MS;
     oddsRowsCache.set(key, { rows, expires: Date.now() + ttl });
     return rows;
   }).finally(() => {
-    if (!signal) oddsRowsInFlight.delete(key);
+    oddsRowsInFlight.delete(key);
   });
-  if (!signal) oddsRowsInFlight.set(key, request);
+  oddsRowsInFlight.set(key, request);
   return request;
 }
 
-function apiFootballContext(signal?: AbortSignal): SourceContext {
+function apiFootballContext(): SourceContext {
   const timeoutMs = Number(process.env.STATS_SOURCE_TIMEOUT_MS) || 3_000;
   return {
     http: (url, options) => fetchWithTimeout(url, {
       ...options,
       timeoutMs: options?.timeoutMs ?? timeoutMs,
-      signal: options?.signal ?? signal,
     }),
     env: (name) => (process.env[name] ?? "").trim(),
     timeoutMs,
@@ -415,12 +409,11 @@ function emptyXgEnrichment(sourceAttempts: XgSourceAttempt[]): XgEnrichmentLike 
 async function fetchBzzoiroXg(
   fixture: FixtureLite,
   eventId: string,
-  signal?: AbortSignal,
 ): Promise<XgEnrichmentLike> {
   const sourceAttempts: XgSourceAttempt[] = [];
   let actual: XgResult | null = null;
   if (fixture.state === "post") {
-    actual = await fetchMatchXg(eventId, signal);
+    actual = await fetchMatchXg(eventId);
     if (actual && (actual.homeXg !== null || actual.awayXg !== null)) {
       sourceAttempts.push({
         source: "Bzzoiro",
@@ -450,7 +443,7 @@ async function fetchBzzoiroXg(
     };
   }
 
-  const detail = await fetchEventDetail(eventId, signal);
+  const detail = await fetchEventDetail(eventId);
   if (detail?.homeTeamId == null || detail.awayTeamId == null) {
     sourceAttempts.push({
       source: "Bzzoiro",
@@ -467,7 +460,7 @@ async function fetchBzzoiroXg(
     };
   }
 
-  const averages = await fetchMatchTeamXg(detail.homeTeamId, detail.awayTeamId, 5, signal);
+  const averages = await fetchMatchTeamXg(detail.homeTeamId, detail.awayTeamId, 5);
   const homeProjection = rollingProjection(
     averages.home, averages.away, "xgFor", "xgAgainst", fixture.home.name, fixture.away.name,
   );
@@ -523,8 +516,6 @@ export async function fetchRealMatchEnrichment(
     console.log(`[engine][source] ${attempt.field} ${attempt.source}: ${attempt.status} — ${attempt.detail}`);
   };
 
-  if (options.signal?.aborted) return { odds, xg, marketPrices, attempts };
-
   if (options.pointInTime) {
     if (options.needXg) record({
       field: "xg", source: "Bzzoiro", status: "skipped",
@@ -553,8 +544,7 @@ export async function fetchRealMatchEnrichment(
         record({ field: "odds", source: "The Odds API", status: "skipped", detail: `no sport key mapped for ${fixture.leagueSlug}` });
       } else {
         try {
-          const rows = await fetchTheOddsLeagueRows(fixture, options.signal);
-          if (options.signal?.aborted) return { odds, xg, marketPrices, attempts };
+          const rows = await fetchTheOddsLeagueRows(fixture);
           const matchedPrices = marketPricesFromTheOddsApi(rows, fixture);
           marketPrices.push(...matchedPrices);
           const quotes = decimalOddsFromTheOddsApi(rows, fixture, needed);
@@ -587,11 +577,7 @@ export async function fetchRealMatchEnrichment(
           record({ field: "odds", source: "API-Football", status: "skipped", detail: "API_FOOTBALL_KEY / FOOTBALL_API_KEY is not configured" });
         } else {
           try {
-            const response = await fetchApiFootballOddsWithPricesForMatch(
-              queryForFixture(fixture),
-              apiFootballContext(options.signal),
-            );
-            if (options.signal?.aborted) return { odds, xg, marketPrices, attempts };
+            const response = await fetchApiFootballOddsWithPricesForMatch(queryForFixture(fixture), apiFootballContext());
             if (response.odds) odds = mergeMarketOdds(odds, response.odds);
             marketPrices.push(...response.marketPrices.map((price) => ({
               source: "API-Football",
@@ -639,8 +625,7 @@ export async function fetchRealMatchEnrichment(
           date: fixture.date,
           home: { name: fixture.home.name },
           away: { name: fixture.away.name },
-        }, options.signal);
-        if (options.signal?.aborted) return { odds, xg, marketPrices, attempts };
+        });
         console.log(
           `[engine][source] Bzzoiro event lookup ${fixture.home.name} vs ${fixture.away.name}: ` +
           `${resolution.status}${resolution.eventId ? ` (${resolution.eventId})` : ""}, ` +
@@ -661,7 +646,7 @@ export async function fetchRealMatchEnrichment(
         } else {
           const tasks: Array<Promise<void>> = [];
           if (needsBzzXg) {
-            tasks.push(fetchBzzoiroXg(fixture, resolution.eventId, options.signal).then((value) => {
+            tasks.push(fetchBzzoiroXg(fixture, resolution.eventId).then((value) => {
               xg = value;
               for (const sourceAttempt of value.sourceAttempts ?? []) {
                 record({ field: "xg", ...sourceAttempt });
@@ -674,7 +659,7 @@ export async function fetchRealMatchEnrichment(
             }));
           }
           if (needsBzzOdds) {
-            tasks.push(fetchOddsForEvent(resolution.eventId, options.signal).then((rows) => {
+            tasks.push(fetchOddsForEvent(resolution.eventId).then((rows) => {
               const matchedPrices = marketPricesFromBzzoiro(rows, fixture);
               marketPrices.push(...matchedPrices);
               const quotes = bzzoiroDecimalOdds(rows, fixture, missingOddsSides(odds));
