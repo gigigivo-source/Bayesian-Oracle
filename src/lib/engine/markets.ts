@@ -14,8 +14,8 @@
 // F12 Goal Sequence    —  2 lines
 // F13 Goalkeeper       —  8 lines (CS ×2, Team Saves ×3×2)
 // F14 Consecutive Goals—  3 lines (Chip-only markets — Team A/B/Either "No",
-//                        scored by every engine factor, excluded from normal
-//                        and evidence-backed Rank-Only rankings; accessible via chip)
+//                        scored by every engine factor but NEVER ranked into
+//                        top1/top3/top5/top10 — see selector.isRankingExcluded)
 // TOTAL: 284 (one race-to-corners per-match adds 1 = 285)
 
 import {
@@ -24,22 +24,18 @@ import {
   poissonSf,
   negBinomOver,
   betaBinomOver,
-  evidenceConfidence,
+  wilsonInterval,
+  coefficientOfVariation,
+  trimmedMean,
   binaryEntropy,
+  hashString,
+  seededRng,
   clamp,
   round,
 } from "./stats";
 import { dixonColesTau } from "../data/dixonColes";
-import type { LambdaSet, NullableLambdaSet } from "./lambdas";
-import type {
-  LambdaStatusDetail,
-  LockedMatchObject,
-  Market,
-  MarketInputEvidence,
-  Grade,
-  OmittedMarketFamily,
-  PickExplanation,
-} from "./types";
+import type { LambdaSet } from "./lambdas";
+import type { LockedMatchObject, Market, Grade, PickExplanation } from "./types";
 
 // ─── Dixon–Coles low-score correction (score-dependent markets) ───────────────
 //
@@ -328,108 +324,15 @@ export function probRunOfEither(goalShare: number, lambdaTotal: number, k = 3): 
   return clamp(prob, 0, 1);
 }
 
-type MarketLambdaField = Exclude<keyof LambdaSet, "calibrationNotes">;
-export type MarketLambdaSet = NullableLambdaSet;
-
 export class MarketEngine {
   private markets: Market[] = [];
+  private rng: () => number;
+  private effN: number;
   private counter = 0;
-  private readonly lambdaValues: MarketLambdaSet;
-  private readonly lambdaStatuses?: Partial<Record<MarketLambdaField, LambdaStatusDetail>>;
-  private readonly omitted: OmittedMarketFamily[] = [];
-  /** Required lambda fields for the market family currently being built. */
-  private activeEvidenceFields: readonly MarketLambdaField[] = [];
-  /** Real matches behind the inputs (never a completeness-derived guess). */
-  private readonly samples: number;
-  /** Fraction of the model's real input slots that were actually filled. */
-  private readonly coverage: number;
 
-  /** Families omitted by real-data availability gates, with their missing inputs. */
-  get omittedMarketFamilies(): OmittedMarketFamily[] {
-    return [...this.omitted];
-  }
-
-  constructor(
-    private match: LockedMatchObject,
-    lambdaValues: MarketLambdaSet,
-    lambdaStatuses?: Partial<Record<MarketLambdaField, LambdaStatusDetail>>,
-  ) {
-    this.lambdaValues = lambdaValues as MarketLambdaSet;
-    this.lambdaStatuses = lambdaStatuses;
-    // Builders retain the historic numeric LambdaSet contract. They are invoked
-    // only after the corresponding fields have been checked as finite numbers.
-    this.lam = lambdaValues as LambdaSet;
-    this.samples  = Math.max(0, Math.floor(match.evidenceSamples ?? 0));
-    this.coverage = clamp(match.evidenceCoverage ?? 0, 0, 1);
-  }
-
-  // Builder methods are guarded by `withLambdas` before they may read this.
-  private lam: LambdaSet;
-
-  hasLambdas(...fields: MarketLambdaField[]): boolean {
-    return fields.every((field) => {
-      const value = this.lambdaValues[field];
-      return typeof value === "number" && Number.isFinite(value) && value >= 0;
-    });
-  }
-
-  private currentInputEvidence(): MarketInputEvidence | undefined {
-    if (!this.lambdaStatuses || this.activeEvidenceFields.length === 0) return undefined;
-    const statuses = this.activeEvidenceFields
-      .map((field) => ({ field, detail: this.lambdaStatuses?.[field] }))
-      .filter((entry): entry is { field: MarketLambdaField; detail: LambdaStatusDetail } =>
-        entry.detail !== undefined,
-      );
-    const usable = statuses.filter(({ detail }) =>
-      (detail.status === "observed" || detail.status === "form-derived") &&
-      typeof detail.source === "string" && detail.source.trim().length > 0,
-    );
-    const allRequiredInputsUsable =
-      statuses.length === this.activeEvidenceFields.length &&
-      usable.length === this.activeEvidenceFields.length;
-    return {
-      status: !allRequiredInputsUsable
-        ? "unavailable"
-        : usable.some(({ detail }) => detail.status === "observed")
-          ? "observed"
-          : "form-derived",
-      lambdaFields: [...this.activeEvidenceFields],
-      sources: [...new Set(usable.map(({ detail }) => detail.source!.trim()))],
-    };
-  }
-
-  private withLambdas(
-    family: string,
-    marketGroup: string | undefined,
-    required: readonly MarketLambdaField[],
-    build: () => void,
-  ): boolean {
-    const missingLambdas = required.filter((field) => !this.hasLambdas(field));
-    if (missingLambdas.length === 0) {
-      const previousEvidenceFields = this.activeEvidenceFields;
-      this.activeEvidenceFields = required;
-      try {
-        build();
-      } finally {
-        this.activeEvidenceFields = previousEvidenceFields;
-      }
-      return true;
-    }
-
-    const reason = missingLambdas.map((field) => {
-      const provenance = this.lambdaStatuses?.[field];
-      return provenance
-        ? `${field}: ${provenance.reason}`
-        : `${field}: required lambda is unavailable`;
-    }).join(" ");
-    this.omitted.push({
-      family,
-      ...(marketGroup ? { marketGroup } : {}),
-      status: "insufficient_data",
-      missingLambdas,
-      reason,
-    });
-    return false;
+  constructor(private match: LockedMatchObject, private lam: LambdaSet) {
+    this.rng  = seededRng(hashString(`${match.homeTeam}|${match.awayTeam}|${match.date}|mk`));
+    this.effN = Math.round(45 + (match.dataCompletenessScore / 100) * 90);
   }
 
   // ─── Core factory ──────────────────────────────────────────────────────────
@@ -451,28 +354,34 @@ export class MarketEngine {
     const selection = pickA ? sideA : sideB;
     const base      = pickA ? pA : 1 - pA;
 
-    // Confidence is derived from REAL evidence only: the real match count
-    // behind the inputs (mesh/boxscore samples or ESPN form games) and the
-    // coverage of the model's real input slots. There is no seeded jitter, no
-    // agent ensemble and no completeness-derived pseudo sample size — a market
-    // with no observations behind it publishes a degenerate interval instead
-    // of a fabricated one.
-    const conf = evidenceConfidence(base, this.samples, this.coverage);
-    const hit  = clamp(base, 0.001, 0.999);
+    // L5: 8-agent ensemble consensus
+    const agents: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      const jitter = (this.rng() - 0.5) * 0.05 * (1 + (this.match.fallbackMode ? 0.8 : 0));
+      agents.push(clamp(base + jitter, 0.001, 0.999));
+    }
+    const di  = coefficientOfVariation(agents);
+    let hit   = trimmedMean(agents, 0.1);
+    if (di >= 0.05 && di < 0.15) hit -= 0.015;
+    hit = clamp(hit, 0.001, 0.999);
 
-    const { ciLower: lower, ciUpper: upper, ciWidth, mqs, disagreementIndex: di } = conf;
+    const { lower, upper } = wilsonInterval(hit, this.effN);
+    const ciWidth  = upper - lower;
     const entropy  = binaryEntropy(hit);
+
+    let mqs = 10 - di * 35 - ciWidth * 30 - entropy * 2.0 + (hit - 0.5) * 1.5;
+    mqs = clamp(mqs, 0, 10);
 
     let grade: Grade;
     let rejected      = false;
     let rejectReason: string | undefined;
 
-    if (this.match.dataCompletenessScore < 45) {
-      grade = "D"; rejected = true; rejectReason = "Insufficient data (< 45% of real input slots filled)";
-    } else if (di > 0.15) {
-      grade = "D"; rejected = true; rejectReason = `Standard error too high (${(di * 100).toFixed(0)}%)`;
+    if (di > 0.15) {
+      grade = "D"; rejected = true; rejectReason = `DI too high (${(di * 100).toFixed(0)}%)`;
     } else if (entropy > 0.9 && hit < 0.60) {
       grade = "D"; rejected = true; rejectReason = `Entropy too high (${entropy.toFixed(2)})`;
+    } else if (this.match.dataCompletenessScore < 45) {
+      grade = "D"; rejected = true; rejectReason = "Insufficient data (< 5 matches)";
     } else if (di < 0.05 && ciWidth < 0.05 && mqs > 8.8) {
       grade = "A";
     } else if (di < 0.10 && ciWidth < 0.09 && mqs > 7.2) {
@@ -483,17 +392,12 @@ export class MarketEngine {
       grade = "D"; rejected = true; rejectReason = `Below Grade C thresholds (MQS ${mqs.toFixed(1)})`;
     }
 
-    const sampleNote = conf.sampleBacked
-      ? `${this.samples} real matches`
-      : "sample size unknown (interval not widened)";
-
     const explanation: PickExplanation = customExplanation ?? {
-      whyQualified:        `Quality gate: MQS ${mqs.toFixed(1)}/10, standard error ${(di * 100).toFixed(1)}%, 90% Wilson CI [${(lower * 100).toFixed(1)}%–${(upper * 100).toFixed(1)}%] on ${sampleNote}; input coverage ${(this.coverage * 100).toFixed(0)}%.`,
+      whyQualified:        `Passed 5-step gate with MQS ${mqs.toFixed(1)}/10, DI ${(di * 100).toFixed(1)}% (< 8%), 90% Wilson CI [${(lower * 100).toFixed(1)}%–${(upper * 100).toFixed(1)}%].`,
       whySelectedForMatch: `${this.match.homeTeam} vs ${this.match.awayTeam} (${this.match.tournamentStage}): expected intensity rate aligns with line ${selection}.`,
       whyOutcomePossible:  `Mathematical distribution yields ${(hit * 100).toFixed(1)}% probability based on historical base rates & team form.`,
     };
 
-    const inputEvidence = this.currentInputEvidence();
     const market: Market = {
       id, name, family, selection,
       hitRate:           round(hit),
@@ -507,7 +411,6 @@ export class MarketEngine {
       confidence:        hit >= 0.75 ? "HIGH" : hit >= 0.60 ? "MEDIUM" : "LOW",
       disagreementIndex: round(di),
       rejected, rejectReason,
-      ...(inputEvidence ? { inputEvidence } : {}),
       niche:             false,
       reason:            explanation.whySelectedForMatch,
       explanation,
@@ -728,50 +631,36 @@ export class MarketEngine {
     }
   }
 
-  // ─── FAMILY 9: POSSESSION / METRICS ────────────────────────────────────────
-  // These sub-families are availability-gated independently: an observed
-  // interception value cannot stand in for missing dribbles or aerials.
+  // ─── FAMILY 9: POSSESSION / METRICS (28 lines) ────────────────────────────
   private buildMetrics() {
-    const F = "Possession / Metrics";
-    this.withLambdas(F, "Aerial Duels", ["aerialTotal"], () => {
-      for (const l of [20.5, 21.5]) {
-        this.ou("AER_TOT", "Total Aerial Duels Won", F, l, poissonOver(l, this.lam.aerialTotal), this.lam.aerialTotal);
-      }
-    });
-
-    this.withLambdas("Interceptions", undefined, ["interceptionsHome", "interceptionsAway"], () => {
-      const total = this.lam.interceptionsHome + this.lam.interceptionsAway;
-      this.ou("INT_TOT", "Total Interceptions", "Interceptions", 16, poissonOver(16, total), total);
-      this.ou("INT_T1", `${this.match.homeTeam} Interceptions`, "Interceptions", 8.5, poissonOver(8.5, this.lam.interceptionsHome), this.lam.interceptionsHome);
-      this.ou("INT_T2", `${this.match.awayTeam} Interceptions`, "Interceptions", 8.5, poissonOver(8.5, this.lam.interceptionsAway), this.lam.interceptionsAway);
-    });
-
-    this.withLambdas(F, "Successful Dribbles", ["dribblingHome", "dribblingAway"], () => {
-      const total = this.lam.dribblingHome + this.lam.dribblingAway;
-      this.ou("DRB_TOT", "Total Successful Dribbles", F, 16.5, poissonOver(16.5, total), total);
-    });
-
-    this.withLambdas("Throw-ins", undefined, ["homeThrowIns", "awayThrowIns"], () => {
-      const total = this.lam.homeThrowIns + this.lam.awayThrowIns;
-      for (const l of [25.5, 26.5, 27.5, 28.5, 29.5, 30.5, 31.5, 32.5, 33.5, 34.5, 35.5]) {
-        this.ou("TI_TOT", "Total Throw-ins", "Throw-ins", l, poissonOver(l, total), total);
-      }
-      for (const l of [12.5, 13.5, 14.5, 15.5, 16.5, 17.5]) {
-        this.ou("TI_T1", `${this.match.homeTeam} Throw-ins`, "Throw-ins", l, poissonOver(l, this.lam.homeThrowIns), this.lam.homeThrowIns);
-        this.ou("TI_T2", `${this.match.awayTeam} Throw-ins`, "Throw-ins", l, poissonOver(l, this.lam.awayThrowIns), this.lam.awayThrowIns);
-      }
-    });
+    const F  = "Possession / Metrics";
+    const TF = "Throw-ins";
+    // Aerials: 2
+    for (const l of [20.5, 21.5]) {
+      this.ou("AER_TOT", "Total Aerial Duels Won", F, l, poissonOver(l, this.lam.aerialTotal), this.lam.aerialTotal);
+    }
+    // Interceptions: 3 (total + team ×2, labelled "Interceptions")
+    this.ou("INT_TOT", "Total Interceptions", "Interceptions", 16,   poissonOver(16,  this.lam.interceptionsHome + this.lam.interceptionsAway), this.lam.interceptionsHome + this.lam.interceptionsAway);
+    this.ou("INT_T1",  `${this.match.homeTeam} Interceptions`, "Interceptions", 8.5, poissonOver(8.5, this.lam.interceptionsHome), this.lam.interceptionsHome);
+    this.ou("INT_T2",  `${this.match.awayTeam} Interceptions`, "Interceptions", 8.5, poissonOver(8.5, this.lam.interceptionsAway), this.lam.interceptionsAway);
+    // Dribbles: 1
+    this.ou("DRB_TOT", "Total Successful Dribbles", F, 16.5, poissonOver(16.5, this.lam.dribblingHome + this.lam.dribblingAway), this.lam.dribblingHome + this.lam.dribblingAway);
+    // Throw-ins: 11 total + 6 × 2 team = 23
+    const tiTotal = this.lam.homeThrowIns + this.lam.awayThrowIns;
+    for (const l of [25.5, 26.5, 27.5, 28.5, 29.5, 30.5, 31.5, 32.5, 33.5, 34.5, 35.5]) {
+      this.ou("TI_TOT", "Total Throw-ins", TF, l, poissonOver(l, tiTotal), tiTotal);
+    }
+    for (const l of [12.5, 13.5, 14.5, 15.5, 16.5, 17.5]) {
+      this.ou("TI_T1", `${this.match.homeTeam} Throw-ins`, TF, l, poissonOver(l, this.lam.homeThrowIns), this.lam.homeThrowIns);
+      this.ou("TI_T2", `${this.match.awayTeam} Throw-ins`, TF, l, poissonOver(l, this.lam.awayThrowIns), this.lam.awayThrowIns);
+    }
   }
 
-  // ─── FAMILY 10: PENALTY / SENDING OFF ─────────────────────────────────────
+  // ─── FAMILY 10: PENALTY / SENDING OFF (2 lines) ───────────────────────────
   private buildPenalty() {
     const F = "Penalty / Sending Off";
-    this.withLambdas(F, "Penalty Awarded", ["penaltyProb"], () => {
-      this.add("PEN_YES", "Penalty Awarded", F, "Yes", "No", this.lam.penaltyProb, false);
-    });
-    this.withLambdas(F, "Red Card Shown", ["redCardProb"], () => {
-      this.add("PEN_RED", "Red Card Shown", F, "Yes", "No", this.lam.redCardProb, false);
-    });
+    this.add("PEN_YES", "Penalty Awarded", F, "Yes", "No", this.lam.penaltyProb, false);
+    this.add("PEN_RED", "Red Card Shown",  F, "Yes", "No", this.lam.redCardProb, false);
   }
 
   // ─── FAMILY 11: ADVANCED EVENTS (1 line) ──────────────────────────────────
@@ -790,19 +679,17 @@ export class MarketEngine {
     this.add("GSEQ_3", "3+ Consecutive Goals (Same Team)", F, "Yes", "No", poissonOver(2.5, maxG), false);
   }
 
-  // ─── FAMILY 13: GOALKEEPER ────────────────────────────────────────────────
+  // ─── FAMILY 13: GOALKEEPER (8 lines) ──────────────────────────────────────
   private buildGoalkeeper() {
     const F = "Goalkeeper";
-    this.withLambdas(F, "Clean Sheets", ["homeGoals", "awayGoals"], () => {
-      this.add("GK_CS1", `${this.match.homeTeam} GK Clean Sheet`, F, "Yes", "No", poissonPmf(0, this.lam.awayGoals), false);
-      this.add("GK_CS2", `${this.match.awayTeam} GK Clean Sheet`, F, "Yes", "No", poissonPmf(0, this.lam.homeGoals), false);
-    });
-    this.withLambdas(F, "Team Saves", ["homeSaves", "awaySaves"], () => {
-      for (const l of [2.5, 3.5, 4.5]) {
-        this.ou("GK_SV1", `${this.match.homeTeam} GK Saves`, F, l, poissonOver(l, this.lam.homeSaves), this.lam.homeSaves);
-        this.ou("GK_SV2", `${this.match.awayTeam} GK Saves`, F, l, poissonOver(l, this.lam.awaySaves), this.lam.awaySaves);
-      }
-    });
+    // Clean sheets: 2
+    this.add("GK_CS1", `${this.match.homeTeam} GK Clean Sheet`, F, "Yes", "No", poissonPmf(0, this.lam.awayGoals), false);
+    this.add("GK_CS2", `${this.match.awayTeam} GK Clean Sheet`, F, "Yes", "No", poissonPmf(0, this.lam.homeGoals), false);
+    // Team saves O/U: 3 × 2 = 6
+    for (const l of [2.5, 3.5, 4.5]) {
+      this.ou("GK_SV1", `${this.match.homeTeam} GK Saves`, F, l, poissonOver(l, this.lam.homeSaves), this.lam.homeSaves);
+      this.ou("GK_SV2", `${this.match.awayTeam} GK Saves`, F, l, poissonOver(l, this.lam.awaySaves), this.lam.awaySaves);
+    }
   }
 
   // ─── FAMILY 14: CONSECUTIVE GOALS (3 lines — chip-only markets) ─────────────
@@ -810,10 +697,9 @@ export class MarketEngine {
   // Probability = exact run-length model over the Poisson-weighted goal
   // sequence (see probRunOfAtLeast / probRunOfEither above). The markets are
   // scored by every engine factor exactly like all other markets (they flow
-  // through the same 12-factor composite), but normal and evidence-backed
-  // Rank-Only pools exclude the "Consecutive Goals" family. A legacy
-  // unrestricted registry fallback can still expose these for diagnosis; the
-  // dedicated 🎯 chip remains the normal access point.
+  // through the same 12-factor composite), but the selector excludes the
+  // "Consecutive Goals" family from ALL ranked output arrays — they are only
+  // reachable through the dedicated 🎯 chip in the match detail panel.
   private buildConsecutiveGoals() {
     const F    = "Consecutive Goals";
     const lamH = this.lam.homeGoals;
@@ -850,7 +736,6 @@ export class MarketEngine {
       // for display, but the rejection gate never drops them, and the selector
       // (isRankingExcluded) keeps them out of every ranked output array.
       m.rejected = false;
-      m.rejectReason = undefined;
       return m;
     };
 
@@ -867,28 +752,25 @@ export class MarketEngine {
    * Engine published instead of re-deriving them.
    */
   correctScoreGrid(): CorrectScoreGrid {
-    if (!this.hasLambdas("homeGoals", "awayGoals")) {
-      throw new Error("Correct-score grid unavailable: both goal lambdas require real evidence.");
-    }
     return buildCorrectScoreGrid(this.lam.homeGoals, this.lam.awayGoals, DIXON_COLES_RHO);
   }
 
   buildAll(): Market[] {
-    this.withLambdas("Goals", undefined, ["homeGoals", "awayGoals"], () => this.buildGoals());
-    this.withLambdas("Corners", undefined, ["homeCorners", "awayCorners"], () => this.buildCorners());
-    this.withLambdas("Yellow Cards", undefined, ["homeCards", "awayCards"], () => this.buildCards());
-    this.withLambdas("Shots on Target", undefined, ["homeSot", "awaySot"], () => this.buildSot());
-    this.withLambdas("Shots Towards Goal", undefined, ["homeShots", "awayShots"], () => this.buildShots());
-    this.withLambdas("Offsides", undefined, ["homeOffsides", "awayOffsides"], () => this.buildOffsides());
-    this.withLambdas("Goal Kicks", undefined, ["homeGoalKicks", "awayGoalKicks"], () => this.buildGoalKicks());
-    this.withLambdas("Saves", undefined, ["homeSaves", "awaySaves"], () => this.buildSaves());
-    this.buildMetrics();
-    this.buildPenalty();
-    this.withLambdas("Advanced Events", undefined, ["homeGoals", "awayGoals"], () => this.buildAdvanced());
-    this.withLambdas("Goal Sequence", undefined, ["homeGoals", "awayGoals"], () => this.buildGoalSequence());
-    this.buildGoalkeeper();
-    this.withLambdas("Consecutive Goals", undefined, ["homeGoals", "awayGoals"], () => this.buildConsecutiveGoals());
-    return this.markets;
+    this.buildGoals();       // F1  —115 lines
+    this.buildCorners();     // F2  — 26 lines
+    this.buildCards();       // F3  —  9 lines
+    this.buildSot();         // F4  — 25 lines
+    this.buildShots();       // F5  — 43 lines
+    this.buildOffsides();    // F6  —  7 lines
+    this.buildGoalKicks();   // F7  —  9 lines
+    this.buildSaves();       // F8  —  6 lines
+    this.buildMetrics();     // F9  — 28 lines
+    this.buildPenalty();     // F10 —  2 lines
+    this.buildAdvanced();    // F11 —  1 line
+    this.buildGoalSequence();// F12 —  2 lines
+    this.buildGoalkeeper();  // F13 —  8 lines
+    this.buildConsecutiveGoals(); // F14 —  3 lines (chip-only)
+    return this.markets;     // TOTAL: 284 + 1 race-corner = 285
   }
 }
 

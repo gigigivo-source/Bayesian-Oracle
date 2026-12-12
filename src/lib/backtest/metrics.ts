@@ -4,7 +4,6 @@ import { evaluateLegDetailed } from "../settlement/evaluate";
 import type { Market } from "../engine/types";
 import type { FixtureLite } from "../espn";
 import type { HistoricalOddsQuote } from "./ingestion";
-import { applyRealMarketPrices } from "../engine/oracleOdds";
 
 export type SettledBacktestOutcome = "won" | "lost" | "push";
 
@@ -38,48 +37,108 @@ export interface BacktestPickDescriptor {
 
 export interface BacktestMatchResult extends MatchResult {}
 
-/**
- * Return the actual historical quote for a market selection using the same
- * market/selection/line matcher as the live Oracle odds overlay.
- */
+function normalizedWords(value: string): string[] {
+  return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/)
+    .filter((word) => word && !["fc", "cf", "sc", "afc", "the"].includes(word));
+}
+
+function containsTeam(value: string, team: string): boolean {
+  const haystack = normalizedWords(value);
+  const needle = normalizedWords(team);
+  return needle.length > 0 && haystack.some((_, start) =>
+    needle.every((word, offset) => haystack[start + offset] === word),
+  );
+}
+
+function sideFor(value: string, homeTeam: string, awayTeam: string): "home" | "away" | "draw" | null {
+  const normalized = normalizedWords(value).join("");
+  if (normalized === "draw" || normalized === "x") return "draw";
+  if (["home", "1", "homewin"].includes(normalized)) return "home";
+  if (["away", "2", "awaywin"].includes(normalized)) return "away";
+  const isHome = containsTeam(value, homeTeam);
+  const isAway = containsTeam(value, awayTeam);
+  return isHome === isAway ? null : isHome ? "home" : "away";
+}
+
+function marketKind(label: string): "h2h" | "totals" | "corners" | "btts" | "double_chance" | "draw_no_bet" | null {
+  const compact = normalizedWords(label).join("");
+  if (["h2h", "1x2", "matchwinner", "matchresult", "moneyline"].includes(compact)) return "h2h";
+  if (/btts|bothteams(?:to)?score/.test(compact)) return "btts";
+  if (/doublechance|^dc$/.test(compact)) return "double_chance";
+  if (/drawnobet|^dnb$/.test(compact)) return "draw_no_bet";
+  if (compact === "totals" || /^(?:overunder\d+|goalsoverunder\d*|totalgoals\d*)$/.test(compact)) return "totals";
+  if (["totalcorners", "corners"].includes(compact)) return "corners";
+  return null;
+}
+
+function selectionFor(
+  value: string,
+  kind: NonNullable<ReturnType<typeof marketKind>>,
+  homeTeam: string,
+  awayTeam: string,
+): string | null {
+  const words = normalizedWords(value);
+  const compact = words.join("");
+  if (kind === "h2h" || kind === "draw_no_bet") {
+    const side = sideFor(value, homeTeam, awayTeam);
+    return kind === "draw_no_bet" && side === "draw" ? null : side;
+  }
+  if (kind === "double_chance") {
+    if (["1x", "homeordraw"].includes(compact)) return "home_draw";
+    if (["12", "1/2", "homeoraway"].includes(compact)) return "home_away";
+    if (["x2", "draworaway"].includes(compact)) return "draw_away";
+    const side = sideFor(value, homeTeam, awayTeam);
+    const hasDraw = words.includes("draw") || words.includes("x");
+    const hasHome = side === "home" || words.includes("home") || containsTeam(value, homeTeam);
+    const hasAway = side === "away" || words.includes("away") || containsTeam(value, awayTeam);
+    if (hasHome && hasDraw && !hasAway) return "home_draw";
+    if (hasHome && hasAway && !hasDraw) return "home_away";
+    if (hasDraw && hasAway && !hasHome) return "draw_away";
+    return null;
+  }
+  if (kind === "btts") return compact === "yes" ? "yes" : compact === "no" ? "no" : null;
+  return compact.startsWith("over") ? "over" : compact.startsWith("under") ? "under" : null;
+}
+
+function marketTarget(market: Pick<Market, "name" | "selection">, homeTeam: string, awayTeam: string) {
+  const name = market.name.toLowerCase();
+  let kind: NonNullable<ReturnType<typeof marketKind>> | null = null;
+  let line: number | null = null;
+  if (name.includes("double chance")) kind = "double_chance";
+  else if (name.includes("draw no bet")) kind = "draw_no_bet";
+  else if (name.includes("match result") || name.includes("1x2")) kind = "h2h";
+  else if (/both teams to score|btts/i.test(name)) kind = "btts";
+  else if (/^total goals o\/u\b/i.test(name)) kind = "totals";
+  else if (/^total corners o\/u\b/i.test(name)) kind = "corners";
+  if (kind === "totals" || kind === "corners") {
+    const lineText = market.name.match(/o\/u\s+(\d+(?:\.\d+)?)/i)?.[1];
+    line = lineText === undefined ? null : Number(lineText);
+  }
+  const selection = kind ? selectionFor(market.selection, kind, homeTeam, awayTeam) : null;
+  return kind && selection && ((kind !== "totals" && kind !== "corners") || (line !== null && Number.isFinite(line)))
+    ? { kind, selection, line }
+    : null;
+}
+
+/** Return the best actual historical quote matching a market and selection. */
 export function bestMatchingQuote(
   market: Pick<Market, "name" | "selection" | "family">,
   quotes: readonly HistoricalOddsQuote[],
   homeTeam: string,
   awayTeam: string,
 ): HistoricalOddsQuote | null {
-  let best: HistoricalOddsQuote | null = null;
-  for (const quote of quotes) {
-    const probe = {
-      id: "backtest-price-probe",
-      name: market.name,
-      family: market.family,
-      selection: market.selection,
-      hitRate: 0.5,
-      ciLower: 0.5,
-      ciUpper: 0.5,
-      ciWidth: 0,
-      fairOddsBest: 2,
-      fairOddsWorst: 2,
-      mqs: 0,
-      grade: "D" as const,
-      confidence: "LOW" as const,
-      disagreementIndex: 0,
-      rejected: false,
-      niche: false,
-    } satisfies Market;
-    const price = {
-      source: quote.source,
-      bookmaker: quote.bookmaker,
-      marketLabel: quote.market_label,
-      selection: quote.selection,
-      line: quote.line,
-      decimalOdds: quote.decimal_odds,
-    };
-    if (applyRealMarketPrices([probe], [price], homeTeam, awayTeam) === 0) continue;
-    if (!best || quote.decimal_odds > best.decimal_odds) best = quote;
-  }
-  return best;
+  const target = marketTarget(market, homeTeam, awayTeam);
+  if (!target) return null;
+  const candidates = quotes.filter((quote) => {
+    if (!Number.isFinite(quote.decimal_odds) || quote.decimal_odds <= 1) return false;
+    const kind = marketKind(quote.market_label);
+    if (kind !== target.kind) return false;
+    if (selectionFor(quote.selection, kind, homeTeam, awayTeam) !== target.selection) return false;
+    if (target.line === null) return quote.line === null;
+    return quote.line !== null && Math.abs(quote.line - target.line) < 0.001;
+  });
+  return [...candidates].sort((a, b) => b.decimal_odds - a.decimal_odds)[0] ?? null;
 }
 
 /**
