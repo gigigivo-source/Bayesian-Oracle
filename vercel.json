@@ -1,9 +1,4 @@
 {
-  "functions": {
-    "src/app/api/match/route.ts": {
-      "maxDuration": 60
-    }
-  },
   "crons": [
     { "path": "/api/cron",                  "schedule": "0 */2 * * *" },
     { "path": "/api/cron/settle",           "schedule": "0 */2 * * *" },
