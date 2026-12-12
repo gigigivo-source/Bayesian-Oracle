@@ -1,13 +1,20 @@
 "use client";
 
 import { useEffect, useMemo, useState, useCallback } from "react";
-import type { EngineResult, Market, DeepStatsVector, DeepStatsValueKey } from "@/lib/engine/types";
+import type {
+  AdvancedMetricKey,
+  EngineResult,
+  Market,
+  DeepStatsVector,
+  DeepStatsValueKey,
+} from "@/lib/engine/types";
 import type { CanonicalMetricKey } from "@/lib/data/oracleContract";
 import type { StatField } from "@/lib/data/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
 import type { BookmakerOdds } from "@/lib/engine/value";
 import { formatStat } from "@/lib/utils";
 import {
+  ADVANCED_METRIC_COUNT,
   assessAdvancedMetricQualification,
   REQUIRED_ADVANCED_METRIC_COUNT,
 } from "@/lib/engine/qualification";
@@ -105,31 +112,39 @@ function PickQualificationBadge({
   );
 }
 
-type DeepStatQualificationMetric = "xG" | "xGA" | "shots on target";
+type DeepStatQualificationMetric = "xG" | "xGA" | "shots on target" | "goals" | "shots" | "form";
 
 interface DeepStatQualificationEvidence {
   metric: DeepStatQualificationMetric;
   sources: string[];
 }
 
+function deepStatMetricLabel(metric: AdvancedMetricKey): DeepStatQualificationMetric {
+  switch (metric) {
+    case "team_xG": return "xG";
+    case "team_xGA": return "xGA";
+    case "shots_on_target": return "shots on target";
+    case "goals": return "goals";
+    case "shots": return "shots";
+    case "form": return "form";
+  }
+}
+
 function deepStatQualificationEvidence(result: EnrichedEngineResult): DeepStatQualificationEvidence[] {
   return assessAdvancedMetricQualification({
     statsFieldLifecycle: result.statsFieldLifecycle,
     deepStats: result.deepStats,
+    lambdaStatuses: result.lambdaStatuses,
   }).metrics
     .filter(({ status }) => status === "observed")
-    .map(({ metric, sources }) => ({
-      metric: metric === "team_xG" ? "xG"
-        : metric === "team_xGA" ? "xGA"
-          : "shots on target",
-      sources,
-    }));
+    .map(({ metric, sources }) => ({ metric: deepStatMetricLabel(metric), sources }));
 }
 
 function formatDeepStatQualification(evidence: readonly DeepStatQualificationEvidence[]): string {
   const qualifiedMetrics = evidence.map(({ metric, sources }) => `${metric} (${sources.join(", ")})`);
-  return `${evidence.length}/3 qualifying observed metrics; ${REQUIRED_ADVANCED_METRIC_COUNT} required` +
-    (qualifiedMetrics.length ? `: ${qualifiedMetrics.join("; ")}` : ". No eligible live/Python-scraper provenance was reported.");
+  return `${evidence.length}/${ADVANCED_METRIC_COUNT} real-stat categories observed; ` +
+    `${REQUIRED_ADVANCED_METRIC_COUNT} required` +
+    (qualifiedMetrics.length ? `: ${qualifiedMetrics.join("; ")}` : ". No eligible real xG, xGA, goals, shots, shots-on-target, or form provenance was reported.");
 }
 
 function RankingFactorsToggle({ market }: { market: Market }) {
@@ -844,12 +859,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
     ? serverAdvancedMetrics
       ? serverAdvancedMetrics.metrics
           .filter(({ status }) => status === "observed")
-          .map(({ metric, sources }) => ({
-            metric: metric === "team_xG" ? "xG" as const
-              : metric === "team_xGA" ? "xGA" as const
-                : "shots on target" as const,
-            sources,
-          }))
+          .map(({ metric, sources }) => ({ metric: deepStatMetricLabel(metric), sources }))
       : deepStatQualificationEvidence(result)
     : [];
   const deepStatEvidenceSummary = serverAdvancedMetrics?.reason ?? formatDeepStatQualification(deepStatEvidence);
@@ -864,7 +874,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
     topPick.qualification?.status === "betting-qualified",
   );
   const rankOnlyTopPick = Boolean(result && topPick && !bettingQualifiedTopPick);
-  const deepStatGateMessage = `Deep-stat gate: ${deepStatEvidenceSummary}.`;
+  const deepStatGateMessage = `Real-stat evidence gate: ${deepStatEvidenceSummary}.`;
   const rankOnlyReason = topPick?.qualification?.reason ?? (result?.noUsableEvidence
     ? `No usable evidence remains across the generated registry; no ranking was fabricated. ${deepStatGateMessage}`
     : result?.rankOnlyRanking
@@ -876,12 +886,12 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           : result?.top10Criteria?.dataQuality !== "Real"
             ? `The general stats-coverage gate is not Real. ${deepStatGateMessage}`
             : !deepStatThresholdMet
-              ? `Deep-stat threshold not met. ${deepStatGateMessage}`
+              ? `Real-stat evidence threshold not met. ${deepStatGateMessage}`
               : topPick === primaryTopPick
                 ? `The server did not mark this primary Top-1 as betting-qualified. ${deepStatGateMessage}`
                 : `No betting-qualified primary Top-1 was supplied; this ranked market is visible for ranking only. ${deepStatGateMessage}`);
   const qualificationTitle = bettingQualifiedTopPick
-    ? `Primary selector pick; Constitution deep-stat threshold met. ${deepStatEvidenceSummary}.`
+    ? `Primary selector pick; real-stat evidence threshold met. ${deepStatEvidenceSummary}.`
     : `Rank-only / low-confidence display. ${rankOnlyReason}`;
   const summary = cached?.summary ?? null;
   const valueBets = activePayload?.valueBets ?? [];
@@ -1801,10 +1811,10 @@ function DeepStatsDashboard({
   awayName: string;
 }) {
   const missingValueLabel = (metric?: CanonicalMetricKey): string => {
-    const state = metric ? statsFieldLifecycle?.[metric] : undefined;
-    if (state?.status === "exhausted") return "N/A";
-    if (state?.status === "deferred" || state?.status === "unresolved") return "Pending";
-    return "Not reported";
+    // Lifecycle details are shown in the source panel below. A missing scalar
+    // in the statistics table always has one plain, unambiguous label.
+    void metric;
+    return "N/A";
   };
   const format = (
     value: unknown,

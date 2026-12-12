@@ -18,7 +18,7 @@ import {
   type EligibleSourceFailureReason,
 } from "./oracleContract";
 
-export const MAX_SOURCE_TIMEOUT_MS = 3_000;
+export const MAX_SOURCE_TIMEOUT_MS = 15_000;
 export const CIRCUIT_BREAKER_FAILURE_THRESHOLD = 2;
 
 export type SourceSpeedTier = "fast" | "standard" | "slow";
@@ -44,7 +44,7 @@ export type MockSourceAdapterResponse =
 /**
  * Interface only: Phase 2 callers/tests inject mocks. No concrete adapters are
  * implemented here. A configured timeout may be shorter than, never greater
- * than, the global 3000 ms ceiling.
+ * than, the global 15-second source ceiling.
  */
 export interface MockSourceAdapter {
   source_name: string;

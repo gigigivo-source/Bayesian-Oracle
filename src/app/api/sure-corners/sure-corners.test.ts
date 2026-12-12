@@ -1,8 +1,18 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, type SureCornersResponse } from "./route";
 import * as espn from "@/lib/espn";
 const oracleStatsMocks = vi.hoisted(() => ({
   fetch: vi.fn(),
+}));
+const engineMocks = vi.hoisted(() => ({
+  runEngineFromRealWithProfiles: vi.fn(async () => ({ markets: [] })),
+}));
+
+// The route's dedicated corner formula is under test here. Keep the optional
+// generic engine cross-calibration empty and prevent this test from dialing
+// live provider endpoints through a real engine run.
+vi.mock("@/lib/engine", () => ({
+  runEngineFromRealWithProfiles: engineMocks.runEngineFromRealWithProfiles,
 }));
 
 vi.mock("@/lib/espn", async () => {
@@ -39,6 +49,22 @@ vi.mock("@/lib/data/oracleStatsService", () => ({
 vi.mock("@/lib/engine/dataMesh", () => ({
   getCachedMeshProfile: vi.fn().mockResolvedValue(null),
 }));
+vi.mock("@/lib/engine/httpClient", () => ({
+  resilientJson: vi.fn().mockResolvedValue(null),
+}));
+vi.mock("@/lib/httpClient", () => ({
+  resilientJson: vi.fn().mockResolvedValue(null),
+}));
+
+beforeEach(() => {
+  // Catch any accidental unmocked provider call without paying external DNS
+  // latency or depending on the sandbox's network allowlist.
+  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Unexpected network call in Sure Corners test.")));
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 function makeMockTeam(id: string, name: string): espn.TeamLite {
   return {

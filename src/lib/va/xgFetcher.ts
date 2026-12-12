@@ -86,7 +86,7 @@ const BZOOIRO_BASE = (() => {
   const raw = (process.env.BZOOIRO_BASE ?? "https://sports.bzzoiro.com/api/v2").trim();
   return raw.replace(/\/+$/, "");
 })();
-const TIMEOUT_MS = 8000;
+const TIMEOUT_MS = 15_000;
 const CACHE_TTL_MS = 30 * 60 * 1000; // xG for a played match is immutable; team form is safe to reuse within a scan window
 
 let warnedNoKey = false;
@@ -95,7 +95,7 @@ function getApiKey(): string {
   return (process.env.BZOOIRO_KEY ?? "").trim();
 }
 
-/** Shared GET with 8s timeout. Returns parsed JSON or null on any failure (fail soft). */
+/** Shared GET with a 15-second timeout. Returns parsed JSON or null on any failure (fail soft). */
 async function bzGet<T>(path: string, signal?: AbortSignal): Promise<T | null> {
   if (signal?.aborted) return null;
   const key = getApiKey();

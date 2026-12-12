@@ -305,6 +305,22 @@ describe("runEngineFromRealWithProfiles — coverage-aware Oracle stats decision
     });
   });
 
+  it("passes the caller's remaining route runway to the Oracle stats scheduler", async () => {
+    const fx = fixture();
+    meshProfiles.fetch.mockResolvedValue(null);
+    const trace = tracedStats(fx, "API-Football");
+    const fetchTrace = oracleMocks.fetch.mockResolvedValue(trace);
+
+    await runEngineFromRealWithProfiles(fx, null, undefined, "B", undefined, {
+      statsDeadlineMs: 42_000,
+    });
+
+    expect(fetchTrace).toHaveBeenCalledWith(
+      expect.objectContaining({ eventId: fx.id }),
+      { global_deadline_ms: 42_000 },
+    );
+  });
+
   it("fetches Oracle stats when a sampled profile has missing fields and carries only actual contributors", async () => {
     meshProfiles.fetch.mockImplementation(async (team) => profile(team, {
       ...(team === "Home FC" ? { interceptions: noDistribution } : {}),

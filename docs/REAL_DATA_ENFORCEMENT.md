@@ -1,8 +1,10 @@
 # Real-data enforcement & performance pass — what changed and what was measured
 
 Scope: the build task *"Oracle Performance Fix & Real Data Enforcement (No
-Synthetic, No Fake)"*. Constitution rules applied: §4 *Never fake it*, the
-3000 ms external-call ceiling, the "no new features" constraint.
+Synthetic, No Fake)"*. At that time, the applied Constitution rules included
+§4 *Never fake it*, a 3000 ms external-call ceiling, and the "no new features"
+constraint. The active shared HTTP/source budgets have since been raised; this
+report's measurements and test descriptions remain historical.
 
 **Verdict on the brief's premises:** most of Step 2's targets were real. Two
 were not as described and are called out explicitly below (the xG proxy, and
@@ -114,7 +116,7 @@ fixture.
   by real coverage, no xG proxy, form-insufficiency flag, and static guards
   (`seededRng`/`hashString`/`effN`/`Math.random`/`"proxy"` absent).
 - `src/lib/data/aggregator.test.ts`: parallel-level concurrency, ordered levels
-  for overlapping capabilities, 3000 ms default ceiling, `NO DATA` log.
+  for overlapping capabilities, then-current 3000 ms default ceiling, `NO DATA` log.
 - Two comments that described the removed ensemble (`engine.test.ts`,
   `markets.dixonColes.test.ts`) and one assertion that named `SYNTHETIC`
   (`sources/diagnostics.test.ts`) were corrected rather than left stale.

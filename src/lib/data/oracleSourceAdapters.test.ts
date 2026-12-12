@@ -72,7 +72,7 @@ function makeContext(options: {
       return options.http(url, requestOptions);
     },
     env: (name) => name === "API_FOOTBALL_KEY" ? options.apiKey ?? "" : "",
-    timeoutMs: 3_000,
+    timeoutMs: 15_000,
     now: () => NOW,
     log: vi.fn(),
   };

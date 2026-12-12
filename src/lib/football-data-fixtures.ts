@@ -133,7 +133,7 @@ export async function fetchUpcomingFixtureOdds(
   if (!division) return [];
 
   const url = options.url ?? process.env.FOOTBALL_DATA_FIXTURES_URL ?? DEFAULT_URL;
-  const timeoutMs = options.timeoutMs ?? 8000;
+  const timeoutMs = options.timeoutMs ?? 15_000;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

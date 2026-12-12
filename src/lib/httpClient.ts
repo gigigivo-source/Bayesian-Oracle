@@ -12,23 +12,22 @@ const MAX_CONCURRENT = Number(process.env.HTTP_MAX_CONCURRENT ?? 12);
 
 // Hard ceiling on a single network attempt. Without this a hung upstream holds
 // a concurrency slot forever and starves every other request in the process.
-const ATTEMPT_TIMEOUT_MS = Number(process.env.HTTP_TIMEOUT_MS ?? 6000);
+const ATTEMPT_TIMEOUT_MS = Number(process.env.HTTP_TIMEOUT_MS ?? 15_000);
 
 // Ceiling on the whole call (all attempts + backoff). Guarantees a caller that
 // fans out N requests can bound its own latency.
-const TOTAL_TIMEOUT_MS = Number(process.env.HTTP_TOTAL_TIMEOUT_MS ?? 12000);
+const TOTAL_TIMEOUT_MS = Number(process.env.HTTP_TOTAL_TIMEOUT_MS ?? 15_000);
 
 // ─── Hard per-request ceiling (THIS is the enforcement) ──────────────────────
 //
-// A normal upstream attempt is capped at 3 seconds. ESPN is the one explicit
-// exception: observed median latency is about 3.2 seconds, so a 3-second cap
-// discards healthy replies before the latency breaker can even assess them.
-// ESPN median 3.2s, 15s covers p99 with margin. Do NOT go higher — it freezes the UI
+// Ordinary external sources get a 15-second hard budget. ESPN is the explicit
+// exception at 30 seconds so slower summary/boxscore responses are not dropped
+// before the route's 55-second internal cutoff.
 //
 // A response that exceeds its host's hard ceiling is discarded and recorded as
-// a transport failure; every other provider keeps its existing 3-second cap.
-const HARD_REQUEST_TIMEOUT_MS = Number(process.env.HTTP_HARD_TIMEOUT_MS ?? 3000);
-export const ESPN_REQUEST_BUDGET_MS = 15_000;
+// a transport failure.
+const HARD_REQUEST_TIMEOUT_MS = Number(process.env.HTTP_HARD_TIMEOUT_MS ?? 15_000);
+export const ESPN_REQUEST_BUDGET_MS = 30_000;
 const ESPN_HOST_COOLDOWN_MS = 5_000;
 const ESPN_SUCCESS_LOG_INTERVAL_MS = 60_000;
 const ESPN_API_HOSTS = new Set(["site.api.espn.com", "sports.core.api.espn.com"]);
@@ -38,7 +37,9 @@ function isEspnApiHost(host: string): boolean {
 }
 
 function hardRequestBudgetMs(host: string): number {
-  return isEspnApiHost(host) ? ESPN_REQUEST_BUDGET_MS : HARD_REQUEST_TIMEOUT_MS;
+  return isEspnApiHost(host)
+    ? ESPN_REQUEST_BUDGET_MS
+    : Math.min(ATTEMPT_TIMEOUT_MS, HARD_REQUEST_TIMEOUT_MS);
 }
 
 function totalRequestBudgetMs(host: string): number {
@@ -73,18 +74,19 @@ const queue: Array<() => void> = [];
 //
 // Why this exists.
 // A blocked or dead host (site.api.espn.com from a restricted network) makes
-// every request to it run the full retry ladder: 3 attempts x 6s + backoff,
-// capped at TOTAL_TIMEOUT_MS = 12s. Nothing remembered that the host was dead,
-// so a feed that fans out over a catalogue paid that 12s over and over.
+// every request to it run the full retry ladder: up to 3 attempts plus
+// backoff, bounded by the 15-second non-ESPN call budget. Nothing remembered
+// that the host was dead, so a feed that fans out over a catalogue paid that
+// delay over and over.
 // Measured cold on the fixture sweep: UEFA block 29.6s, discovery 8.3s,
 // fallbacks 8.6s — ~47s, almost all of it waiting on a host that never answered.
 //
-// After FAILURE_THRESHOLD consecutive transport failures a host is short-
-// circuited for OPEN_MS: calls return null immediately instead of dialling.
-// One success closes it again. This is a *transport* breaker only — an HTTP
-// 404/500 is a live host answering and never trips it, so a genuinely empty
-// competition is still fetched properly.
-const HOST_FAILURE_THRESHOLD = Number(process.env.HTTP_HOST_FAILURE_THRESHOLD ?? 2);
+// After FAILURE_THRESHOLD consecutive transport failures (five by default) a
+// host is short-circuited for OPEN_MS: calls return null immediately instead of
+// dialling. One success closes it again. This is a *transport* breaker only —
+// an HTTP 404/500 is a live host answering and never trips it, so a genuinely
+// empty competition is still fetched properly.
+const HOST_FAILURE_THRESHOLD = Number(process.env.HTTP_HOST_FAILURE_THRESHOLD ?? 5);
 const HOST_OPEN_MS = Number(process.env.HTTP_HOST_OPEN_MS ?? 60_000);
 
 // ─── Latency budget (slow != dead) ───────────────────────────────────────────
@@ -329,18 +331,18 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
   const host = hostOf(url);
   const defaultTotalMs = totalRequestBudgetMs(host);
   const requestedTotalMs = opts.totalTimeoutMs ?? defaultTotalMs;
-  // The 15-second ESPN budget is a ceiling even if a caller accidentally asks
-  // for longer; explicit shorter caller/route deadlines are still respected.
+  // Provider budgets are hard ceilings even if a caller accidentally asks for
+  // longer; explicit shorter caller/route deadlines are still respected.
   const totalMs = isEspnApiHost(host)
     ? Math.min(requestedTotalMs, ESPN_REQUEST_BUDGET_MS)
-    : requestedTotalMs;
+    : Math.min(requestedTotalMs, TOTAL_TIMEOUT_MS);
   const deadline = Date.now() + totalMs;
   if (opts.signal?.aborted) return null;
 
   // Short-circuit a host that is already known dead or known too slow.
   // Returning null is exactly what a failed request returns, so every caller's
-  // `.catch(() => [])` path keeps working — it just no longer costs 3 seconds
-  // to find out. This is the breaker doing its job on the request path.
+  // `.catch(() => [])` path keeps working — it just no longer costs a full
+  // source timeout to find out. This is the breaker doing its job on the request path.
   if (hostIsOpen(host) || slowHostIsOpen(host)) return null;
 
   // A timeout earns exactly ONE retry; anything else earns the caller's budget.
@@ -412,7 +414,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
         const elapsed = Date.now() - attemptStartedAt;
 
         // Reject any response that outlived the host-specific hard ceiling.
-        // Ordinary providers remain at 3 seconds; ESPN is capped at 15 seconds.
+        // Ordinary providers are capped at 15 seconds; ESPN at 30 seconds.
         if (elapsed > hardCeiling) {
           recordTransportFailure(host);
           console.warn(

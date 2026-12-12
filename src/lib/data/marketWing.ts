@@ -81,8 +81,8 @@ export interface BettingSplitInput {
   total_handle?: number | null;
 }
 
-const MAX_MARKET_WING_TIMEOUT_MS = 3_000;
-const DEFAULT_MARKET_WING_TIMEOUT_MS = 2_500;
+const MAX_MARKET_WING_TIMEOUT_MS = 15_000;
+const DEFAULT_MARKET_WING_TIMEOUT_MS = 15_000;
 const STABLE_ODDS_MOVE_THRESHOLD_PCT = 0.01;
 
 const FIELD_ALIASES: Record<string, string[]> = {
