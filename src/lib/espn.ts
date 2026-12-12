@@ -1,7 +1,7 @@
 // ĞIGI GIVØ — Real football data layer (ESPN public API, no key required).
 import type { InjuryContext, WeatherContext } from "./engine/selector";
 import { LEAGUE_MAP } from "./leagues";
-import { ESPN_REQUEST_BUDGET_MS, resilientJson } from "./httpClient";
+import { resilientJson } from "./httpClient";
 import { deriveWeek } from "./matchweek";
 import {
   OPENFOOTBALL_CODES,
@@ -34,8 +34,6 @@ async function espnFetch<T>(
     return await resilientJson<T>(url, {
       revalidate: Math.max(1, Math.ceil(cacheTtlMs / 1000)),
       cacheTtlMs,
-      timeoutMs: ESPN_REQUEST_BUDGET_MS,
-      totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
       ...opts,
     });
   } catch (error) {
@@ -531,8 +529,8 @@ async function fetchMatchweekFixtures(
     // (negative-cached in httpClient) before concluding ESPN is unreachable.
     espnData = await espnFetch<EspnScoreboard>(`${BASE}/${slug}/scoreboard?limit=1`, 60_000, {
       retries: 0,
-      timeoutMs: ESPN_REQUEST_BUDGET_MS,
-      totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
+      timeoutMs: 3000,
+      totalTimeoutMs: 3500,
     });
   }
 
@@ -683,8 +681,8 @@ async function fetchScoreboardUnsafe(
     const probeUrl = `${BASE}/${slug}/scoreboard?week=${week}&limit=50`;
     const probeData = await espnFetch<EspnScoreboard>(probeUrl, 60_000, {
       retries: 1,
-      timeoutMs: ESPN_REQUEST_BUDGET_MS,
-      totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
+      timeoutMs: 4000,
+      totalTimeoutMs: 6000,
     });
 
     const hasExplicitWeek =

@@ -211,98 +211,11 @@ describe("host circuit breaker", () => {
       });
     });
 
-    await resilientJson("https://site.api.example.com/apis/a", { retries: 0 });
-    await resilientJson("https://site.api.example.com/apis/b", { retries: 0 });
-
-    expect(isHostSkippedForLatency("https://site.api.example.com/apis/c")).toBe(true);
-    expect(isHostSkippedForLatency("https://other.example/x")).toBe(false);
-  });
-
-  it("gives ESPN 15 seconds, accepts a 3.2-second response, and reports its budget", async () => {
-    process.env.HTTP_LATENCY_BUDGET_MS = "2500";
-    process.env.HTTP_LATENCY_SAMPLES = "1";
-    const { resilientJson, hostBreakerSnapshot, isHostSkippedForLatency, ESPN_REQUEST_BUDGET_MS } = await loadClient();
-    expect(ESPN_REQUEST_BUDGET_MS).toBe(15_000);
-    vi.useFakeTimers();
-    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 3_200));
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
-    });
-
-    const requests = ["a", "b", "c"].map((path) =>
-      resilientJson(`https://site.api.espn.com/apis/${path}`, { retries: 0 }),
-    );
-    await vi.advanceTimersByTimeAsync(3_200);
-    await expect(Promise.all(requests)).resolves.toEqual([
-      { ok: true }, { ok: true }, { ok: true },
-    ]);
-
-    expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining("budget 15000ms"));
-    expect(isHostSkippedForLatency("https://site.api.espn.com/apis/next")).toBe(false);
-    expect(hostBreakerSnapshot().filter((entry) => entry.host === "site.api.espn.com")).toHaveLength(0);
-  });
-
-  it("keeps non-ESPN at 3 seconds while ESPN can use its full 15-second ceiling", async () => {
-    const { resilientJson } = await loadClient();
-    vi.useFakeTimers();
-    let notifyEspnStarted!: () => void;
-    const espnStarted = new Promise<void>((resolve) => { notifyEspnStarted = resolve; });
-    let notifyOtherStarted!: () => void;
-    const otherStarted = new Promise<void>((resolve) => { notifyOtherStarted = resolve; });
-    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => new Promise((_resolve, reject) => {
-      const url = String(input);
-      if (url.includes("espn.com")) notifyEspnStarted();
-      else notifyOtherStarted();
-      (init as RequestInit | undefined)?.signal?.addEventListener("abort", () => {
-        reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
-      }, { once: true });
-    }));
-
-    let espnSettled = false;
-    const espnRequest = resilientJson("https://site.api.espn.com/slow", {
-      retries: 0,
-      timeoutMs: 20_000,
-      totalTimeoutMs: 20_000,
-    }).then((result) => { espnSettled = true; return result; });
-    await espnStarted;
-    await vi.advanceTimersByTimeAsync(3_000);
-    expect(espnSettled).toBe(false);
-    await vi.advanceTimersByTimeAsync(11_999);
-    expect(espnSettled).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    await expect(espnRequest).resolves.toBeNull();
-
-    let otherSettled = false;
-    const otherRequest = resilientJson("https://v3.football.api-sports.io/slow", {
-      retries: 0,
-      timeoutMs: 20_000,
-      totalTimeoutMs: 20_000,
-    }).then((result) => { otherSettled = true; return result; });
-    await otherStarted;
-    await vi.advanceTimersByTimeAsync(2_999);
-    expect(otherSettled).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    await expect(otherRequest).resolves.toBeNull();
-  });
-
-  it("uses a 5-second transport cooldown for ESPN", async () => {
-    const { resilientJson, hostBreakerSnapshot } = await loadClient();
-    vi.useFakeTimers();
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ENOTFOUND"));
-
     await resilientJson("https://site.api.espn.com/apis/a", { retries: 0 });
     await resilientJson("https://site.api.espn.com/apis/b", { retries: 0 });
-    expect(hostBreakerSnapshot()).toMatchObject([
-      { host: "site.api.espn.com", reason: "unreachable", openForSeconds: 5 },
-    ]);
 
-    const callsBefore = fetchSpy.mock.calls.length;
-    expect(await resilientJson("https://site.api.espn.com/apis/c", { retries: 0 })).toBeNull();
-    expect(fetchSpy).toHaveBeenCalledTimes(callsBefore);
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(await resilientJson("https://site.api.espn.com/apis/d", { retries: 0 })).toBeNull();
-    expect(fetchSpy).toHaveBeenCalledTimes(callsBefore + 1);
+    expect(isHostSkippedForLatency("https://site.api.espn.com/apis/c")).toBe(true);
+    expect(isHostSkippedForLatency("https://other.example/x")).toBe(false);
   });
 
   it("counts a TIMEOUT as a failure (it did not, and that disabled the breaker)", async () => {

@@ -42,7 +42,7 @@ import {
 } from "@/lib/data/historical";
 import type { CanonicalMatchStats, TeamStats } from "@/lib/data/types";
 import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
-import { ESPN_REQUEST_BUDGET_MS, resilientJson, isHostSkippedForLatency } from "@/lib/httpClient";
+import { resilientJson, isHostSkippedForLatency } from "@/lib/httpClient";
 import { rankProviders, recordProviderFailure, recordProviderSuccess } from "@/lib/providerScore";
 import { resolveCrests } from "@/lib/crests";
 
@@ -434,7 +434,7 @@ async function fetchOpenLigaDbCatalogue(): Promise<CatalogueCompetition[]> {
  */
 type EspnVerdict = "fast" | "slow" | "unusable";
 
-const ESPN_PROBE_BUDGET_MS = ESPN_REQUEST_BUDGET_MS;
+const ESPN_PROBE_BUDGET_MS = Number(process.env.ESPN_PROBE_BUDGET_MS ?? 3_000);
 
 function hostForProvider(provider: string): string {
   switch (provider) {

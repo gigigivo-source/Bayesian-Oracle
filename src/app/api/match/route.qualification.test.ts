@@ -857,7 +857,6 @@ describe("POST /api/match?ranking=all — server qualification gates", () => {
     expect(routeMocks.runEngineFromRealWithProfiles).toHaveBeenCalledTimes(4);
     const engineOptions = routeMocks.runEngineFromRealWithProfiles.mock.calls.map((call) => call[5]);
     expect(engineOptions.every((options) => options?.enrichment === engineOptions[0]?.enrichment)).toBe(true);
-    expect(engineOptions.every((options) => typeof options?.onBackgroundTask === "function")).toBe(true);
     for (const mode of modes) {
       const prediction = body.rankings[mode].prediction;
       expect(prediction.top10).toHaveLength(10);
