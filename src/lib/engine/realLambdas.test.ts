@@ -353,6 +353,50 @@ describe("buildRealLambdas — missing evidence remains null", () => {
 });
 
 describe("buildRealLambdas — observed secondary fields only", () => {
+  it("publishes total shots from canonical observations or sufficiently sampled profile means with lineage", () => {
+    const stats = canonicalStats({ shots: 14 }, { shots: 11 });
+    const trace = {
+      stats,
+      cacheKey: "shots-lineage-test",
+      attempts: [],
+      fieldSources: {
+        home: { shots: "API-Football" },
+        away: { shots: "API-Football" },
+      },
+    } as never;
+    const canonical = buildRealLambdas(fixture(), null, undefined, stats, null, trace);
+    expect(canonical.deepStats.homeShotsAvg).toBe(14);
+    expect(canonical.deepStats.awayShotsAvg).toBe(11);
+    expect(canonical.deepStats.provenance).toMatchObject({
+      homeShotsAvg: { source: "API-Football", basis: "reported-stat" },
+      awayShotsAvg: { source: "API-Football", basis: "reported-stat" },
+    });
+
+    const profileFor = (teamId: string, mean: number) => ({
+      ...profile(3, { shots: profileDist(mean, 3) }),
+      teamId,
+      providers: ["ESPN Boxscore"],
+      fieldProviders: { shots: ["ESPN Boxscore"] },
+    });
+    const sampled = buildRealLambdas(fixture(), null, {
+      home: profileFor("home", 12.5),
+      away: profileFor("away", 10.25),
+    });
+    expect(sampled.deepStats.homeShotsAvg).toBe(12.5);
+    expect(sampled.deepStats.awayShotsAvg).toBe(10.25);
+    expect(sampled.deepStats.provenance).toMatchObject({
+      homeShotsAvg: { source: "ESPN Boxscore", samples: 3, basis: "profile-mean" },
+      awayShotsAvg: { source: "ESPN Boxscore", samples: 3, basis: "profile-mean" },
+    });
+
+    const tooSmall = buildRealLambdas(fixture(), null, {
+      home: profileFor("home", 12.5),
+      away: { ...profileFor("away", 10.25), shots: profileDist(10.25, 2) },
+    });
+    expect(tooSmall.deepStats.homeShotsAvg).toBe(12.5);
+    expect(tooSmall.deepStats.awayShotsAvg).toBeNull();
+  });
+
   it("uses sampled profile values as-is and rejects profile distributions below threshold", () => {
     expect(MIN_PROFILE_SAMPLES).toBe(3);
     const accepted = buildRealLambdas(fixture(), null, {

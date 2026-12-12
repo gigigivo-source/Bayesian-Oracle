@@ -92,6 +92,16 @@ const SOURCE_CREDENTIAL_GROUPS: Partial<
   OpenFootAPI: [["OPENFOOT_API_KEY"]],
   datafc: [["DATAFCC_ENDPOINT"]],
   Highlightly: [["HIGHLIGHTLY_KEY"]],
+  Bzzoiro: [["BZOOIRO_KEY"]],
+  StrikerAPI: [["STRIKERAPI_KEY"]],
+  PitchAPI: [["PITCHAPI_KEY"]],
+  PlayerElo: [["PLAYERELO_KEY"]],
+  KickoffAPI: [["KICKOFFAPI_KEY"]],
+  FootballLeagues: [["FOOTBALLLEAGUES_KEY"]],
+  FootballMashape: [["FOOTBALL_DATA_MASHAPE_KEY"]],
+  Lumify: [["LUMIFY_KEY"]],
+  FDB4: [["FDB4_KEY"]],
+  FootyStats: [["FOOTYSTATS_KEY"]],
 };
 
 interface CachedResult {

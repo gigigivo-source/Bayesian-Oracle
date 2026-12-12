@@ -99,20 +99,16 @@ describe("StatsAggregator fallback chain", () => {
     expect(trace.fieldSources.away.xg).toBe("TheSportsDB");
   });
 
-  it("walks registered StatsBomb, FBref, and Understat when xG/shots remain unresolved", async () => {
-    const strongSources: SourceHandler["name"][] = ["StatsBomb", "FBref", "Understat"];
+  it("walks enabled FBref and Understat for unresolved xG/shots while StatsBomb stays disabled", async () => {
+    const activeSources: SourceHandler["name"][] = ["Understat", "FBref"];
     const calls: string[] = [];
     const log: string[] = [];
-    const handlers = Object.fromEntries(strongSources.map((name) => [name, {
+    const handlers = Object.fromEntries(activeSources.map((name) => [name, {
       name,
       capabilities: SOURCE_CAPABILITIES[name] ?? [],
       available: (match: MatchStatsQuery) => match.state === "post",
       fetch: async (_match: MatchStatsQuery, ctx: Parameters<SourceHandler["fetch"]>[1]) => {
         calls.push(name);
-        if (name === "StatsBomb") {
-          ctx.log("StatsBomb left xG/shots null");
-          return { home: { goals: 1 }, away: { goals: 0 } };
-        }
         if (name === "FBref") {
           ctx.log("FBref xG fallback queried while xG was unresolved");
           return { home: { xg: 1.6 }, away: { xg: 0.9 } };
@@ -124,21 +120,22 @@ describe("StatsAggregator fallback chain", () => {
     const agg = new StatsAggregator({ handlers, log: (message) => log.push(message) });
     const priority = agg.prioritySnapshot();
 
-    expect(REGISTERED_SOURCES).toEqual(expect.arrayContaining(strongSources));
-    expect(priority.indexOf("StatsBomb")).toBeLessThan(priority.indexOf("FBref"));
-    expect(priority.indexOf("FBref")).toBeLessThan(priority.indexOf("Understat"));
-    for (const source of strongSources) {
+    expect(REGISTERED_SOURCES).toEqual(expect.arrayContaining([...activeSources, "StatsBomb"]));
+    expect(priority.indexOf("Understat")).toBeLessThan(priority.indexOf("FBref"));
+    expect(priority.indexOf("FBref")).toBeLessThan(priority.indexOf("StatsBomb"));
+    for (const source of activeSources) {
       expect(SOURCE_CAPABILITIES[source]).toContain("xg");
       expect(SOURCE_CAPABILITIES[source]).toContain("shots");
     }
 
     const trace = await agg.fetchWithTrace({ ...MATCH, state: "post" }, { force: true });
     const sourceAttempts = trace.attempts
-      .filter((attempt) => strongSources.includes(attempt.source as SourceHandler["name"]))
+      .filter((attempt) => activeSources.includes(attempt.source as SourceHandler["name"]))
       .map((attempt) => attempt.source);
 
-    expect(calls).toEqual(strongSources);
-    expect(sourceAttempts).toEqual(strongSources);
+    expect(calls).toEqual(activeSources);
+    expect(sourceAttempts).toEqual(activeSources);
+    expect(trace.attempts.find((attempt) => attempt.source === "StatsBomb")?.reason).toBe("no-handler");
     expect(trace.stats?.home.xg).toBe(1.6);
     expect(trace.stats?.away.xg).toBe(0.9);
     expect(trace.stats?.home.shots).toBe(14);
@@ -356,24 +353,24 @@ describe("StatsAggregator fallback chain", () => {
 
   it("first-wins by priority: a higher-priority source cannot be overwritten", async () => {
     const high: SourceHandler = {
-      name: "SportScore",
-      capabilities: ["corners"],
-      available: () => true,
-      fetch: async () => ({ home: { corners: 12 }, away: { corners: 11 } }),
-    };
-    const low: SourceHandler = {
       name: "TheSportsDB",
       capabilities: ["corners", "goals"],
       available: () => true,
-      fetch: async () => ({ home: { corners: 1, goals: 2 }, away: { corners: 1, goals: 1 } }),
+      fetch: async () => ({ home: { corners: 12, goals: 2 }, away: { corners: 11, goals: 1 } }),
     };
-    const agg = new StatsAggregator({ handlers: { "SportScore": high, "TheSportsDB": low } });
+    const low: SourceHandler = {
+      name: "SportScore",
+      capabilities: ["corners"],
+      available: () => true,
+      fetch: async () => ({ home: { corners: 1 }, away: { corners: 1 } }),
+    };
+    const agg = new StatsAggregator({ handlers: { "SportScore": low, "TheSportsDB": high } });
     const stats = await agg.fetch(MATCH);
-    // Corners come from the higher-priority SportScore; goals filled by TheSportsDB.
+    // TheSportsDB precedes SportScore in the registered reliability order.
     expect(stats!.home.corners).toBe(12);
     expect(stats!.away.corners).toBe(11);
     expect(stats!.home.goals).toBe(2);
-    expect(stats!.metadata.source).toBe("SportScore"); // 2 fields vs 4? SportScore=2 corners, TSDB=2 goals+... tie → priority wins
+    expect(stats!.metadata.source).toBe("TheSportsDB");
   });
 });
 
@@ -520,7 +517,7 @@ describe("StatsAggregator failure attribution", () => {
       log: (m) => lines.push(m),
     });
 
-    await agg.fetchWithTrace(MATCH);
+    await agg.fetchWithTrace(MATCH, { priority: ["SportScore", "API-Football", "StatsBomb"] });
 
     expect(lines.some((l) => l.includes("— walk ") && l.includes("SportScore → API-Football"))).toBe(true);
     expect(lines.some((l) => l.includes(" SportScore → FAIL"))).toBe(true);
@@ -547,19 +544,17 @@ describe("StatsAggregator failure attribution", () => {
 // ─── Priority + readiness ────────────────────────────────────────────────────
 
 describe("StatsAggregator priority and readiness", () => {
-  it("walks sources in the documented priority order", () => {
+  it("walks sources in the documented 34-name priority order", () => {
     const priority = new StatsAggregator().prioritySnapshot();
 
-    expect(priority[0]).toBe("SportScore");
-    expect(priority[1]).toBe("API-Football");
-    expect(priority[2]).toBe("OpenFootAPI");
-    expect(priority[3]).toBe("StatsBomb");
-    // Understat (Big-5 xG) is consulted before the German-only OpenLigaDB.
+    expect(priority.slice(0, 5)).toEqual([
+      "FotMob", "TheSportsDB", "Bzzoiro", "SofaScoreExtra", "SportScore",
+    ]);
     expect(priority.indexOf("Understat")).toBeLessThan(priority.indexOf("OpenLigaDB"));
-    // Historical CSV is always the last resort.
-    expect(priority[priority.length - 1]).toBe("GitHubDatasets");
-    // Every registered source appears exactly once.
+    // Historical-only handlers remain last and disabled by the registry.
+    expect(priority.slice(-3)).toEqual(["StatsBomb", "worldcup2026", "GitHubDatasets"]);
     expect(new Set(priority).size).toBe(priority.length);
+    expect(priority).toHaveLength(34);
   });
 
   it("exposes per-source env readiness without touching the network", () => {
@@ -595,11 +590,15 @@ describe("StatsAggregator priority and readiness", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("registers the full twelve-source chain and gates historical/scope-specific handlers", () => {
+  it("registers the full 34-source manifest and gates disabled/scope-specific handlers", () => {
     expect(REGISTERED_SOURCES).toEqual([
-      "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",
-      "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
-      "GitHubDatasets",
+      "FotMob", "TheSportsDB", "Bzzoiro", "SofaScoreExtra", "SportScore",
+      "FootballStandings", "ClubElo", "Open-Meteo", "ASA Public", "MoviOdds",
+      "Oddsmagnet", "OddsBench", "livescoreFootball", "FootballVideos", "StrikerAPI",
+      "PitchAPI", "PlayerElo", "KickoffAPI", "FootballLeagues", "FootyStats", "Lumify",
+      "FDB4", "FootballMashape", "Transfermarkt", "API-Football", "OpenFootAPI",
+      "Highlightly", "Understat", "FBref", "OpenLigaDB", "datafc", "StatsBomb",
+      "worldcup2026", "GitHubDatasets",
     ]);
     expect(SOURCE_CAPABILITIES?.Understat).toContain("shots");
     expect(SOURCE_CAPABILITIES?.OpenLigaDB).toEqual(["goals", "goalsConceded", "cleanSheet"]);
@@ -615,7 +614,7 @@ describe("StatsAggregator priority and readiness", () => {
 
     expect(englishPre["StatsBomb"].registered).toBe(true);
     expect(englishPre["StatsBomb"].applicable).toBe(false);
-    expect(englishPost["StatsBomb"].applicable).toBe(true);
+    expect(englishPost["StatsBomb"].applicable).toBe(false);
     expect(englishPre["Understat"].applicable).toBe(true);
     expect(englishPost["Understat"].applicable).toBe(true);
     expect(germanPre["Understat"].applicable).toBe(true);
@@ -623,7 +622,7 @@ describe("StatsAggregator priority and readiness", () => {
     expect(germanPost["OpenLigaDB"].applicable).toBe(true);
     expect(englishPost["OpenLigaDB"].applicable).toBe(false);
     expect(worldCupPost.worldcup2026.registered).toBe(true);
-    expect(worldCupPost.worldcup2026.applicable).toBe(true);
+    expect(worldCupPost.worldcup2026.applicable).toBe(false);
     expect(englishPost.worldcup2026.applicable).toBe(false);
 
     // FBref is registered for mapped leagues; pre-match fixtures use its
@@ -632,13 +631,20 @@ describe("StatsAggregator priority and readiness", () => {
     expect(englishPre.FBref.applicable).toBe(true);
     expect(englishPost.FBref.registered).toBe(true);
     expect(englishPost.FBref.applicable).toBe(true);
-    // GitHubDatasets is active in the 12-source registry, but this 2026 fixture
-    // is outside the published historical seasons and is skipped without I/O.
+    // Historical-only handlers remain registered for manifest compatibility,
+    // but all three are disabled for every fixture until explicitly re-enabled.
     expect(englishPre.GitHubDatasets.registered).toBe(true);
     expect(englishPre.GitHubDatasets.applicable).toBe(false);
     expect(englishPost.GitHubDatasets.registered).toBe(true);
     expect(englishPost.GitHubDatasets.applicable).toBe(false);
-    expect(historicalPost.GitHubDatasets.applicable).toBe(true);
+    expect(historicalPost.GitHubDatasets.applicable).toBe(false);
+
+    // New provider scaffolds fail closed and declare no canonical capabilities.
+    expect(SOURCE_CAPABILITIES?.FotMob).toEqual([]);
+    expect(SOURCE_CAPABILITIES?.ClubElo).toEqual([]);
+    expect(englishPre.FotMob.registered).toBe(true);
+    expect(englishPre.FotMob.applicable).toBe(false);
+    expect(englishPre.ClubElo.applicable).toBe(false);
   });
 });
 

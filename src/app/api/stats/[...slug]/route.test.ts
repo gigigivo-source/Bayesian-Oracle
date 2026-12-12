@@ -5,6 +5,7 @@ vi.mock("@/lib/apiAuth", () => ({
 }));
 
 import { resetOracleStatsServiceForTests } from "@/lib/data/oracleStatsService";
+import { REGISTERED_SOURCES } from "@/lib/data/sources";
 import { GET } from "./route";
 
 const API_FOOTBALL_RESPONSE = {
@@ -115,7 +116,8 @@ describe("GET /api/stats/{leagueSlug}/{eventId} — Universal Ask integration", 
     ]);
     expect(firstBody.version).toBe(2);
     expect(firstBody.initialDeadlineExpired).toBe(false);
-    expect(firstBody.sourcePriority).toHaveLength(12);
+    expect(firstBody.sourcePriority).toEqual(REGISTERED_SOURCES);
+    expect(firstBody.sourcePriority).toHaveLength(34);
     expect(firstBody.attempts.find(({ source }) => source === "API-Football")).toMatchObject({
       status: "ok",
     });
@@ -142,15 +144,15 @@ describe("GET /api/stats/{leagueSlug}/{eventId} — Universal Ask integration", 
     };
 
     expect(response.status).toBe(200);
+    const hintedPriority = ["Understat", ...REGISTERED_SOURCES.filter((source) => source !== "Understat")];
     expect(body.cacheKey).toBe(
       "stats:eng.1:apif:88001:post:asof:2026-08-21T19%3A00%3A00Z:" +
         "team:eng-1:arsenal:team:eng-1:chelsea:priority:" +
-        "Understat,SportScore,API-Football,OpenFootAPI,StatsBomb,datafc,worldcup2026," +
-        "FBref,TheSportsDB,OpenLigaDB,Highlightly,GitHubDatasets",
+        hintedPriority.join(","),
     );
     expect(body.sourcePriority[0]).toBe("Understat");
     expect(body.sourceReadiness[0]).toMatchObject({ source: "Understat", priority: 0 });
-    expect(body.sourceReadiness).toHaveLength(12);
+    expect(body.sourceReadiness).toHaveLength(34);
     // A priority hint reorders the full source chain; API-Football remains eligible.
     expect(body.stats.home.xg).toBe(1.42);
   });
