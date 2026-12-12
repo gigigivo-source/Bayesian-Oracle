@@ -69,13 +69,7 @@ export interface PickExplanation {
 /** @alias for PickExplanation — kept for backward compatibility */
 export type MarketExplanation = PickExplanation;
 
-export type AdvancedMetricKey =
-  | "team_xG"
-  | "team_xGA"
-  | "shots_on_target"
-  | "goals"
-  | "shots"
-  | "form";
+export type AdvancedMetricKey = "team_xG" | "team_xGA" | "shots_on_target";
 
 export interface AdvancedMetricEvidence {
   metric: AdvancedMetricKey;

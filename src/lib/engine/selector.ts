@@ -280,46 +280,6 @@ export function isRankingExcluded(m: Market): boolean {
   return (RANKING_EXCLUDED_FAMILIES as readonly string[]).includes(m.family);
 }
 
-/** Emit the concrete market-level causes when a ranking stage has no candidates. */
-function logNoQualifiedMarkets(
-  mode: string,
-  markets: readonly Market[],
-  gaps: readonly string[],
-): void {
-  const reasons = new Map<string, { count: number; markets: Array<{ id: string; name: string; family: string }> }>();
-  const recordReason = (reason: string, market?: Market) => {
-    const current = reasons.get(reason) ?? { count: 0, markets: [] };
-    current.count++;
-    if (market && current.markets.length < 5) {
-      current.markets.push({ id: market.id, name: market.name, family: market.family });
-    }
-    reasons.set(reason, current);
-  };
-
-  if (markets.length === 0) {
-    recordReason("No markets were generated for the selector.");
-  } else {
-    for (const market of markets) {
-      if (market.rejected) {
-        recordReason(
-          market.rejectReason?.trim() || "Market was marked rejected without a rejectReason.",
-          market,
-        );
-      } else if (isRankingExcluded(market)) {
-        recordReason(`Ranking-excluded family: ${market.family}.`, market);
-      } else {
-        recordReason("Market did not survive the selector's rankability stage.", market);
-      }
-    }
-  }
-
-  console.warn(`[selector][rejection] ${mode}: No qualified markets to rank.`, {
-    inputMarketCount: markets.length,
-    rejectionReasons: [...reasons].map(([reason, detail]) => ({ reason, ...detail })),
-    gaps: [...gaps],
-  });
-}
-
 const GIANT_CLUBS = new Set([
   "Real Madrid",
   "Barcelona",
@@ -2133,7 +2093,6 @@ export function selectTopPicksClassic(
   const rankable = scored.filter((s) => !isRankingExcluded(s.market));
 
   if (rankable.length === 0) {
-    logNoQualifiedMarkets("A Classic", markets, [...gapLog]);
     return EMPTY_SELECTION("No qualified markets to rank.", [...gapLog]);
   }
 
@@ -3441,7 +3400,6 @@ export function rankNew(
   const rankable = scored.filter((s) => !isRankingExcluded(s.market));
 
   if (rankable.length === 0) {
-    logNoQualifiedMarkets("B 12-Factor", markets, [...gapLog]);
     return EMPTY_SELECTION("No qualified markets to rank.", [...gapLog]);
   }
 
@@ -3836,7 +3794,6 @@ export function rankHybrid(
   const rankable = scored.filter((s) => !isRankingExcluded(s.market));
 
   if (rankable.length === 0) {
-    logNoQualifiedMarkets("C Hybrid", markets, [...gapLog]);
     return EMPTY_SELECTION("No qualified markets to rank.", [...gapLog]);
   }
 
@@ -4176,14 +4133,6 @@ export function rankConsensus(
   ]);
 
   if (candidateIds.size === 0) {
-    logNoQualifiedMarkets("D Consensus", markets, [
-      `A Classic: ${resultA.skipped ?? "no rankable markets produced"}`,
-      `B 12-Factor: ${resultB.skipped ?? "no rankable markets produced"}`,
-      `C Hybrid: ${resultC.skipped ?? "no rankable markets produced"}`,
-      ...(resultA.gaps ?? []),
-      ...(resultB.gaps ?? []),
-      ...(resultC.gaps ?? []),
-    ]);
     return EMPTY_SELECTION("No ranked markets available from A, B or C for consensus.", [
       ...(resultA.gaps ?? []),
       ...(resultB.gaps ?? []),

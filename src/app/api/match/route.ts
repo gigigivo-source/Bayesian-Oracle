@@ -21,20 +21,16 @@ import { LEAGUE_MAP } from "@/lib/leagues";
 import { withMonitoring } from "@/lib/monitoring";
 import { simulateMatch } from "@/lib/data/monteCarlo";
 import { getRhoForLeague } from "@/lib/data/dixonColes";
-import type { DeepStatsValueKey, DeepStatsVector, PredictionQualification } from "@/lib/engine/types";
-import {
-  assessAdvancedMetricQualification,
-  hasTrustedRealDeepStatValue,
-} from "@/lib/engine/qualification";
+import type { DeepStatsVector, PredictionQualification } from "@/lib/engine/types";
+import { assessAdvancedMetricQualification } from "@/lib/engine/qualification";
 import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
 import { fetchRealMatchEnrichment, mergeMarketOdds, missingOddsSides, type RealMatchEnrichment } from "@/lib/data/matchEnrichment";
 
 export const dynamic = "force-dynamic";
-/** Keep the platform ceiling at 60 seconds and reserve five seconds for finalization. */
+/** Application-level cutoff returns partial data at 15 seconds; this is the platform hard ceiling. */
 export const maxDuration = 60;
 
-const MATCH_ROUTE_DEADLINE_MS = 55_000;
-const MODE_FINALIZATION_GRACE_MS = 4_000;
+const MATCH_ROUTE_DEADLINE_MS = ESPN_REQUEST_BUDGET_MS;
 
 type RouteFieldStatus = "complete" | "deferred" | "failed";
 interface RouteFieldLifecycle {
@@ -249,7 +245,6 @@ async function runEngineForMode(
   enrichment: RealMatchEnrichment,
   signal?: AbortSignal,
   onBackgroundTask?: (task: Promise<void>) => void,
-  statsDeadlineMs?: number,
 ): Promise<EngineResult> {
   return runEngineFromRealWithProfiles(
     fixture,
@@ -257,7 +252,7 @@ async function runEngineForMode(
     liveStats,
     rankingMode,
     undefined,
-    { signal, enrichment, onBackgroundTask, statsDeadlineMs },
+    { signal, enrichment, onBackgroundTask },
   );
 }
 
@@ -663,7 +658,7 @@ const POST_MATCH_ONLY_FIELDS = ["cleanSheet"] as const;
  * Pre-match fields the Top-10 banner gate inspects. These are real canonical
  * observations or sufficiently sampled team-profile means (xG, goals, shots,
  * SOT, corners, goals conceded, cards, fouls). Partial real coverage is
- * accepted: two populated home/away fields are enough; missing values stay null.
+ * accepted: the gate requires ≥ 50% of the 16 home/away slots; other safeguards remain.
  */
 const PRE_MATCH_GATE_FIELDS: readonly StatKey[] = [
   "xg",
@@ -676,8 +671,8 @@ const PRE_MATCH_GATE_FIELDS: readonly StatKey[] = [
   "fouls",
 ];
 
-/** Minimum real home/away stat fields required for a partial Top-10 response. */
-const TOP10_MIN_REAL_FIELDS = 2;
+/** Fraction of applicable (pre-match or in/post) slots that must be filled. */
+const TOP10_COMPLETENESS_THRESHOLD = 0.5;
 
 interface Top10FieldInspection {
   present: number;
@@ -737,39 +732,8 @@ function deepStatsFieldValue(
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function deepStatsValueKey(side: "home" | "away", field: StatKey | "cleanSheet"): DeepStatsValueKey | null {
-  const fields: Partial<Record<StatKey | "cleanSheet", DeepStatsValueKey>> = side === "home"
-    ? {
-        xg: "homeXg",
-        xga: "homeXga",
-        goals: "homeGfAvg",
-        goalsConceded: "homeGaAvg",
-        shots: "homeShotsAvg",
-        shotsOnTarget: "homeSotAvg",
-        corners: "homeCornersAvg",
-        yellowCards: "homeCardsAvg",
-        fouls: "homeFoulsAvg",
-        possession: "homePossessionPct",
-      }
-    : {
-        xg: "awayXg",
-        xga: "awayXga",
-        goals: "awayGfAvg",
-        goalsConceded: "awayGaAvg",
-        shots: "awayShotsAvg",
-        shotsOnTarget: "awaySotAvg",
-        corners: "awayCornersAvg",
-        yellowCards: "awayCardsAvg",
-        fouls: "awayFoulsAvg",
-        possession: "awayPossessionPct",
-      };
-  return fields[field] ?? null;
-}
-
 function teamFieldFilled(stats: DeepStatsVector, side: "home" | "away", field: StatKey | "cleanSheet"): boolean {
-  const key = deepStatsValueKey(side, field);
-  return key !== null && deepStatsFieldValue(stats, side, field) !== null &&
-    hasTrustedRealDeepStatValue(stats, key);
+  return deepStatsFieldValue(stats, side, field) !== null;
 }
 
 /**
@@ -778,7 +742,7 @@ function teamFieldFilled(stats: DeepStatsVector, side: "home" | "away", field: S
  *
  * Pre-match: 8 core fields × 2 teams = 16 slots; cleanSheet (and any other
  * post-match-only field) is excluded. In/post: every per-match numeric field
- * plus cleanSheet. Pass mark is two populated real-stat slots.
+ * plus cleanSheet. Pass mark is ≥ 50% of those slots — not 100%.
  */
 function inspectTop10CriteriaFields(
   stats: DeepStatsVector | null,
@@ -818,8 +782,9 @@ function inspectTop10CriteriaFields(
     }
   }
 
+  const ratio = total === 0 ? 0 : present / total;
   const quality: PredictionDataQuality =
-    present >= TOP10_MIN_REAL_FIELDS ? "Real" : present > 0 ? "Mixed" : "Synthetic";
+    ratio >= TOP10_COMPLETENESS_THRESHOLD ? "Real" : present > 0 ? "Mixed" : "Synthetic";
 
   return { present, total, missing, quality, preMatch };
 }
@@ -844,12 +809,12 @@ function logTop10CriteriaGate(inspection: Top10FieldInspection): void {
   const fieldLabel = inspection.preMatch ? "pre-match fields" : "fields";
   if (inspection.quality === "Real") {
     console.log(
-      `[Match] top10Criteria gate: accepted (${inspection.present}/${inspection.total} ${fieldLabel} present)`,
+      `[Match] top10Criteria accepted: ${inspection.present}/${inspection.total} ${fieldLabel} present`,
     );
     return;
   }
   console.log(
-    `[Match] top10Criteria gate: rejected (${inspection.present}/${inspection.total} ${fieldLabel} present; missing [${inspection.missing.join(", ")}])`,
+    `[Match] top10Criteria rejected: missing fields [${inspection.missing.join(", ")}]`,
   );
 }
 
@@ -926,8 +891,9 @@ function buildTop10Criteria(
   rankingMode: RankingMode,
   inspection?: Top10FieldInspection,
 ): Top10CriteriaPrediction {
-  // Partial real coverage is accepted once two applicable home/away fields
-  // are present. Mixed/Synthetic means the gate failed — log missing fields.
+  // The banner may only claim a prediction when ≥ 50% of the applicable
+  // (pre-match or in/post) fields are present. Mixed/Synthetic means the
+  // gate failed — log the exact missing field names.
   if (dataQuality !== "Real") {
     const missing = inspection?.missing ?? [];
     const reason = missing.length
@@ -1058,7 +1024,6 @@ function applyApiPickQualification<T extends EngineResult>(
   const advancedMetrics = prediction.qualification?.advancedMetrics ?? assessAdvancedMetricQualification({
     statsFieldLifecycle: prediction.statsFieldLifecycle,
     deepStats: prediction.deepStats,
-    lambdaStatuses: prediction.lambdaStatuses,
   });
   const primaryTop1 = prediction.top1[0];
   const primaryInputEvidenceEligible = Boolean(
@@ -1071,6 +1036,7 @@ function applyApiPickQualification<T extends EngineResult>(
     !primaryTop1.rejected &&
     !prediction.registryFallback &&
     !prediction.rankOnlyRanking &&
+    !prediction.match.fallbackMode &&
     top10Criteria.dataQuality === "Real" &&
     advancedMetrics.qualifies,
   );
@@ -1089,7 +1055,7 @@ function applyApiPickQualification<T extends EngineResult>(
         ? "This market lacks observed or form-derived lambda lineage."
         : null,
       top10Criteria.dataQuality !== "Real" ? "The route-level Top-10 stats-coverage gate is not Real." : null,
-      !advancedMetrics.qualifies ? `Real-stat evidence threshold not met: ${advancedMetrics.reason}` : null,
+      !advancedMetrics.qualifies ? `Advanced-stat threshold not met: ${advancedMetrics.reason}` : null,
       pick.rejected ? `Market quality gate rejected this pick: ${pick.rejectReason ?? "insufficient confidence evidence"}.` : null,
       pick.id !== primaryTop1?.id ? "Only the primary Top-1 may be betting-qualified." : null,
     ].filter((reason): reason is string => reason !== null);
@@ -1355,72 +1321,48 @@ async function handlePostWithDeadline(req: Request, budget: RouteDeadline): Prom
     modes,
     sharedEnrichmentAttempts: sharedEnrichment.attempts.length,
   });
-  let acceptLateModeResults = true;
-  const modeTasks = modes.map(async (mode): Promise<void> => {
-    const modeStartedAt = Date.now();
-    console.log("[DIAGNOSTIC] /api/match engine mode started", { eventId: fixture.id, mode });
-    try {
-      const result = await runEngineForMode(
-        fixture,
-        summary,
-        liveStats,
-        mode,
-        sharedEnrichment,
-        budget.signal,
-        (task) => after(() => task),
-        budget.remainingMs(),
-      );
-      // The shared signal stops new provider work at 55 seconds. A mode that
-      // finishes during finalization still contains useful markets built from
-      // already-acquired real data, so do not discard it just because the
-      // request signal has fired.
-      if (acceptLateModeResults) predictions.set(mode, result);
-      console.log("[DIAGNOSTIC] /api/match engine mode completed", {
-        eventId: fixture.id,
-        mode,
-        durationMs: Date.now() - modeStartedAt,
-        marketCount: result.markets.length,
-        top10Count: result.top10.length,
-        hasDeepStats: Boolean(result.deepStats),
-        partialAfterDeadline: budget.signal.aborted,
-      });
-    } catch (error) {
-      if (acceptLateModeResults) failedModes.add(mode);
-      console.error("[DIAGNOSTIC] /api/match engine mode failed", {
-        eventId: fixture.id,
-        mode,
-        durationMs: Date.now() - modeStartedAt,
-        error,
-      });
-    }
-  });
-  const modeWork = Promise.all(modeTasks);
-  const modesOutcome = await budget.run(async () => {
-    await modeWork;
+  const modesOutcome = await budget.run(async (signal) => {
+    await Promise.all(modes.map(async (mode) => {
+      const modeStartedAt = Date.now();
+      console.log("[DIAGNOSTIC] /api/match engine mode started", { eventId: fixture.id, mode });
+      try {
+        const result = await runEngineForMode(
+          fixture,
+          summary,
+          liveStats,
+          mode,
+          sharedEnrichment,
+          signal,
+          (task) => after(() => task),
+        );
+        if (signal.aborted) return;
+        predictions.set(mode, result);
+        console.log("[DIAGNOSTIC] /api/match engine mode completed", {
+          eventId: fixture.id,
+          mode,
+          durationMs: Date.now() - modeStartedAt,
+          marketCount: result.markets.length,
+          top10Count: result.top10.length,
+          hasDeepStats: Boolean(result.deepStats),
+        });
+      } catch (error) {
+        if (!signal.aborted) failedModes.add(mode);
+        console.error("[DIAGNOSTIC] /api/match engine mode failed", {
+          eventId: fixture.id,
+          mode,
+          durationMs: Date.now() - modeStartedAt,
+          error,
+        });
+      }
+    }));
     return true;
   }, false);
-  if (modesOutcome.status === "deferred" && predictions.size < modes.length) {
-    // Providers have already been aborted by the global deadline. Allow only a
-    // short local finalization window for selectors to turn the partial stats,
-    // form, and odds snapshot into real-data-only markets.
-    let graceTimer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      modeWork,
-      new Promise<void>((resolve) => {
-        graceTimer = setTimeout(resolve, MODE_FINALIZATION_GRACE_MS);
-      }),
-    ]);
-    if (graceTimer) clearTimeout(graceTimer);
-    acceptLateModeResults = false;
-  }
   for (const mode of modes) {
     fields.ranking_modes[mode] = predictions.has(mode)
       ? routeFieldLifecycle("complete")
-      : failedModes.has(mode)
-        ? routeFieldLifecycle("failed")
-        : modesOutcome.status === "deferred"
-          ? routeFieldLifecycle("deferred")
-          : routeFieldLifecycle("failed");
+      : modesOutcome.status === "deferred"
+        ? routeFieldLifecycle("deferred")
+        : routeFieldLifecycle("failed");
   }
   console.log("[DIAGNOSTIC] /api/match engine mode stage returned", {
     eventId: fixture.id,

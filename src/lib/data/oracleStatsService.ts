@@ -135,7 +135,7 @@ export interface OracleStatsFetchOptions {
   priority?: readonly string[];
   /** Bypass the result cache for explicit refresh operations. */
   force?: boolean;
-  /** Initial-response deadline; individual adapters have a 15-second hard cap. */
+  /** Initial-response deadline; all adapters still have a 3000 ms hard cap. */
   global_deadline_ms?: number;
   /** Return after the first validated provider observation instead of waiting for completion. */
   return_initial_on_first_result?: boolean;

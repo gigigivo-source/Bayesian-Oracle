@@ -200,7 +200,7 @@ describe("MatchDetail null-safe rendering", () => {
     expect(text).toContain("N/A (All eligible sources exhausted)");
     expect(text).toContain("Pending (Time budget expired, enriching in background)");
     expect(text).toContain("RANK-ONLY / LOW CONFIDENCE");
-    expect(text).toContain("0/6 real-stat categories observed; 1 required. No eligible real xG, xGA, goals, shots, shots-on-target, or form provenance was reported.");
+    expect(text).toContain("0/3 qualifying observed metrics; 2 required. No eligible live/Python-scraper provenance was reported.");
     expect(text).not.toContain("NaN");
     expect(text).not.toContain("Top 1: —");
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
@@ -217,11 +217,11 @@ describe("MatchDetail null-safe rendering", () => {
     expect(container?.textContent).not.toContain("NaN");
   });
 
-  it("qualifies only the primary Top-1 when real-stat categories are observed from eligible sources", async () => {
+  it("qualifies only the primary Top-1 when two of three advanced metrics are observed from eligible sources", async () => {
     const lifecycle = {
       ...MOCK_ORACLE_FIELD_LIFECYCLE,
       team_xG: observedLifecycleField("team_xG", "API-Football"),
-      team_xGA: observedLifecycleField("team_xGA", "soccerdata", "python_scraper"),
+      team_xGA: observedLifecycleField("team_xGA", "OpenFootAPI", "python_scraper"),
     } as unknown as EngineResult["statsFieldLifecycle"];
     const primaryPick = {
       ...missingDataPick,
@@ -276,7 +276,7 @@ describe("MatchDetail null-safe rendering", () => {
     const rankedBadges = Array.from(container?.querySelectorAll<HTMLElement>("#sec-top-10 [data-testid='pick-qualification-badge']") ?? []);
     expect(primaryBadge?.dataset.qualification).toBe("betting-qualified");
     expect(rankedBadges.map((badge) => badge.dataset.qualification)).toEqual(["betting-qualified", "rank-only"]);
-    expect(container?.textContent).toContain("2/6 real-stat categories observed; 1 required: team_xG (API-Football [live]); team_xGA (soccerdata [python_scraper])");
+    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required: team_xG (API-Football [live]); team_xGA (OpenFootAPI [python_scraper])");
     expect(container?.textContent).toContain("BETTING-QUALIFIED");
     expect(container?.textContent).toContain("RANK-ONLY / LOW CONFIDENCE");
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
@@ -286,7 +286,7 @@ describe("MatchDetail null-safe rendering", () => {
     const lifecycle = {
       ...MOCK_ORACLE_FIELD_LIFECYCLE,
       team_xG: observedLifecycleField("team_xG", "API-Football"),
-      team_xGA: observedLifecycleField("team_xGA", "soccerdata", "python_scraper"),
+      team_xGA: observedLifecycleField("team_xGA", "OpenFootAPI", "python_scraper"),
     } as unknown as EngineResult["statsFieldLifecycle"];
     const unqualifiedPick = {
       ...missingDataPick,
@@ -321,10 +321,10 @@ describe("MatchDetail null-safe rendering", () => {
 
     const badge = container?.querySelector<HTMLElement>("#sec-top-pick [data-testid='pick-qualification-badge']");
     expect(badge?.dataset.qualification).toBe("rank-only");
-    expect(container?.textContent).toContain("2/6 real-stat categories observed; 1 required");
+    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required");
   });
 
-  it("does not promote a pick without explicit server qualification even when real evidence exists", async () => {
+  it("keeps a Real-quality Top-1 rank-only when only one eligible metric is observed", async () => {
     const lifecycle = {
       ...MOCK_ORACLE_FIELD_LIFECYCLE,
       team_xG: observedLifecycleField("team_xG", "API-Football"),
@@ -372,11 +372,11 @@ describe("MatchDetail null-safe rendering", () => {
 
     const badge = container?.querySelector<HTMLElement>("#sec-top-pick [data-testid='pick-qualification-badge']");
     expect(badge?.dataset.qualification).toBe("rank-only");
-    expect(container?.textContent).toContain("1/6 real-stat categories observed; 1 required: xG (API-Football [live])");
-    expect(container?.textContent).toContain("The server did not mark this primary Top-1 as betting-qualified.");
+    expect(container?.textContent).toContain("1/3 qualifying observed metrics; 2 required: xG (API-Football [live])");
+    expect(container?.textContent).toContain("Deep-stat threshold not met");
   });
 
-  it("accepts directly reported shots-on-target as real-stat evidence", async () => {
+  it("accepts directly reported shots-on-target as the third advanced metric", async () => {
     const lifecycle = {
       ...MOCK_ORACLE_FIELD_LIFECYCLE,
       team_xG: observedLifecycleField("team_xG", "API-Football"),
@@ -438,7 +438,7 @@ describe("MatchDetail null-safe rendering", () => {
 
     const badge = container?.querySelector<HTMLElement>("#sec-top-pick [data-testid='pick-qualification-badge']");
     expect(badge?.dataset.qualification).toBe("betting-qualified");
-    expect(container?.textContent).toContain("2/6 real-stat categories observed; 1 required: team_xG (API-Football [live]); shots_on_target (API-Football [live reported-stat])");
+    expect(container?.textContent).toContain("2/3 qualifying observed metrics; 2 required: team_xG (API-Football [live]); shots_on_target (API-Football [live reported-stat])");
   });
 
   it("does not display a rejected registry market as Top-1", async () => {
@@ -562,12 +562,12 @@ describe("MatchDetail null-safe rendering", () => {
     };
 
     expect(rowValues("Expected Goals (xG)")).toEqual(["N/A", "N/A"]);
-    expect(rowValues("Expected Goals Against (xGA)")).toEqual(["N/A", "N/A"]);
+    expect(rowValues("Expected Goals Against (xGA)")).toEqual(["Pending", "Pending"]);
     expect(rowValues("Goals Scored / Conceded per 90")).toEqual([
-      "N/A / N/A",
-      "N/A / N/A",
+      "Pending / N/A",
+      "Pending / N/A",
     ]);
-    expect(rowValues("SOT per match")).toEqual(["N/A", "N/A"]);
+    expect(rowValues("SOT per match")).toEqual(["Not reported", "Not reported"]);
     expect(rowValues("Corners per match")).toEqual(["N/A", "N/A"]);
   });
 });

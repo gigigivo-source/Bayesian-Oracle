@@ -101,7 +101,7 @@ const BZOOIRO_BASE = (() => {
   const raw = (process.env.BZOOIRO_BASE ?? "https://sports.bzzoiro.com/api/v2").trim();
   return raw.replace(/\/+$/, "");
 })();
-const TIMEOUT_MS = 15_000;
+const TIMEOUT_MS = 8000;
 const PAGE_LIMIT = 200; // API max
 const CACHE_TTL_MS = 30 * 60 * 1000; // event/fixture lists are safe to reuse within a scan window
 /** First attempt: kickoff date ±2 days. */

@@ -97,21 +97,18 @@ Also in the shared HTTP client:
 
 | Variable | Default | What it does |
 |---|---|---|
-| `HTTP_HOST_FAILURE_THRESHOLD` | `5` | Consecutive transport failures before a host is short-circuited. |
+| `HTTP_HOST_FAILURE_THRESHOLD` | `2` | Consecutive transport failures before a host is short-circuited. |
 | `HTTP_HOST_OPEN_MS` | `60000` | How long a short-circuited host stays skipped. |
-| `HTTP_TIMEOUT_MS` | `15000` | Default per-attempt timeout for non-ESPN sources. |
-| `HTTP_TOTAL_TIMEOUT_MS` | `15000` | Default total-call timeout for non-ESPN sources. |
-| `HTTP_HARD_TIMEOUT_MS` | `15000` | **Hard ceiling** for non-ESPN requests, including the response body. |
-| ESPN request budget | `30000` | ESPN's explicit per-request and total-call ceiling. |
+| `HTTP_HARD_TIMEOUT_MS` | `3000` | **Hard ceiling.** No single request may exceed this — headers OR body. Enforced, not advisory. |
 | `HTTP_LATENCY_BUDGET_MS` | `2500` | A host that CONSISTENTLY answers slower than this is skipped like a dead one. |
 | `HTTP_LATENCY_SAMPLES` | `3` | Consecutive successful-but-slow calls before a host is demoted. |
 
 ### The hard ceiling (what actually enforces the timeout)
 
-`HTTP_HARD_TIMEOUT_MS` is a **flat cap on one non-ESPN request**, applied to the
-socket and response body together. ESPN has a separate 30-second hard budget.
-A caller may request a lower timeout; no request can exceed its host's hard
-ceiling, while shorter route deadlines remain in force.
+`HTTP_HARD_TIMEOUT_MS` is a **flat, non-negotiable cap on one request**, applied
+to the socket and the response body together. A caller may pass a lower
+`timeoutMs`; nothing may raise it above the ceiling without naming the number
+explicitly, which keeps the exception visible in review.
 
 Prove it on your device with the harness (no keys needed):
 
@@ -123,10 +120,9 @@ It starts a deliberately slow server and asserts real behaviour:
 
 ```
 PASS  fast request succeeds  —  59ms
-PASS  slow headers aborted at test ceiling  —  3004ms (test ceiling 3000ms, server delays 5000ms)
-PASS  slow body aborted at test ceiling  —  3001ms (headers instant, body drips for 5000ms)
-PASS  breaker remains closed after 4 of five failures  —  failure 4 recorded
-PASS  five timeouts trip the breaker and the sixth call is skipped  —  five dials, open=true, skipped call=0ms (no dial)
+PASS  slow headers aborted at ceiling  —  3004ms (ceiling 3000ms, server delays 5000ms)
+PASS  slow body aborted at ceiling  —  3001ms (headers instant, body drips for 5000ms)
+PASS  two timeouts trip the breaker and the third call is skipped  —  dials 3001ms + 3002ms, open=true, skipped call=0ms (no dial)
 ```
 
 ### Slow is not the same as dead
@@ -170,7 +166,7 @@ longer consume the entire sweep and starve the fallbacks:
 | Team crests | 0 of 168, 101s on device | **168 of 168**, +0ms |
 | `/api/value-bets` | `500 {"error":"Failed"}` | **503** naming the cause |
 
-At the time of that measurement, the 48.4s was almost entirely waiting on hosts that never answered: UEFA sweep 29.6s, discovery 8.3s, fallbacks 8.6s. Runtime defaults have since changed: ordinary source calls are capped at 15 seconds, ESPN at 30 seconds, and the HTTP host breaker opens after five consecutive transport failures.
+The 48.4s was almost entirely waiting on hosts that never answered: UEFA sweep 29.6s, discovery 8.3s, fallbacks 8.6s. Each dead host was retried 3× × 6s, up to 12s per call, and nothing remembered it was dead. The host breaker fixes that once for every endpoint.
 
 ### Crests: why 778 requests is now zero
 

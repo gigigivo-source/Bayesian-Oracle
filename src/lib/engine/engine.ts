@@ -285,11 +285,9 @@ function assemble(
   // and preserves their original rejection flags as Rank-Only.
   const selection = selectTopPicks(markets, lam, match.homeTeam, match.awayTeam, confidenceMap, selectionOptions);
   const { top10, top5, top3, top1 } = selection;
-  const displayStatuses = realStatuses ? realLambdaDisplayStatuses(realStatuses) : undefined;
   const advancedMetricQualification = assessAdvancedMetricQualification({
     statsFieldLifecycle,
     deepStats,
-    lambdaStatuses: displayStatuses,
   });
   const primaryTop1 = top1[0];
   const primaryTop1BettingQualified = Boolean(
@@ -298,6 +296,7 @@ function assemble(
     !primaryTop1.rejected &&
     !selection.registryFallback &&
     !selection.rankOnlyRanking &&
+    !match.fallbackMode &&
     advancedMetricQualification.qualifies,
   );
   for (const pick of top10) {
@@ -314,7 +313,7 @@ function assemble(
         ? "This market lacks observed or form-derived lambda lineage."
         : null,
       !advancedMetricQualification.qualifies
-        ? `Real-stat evidence threshold not met: ${advancedMetricQualification.reason}`
+        ? `Advanced-stat threshold not met: ${advancedMetricQualification.reason}`
         : null,
       pick.rejected ? `Market quality gate rejected this pick: ${pick.rejectReason ?? "insufficient confidence evidence"}.` : null,
       pick.id !== primaryTop1?.id ? "Only the primary Top-1 can be betting-qualified." : null,
@@ -322,7 +321,7 @@ function assemble(
     pick.qualification = {
       status: bettingQualified ? "betting-qualified" : "rank-only",
       reason: bettingQualified
-        ? `Primary Top-1 passed the market and real-stat evidence gates: ${advancedMetricQualification.reason}`
+        ? `Primary Top-1 passed the market gate and advanced-stat threshold: ${advancedMetricQualification.reason}`
         : reasons.join(" ") || "Rank-only display; not betting approval.",
     };
   }
@@ -373,6 +372,7 @@ function assemble(
     "P(Penalty)":        roundNullable(lam.penaltyProb, 3),
   };
   const lambdas = realLam ? realLambdaDisplay(realLam) : legacyLambdas;
+  const displayStatuses = realStatuses ? realLambdaDisplayStatuses(realStatuses) : undefined;
 
   return {
     match, input, lambdas, scoreGrid, deepStats, agents: AGENTS,
@@ -628,7 +628,6 @@ function fetchStatsOnce(
   fx: FixtureLite,
   signal?: AbortSignal,
   onBackgroundTask?: (task: Promise<void>) => void,
-  globalDeadlineMs?: number,
 ): Promise<OracleStatsFetchResult> {
   const key = `${fx.leagueSlug}|${fx.id}|${fx.state ?? ""}`;
   const entries = statsInFlight.get(key) ?? [];
@@ -639,7 +638,6 @@ function fetchStatsOnce(
   let entry: StatsInFlightEntry;
   const walk = fetchOracleStats(query, {
     ...(signal ? { signal } : {}),
-    ...(globalDeadlineMs !== undefined ? { global_deadline_ms: Math.max(1, globalDeadlineMs) } : {}),
     ...(onBackgroundTask ? {
       return_initial_on_first_result: true,
       on_background_task: onBackgroundTask,
@@ -676,8 +674,6 @@ export async function runEngineFromRealWithProfiles(
     signal?: AbortSignal;
     enrichment?: RealMatchEnrichment;
     onBackgroundTask?: (task: Promise<void>) => void;
-    /** Bound the first-real-result wait to the caller's remaining request runway. */
-    statsDeadlineMs?: number;
   } = {},
 ): Promise<EngineResult> {
   let profiles: RealProfiles | undefined;
@@ -763,12 +759,7 @@ export async function runEngineFromRealWithProfiles(
 
     // The full priority walk has no first-N cutoff. Partial results keep moving
     // through every registered source that could fill a still-null field.
-    statsTrace = await fetchStatsOnce(
-      fx,
-      options.signal,
-      options.onBackgroundTask,
-      options.statsDeadlineMs,
-    );
+    statsTrace = await fetchStatsOnce(fx, options.signal, options.onBackgroundTask);
   } else {
     const skipReason = hasResolvedXgPair
       ? "reported/cached xG and profiles cover required inputs; no canonical-only source can fill a missing field"

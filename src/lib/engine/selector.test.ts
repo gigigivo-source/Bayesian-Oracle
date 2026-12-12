@@ -4,9 +4,8 @@
 // family) and the λ override from real canonical stats — including the
 // historical-average fallback when the per-match stat is null.
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
-  rankNew,
   statFieldFor,
   statConfidenceFor,
   effectiveLambdas,
@@ -27,10 +26,6 @@ import {
   type CanonicalMatchStats,
   type MatchStatsQuery,
 } from "../data/types";
-
-afterEach(() => {
-  vi.restoreAllMocks();
-});
 
 function market(name: string, family: string, selection = "Over 1.5"): Market {
   return {
@@ -481,48 +476,6 @@ describe("evidence-backed Rank-Only selection", () => {
     expect(result.top1).toHaveLength(0);
     expect(result.top10).toHaveLength(0);
     expect(result.skipped).toMatch(/chip-only markets/);
-  });
-});
-
-describe("selector rejection diagnostics", () => {
-  it("logs the exact market rejection reason when no qualified market remains", () => {
-    const rejected = market("Total Goals O/U 1.5", "goals");
-    rejected.rejected = true;
-    rejected.rejectReason = "Insufficient data (< 45% of real input slots filled)";
-    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-
-    const result = rankNew([rejected], baseLam(), HOME, AWAY);
-
-    expect(result.skipped).toBe("No qualified markets to rank.");
-    expect(warning).toHaveBeenCalledWith(
-      "[selector][rejection] B 12-Factor: No qualified markets to rank.",
-      expect.objectContaining({
-        inputMarketCount: 1,
-        rejectionReasons: [expect.objectContaining({
-          reason: "Insufficient data (< 45% of real input slots filled)",
-          count: 1,
-          markets: [{ id: rejected.id, name: rejected.name, family: rejected.family }],
-        })],
-      }),
-    );
-  });
-
-  it("explains ranking-excluded families when they are the only non-rejected markets", () => {
-    const chipOnly = market("Consecutive Goals", "Consecutive Goals");
-    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-
-    const result = rankNew([chipOnly], baseLam(), HOME, AWAY);
-
-    expect(result.skipped).toBe("No qualified markets to rank.");
-    expect(warning).toHaveBeenCalledWith(
-      "[selector][rejection] B 12-Factor: No qualified markets to rank.",
-      expect.objectContaining({
-        rejectionReasons: [expect.objectContaining({
-          reason: "Ranking-excluded family: Consecutive Goals.",
-          count: 1,
-        })],
-      }),
-    );
   });
 });
 

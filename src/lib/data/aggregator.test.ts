@@ -648,11 +648,11 @@ describe("StatsAggregator priority and readiness", () => {
   });
 });
 
-// ─── Parallel walk + 15-second source ceiling ─────────────────────────────────
+// ─── Parallel walk + 3000 ms ceiling ─────────────────────────────────────────
 //
 // The serial chain cost up to (sources × timeout) per fixture. The walk is now
 // priority-batched and fetches each level concurrently, and the per-source
-// budget follows the shared 15-second source timeout.
+// budget is the constitution's 3000 ms ceiling.
 
 describe("StatsAggregator parallel walk", () => {
   it("fetches sources at the same priority level concurrently", async () => {
@@ -702,9 +702,9 @@ describe("StatsAggregator parallel walk", () => {
     expect(order).toEqual(["SportScore", "FBref"]);
   });
 
-  it("defaults the per-source budget to 15 seconds", async () => {
+  it("defaults the per-source budget to the 3000 ms constitution ceiling", async () => {
     const src = readFileSync(join(process.cwd(), "src/lib/data/aggregator.ts"), "utf8");
-    expect(src).toMatch(/STATS_SOURCE_TIMEOUT_MS\)\s*\|\|\s*15_000/);
+    expect(src).toMatch(/STATS_SOURCE_TIMEOUT_MS\)\s*\|\|\s*3_000/);
     expect(src).not.toMatch(/12_000/);
   });
 });
