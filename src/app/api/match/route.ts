@@ -641,24 +641,25 @@ const TOP10_UNAVAILABLE_REASON = "No reliable prediction available — data qual
 const POST_MATCH_ONLY_FIELDS = ["cleanSheet"] as const;
 
 /**
- * Pre-match fields the Top-10 banner gate inspects. These are real canonical
- * observations or sufficiently sampled team-profile means (xG, goals, shots,
- * SOT, corners, goals conceded, cards, fouls). Partial real coverage is
- * accepted: the gate requires ≥ 50% of the 16 home/away slots; other safeguards remain.
+ * Pre-match fields the Top-10 banner gate inspects. These are historical /
+ * season-average inputs API-Football can supply before kickoff — the same
+ * metrics the match-detail stats table displays (xG, goals, SOT, corners,
+ * cards, fouls, possession). One or two optional gaps must not kill the
+ * whole prediction, so the gate requires ≥ 80% of these slots (home+away).
  */
 const PRE_MATCH_GATE_FIELDS: readonly StatKey[] = [
   "xg",
   "goals",
   "goalsConceded",
-  "shots",
   "shotsOnTarget",
   "corners",
   "yellowCards",
   "fouls",
+  "possession",
 ];
 
 /** Fraction of applicable (pre-match or in/post) slots that must be filled. */
-const TOP10_COMPLETENESS_THRESHOLD = 0.5;
+const TOP10_COMPLETENESS_THRESHOLD = 0.8;
 
 interface Top10FieldInspection {
   present: number;
@@ -694,7 +695,6 @@ function deepStatsFieldValue(
         xga: stats.homeXga,
         goals: stats.homeGfAvg,
         goalsConceded: stats.homeGaAvg,
-        shots: stats.homeShotsAvg,
         shotsOnTarget: stats.homeSotAvg,
         corners: stats.homeCornersAvg,
         yellowCards: stats.homeCardsAvg,
@@ -706,7 +706,6 @@ function deepStatsFieldValue(
         xga: stats.awayXga,
         goals: stats.awayGfAvg,
         goalsConceded: stats.awayGaAvg,
-        shots: stats.awayShotsAvg,
         shotsOnTarget: stats.awaySotAvg,
         corners: stats.awayCornersAvg,
         yellowCards: stats.awayCardsAvg,
@@ -728,7 +727,7 @@ function teamFieldFilled(stats: DeepStatsVector, side: "home" | "away", field: S
  *
  * Pre-match: 8 core fields × 2 teams = 16 slots; cleanSheet (and any other
  * post-match-only field) is excluded. In/post: every per-match numeric field
- * plus cleanSheet. Pass mark is ≥ 50% of those slots — not 100%.
+ * plus cleanSheet. Pass mark is ≥ 80% of those slots — not 100%.
  */
 function inspectTop10CriteriaFields(
   stats: DeepStatsVector | null,
@@ -782,7 +781,6 @@ function logTop10CriteriaGateSource(stats: DeepStatsVector | null): void {
       `home.xg=${stats?.homeXg ?? null}, away.xg=${stats?.awayXg ?? null}, ` +
       `home.goals=${stats?.homeGfAvg ?? null}, away.goals=${stats?.awayGfAvg ?? null}, ` +
       `home.goalsConceded=${stats?.homeGaAvg ?? null}, away.goalsConceded=${stats?.awayGaAvg ?? null}, ` +
-      `home.shots=${stats?.homeShotsAvg ?? null}, away.shots=${stats?.awayShotsAvg ?? null}, ` +
       `home.shotsOnTarget=${stats?.homeSotAvg ?? null}, away.shotsOnTarget=${stats?.awaySotAvg ?? null}, ` +
       `home.corners=${stats?.homeCornersAvg ?? null}, away.corners=${stats?.awayCornersAvg ?? null}, ` +
       `home.yellowCards=${stats?.homeCardsAvg ?? null}, away.yellowCards=${stats?.awayCardsAvg ?? null}, ` +
@@ -877,7 +875,7 @@ function buildTop10Criteria(
   rankingMode: RankingMode,
   inspection?: Top10FieldInspection,
 ): Top10CriteriaPrediction {
-  // The banner may only claim a prediction when ≥ 50% of the applicable
+  // The banner may only claim a prediction when ≥ 80% of the applicable
   // (pre-match or in/post) fields are present. Mixed/Synthetic means the
   // gate failed — log the exact missing field names.
   if (dataQuality !== "Real") {

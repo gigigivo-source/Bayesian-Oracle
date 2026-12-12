@@ -1,15 +1,16 @@
-# Deep Statistical Oracle — six-pillar functional audit (historical snapshot)
+# Deep Statistical Oracle — six-pillar functional audit
 
 **Audit date:** 2026-12-05
-**Branch/PR at audit time:** `arena/ad9bc18e-bayesian-oracle` / [PR #275](https://github.com/gigigivo-source/Bayesian-Oracle/pull/275)
 
-This is a historical audit of the 2026-12-05 implementation. Its source-count, enablement, and provider-chain statements are not the current manifest: on 2026-12-12 the canonical registry was expanded to 34 entries (12 existing + 22 additions), with StatsBomb, `worldcup2026`, and GitHubDatasets disabled and unverified providers fail-closed. See [`DATA_SOURCES.md`](./DATA_SOURCES.md) for the current inventory and [`SOURCE_COVERAGE_MATRIX.md`](./SOURCE_COVERAGE_MATRIX.md) for the archived prior matrix. Source capability is not a claim that every provider returns a field for every fixture.
+**Branch/PR:** `arena/ad9bc18e-bayesian-oracle` / [PR #275](https://github.com/gigigivo-source/Bayesian-Oracle/pull/275)
+
+This audit ties each pillar to executable code and a regression test. Source capability means a normalizer *can* provide a field; it is not a claim that every provider returns that field for every match.
 
 ## 1. Source activation status
 
-At the audit date, `SOURCE_HANDLERS` held twelve handlers in the order **SportScore, API-Football, OpenFootAPI, StatsBomb, datafc, worldcup2026, FBref, TheSportsDB, Understat, OpenLigaDB, Highlightly, GitHubDatasets**. That historical list is retained below only to explain the 2026-12-05 tests and audit conclusions. In the current manifest, FBref, Understat, and OpenLigaDB remain enabled; StatsBomb, `worldcup2026`, and GitHubDatasets are disabled; the new unverified scaffolds make no requests. The current 34-name order and status are at [`DATA_SOURCES.md`](./DATA_SOURCES.md).
+`SOURCE_HANDLERS` registers all twelve handlers, in precedence order: **SportScore, API-Football, OpenFootAPI, StatsBomb, datafc, worldcup2026, FBref, TheSportsDB, Understat, OpenLigaDB, Highlightly, GitHubDatasets**. GitHubDatasets is an active historical fallback using a verified season-specific GitHub Contents API path; it is gated to completed Big-Five fixtures in published seasons. FBref is limited to mapped competitions; pre-match requests use season-to-date corner/card averages only, while match-level fields require a report. Understat covers all mapped Big-Five leagues including `ger.1` → `Bundesliga`; pre-match requests use only completed season rows strictly before kickoff to calculate team xG/goals averages, while post-match requests retain event xG/shots. The registry is at [`sources/index.ts`](../src/lib/data/sources/index.ts); the 12-slot default order and keyed-source environment requirements are at [`aggregator.ts`](../src/lib/data/aggregator.ts).
 
-The audit-time handlers had fixture-specific applicability: Understat supported mapped Big-Five `pre` and `post` states; OpenLigaDB was restricted to mapped German leagues; API-key/self-hosted sources were gated by their configured environment variables. Current status and provider-contract limitations are documented in [`DATA_SOURCES.md`](./DATA_SOURCES.md); the ten-stat capability table in [`SOURCE_COVERAGE_MATRIX.md`](./SOURCE_COVERAGE_MATRIX.md#top-10-core-match-stat-coverage) is an archived snapshot, not the current registry.
+Runtime applicability is fixture-specific. StatsBomb requires completed supported-league matches; Understat supports mapped Big-Five `pre` and `post` states with separate point-in-time/history and match-event normalizers. OpenLigaDB is restricted to mapped German leagues, worldcup2026 is World-Cup-only, and API-key/self-hosted sources are gated by their configured environment variables. The regression suite asserts the 12-source registry and scope gates, including Understat's Bundesliga pre-match path and fail-soft continuation after an FBref WAF response. The compact ten-stat capability view is in [`SOURCE_COVERAGE_MATRIX.md`](./SOURCE_COVERAGE_MATRIX.md#top-10-core-match-stat-coverage).
 
 ## 2. Aggregator fallback chain — partial success does not stop the walk
 

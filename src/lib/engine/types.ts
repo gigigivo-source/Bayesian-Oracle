@@ -311,7 +311,6 @@ export type DeepStatsValueKey =
   | "homeXg" | "awayXg"
   | "homeXga" | "awayXga"
   | "homeGfAvg" | "homeGaAvg" | "awayGfAvg" | "awayGaAvg"
-  | "homeShotsAvg" | "awayShotsAvg"
   | "homeSotAvg" | "awaySotAvg"
   | "homeCornersAvg" | "awayCornersAvg"
   | "homeCardsAvg" | "awayCardsAvg"
@@ -341,9 +340,6 @@ export interface DeepStatsVector {
   homeGaAvg:          number | null;
   awayGfAvg:          number | null;
   awayGaAvg:          number | null;
-  /** Optional for compatibility with cached legacy Oracle results. */
-  homeShotsAvg?:      number | null;
-  awayShotsAvg?:      number | null;
   homeSotAvg:         number | null;
   awaySotAvg:         number | null;
   homeCornersAvg:     number | null;

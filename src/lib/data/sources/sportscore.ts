@@ -15,7 +15,6 @@ import {
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatKey } from "../types";
 
 const BASE = "https://sportscore.com";
-const DIRECT_API_BASE = "https://sportscore.io";
 
 export const SPORTSCORE_CAPABILITIES: StatKey[] = [
   "goals", "xg", "xgPerShot", "shots", "shotsOnTarget", "corners", "yellowCards", "redCards",
@@ -136,62 +135,6 @@ async function findSlug(match: MatchStatsQuery, ctx: SourceContext): Promise<str
   return walk(res.data);
 }
 
-function teamNameFromNode(value: unknown): string | null {
-  const direct = asString(value);
-  if (direct) return direct;
-  const rec = asRecord(value);
-  const team = asRecord(rec?.team);
-  return asString(
-    rec?.name ?? rec?.team_name ?? rec?.teamName ?? rec?.title ??
-    team?.name ?? team?.team_name,
-  );
-}
-
-function normaliseMatchResponse(
-  raw: unknown,
-  match: MatchStatsQuery,
-  providerNativeId: boolean,
-): SourcePayload | null {
-  const root = asRecord(raw);
-  const matchBlock = root
-    ? (asRecord(root.match) ?? asRecord(root.data) ?? root)
-    : null;
-  if (!matchBlock) return null;
-
-  const homeRaw = matchBlock.home ?? matchBlock.home_team ?? matchBlock.homeTeam ?? matchBlock.team_home ?? matchBlock.team1;
-  const awayRaw = matchBlock.away ?? matchBlock.away_team ?? matchBlock.awayTeam ?? matchBlock.team_away ?? matchBlock.team2;
-  if (homeRaw == null || awayRaw == null) return null;
-
-  // The direct-ID endpoint is only trusted for a SportScore-namespaced id.
-  // Otherwise it must echo both teams and pass identity checks before stats are
-  // accepted; ESPN or another provider's numeric ID is not interchangeable.
-  if (!providerNativeId) {
-    const homeName = teamNameFromNode(homeRaw);
-    const awayName = teamNameFromNode(awayRaw);
-    if (!homeName || !awayName || !namesMatch(homeName, match.homeTeam) || !namesMatch(awayName, match.awayTeam)) {
-      return null;
-    }
-  }
-
-  const home: PartialTeamStats = {};
-  const away: PartialTeamStats = {};
-  collectStats(homeRaw, home);
-  collectStats(awayRaw, away);
-
-  // Shot quality is derived only from total shots, never shots on target.
-  if (home.xg != null && home.shots != null && home.shots > 0) {
-    home.xgPerShot = roundTo(home.xg / home.shots, 3);
-  }
-  if (away.xg != null && away.shots != null && away.shots > 0) {
-    away.xgPerShot = roundTo(away.xg / away.shots, 3);
-  }
-
-  const hasAny =
-    Object.values(home).some((value) => value !== null) ||
-    Object.values(away).some((value) => value !== null);
-  return hasAny ? { home, away } : null;
-}
-
 export const sportscoreSource: SourceHandler = {
   name: "SportScore",
   capabilities: SPORTSCORE_CAPABILITIES,
@@ -200,24 +143,46 @@ export const sportscoreSource: SourceHandler = {
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
     const slug = await findSlug(match, ctx);
-    if (slug) {
-      const res = await ctx.http(`${BASE}/api/widget/match/?sport=football&slug=${encodeURIComponent(slug)}`, {
-        timeoutMs: ctx.timeoutMs,
-      });
-      if (res.status !== "ok") return null;
-      return normaliseMatchResponse(res.data, match, true);
+    if (!slug) return null;
+
+    const res = await ctx.http(`${BASE}/api/widget/match/?sport=football&slug=${encodeURIComponent(slug)}`, {
+      timeoutMs: ctx.timeoutMs,
+    });
+    if (res.status !== "ok") return null;
+
+    // Split the payload into home/away subtrees when the shape allows it.
+    const root = asRecord(res.data);
+    const matchBlock = root
+      ? (asRecord(root.match) ?? asRecord(root.data) ?? root)
+      : null;
+    if (!matchBlock) return null;
+
+    const homeRaw = matchBlock.home ?? matchBlock.home_team ?? matchBlock.team_home ?? matchBlock.team1;
+    const awayRaw = matchBlock.away ?? matchBlock.away_team ?? matchBlock.team_away ?? matchBlock.team2;
+
+    const home: PartialTeamStats = {};
+    const away: PartialTeamStats = {};
+
+    if (homeRaw != null && awayRaw != null) {
+      collectStats(homeRaw, home);
+      collectStats(awayRaw, away);
+    } else {
+      // No clear home/away split — walk the whole payload and accept the
+      // fields only if we can attribute them (home/away unknown → skip).
+      return null;
     }
 
-    console.log("[sportscore] slug miss", match.homeTeam, "vs", match.awayTeam);
-    const providerNativeId = /^sportscore:/i.test(match.eventId);
-    const eventId = match.eventId.replace(/^sportscore:/i, "");
-    if (!/^[A-Za-z0-9_-]{1,100}$/.test(eventId)) return null;
+    // Shot quality is derived only from total shots, never shots on target.
+    if (home.xg != null && home.shots != null && home.shots > 0) {
+      home.xgPerShot = roundTo(home.xg / home.shots, 3);
+    }
+    if (away.xg != null && away.shots != null && away.shots > 0) {
+      away.xgPerShot = roundTo(away.xg / away.shots, 3);
+    }
 
-    const fallback = await ctx.http(
-      `${DIRECT_API_BASE}/api/v1/matches/${encodeURIComponent(eventId)}`,
-      { timeoutMs: ctx.timeoutMs },
-    );
-    if (fallback.status !== "ok") return null;
-    return normaliseMatchResponse(fallback.data, match, providerNativeId);
+    const hasAny =
+      Object.values(home).some((v) => v !== null) ||
+      Object.values(away).some((v) => v !== null);
+    return hasAny ? { home, away } : null;
   },
 };

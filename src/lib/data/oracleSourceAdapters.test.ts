@@ -140,20 +140,15 @@ afterEach(() => {
 });
 
 describe("real provider adapters through Universal Ask", () => {
-  it("registers the 34-source manifest, keeps priority overrides exhaustive, and exposes key gates", () => {
+  it("registers all legacy sources, keeps priority overrides exhaustive, and exposes key gates", () => {
     const { context } = makeContext({ http: vi.fn(async () => ({
       status: "ok" as const,
       httpStatus: 200,
       data: {},
     })) });
     const expectedSources = [
-      "FotMob", "TheSportsDB", "Bzzoiro", "SofaScoreExtra", "SportScore",
-      "FootballStandings", "ClubElo", "Open-Meteo", "ASA Public", "MoviOdds",
-      "Oddsmagnet", "OddsBench", "livescoreFootball", "FootballVideos", "StrikerAPI",
-      "PitchAPI", "PlayerElo", "KickoffAPI", "FootballLeagues", "FootyStats", "Lumify",
-      "FDB4", "FootballMashape", "Transfermarkt", "API-Football", "OpenFootAPI",
-      "Highlightly", "Understat", "FBref", "OpenLigaDB", "datafc", "StatsBomb",
-      "worldcup2026", "GitHubDatasets",
+      "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc", "worldcup2026",
+      "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly", "GitHubDatasets",
     ];
     const options = {
       fixture: FIXTURE,
@@ -177,19 +172,7 @@ describe("real provider adapters through Universal Ask", () => {
     expect(byName.get("OpenFootAPI")?.credentials_available).toBe(false);
     expect(byName.get("datafc")?.credentials_available).toBe(false);
     expect(byName.get("Highlightly")?.credentials_available).toBe(false);
-    expect(byName.get("Bzzoiro")?.credentials_available).toBe(false);
     expect(byName.get("OpenLigaDB")?.supports).toEqual([]);
-
-    const disabledSources = [
-      "FotMob", "SofaScoreExtra", "FootballStandings", "ClubElo", "Open-Meteo",
-      "ASA Public", "MoviOdds", "Oddsmagnet", "OddsBench", "livescoreFootball",
-      "FootballVideos", "StrikerAPI", "PitchAPI", "PlayerElo", "KickoffAPI",
-      "FootballLeagues", "FootyStats", "Lumify", "FDB4", "FootballMashape",
-      "Transfermarkt", "StatsBomb", "worldcup2026", "GitHubDatasets",
-    ];
-    for (const source of disabledSources) {
-      expect(byName.get(source as OracleProviderSourceName)?.supports, source).toEqual([]);
-    }
   });
 
   it("passes API-Football xG, xGA, and match corners through a fully mocked HTTP boundary", async () => {

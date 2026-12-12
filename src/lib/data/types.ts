@@ -93,40 +93,18 @@ export interface CanonicalMatchStats {
  * runtime authority; this union only declares the set of known names.
  */
 export type StatSourceName =
-  | "FotMob"
-  | "TheSportsDB"
-  | "Bzzoiro"
-  | "SofaScoreExtra"
   | "SportScore"
-  | "FootballStandings"
-  | "ClubElo"
-  | "Open-Meteo"
-  | "ASA Public"
-  | "MoviOdds"
-  | "Oddsmagnet"
-  | "OddsBench"
-  | "livescoreFootball"
-  | "FootballVideos"
-  | "StrikerAPI"
-  | "PitchAPI"
-  | "PlayerElo"
-  | "KickoffAPI"
-  | "FootballLeagues"
-  | "FootyStats"
-  | "Lumify"
-  | "FDB4"
-  | "FootballMashape"
-  | "Transfermarkt"
   | "API-Football"
-  | "OpenFootAPI"
-  | "Highlightly"
-  | "Understat"
-  | "FBref"
-  | "OpenLigaDB"
-  | "datafc"
   | "StatsBomb"
+  | "datafc"
+  | "FBref"
+  | "Understat"
+  | "OpenLigaDB"
+  | "Highlightly"
   | "worldcup2026"
-  | "GitHubDatasets";
+  | "TheSportsDB"
+  | "GitHubDatasets"
+  | "OpenFootAPI";
 
 // ─── Query shape (what the aggregator needs to find a match) ──────────────────
 

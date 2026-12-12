@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { FixtureLite } from "../espn";
 import type { RealMarketPrice } from "../data/matchEnrichment";
 import type { MarketWingResult } from "../data/marketWing";
-import { REGISTERED_SOURCES } from "../data/sources";
 import type { Market } from "./types";
 
 vi.mock("../footballData", () => ({ getStandings: vi.fn() }));
@@ -56,7 +55,11 @@ describe("legacy Oracle market odds integration", () => {
         home: { avgCornersPerGame: "FBref" },
         away: { avgCardsPerGame: "FBref" },
       },
-      statsSourcePriority: [...REGISTERED_SOURCES],
+      statsSourcePriority: [
+        "SportScore", "API-Football", "OpenFootAPI", "StatsBomb", "datafc",
+        "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB",
+        "Highlightly", "GitHubDatasets",
+      ],
       statsSourceAttempts: [{ source: "FBref", status: "ok", fields: 4, reason: "merged" }],
     });
 
@@ -84,8 +87,7 @@ describe("legacy Oracle market odds integration", () => {
       home: { avgCornersPerGame: "FBref" },
       away: { avgCardsPerGame: "FBref" },
     });
-    expect(result.statsSourcePriority).toEqual(REGISTERED_SOURCES);
-    expect(result.statsSourcePriority).toHaveLength(34);
+    expect(result.statsSourcePriority).toHaveLength(12);
     expect(result.statsSourcePriority).toContain("StatsBomb");
     expect(result.statsSourcePriority).toContain("Understat");
     expect(result.statsSourcePriority).toContain("GitHubDatasets");

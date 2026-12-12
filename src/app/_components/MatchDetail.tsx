@@ -1862,11 +1862,6 @@ function DeepStatsDashboard({
       awaySource: `GF: ${sourceText("away", "awayGfAvg")} · GA: ${sourceText("away", "awayGaAvg")}`,
     },
     {
-      home: format(stats.homeShotsAvg), label: "Shots per match", away: format(stats.awayShotsAvg),
-      homeSource: sourceText("home", "homeShotsAvg", ["shots"]),
-      awaySource: sourceText("away", "awayShotsAvg", ["shots"]),
-    },
-    {
       home: format(stats.homeSotAvg), label: "SOT per match", away: format(stats.awaySotAvg),
       homeSource: sourceText("home", "homeSotAvg", ["shotsOnTarget"]),
       awaySource: sourceText("away", "awaySotAvg", ["shotsOnTarget"]),

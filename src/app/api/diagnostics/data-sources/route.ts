@@ -33,7 +33,7 @@ interface SourceProbe {
   note?: string;
 }
 
-const PROBES: Partial<Record<StatSourceName, SourceProbe>> = {
+const PROBES: Record<StatSourceName, SourceProbe> = {
   "SportScore": {
     host: "sportscore.com",
     url: "https://sportscore.com/api/v1/sports",
@@ -45,7 +45,8 @@ const PROBES: Partial<Record<StatSourceName, SourceProbe>> = {
   },
   "StatsBomb": {
     host: "raw.githubusercontent.com",
-    note: "disabled by the 34-source manifest; diagnostics do not probe this host",
+    url: "https://raw.githubusercontent.com/statsbomb/open-data/master/data/competitions.json",
+    note: "open data is static and mostly historical — recent matches are skipped gracefully",
   },
   "datafc": {
     keyEnv: ["DATAFCC_ENDPOINT"],
@@ -74,7 +75,8 @@ const PROBES: Partial<Record<StatSourceName, SourceProbe>> = {
   },
   "worldcup2026": {
     host: "worldcup2026-api.vercel.app",
-    note: "disabled by the 34-source manifest; diagnostics do not probe this host",
+    url: "https://worldcup2026-api.vercel.app/api/teams",
+    note: "World Cup feed only — other leagues are gated off before any request",
   },
   "TheSportsDB": {
     host: "www.thesportsdb.com",
@@ -84,7 +86,8 @@ const PROBES: Partial<Record<StatSourceName, SourceProbe>> = {
   },
   "GitHubDatasets": {
     host: "raw.githubusercontent.com",
-    note: "disabled by the 34-source manifest; diagnostics do not probe this host",
+    url: "https://raw.githubusercontent.com/schochastics/football-data/main/README.md",
+    note: "historical CSV backfill — matches located by date + teams, not ESPN ids",
   },
   "OpenFootAPI": {
     host: "openfootapi.com",
@@ -92,57 +95,7 @@ const PROBES: Partial<Record<StatSourceName, SourceProbe>> = {
     keyEnv: ["OPENFOOT_API_KEY"],
     note: "native fixture ID lookup; xG is available only after kickoff and requires a Developer+ key",
   },
-  FotMob: { host: "www.fotmob.com", note: "registered scaffold; no provider request until the endpoint/payload contract is verified" },
-  Bzzoiro: { host: "sports.bzzoiro.com", keyEnv: ["BZOOIRO_KEY"], note: "finished-match xG adapter; no standalone health probe" },
-  SofaScoreExtra: { host: "api.sofascore.com", note: "registered scaffold; native event ID and response schema are not verified" },
-  FootballStandings: { host: "site.api.espn.com", note: "ESPN is an adjacent fixture/summary feed; no separate standings adapter is enabled" },
-  ClubElo: { host: "api.clubelo.com", note: "registered scaffold; Elo has no canonical match-stat field" },
-  "Open-Meteo": { host: "api.open-meteo.com", note: "registered scaffold; venue coordinates are not present in the match query" },
-  "ASA Public": { host: "api.americansocceranalysis.com", note: "manifest-provided host; no verified endpoint contract" },
-  MoviOdds: { host: "api.moviodds.com", note: "odds are handled separately by Market Wing; no canonical-stat probe" },
-  Oddsmagnet: { host: "api.oddsmagnet.com", note: "odds are handled separately by Market Wing; no canonical-stat probe" },
-  OddsBench: { host: "api.oddsbench.com", note: "manifest-provided host; no verified endpoint contract" },
-  livescoreFootball: { host: "worldcup26.ir", note: "tournament live-score host; no verified match-stat endpoint" },
-  FootballVideos: { host: "videos.example.com", note: "example.com placeholder; never contacted" },
-  StrikerAPI: { host: "api.strikerapi.com", keyEnv: ["STRIKERAPI_KEY"], note: "registered scaffold; endpoint contract is unverified" },
-  PitchAPI: { host: "api.pitchapi.com", keyEnv: ["PITCHAPI_KEY"], note: "registered scaffold; endpoint contract is unverified" },
-  PlayerElo: { host: "api.playerelo.com", keyEnv: ["PLAYERELO_KEY"], note: "registered scaffold; endpoint contract is unverified" },
-  KickoffAPI: { host: "api.kickoffapi.com", keyEnv: ["KICKOFFAPI_KEY"], note: "registered scaffold; endpoint contract is unverified" },
-  FootballLeagues: { host: "api.footballleagues.com", keyEnv: ["FOOTBALLLEAGUES_KEY"], note: "registered scaffold; endpoint contract is unverified" },
-  FootyStats: { host: "api.footystats.com", keyEnv: ["FOOTYSTATS_KEY"], note: "registered scaffold; endpoint contract is unverified" },
-  Lumify: { host: "api.lumify.com", keyEnv: ["LUMIFY_KEY"], note: "betting-split host; no canonical-stat adapter is enabled" },
-  FDB4: { host: "api.fdb4.com", keyEnv: ["FDB4_KEY"], note: "registered scaffold; endpoint contract is unverified" },
-  FootballMashape: { host: "football-api.p.mashape.com", keyEnv: ["FOOTBALL_DATA_MASHAPE_KEY"], note: "registered scaffold; endpoint contract is unverified" },
-  Transfermarkt: { host: "transfermarkt-api.vercel.app", note: "wrapper path and response schema are unverified" },
 };
-
-/** Canonical handlers that intentionally fail closed in this manifest. */
-const DISABLED_SOURCES = new Set<StatSourceName>([
-  "FotMob",
-  "SofaScoreExtra",
-  "FootballStandings",
-  "ClubElo",
-  "Open-Meteo",
-  "ASA Public",
-  "MoviOdds",
-  "Oddsmagnet",
-  "OddsBench",
-  "livescoreFootball",
-  "FootballVideos",
-  "StrikerAPI",
-  "PitchAPI",
-  "PlayerElo",
-  "KickoffAPI",
-  "FootballLeagues",
-  "FootyStats",
-  "Lumify",
-  "FDB4",
-  "FootballMashape",
-  "Transfermarkt",
-  "StatsBomb",
-  "worldcup2026",
-  "GitHubDatasets",
-]);
 
 /** Outcomes that prove the host was actually contacted. */
 const REACHED = new Set([
@@ -196,19 +149,15 @@ export async function GET(req: Request) {
         };
       }
 
-      const disabled = DISABLED_SOURCES.has(s.source as StatSourceName);
       // Key validity: API-Football is verified live; TheSportsDB is always
-      // usable (free test key default); other enabled keyed sources are env-based.
-      // Disabled adapters cannot validate credentials, even if a key is present.
+      // usable (free test key default); other keyed sources are env-based.
       let keyValid: boolean | null;
-      if (disabled) keyValid = null;
-      else if (s.source === "API-Football") keyValid = apiFootballKey.valid;
+      if (s.source === "API-Football") keyValid = apiFootballKey.valid;
       else if (s.source === "TheSportsDB") keyValid = true;
       else keyValid = s.keyPresent;
 
       let status: string;
       if (!s.registered) status = "no-handler";
-      else if (disabled) status = "disabled";
       else if (keyValid === false) status = "key-missing-or-invalid";
       else if (s.coolingDown) status = "cooldown";
       else if (live && !live.reachable) status = "host-unreachable";
@@ -219,7 +168,6 @@ export async function GET(req: Request) {
       return {
         source: s.source,
         priority: s.priority,
-        enabled: s.registered && !disabled,
         host: probe.host ?? null,
         status,
         reachable: live ? live.reachable : null,
@@ -248,7 +196,6 @@ export async function GET(req: Request) {
   const summary = {
     total: rows.length,
     ok: count((r) => r.status === "ok"),
-    disabled: count((r) => r.status === "disabled"),
     keyMissingOrInvalid: count((r) => r.status === "key-missing-or-invalid"),
     hostUnreachable: count((r) => r.status === "host-unreachable"),
     cooldown: count((r) => r.status === "cooldown"),
@@ -278,10 +225,8 @@ export async function GET(req: Request) {
         summary.hostUnreachable > 0
           ? "One or more hosts are unreachable — an egress/allowlist problem. Add the hosts to the allowlist (docs/NETWORK_ALLOWLIST.md) and re-run GET /api/diagnostics/connectivity."
           : summary.keyMissingOrInvalid > 0
-            ? "One or more enabled sources have a missing/invalid key — check .env.local. TheSportsDB always works via its free test key."
-            : summary.disabled > 0
-              ? `${summary.disabled} registered sources are intentionally disabled until their contracts are verified; keys alone do not activate them.`
-              : "All enabled sources are reachable and keyed. 'ok-no-data' means the host answered but has no record of recent matches.",
+            ? "One or more sources have a missing/invalid key — check .env.local. TheSportsDB always works via its free test key."
+            : "All sources are reachable and keyed. 'ok-no-data' means the host answered but has no record of recent matches (expected for historical sources).",
     },
     { headers: { "cache-control": "no-store" } },
   );
