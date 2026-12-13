@@ -100,7 +100,7 @@ function observationSourceKey(observation: CanonicalMetricObservation): string {
   const provenance: Record<string, unknown> = isRecord(observation.provenance)
     ? observation.provenance
     : {};
-  return displayString(provenance.source_name, "source-not-reported");
+  return displayString(provenance.source_name, "unattributed-source");
 }
 
 function groupObservations(observations: readonly CanonicalMetricObservation[]): ObservationGroup[] {
@@ -162,7 +162,7 @@ function FieldObservation({
   const provenance: Record<string, unknown> = isRecord(observation.provenance)
     ? observation.provenance
     : {};
-  const source = displayString(provenance.source_name);
+  const source = displayString(provenance.source_name, "Unattributed");
   const method = displayString(provenance.fetch_method);
   const measurementBasis = displayString(provenance.measurement_basis, displayString(observation.measurement_basis));
   const sampleSize = typeof provenance.sample_size === "number" && Number.isFinite(provenance.sample_size)

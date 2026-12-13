@@ -17,6 +17,7 @@ import type { StatDistribution, TeamStatProfile } from "./sofascore";
 import type { CanonicalMatchStats } from "../data/types";
 import {
   buildAdvancedEvidence,
+  isQualifiedMeasurementBasis,
   MIN_ADVANCED_EVIDENCE_PER_TEAM,
   REQUIRED_ADVANCED_EVIDENCE_TOTAL,
 } from "./advancedEvidence";
@@ -567,20 +568,28 @@ function buildDeepStatsProvenance(
 
   const sourceBackedXg = (source: XgSource, value: number | null) =>
     source !== "anchor" && source !== "proxy" && isFiniteNonnegative(value);
-  const sourceBackedShots = (input: ResolvedShotsInput | null) =>
-    Boolean(input && input.value !== null && input.basis !== "model_estimate" && input.sourceNames.length > 0);
+  const hasQualifiedCanonicalBasis = (side: "home" | "away", field: "xg" | "xga" | "shots") =>
+    isQualifiedMeasurementBasis(stats?.metadata.fieldMeasurementBasis?.[side]?.[field]);
+  const hasQualifiedXg = (side: "home" | "away", source: XgSource, value: number | null) =>
+    sourceBackedXg(source, value) && fields[side].xg!.sourceNames.length > 0 &&
+    (source !== "aggregator" || hasQualifiedCanonicalBasis(side, "xg"));
+  const sourceBackedShots = (side: "home" | "away", input: ResolvedShotsInput | null) =>
+    Boolean(input && input.value !== null && input.basis !== "model_estimate" && input.sourceNames.length > 0) &&
+    (input?.basis !== "provider_stat" || hasQualifiedCanonicalBasis(side, "shots"));
   const advancedEvidence = buildAdvancedEvidence({
     home: {
-      xg: sourceBackedXg(xg.homeXgSource, xg.realHomeXG) && fields.home.xg!.sourceNames.length > 0,
+      xg: hasQualifiedXg("home", xg.homeXgSource, xg.realHomeXG),
       xga: isFiniteNonnegative(stats?.home.xga) &&
-        fields.home.xga!.basis === "provider_stat" && fields.home.xga!.sourceNames.length > 0,
-      shots: sourceBackedShots(resolvedShots.home),
+        fields.home.xga!.basis === "provider_stat" && fields.home.xga!.sourceNames.length > 0 &&
+        hasQualifiedCanonicalBasis("home", "xga"),
+      shots: sourceBackedShots("home", resolvedShots.home),
     },
     away: {
-      xg: sourceBackedXg(xg.awayXgSource, xg.realAwayXG) && fields.away.xg!.sourceNames.length > 0,
+      xg: hasQualifiedXg("away", xg.awayXgSource, xg.realAwayXG),
       xga: isFiniteNonnegative(stats?.away.xga) &&
-        fields.away.xga!.basis === "provider_stat" && fields.away.xga!.sourceNames.length > 0,
-      shots: sourceBackedShots(resolvedShots.away),
+        fields.away.xga!.basis === "provider_stat" && fields.away.xga!.sourceNames.length > 0 &&
+        hasQualifiedCanonicalBasis("away", "xga"),
+      shots: sourceBackedShots("away", resolvedShots.away),
     },
   });
 
@@ -1151,6 +1160,11 @@ export function buildRealLambdas(
     marketDrawProb:    marketProbs ? Number((marketProbs.draw * 100).toFixed(1)) : null,
     marketAwayProb:    marketProbs ? Number((marketProbs.away * 100).toFixed(1)) : null,
     sources,
+    metadata: stats ? {
+      fieldSources: stats.metadata.fieldSources,
+      fieldMeasurementBasis: stats.metadata.fieldMeasurementBasis,
+      fieldSampleSizes: stats.metadata.fieldSampleSizes,
+    } : undefined,
     provenance,
     matchContext: {
       tactics:        tacticsInsight,

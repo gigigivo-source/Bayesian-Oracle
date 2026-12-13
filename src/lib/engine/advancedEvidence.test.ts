@@ -68,22 +68,24 @@ describe("source-backed advanced evidence", () => {
     expect(evidence.observedTotal).toBe(6);
   });
 
-  it("keeps the explicit average basis on pre-match xG/xGA eligible for the betting gate", () => {
-    const stats = makeStats();
-    stats.home.xg = 1.2;
-    stats.home.xga = 0.8;
-    stats.away.xg = 1.0;
-    stats.away.xga = 0.9;
-    stats.metadata.fieldMeasurementBasis = {
-      home: { xg: "average", xga: "average" },
-      away: { xg: "average", xga: "average" },
-    };
+  it("keeps average and season_average xG/xGA bases eligible for the betting gate", () => {
+    for (const basis of ["average", "season_average"] as const) {
+      const stats = makeStats();
+      stats.home.xg = 1.2;
+      stats.home.xga = 0.8;
+      stats.away.xg = 1.0;
+      stats.away.xga = 0.9;
+      stats.metadata.fieldMeasurementBasis = {
+        home: { xg: basis, xga: basis },
+        away: { xg: basis, xga: basis },
+      };
 
-    const evidence = canonicalStatsAdvancedEvidence(stats);
+      const evidence = canonicalStatsAdvancedEvidence(stats);
 
-    expect(evidence.qualified).toBe(true);
-    expect(evidence.home).toEqual({ xg: true, xga: true, shots: false });
-    expect(evidence.away).toEqual({ xg: true, xga: true, shots: false });
+      expect(evidence.qualified).toBe(true);
+      expect(evidence.home).toEqual({ xg: true, xga: true, shots: false });
+      expect(evidence.away).toEqual({ xg: true, xga: true, shots: false });
+    }
   });
 
   it("rejects an unknown field measurement basis even when value attribution exists", () => {

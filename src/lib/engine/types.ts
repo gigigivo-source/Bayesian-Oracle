@@ -1,3 +1,4 @@
+import type { CanonicalMatchStats } from "../data/types";
 import type { CorrectScoreGrid } from "./markets";
 
 // ĞIGI GIVØ — Shared types
@@ -298,6 +299,8 @@ export interface DeepStatsVector {
   marketAwayProb:     number | null;
   /** Actual providers/feeds that contributed inputs; model components are not listed as data sources. */
   sources:            Array<{ name: string; trust?: number; coverage: string }>;
+  /** Exact canonical field lineage retained for the UI's per-field source labels. */
+  metadata?:          Pick<CanonicalMatchStats["metadata"], "fieldSources" | "fieldMeasurementBasis" | "fieldSampleSizes">;
   /** Basis and availability of real inputs used for the displayed model outputs. */
   provenance?:        DeepStatsProvenance;
 }

@@ -49,12 +49,13 @@ function hasProviderAttribution(source: unknown): source is string {
   return !normalized.includes("unknown") && !normalized.includes("synthetic");
 }
 
-function isQualifiedMeasurementBasis(
+export function isQualifiedMeasurementBasis(
   basis: unknown,
 ): basis is MeasurementBasis {
   // Preserve compatibility with legacy source metadata that predates explicit
-  // field bases, while recognizing computed season-to-date averages as real
-  // evidence when their source attribution is present.
+  // field bases. Provider-attributed averages are valid evidence too: in
+  // particular, `average` and `season_average` are not weaker than an
+  // observation when the value is explicitly tied to its provider and team.
   return basis === undefined ||
     (typeof basis === "string" && MEASUREMENT_BASES.includes(basis as MeasurementBasis));
 }

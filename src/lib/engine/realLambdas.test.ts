@@ -398,7 +398,8 @@ describe("buildRealLambdas — real-input provenance and betting evidence", () =
   });
 
   it("qualifies only when xG, xGA and total shots are field-attributed for each side", () => {
-    const { deepStats } = buildRealLambdas(engFixture(), null, undefined, attributedAdvancedStats());
+    const canonicalStats = attributedAdvancedStats();
+    const { deepStats } = buildRealLambdas(engFixture(), null, undefined, canonicalStats);
     const evidence = deepStats.provenance!.advancedEvidence;
 
     expect(evidence.home).toEqual({ xg: true, xga: true, shots: true });
@@ -409,6 +410,22 @@ describe("buildRealLambdas — real-input provenance and betting evidence", () =
     expect(deepStats.provenance?.dataQuality).toBe("Real");
     expect(deepStats.provenance?.fields.home.xg?.basis).toBe("model_estimate");
     expect(deepStats.provenance?.fields.home.xg?.sourceNames).toEqual(["StatsBomb"]);
+    expect(deepStats.metadata?.fieldSources).toEqual(canonicalStats.metadata.fieldSources);
+  });
+
+  it("qualifies provider xG/xGA averages for both average and season_average measurement bases", () => {
+    for (const basis of ["average", "season_average"] as const) {
+      const stats = attributedAdvancedStats();
+      stats.metadata.fieldMeasurementBasis = {
+        home: { xg: basis, xga: basis, shots: basis },
+        away: { xg: basis, xga: basis, shots: basis },
+      };
+
+      const { deepStats } = buildRealLambdas(engFixture(), null, undefined, stats);
+
+      expect(deepStats.provenance?.advancedEvidence.qualified).toBe(true);
+      expect(deepStats.provenance?.advancedEvidence.observedTotal).toBe(6);
+    }
   });
 
   it("uses attributed canonical shots when cached profile samples lack field lineage", () => {

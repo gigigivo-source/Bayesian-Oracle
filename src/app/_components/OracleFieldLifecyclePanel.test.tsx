@@ -129,7 +129,8 @@ describe("OracleFieldLifecyclePanel", () => {
 
     const row = container?.querySelector<HTMLElement>("[data-testid='oracle-field-state-row']");
     expect(row?.textContent).toContain("1.20 xG");
-    expect(row?.textContent).toContain("Source: Not reported");
+    expect(row?.textContent).toContain("Source: Unattributed");
+    expect(row?.textContent).not.toContain("Source: Not reported");
     expect(row?.textContent).toContain("Method: Not reported");
     expect((row?.textContent ?? "").trim().length).toBeGreaterThan(0);
     expect(container?.textContent).not.toContain("undefined");
