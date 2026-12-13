@@ -64,6 +64,8 @@ function makeContext(options: {
   http: MockHttp;
   apiKey?: string;
   bzzoiroKey?: string;
+  strikerApiKey?: string;
+  pitchApiKey?: string;
 }): { context: SourceContext; calls: Array<{ url: string; options?: HttpRequestOptions }> } {
   const calls: Array<{ url: string; options?: HttpRequestOptions }> = [];
   const context: SourceContext = {
@@ -74,6 +76,8 @@ function makeContext(options: {
     env: (name) => {
       if (name === "API_FOOTBALL_KEY") return options.apiKey ?? "";
       if (name === "BZOOIRO_KEY") return options.bzzoiroKey ?? "";
+      if (name === "STRIKERAPI_API_KEY") return options.strikerApiKey ?? "";
+      if (name === "PITCHAPI_API_KEY") return options.pitchApiKey ?? "";
       return "";
     },
     timeoutMs: 3_000,
@@ -153,7 +157,7 @@ describe("real provider adapters through Universal Ask", () => {
     const expectedSources = [
       "SportScore", "API-Football", "Bzzoiro", "ESPN", "StatsBomb", "datafc",
       "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
-      "GitHubDatasets", "Football-Data.org",
+      "StrikerAPI", "PitchAPI", "GitHubDatasets", "Football-Data.org",
     ];
     const options = {
       fixture: FIXTURE,
@@ -177,6 +181,8 @@ describe("real provider adapters through Universal Ask", () => {
     expect(byName.get("Bzzoiro")?.credentials_available).toBe(false);
     expect(byName.get("datafc")?.credentials_available).toBe(false);
     expect(byName.get("Highlightly")?.credentials_available).toBe(false);
+    expect(byName.get("StrikerAPI")?.credentials_available).toBe(false);
+    expect(byName.get("PitchAPI")?.credentials_available).toBe(false);
     expect(byName.get("OpenLigaDB")?.supports).toEqual([]);
 
     const keyedContext = makeContext({

@@ -48,6 +48,8 @@ describe("Oracle-wide source catalog", () => {
 
   it("keeps active canonical handlers separate from adjacent and catalog-only entries", () => {
     vi.stubEnv("BZOOIRO_KEY", "");
+    vi.stubEnv("STRIKERAPI_API_KEY", "");
+    vi.stubEnv("PITCHAPI_API_KEY", "");
     const catalog = getOracleSourceCatalog();
     const registered = catalog
       .filter((source) => source.canonical_stats.state === "handler-registered")
@@ -66,6 +68,16 @@ describe("Oracle-wide source catalog", () => {
     expect(catalog.find((source) => source.id === "bzzoiro")).toMatchObject({
       integration_status: "canonical-handler",
       canonical_stats: { state: "handler-registered", source_name: "Bzzoiro", capabilities: ["xg", "xga"] },
+      configuration: { configured: false },
+    });
+    expect(catalog.find((source) => source.id === "strikerapi")).toMatchObject({
+      integration_status: "canonical-handler",
+      canonical_stats: { state: "handler-registered", source_name: "StrikerAPI", capabilities: expect.arrayContaining(["xg", "shots"]) },
+      configuration: { configured: false },
+    });
+    expect(catalog.find((source) => source.id === "pitchapi")).toMatchObject({
+      integration_status: "canonical-handler",
+      canonical_stats: { state: "handler-registered", source_name: "PitchAPI", capabilities: expect.arrayContaining(["xg", "corners"]) },
       configuration: { configured: false },
     });
     expect(catalog.find((source) => source.id === "schochastics-football-data")).toMatchObject({

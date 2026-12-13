@@ -106,6 +106,8 @@ const ENV_KEYS = [
   "DATAFCC_ENDPOINT",
   "THESPORTSDB_KEY",
   "HIGHLIGHTLY_KEY",
+  "STRIKERAPI_API_KEY",
+  "PITCHAPI_API_KEY",
 ] as const;
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -1077,13 +1079,13 @@ describe("aggregator summary + diagnostics", () => {
     const result = await agg.fetchWithTrace(MATCH);
     expect(result.stats).toBeNull();
 
-    // The walk covers the full 14-slot priority list; unregistered slots are
+    // The walk covers the full 16-slot priority list; unregistered slots are
     // named as failures too (here "no handler"), so every source is accounted
     // for in the summary line.
     const summary = lines.find((l) => l.startsWith("[aggregator]"));
     expect(summary).toBeTruthy();
     expect(summary).toContain("eng.1:401879288");
-    expect(summary).toContain("14 sources tried");
+    expect(summary).toContain("16 sources tried");
     expect(summary).toContain("SportScore (id unresolved)");
     expect(summary).toContain("API-Football (no key)");
     // No baseline is synthesised any more: the summary names the null result.
@@ -1097,7 +1099,7 @@ describe("aggregator summary + diagnostics", () => {
     expect(bySource["API-Football"].reason).toBe("key-missing");
     expect(bySource["API-Football"].short).toBe("no key");
     // Every priority slot appears exactly once.
-    expect(diag.perSourceFailures).toHaveLength(14);
+    expect(diag.perSourceFailures).toHaveLength(16);
   });
 
   it("names HTTP 403 failures with their status code in the summary + trace", async () => {
