@@ -298,12 +298,17 @@ describe("PitchAPI native match-stat handler", () => {
     const leagueMatches = {
       data: { league: { id: "league-1", season: "2026" }, matches: history },
     };
-    const statsById: Record<string, { home: number; away: number | null }> = {
-      "arsenal-home": { home: 1.5, away: 0.5 },
-      "arsenal-away": { home: 2, away: 1 },
-      "arsenal-partial": { home: 1.25, away: null },
-      "chelsea-home": { home: 1.2, away: 0.8 },
-      "chelsea-away": { home: 2, away: 1 },
+    const statsById: Record<string, {
+      home: number;
+      away: number | null;
+      homeCorners?: number;
+      awayCorners?: number | null;
+    }> = {
+      "arsenal-home": { home: 1.5, away: 0.5, homeCorners: 6, awayCorners: 4 },
+      "arsenal-away": { home: 2, away: 1, homeCorners: 7, awayCorners: 5 },
+      "arsenal-partial": { home: 1.25, away: null, homeCorners: 9 },
+      "chelsea-home": { home: 1.2, away: 0.8, homeCorners: 3, awayCorners: 8 },
+      "chelsea-away": { home: 2, away: 1, homeCorners: 4, awayCorners: 6 },
     };
     const reports = { basis: vi.fn(), samples: vi.fn(), failure: vi.fn() };
     const { context, calls } = makeContext("test-key", async (url) => {
@@ -319,10 +324,20 @@ describe("PitchAPI native match-stat handler", () => {
           away_team: { name: history.find(({ id: matchId }) => matchId === id)?.away_team.name },
           periods: [{
             period: "Match",
-            groups: [{
-              group_name: "Expected goals",
-              items: [{ key: "expected_goals", home: String(values.home), away: String(values.away) }],
-            }],
+            groups: [
+              {
+                group_name: "Expected goals",
+                items: [{ key: "expected_goals", home: String(values.home), away: String(values.away) }],
+              },
+              {
+                group_name: "Attacking",
+                items: [{
+                  key: "corners",
+                  home: values.homeCorners == null ? null : String(values.homeCorners),
+                  away: values.awayCorners == null ? null : String(values.awayCorners),
+                }],
+              },
+            ],
           }],
         },
       });
@@ -335,13 +350,25 @@ describe("PitchAPI native match-stat handler", () => {
     const result = await pitchApiSource.fetch(PRE_MATCH, context);
 
     expect(result).toEqual({
-      home: { xg: 1.25, xga: 1.25 },
-      away: { xg: 1.1, xga: 1.4 },
+      home: {
+        goals: 1,
+        goalsConceded: 1,
+        xg: 1.25,
+        xga: 1.25,
+        avgCornersPerGame: 6.667,
+      },
+      away: {
+        goals: 0.5,
+        goalsConceded: 1,
+        xg: 1.1,
+        xga: 1.4,
+        avgCornersPerGame: 4.5,
+      },
     });
-    expect(reports.basis).toHaveBeenCalledWith("average");
+    expect(reports.basis).toHaveBeenCalledWith("season_average");
     expect(reports.samples).toHaveBeenCalledWith({
-      home: { xg: 3, xga: 2 },
-      away: { xg: 2, xga: 2 },
+      home: { goals: 3, goalsConceded: 3, xg: 3, xga: 2, avgCornersPerGame: 3 },
+      away: { goals: 2, goalsConceded: 2, xg: 2, xga: 2, avgCornersPerGame: 2 },
     });
     expect(reports.failure).not.toHaveBeenCalled();
     expect(calls[0].url).toBe("https://api.pitchapi.dev/v1/date/2026-09-02?status=all");

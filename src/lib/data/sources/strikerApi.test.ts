@@ -347,6 +347,7 @@ describe("StrikerAPI native match-stat handler", () => {
         ],
       } });
     }, {
+      timeoutMs: 10_000,
       reportMeasurementBasis: reports.basis,
       reportFieldSampleSizes: reports.samples,
       reportFailure: reports.failure,
@@ -379,6 +380,7 @@ describe("StrikerAPI native match-stat handler", () => {
     expect(boxscoreRequests.every(({ options }) =>
       (JSON.parse(String(options?.body)) as { league: string }).league === "soccer",
     )).toBe(true);
+    expect(calls.every(({ options }) => (options?.timeoutMs ?? 4_000) <= 3_000)).toBe(true);
   });
 
   it("does not make a request for missing keys, pre-match fixtures, invalid dates, or unmapped leagues", async () => {

@@ -42,6 +42,7 @@ type NumericStatField = Exclude<keyof PartialTeamStats, "cleanSheet">;
 export const PITCHAPI_CAPABILITIES: StatField[] = [
   "goals",
   "goalsConceded",
+  "avgCornersPerGame",
   "cleanSheet",
   "xg",
   "xga",
@@ -606,11 +607,45 @@ async function fetchSeasonToDateAverages(
     return null;
   }
 
+  const homeGoals: number[] = [];
+  const homeGoalsConceded: number[] = [];
+  const awayGoals: number[] = [];
+  const awayGoalsConceded: number[] = [];
   const homeXg: number[] = [];
   const homeXga: number[] = [];
   const awayXg: number[] = [];
   const awayXga: number[] = [];
-  let usableMatchCount = 0;
+  const homeCorners: number[] = [];
+  const awayCorners: number[] = [];
+  const hasUsableStat = (value: unknown): value is number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+  // Fixture scores are already verified as completed-match observations and
+  // can be averaged independently of the per-match stats endpoint.
+  for (const fixture of previousMatches) {
+    const previousHomeId = asString(asRecord(fixture.home_team)?.id);
+    const previousAwayId = asString(asRecord(fixture.away_team)?.id);
+    const matchHomeGoals = completedMatchScore(fixture, "home");
+    const matchAwayGoals = completedMatchScore(fixture, "away");
+    if (matchHomeGoals === null || matchAwayGoals === null) continue;
+
+    if (previousHomeId === target.homeTeamId) {
+      homeGoals.push(matchHomeGoals);
+      homeGoalsConceded.push(matchAwayGoals);
+    } else if (previousAwayId === target.homeTeamId) {
+      homeGoals.push(matchAwayGoals);
+      homeGoalsConceded.push(matchHomeGoals);
+    }
+    if (previousHomeId === target.awayTeamId) {
+      awayGoals.push(matchHomeGoals);
+      awayGoalsConceded.push(matchAwayGoals);
+    } else if (previousAwayId === target.awayTeamId) {
+      awayGoals.push(matchAwayGoals);
+      awayGoalsConceded.push(matchHomeGoals);
+    }
+  }
+
+  let usableXgMatchCount = 0;
   let stopOnRateLimit = false;
 
   await mapWithConcurrency(previousMatches, HISTORICAL_STATS_CONCURRENCY, async (fixture) => {
@@ -641,57 +676,85 @@ async function fetchSeasonToDateAverages(
     const stats = mapPitchApiStats(statsResult.data, id, fixture, historicalQuery);
     const matchHomeXg = stats?.home.xg;
     const matchAwayXg = stats?.away.xg;
+    const matchHomeCorners = stats?.home.corners;
+    const matchAwayCorners = stats?.away.corners;
     const previousHomeId = asString(homeNode?.id);
     const previousAwayId = asString(awayNode?.id);
-    const hasUsableXg = (value: unknown): value is number =>
-      typeof value === "number" && Number.isFinite(value) && value >= 0;
-    if (!hasUsableXg(matchHomeXg) && !hasUsableXg(matchAwayXg)) return;
-    usableMatchCount++;
+    if (hasUsableStat(matchHomeXg) || hasUsableStat(matchAwayXg)) usableXgMatchCount++;
 
     if (previousHomeId === target.homeTeamId) {
-      if (hasUsableXg(matchHomeXg)) homeXg.push(matchHomeXg);
-      if (hasUsableXg(matchAwayXg)) homeXga.push(matchAwayXg);
+      if (hasUsableStat(matchHomeXg)) homeXg.push(matchHomeXg);
+      if (hasUsableStat(matchAwayXg)) homeXga.push(matchAwayXg);
+      if (hasUsableStat(matchHomeCorners)) homeCorners.push(matchHomeCorners);
     } else if (previousAwayId === target.homeTeamId) {
-      if (hasUsableXg(matchAwayXg)) homeXg.push(matchAwayXg);
-      if (hasUsableXg(matchHomeXg)) homeXga.push(matchHomeXg);
+      if (hasUsableStat(matchAwayXg)) homeXg.push(matchAwayXg);
+      if (hasUsableStat(matchHomeXg)) homeXga.push(matchHomeXg);
+      if (hasUsableStat(matchAwayCorners)) homeCorners.push(matchAwayCorners);
     }
     if (previousHomeId === target.awayTeamId) {
-      if (hasUsableXg(matchHomeXg)) awayXg.push(matchHomeXg);
-      if (hasUsableXg(matchAwayXg)) awayXga.push(matchAwayXg);
+      if (hasUsableStat(matchHomeXg)) awayXg.push(matchHomeXg);
+      if (hasUsableStat(matchAwayXg)) awayXga.push(matchAwayXg);
+      if (hasUsableStat(matchHomeCorners)) awayCorners.push(matchHomeCorners);
     } else if (previousAwayId === target.awayTeamId) {
-      if (hasUsableXg(matchAwayXg)) awayXg.push(matchAwayXg);
-      if (hasUsableXg(matchHomeXg)) awayXga.push(matchHomeXg);
+      if (hasUsableStat(matchAwayXg)) awayXg.push(matchAwayXg);
+      if (hasUsableStat(matchHomeXg)) awayXga.push(matchHomeXg);
+      if (hasUsableStat(matchAwayCorners)) awayCorners.push(matchAwayCorners);
     }
   });
 
   const payload: SourcePayload = { home: {}, away: {} };
   const sampleSizes: StatsFieldSampleSizes = { home: {}, away: {} };
+  const homeGoalsAverage = mean(homeGoals);
+  const homeGoalsConcededAverage = mean(homeGoalsConceded);
+  const awayGoalsAverage = mean(awayGoals);
+  const awayGoalsConcededAverage = mean(awayGoalsConceded);
   const homeXgAverage = mean(homeXg);
   const homeXgaAverage = mean(homeXga);
   const awayXgAverage = mean(awayXg);
   const awayXgaAverage = mean(awayXga);
+  const homeCornersAverage = mean(homeCorners);
+  const awayCornersAverage = mean(awayCorners);
+  if (homeGoalsAverage !== null) payload.home.goals = homeGoalsAverage;
+  if (homeGoalsConcededAverage !== null) payload.home.goalsConceded = homeGoalsConcededAverage;
+  if (awayGoalsAverage !== null) payload.away.goals = awayGoalsAverage;
+  if (awayGoalsConcededAverage !== null) payload.away.goalsConceded = awayGoalsConcededAverage;
   if (homeXgAverage !== null) payload.home.xg = homeXgAverage;
   if (homeXgaAverage !== null) payload.home.xga = homeXgaAverage;
   if (awayXgAverage !== null) payload.away.xg = awayXgAverage;
   if (awayXgaAverage !== null) payload.away.xga = awayXgaAverage;
+  if (homeCornersAverage !== null) payload.home.avgCornersPerGame = homeCornersAverage;
+  if (awayCornersAverage !== null) payload.away.avgCornersPerGame = awayCornersAverage;
+
+  if (homeGoals.length > 0) sampleSizes.home.goals = homeGoals.length;
+  if (homeGoalsConceded.length > 0) sampleSizes.home.goalsConceded = homeGoalsConceded.length;
+  if (awayGoals.length > 0) sampleSizes.away.goals = awayGoals.length;
+  if (awayGoalsConceded.length > 0) sampleSizes.away.goalsConceded = awayGoalsConceded.length;
   if (homeXg.length > 0) sampleSizes.home.xg = homeXg.length;
   if (homeXga.length > 0) sampleSizes.home.xga = homeXga.length;
   if (awayXg.length > 0) sampleSizes.away.xg = awayXg.length;
   if (awayXga.length > 0) sampleSizes.away.xga = awayXga.length;
+  if (homeCorners.length > 0) sampleSizes.home.avgCornersPerGame = homeCorners.length;
+  if (awayCorners.length > 0) sampleSizes.away.avgCornersPerGame = awayCorners.length;
 
-  const hasAnyAverage = homeXgAverage !== null || homeXgaAverage !== null ||
-    awayXgAverage !== null || awayXgaAverage !== null;
+  const hasAnyAverage = homeGoalsAverage !== null || homeGoalsConcededAverage !== null ||
+    awayGoalsAverage !== null || awayGoalsConcededAverage !== null ||
+    homeXgAverage !== null || homeXgaAverage !== null ||
+    awayXgAverage !== null || awayXgaAverage !== null ||
+    homeCornersAverage !== null || awayCornersAverage !== null;
   if (!hasAnyAverage) {
     ctx.reportFailure?.("provider-no-data");
-    ctx.log(`[PitchAPI] No usable full-match xG rows were available from ${previousMatches.length} completed pre-kickoff fixtures in season ${season}.`);
+    ctx.log(`[PitchAPI] No usable goals, xG/xGA, or corner averages were available from ${previousMatches.length} completed pre-kickoff fixtures in season ${season}.`);
     return null;
   }
 
-  ctx.reportMeasurementBasis?.("average");
+  ctx.reportMeasurementBasis?.("season_average");
   ctx.reportFieldSampleSizes?.(sampleSizes);
   ctx.log(
-    `[PitchAPI] Pre-match average in season ${season}: ${usableMatchCount}/${previousMatches.length} prior fixtures had at least one usable xG value; ` +
-    `usable samples home xG/xGA=${homeXg.length}/${homeXga.length}, away xG/xGA=${awayXg.length}/${awayXga.length}.`,
+    `[PitchAPI] Pre-match season averages for ${season}: ${usableXgMatchCount}/${previousMatches.length} prior fixtures had at least one usable xG value; ` +
+    `samples home goals scored/conceded=${homeGoals.length}/${homeGoalsConceded.length}, ` +
+    `away goals scored/conceded=${awayGoals.length}/${awayGoalsConceded.length}; ` +
+    `xG/xGA=${homeXg.length}/${homeXga.length} home, ${awayXg.length}/${awayXga.length} away; ` +
+    `corners=${homeCorners.length} home, ${awayCorners.length} away.`,
   );
   return payload;
 }
