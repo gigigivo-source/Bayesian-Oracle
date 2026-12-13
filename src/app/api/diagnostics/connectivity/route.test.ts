@@ -13,6 +13,8 @@ const KEY_ENV_NAMES = [
   "FOOTBALL_API_KEY",
   "THE_ODDS_API_KEY",
   "ODDS_API_KEY",
+  "STRIKERAPI_API_KEY",
+  "PITCHAPI_API_KEY",
 ] as const;
 
 interface ConnectivityPayload {
@@ -73,6 +75,15 @@ describe("GET /api/diagnostics/connectivity key aliases", () => {
       });
     },
   );
+
+  it.each([
+    ["STRIKERAPI_API_KEY", "mcp.strikerapi.com"],
+    ["PITCHAPI_API_KEY", "api.pitchapi.dev"],
+  ])("reports %s for the matching provider probe", async (keyName, host) => {
+    vi.stubEnv(keyName, "configured");
+    const result = await getKeyStatus(host);
+    expect(result).toMatchObject({ requiresKey: keyName, keyConfigured: true });
+  });
 
   it("does not treat whitespace-only aliases as configured keys", async () => {
     vi.stubEnv("API_FOOTBALL_KEY", "   ");

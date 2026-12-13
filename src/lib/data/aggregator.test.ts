@@ -600,11 +600,11 @@ describe("StatsAggregator priority and readiness", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("registers the full fourteen-source chain and gates historical/scope-specific handlers", () => {
+  it("registers the full sixteen-source chain and gates historical/scope-specific handlers", () => {
     expect(REGISTERED_SOURCES).toEqual([
       "SportScore", "API-Football", "Bzzoiro", "ESPN", "StatsBomb", "datafc",
       "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
-      "GitHubDatasets", "Football-Data.org",
+      "StrikerAPI", "PitchAPI", "GitHubDatasets", "Football-Data.org",
     ]);
     expect(SOURCE_CAPABILITIES?.Understat).toContain("shots");
     expect(SOURCE_CAPABILITIES?.OpenLigaDB).toEqual(["goals", "goalsConceded", "cleanSheet"]);
@@ -637,7 +637,7 @@ describe("StatsAggregator priority and readiness", () => {
     expect(englishPre.FBref.applicable).toBe(true);
     expect(englishPost.FBref.registered).toBe(true);
     expect(englishPost.FBref.applicable).toBe(true);
-    // GitHubDatasets is active in the 14-source registry, but this 2026 fixture
+    // GitHubDatasets is active in the 16-source registry, but this 2026 fixture
     // is outside the published historical seasons and is skipped without I/O.
     expect(englishPre.GitHubDatasets.registered).toBe(true);
     expect(englishPre.GitHubDatasets.applicable).toBe(false);

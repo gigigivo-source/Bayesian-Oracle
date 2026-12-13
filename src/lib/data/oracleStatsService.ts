@@ -94,6 +94,8 @@ const SOURCE_CREDENTIAL_GROUPS: Partial<
   "Football-Data.org": [["FOOTBALL_DATA_KEY"]],
   datafc: [["DATAFCC_ENDPOINT"]],
   Highlightly: [["HIGHLIGHTLY_KEY"]],
+  StrikerAPI: [["STRIKERAPI_API_KEY"]],
+  PitchAPI: [["PITCHAPI_API_KEY"]],
 };
 
 interface CachedResult {

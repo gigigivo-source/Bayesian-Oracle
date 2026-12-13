@@ -32,7 +32,7 @@
 // At the end of EVERY walk a summary line is logged and stored for
 // GET /api/diagnostics/data-sources (diagnostics.perSourceFailures):
 //
-//   [aggregator] eng.1:401879288 — 14 sources tried.
+//   [aggregator] eng.1:401879288 — 16 sources tried.
 //     Failed: API-Football (403), TheSportsDB (no usable event stats), … → NO DATA
 //
 // so a silent synthetic fallback can never happen again: every skipped or
@@ -73,8 +73,10 @@ import {
  *  10. Understat        — Big-5 pre-match team xG averages and completed match xG/shots
  *  11. OpenLigaDB       — German leagues only
  *  12. Highlightly      — keyed
- *  13. GitHubDatasets   — historical fallback
- *  14. Football-Data.org — free-tier verified final scores (no xG/shot fields)
+ *  13. StrikerAPI       — keyed match stats and provider-model xG
+ *  14. PitchAPI         — keyed match stats and provider-model xG
+ *  15. GitHubDatasets   — historical fallback
+ *  16. Football-Data.org — free-tier verified final scores (no xG/shot fields)
  *
  * League-scoped sources (Understat, OpenLigaDB) sit after the general ones:
  * their `available()` gate rejects every other league anyway, and where both
@@ -93,7 +95,7 @@ import {
 const DEFAULT_PRIORITY: StatSourceName[] = [
   "SportScore", "API-Football", "Bzzoiro", "ESPN", "StatsBomb", "datafc",
   "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB",
-  "Highlightly", "GitHubDatasets", "Football-Data.org",
+  "Highlightly", "StrikerAPI", "PitchAPI", "GitHubDatasets", "Football-Data.org",
 ];
 
 /**
@@ -110,6 +112,8 @@ const SOURCE_ENV_REQUIREMENTS: Partial<Record<StatSourceName, string[]>> = {
   "Bzzoiro": ["BZOOIRO_KEY"],
   "Football-Data.org": ["FOOTBALL_DATA_KEY"],
   "Highlightly": ["HIGHLIGHTLY_KEY"],
+  "StrikerAPI": ["STRIKERAPI_API_KEY"],
+  "PitchAPI": ["PITCHAPI_API_KEY"],
   "datafc": ["DATAFCC_ENDPOINT"],
 };
 
@@ -1069,9 +1073,9 @@ export class StatsAggregator {
    * End-of-walk bookkeeping + the summary log that MUST appear at the end of
    * every aggregator call:
    *
-   *   [aggregator] eng.1:401879288 — 14 sources tried. Failed: API-Football (403),
+   *   [aggregator] eng.1:401879288 — 16 sources tried. Failed: API-Football (403),
    *     TheSportsDB (no usable event stats), … → NO DATA
-   *   [aggregator] eng.1:401879288 — 14 sources tried. Failed: StatsBomb (no data)
+   *   [aggregator] eng.1:401879288 — 16 sources tried. Failed: StatsBomb (no data)
    *     → source API-Football (52 fields)
    *
    * Every failed source carries its exact reason; the same trace is stored in

@@ -6,7 +6,7 @@
 // blocked" — the two look identical from /api/stats (both yield null).
 //
 //   GET /api/diagnostics/connectivity
-//   GET /api/diagnostics/connectivity?timeout=5000
+//   GET /api/diagnostics/connectivity?timeout=3000
 //
 // Read-only: performs lightweight GETs and reports status only. It never
 // writes, caches, or mutates aggregator state.
@@ -111,6 +111,18 @@ const PROBES: Probe[] = [
     requiresKey: "HIGHLIGHTLY_KEY",
   },
   {
+    host: "mcp.strikerapi.com",
+    url: "https://mcp.strikerapi.com/",
+    usedBy: "StrikerAPI canonical match-stat lookup and boxscore",
+    requiresKey: "STRIKERAPI_API_KEY",
+  },
+  {
+    host: "api.pitchapi.dev",
+    url: `https://api.pitchapi.dev/v1/date/${new Date().toISOString().slice(0, 10)}?status=played`,
+    usedBy: "PitchAPI canonical fixture lookup and match statistics",
+    requiresKey: "PITCHAPI_API_KEY",
+  },
+  {
     host: "worldcup2026-api.vercel.app",
     url: "https://worldcup2026-api.vercel.app/api/teams",
     usedBy: "worldcup2026 handler",
@@ -131,8 +143,8 @@ const REACHED = new Set([
 export async function GET(req: Request) {
   const url = new URL(req.url);
   const timeoutMs = Math.min(
-    Math.max(Number(url.searchParams.get("timeout")) || 8000, 1000),
-    20_000,
+    Math.max(Number(url.searchParams.get("timeout")) || 3_000, 1000),
+    3_000,
   );
 
   const started = Date.now();

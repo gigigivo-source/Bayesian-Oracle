@@ -1,9 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { GET } from "./route";
 
 
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 describe("GET /api/stats/sources", () => {
   it("returns the canonical registry plus all adjacent/catalogued football feeds without probing providers", async () => {
+    vi.stubEnv("STRIKERAPI_API_KEY", "");
+    vi.stubEnv("PITCHAPI_API_KEY", "");
     const response = await GET();
     const body = await response.json() as {
       scope: string;
@@ -20,7 +26,12 @@ describe("GET /api/stats/sources", () => {
       };
       byFeed: Record<string, string[]>;
       handlers: Array<{ source_id: string; kind: string; status: string }>;
-      sources: Array<{ id: string; integration_status: string; canonical_stats: { state: string } }>;
+      sources: Array<{
+        id: string;
+        integration_status: string;
+        canonical_stats: { state: string; source_name: string | null; capabilities: string[] };
+        configuration: { configured: boolean | null };
+      }>;
     };
 
     expect(response.status).toBe(200);
@@ -38,6 +49,16 @@ describe("GET /api/stats/sources", () => {
     expect(body.byFeed["canonical-match-stats"]).toContain("espn");
     expect(body.byFeed["canonical-match-stats"]).toContain("bzzoiro");
     expect(body.handlers.find(({ source_id }) => source_id === "bzzoiro")?.kind).toBe("native-match-stats");
+    expect(body.sources.find(({ id }) => id === "strikerapi")).toMatchObject({
+      integration_status: "canonical-handler",
+      canonical_stats: { state: "handler-registered", source_name: "StrikerAPI", capabilities: expect.arrayContaining(["xg", "shots"]) },
+      configuration: { configured: false },
+    });
+    expect(body.sources.find(({ id }) => id === "pitchapi")).toMatchObject({
+      integration_status: "canonical-handler",
+      canonical_stats: { state: "handler-registered", source_name: "PitchAPI", capabilities: expect.arrayContaining(["xg", "corners"]) },
+      configuration: { configured: false },
+    });
     expect(body.sources.find(({ id }) => id === "fotmob-live-api")?.integration_status).toBe("catalog-only");
   });
 });

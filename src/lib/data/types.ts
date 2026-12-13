@@ -3,8 +3,8 @@
 // This module is the SINGLE SOURCE OF TRUTH for all stat consumption across
 // the ranking and settlement pipelines. Every active canonical handler
 // (SportScore, API-Football, Bzzoiro, ESPN, StatsBomb, datafc,
-// FBref, Understat, OpenLigaDB, Highlightly, worldcup2026, TheSportsDB,
-// GitHubDatasets, Football-Data.org) is normalised into the shapes
+// FBref, Understat, OpenLigaDB, Highlightly, StrikerAPI, PitchAPI,
+// worldcup2026, TheSportsDB, GitHubDatasets, Football-Data.org) is normalised into the shapes
 // below before it ever reaches the engine.
 //
 // Integrity contract (no mock data — ever):
@@ -106,6 +106,8 @@ export type StatSourceName =
   | "Understat"
   | "OpenLigaDB"
   | "Highlightly"
+  | "StrikerAPI"
+  | "PitchAPI"
   | "worldcup2026"
   | "TheSportsDB"
   | "GitHubDatasets"

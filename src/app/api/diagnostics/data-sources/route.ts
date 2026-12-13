@@ -1,7 +1,7 @@
 // ĞIGI GIVØ — Per-source data health diagnostics.
 //
 //   GET /api/diagnostics/data-sources
-//   GET /api/diagnostics/data-sources?timeout=8000
+//   GET /api/diagnostics/data-sources?timeout=3000
 //
 // Reports EVERY stats source's status:
 //   · reachable    — a live probe answered (any HTTP status proves the host
@@ -91,6 +91,18 @@ const PROBES: Record<StatSourceName, SourceProbe> = {
     keyEnv: ["HIGHLIGHTLY_KEY"],
     note: "matches and statistics use Highlightly-native match IDs and the x-rapidapi-key header",
   },
+  "StrikerAPI": {
+    host: "mcp.strikerapi.com",
+    url: "https://mcp.strikerapi.com/",
+    keyEnv: ["STRIKERAPI_API_KEY"],
+    note: "match statistics use a provider-native game ID; odds in the provider response are excluded",
+  },
+  "PitchAPI": {
+    host: "api.pitchapi.dev",
+    url: `https://api.pitchapi.dev/v1/date/${new Date().toISOString().slice(0, 10)}?status=played`,
+    keyEnv: ["PITCHAPI_API_KEY"],
+    note: "match statistics use a provider-native ID and a verified full-match period",
+  },
   "worldcup2026": {
     host: "worldcup2026-api.vercel.app",
     url: "https://worldcup2026-api.vercel.app/api/teams",
@@ -123,8 +135,8 @@ const REACHED = new Set([
 export async function GET(req: Request) {
   const url = new URL(req.url);
   const timeoutMs = Math.min(
-    Math.max(Number(url.searchParams.get("timeout")) || 6000, 1000),
-    15_000,
+    Math.max(Number(url.searchParams.get("timeout")) || 3_000, 1000),
+    3_000,
   );
   const started = Date.now();
 

@@ -1,6 +1,6 @@
 // ĞIGI GIVØ — Stats source registry.
 //
-// Registers the 14 native canonical match-stat normalizers in priority order.
+// Registers the 16 native canonical match-stat normalizers in priority order.
 // This map is intentionally TeamStats-only. The broader typed, multi-feed
 // canonical source-handler registry (including odds, fixtures, standings, Elo,
 // datasets, and scouting) is in ./canonical.ts. League-, state-, and
@@ -23,6 +23,8 @@ import { thesportsdbSource } from "./thesportsdb";
 import { understatSource } from "./understat";
 import { openligadbSource } from "./openligadb";
 import { highlightlySource } from "./highlightly";
+import { strikerApiSource } from "./strikerApi";
+import { pitchApiSource } from "./pitchApi";
 import { githubDatasetsSource } from "./githubDatasets";
 import { footballDataOrgSource } from "./footballDataOrg";
 
@@ -60,6 +62,11 @@ export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   "OpenLigaDB": openligadbSource,
   // Keyed opt-in and fail-soft; no probe without HIGHLIGHTLY_KEY.
   "Highlightly": highlightlySource,
+  // Resolve a documented league/date fixture to a provider-native game ID;
+  // stats-only (including xG), with odds deliberately excluded.
+  "StrikerAPI": strikerApiSource,
+  // Resolve a unique UTC-date fixture and use only its verified full-match stats.
+  "PitchAPI": pitchApiSource,
   // Active historical goals/cards fallback; pre-match and unsupported seasons
   // are gated without network traffic.
   "GitHubDatasets": githubDatasetsSource,

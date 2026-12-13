@@ -81,6 +81,8 @@ const DEFAULT_PROVIDER_PROFILE: Record<OracleProviderSourceName, {
   Understat: { speed_tier: "slow", reliability: 0.82 },
   OpenLigaDB: { speed_tier: "slow", reliability: 0.82 },
   Highlightly: { speed_tier: "slow", reliability: 0.82 },
+  StrikerAPI: { speed_tier: "standard", reliability: 0.82 },
+  PitchAPI: { speed_tier: "standard", reliability: 0.82 },
   GitHubDatasets: { speed_tier: "slow", reliability: 0.82 },
   "Football-Data.org": { speed_tier: "slow", reliability: 0.82 },
 };
@@ -97,6 +99,8 @@ const REQUIRED_CREDENTIAL_GROUPS: Partial<
   "Football-Data.org": [["FOOTBALL_DATA_KEY"]],
   datafc: [["DATAFCC_ENDPOINT"]],
   Highlightly: [["HIGHLIGHTLY_KEY"]],
+  StrikerAPI: [["STRIKERAPI_API_KEY"]],
+  PitchAPI: [["PITCHAPI_API_KEY"]],
 };
 
 const LEGACY_FIELD_FOR_METRIC: Partial<Record<CanonicalMetricKey, Exclude<keyof PartialTeamStats, "cleanSheet">>> = {
