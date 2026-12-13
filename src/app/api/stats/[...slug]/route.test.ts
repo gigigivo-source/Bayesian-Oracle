@@ -53,8 +53,8 @@ beforeEach(() => {
     "BZOOIRO_KEY",
     "DATAFCC_ENDPOINT",
     "HIGHLIGHTLY_KEY",
-    "STRIKERAPI_API_KEY",
-    "PITCHAPI_API_KEY",
+    "STRIKER_API_KEY",
+    "PITCH_API_KEY",
   ]) vi.stubEnv(name, "");
   vi.stubEnv("API_FOOTBALL_KEY", "mock-api-key");
 

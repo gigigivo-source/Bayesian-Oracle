@@ -196,8 +196,8 @@ async function requestFbref(
     return await ctx.http(url, {
       timeoutMs: ctx.timeoutMs,
       text: true,
-      userAgent: BROWSER_UA,
       headers: {
+        "User-Agent": BROWSER_UA,
         Referer: referer,
         "Accept-Language": "en-US,en;q=0.9",
         "Upgrade-Insecure-Requests": "1",

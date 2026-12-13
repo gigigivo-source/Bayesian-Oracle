@@ -76,8 +76,8 @@ function makeContext(options: {
     env: (name) => {
       if (name === "API_FOOTBALL_KEY") return options.apiKey ?? "";
       if (name === "BZOOIRO_KEY") return options.bzzoiroKey ?? "";
-      if (name === "STRIKERAPI_API_KEY") return options.strikerApiKey ?? "";
-      if (name === "PITCHAPI_API_KEY") return options.pitchApiKey ?? "";
+      if (name === "STRIKER_API_KEY") return options.strikerApiKey ?? "";
+      if (name === "PITCH_API_KEY") return options.pitchApiKey ?? "";
       return "";
     },
     timeoutMs: 3_000,
@@ -184,6 +184,26 @@ describe("real provider adapters through Universal Ask", () => {
     expect(byName.get("StrikerAPI")?.credentials_available).toBe(false);
     expect(byName.get("PitchAPI")?.credentials_available).toBe(false);
     expect(byName.get("OpenLigaDB")?.supports).toEqual([]);
+
+    const configuredStrikerContext = makeContext({
+      strikerApiKey: "mock-striker-key",
+      http: vi.fn(async () => ({ status: "empty" as const, httpStatus: 200 })),
+    }).context;
+    const configuredStriker = createOracleSourceAdapters({
+      ...options,
+      context_for_source: () => configuredStrikerContext,
+    }).find((adapter) => adapter.source_name === "StrikerAPI");
+    expect(configuredStriker?.credentials_available).toBe(true);
+
+    const configuredPitchContext = makeContext({
+      pitchApiKey: "mock-pitch-key",
+      http: vi.fn(async () => ({ status: "empty" as const, httpStatus: 200 })),
+    }).context;
+    const configuredPitch = createOracleSourceAdapters({
+      ...options,
+      context_for_source: () => configuredPitchContext,
+    }).find((adapter) => adapter.source_name === "PitchAPI");
+    expect(configuredPitch?.credentials_available).toBe(true);
 
     const keyedContext = makeContext({
       bzzoiroKey: "mock-bzzoiro-key",

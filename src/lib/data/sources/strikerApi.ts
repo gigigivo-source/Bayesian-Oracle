@@ -3,7 +3,7 @@
 // Native REST contract (https://strikerapi.com/docs):
 //   POST https://mcp.strikerapi.com/v1/list_games
 //   POST https://mcp.strikerapi.com/v1/get_game
-// Auth: x-api-key (STRIKERAPI_API_KEY).
+// Auth: x-api-key (STRIKER_API_KEY).
 //
 // The canonical fixture ID is never sent as a StrikerAPI ID. We resolve one
 // provider-native game ID by UTC date, mapped competition, and strict ordered
@@ -24,6 +24,11 @@ import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField } from
 const BASE = "https://mcp.strikerapi.com/v1";
 const MAX_REQUEST_TIMEOUT_MS = 3_000;
 const GAMES_PAGE_LIMIT = 50;
+
+/** Read the operator-configured StrikerAPI key without exposing it in diagnostics. */
+export function getStrikerApiKey(ctx: SourceContext): string {
+  return ctx.env("STRIKER_API_KEY").trim();
+}
 
 /** Only slugs with a documented StrikerAPI competition enum are eligible. */
 export const STRIKERAPI_LEAGUE_BY_SLUG: Readonly<Record<string, string>> = {
@@ -309,14 +314,14 @@ export const strikerApiSource: SourceHandler = {
   capabilities: STRIKERAPI_CAPABILITIES,
 
   available: (match, ctx) => Boolean(
-    ctx.env("STRIKERAPI_API_KEY") &&
+    getStrikerApiKey(ctx) &&
     STRIKERAPI_LEAGUE_BY_SLUG[match.leagueSlug] &&
     match.state !== "pre" &&
     utcDay(match.date),
   ),
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
-    const apiKey = ctx.env("STRIKERAPI_API_KEY");
+    const apiKey = getStrikerApiKey(ctx);
     const league = STRIKERAPI_LEAGUE_BY_SLUG[match.leagueSlug];
     const day = utcDay(match.date);
     if (!apiKey || !league || !day || match.state === "pre") return null;

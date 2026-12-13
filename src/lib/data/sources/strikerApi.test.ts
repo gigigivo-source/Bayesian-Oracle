@@ -67,7 +67,7 @@ function makeContext(
       calls.push({ url, options });
       return http(url, options);
     },
-    env: (name) => name === "STRIKERAPI_API_KEY" ? apiKey : "",
+    env: (name) => name === "STRIKER_API_KEY" ? apiKey : "",
     timeoutMs: 3_000,
     now: () => Date.parse("2026-08-21T20:15:00Z"),
     log: vi.fn(),
@@ -141,6 +141,18 @@ describe("StrikerAPI native match-stat handler", () => {
       league: "soccer",
     });
     expect(calls.every(({ options }) => (options?.timeoutMs ?? 4_000) <= 3_000)).toBe(true);
+  });
+
+  it("uses STRIKER_API_KEY for eligibility and authenticated requests", async () => {
+    const { context, calls } = makeContext(
+      "configured-key",
+      async (url) => url.endsWith("/list_games") ? ok(GAMES) : ok(GAME),
+    );
+
+    expect(strikerApiSource.available(MATCH, context)).toBe(true);
+    await strikerApiSource.fetch(MATCH, context);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].options?.headers).toMatchObject({ "x-api-key": "configured-key" });
   });
 
   it("does not make a request for missing keys, pre-match fixtures, invalid dates, or unmapped leagues", async () => {

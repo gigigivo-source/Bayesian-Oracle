@@ -48,8 +48,8 @@ describe("Oracle-wide source catalog", () => {
 
   it("keeps active canonical handlers separate from adjacent and catalog-only entries", () => {
     vi.stubEnv("BZOOIRO_KEY", "");
-    vi.stubEnv("STRIKERAPI_API_KEY", "");
-    vi.stubEnv("PITCHAPI_API_KEY", "");
+    vi.stubEnv("STRIKER_API_KEY", "");
+    vi.stubEnv("PITCH_API_KEY", "");
     const catalog = getOracleSourceCatalog();
     const registered = catalog
       .filter((source) => source.canonical_stats.state === "handler-registered")
@@ -75,6 +75,12 @@ describe("Oracle-wide source catalog", () => {
       canonical_stats: { state: "handler-registered", source_name: "StrikerAPI", capabilities: expect.arrayContaining(["xg", "shots"]) },
       configuration: { configured: false },
     });
+    vi.stubEnv("STRIKER_API_KEY", "configured-key");
+    expect(getOracleSourceCatalog().find((source) => source.id === "strikerapi"))
+      .toMatchObject({ configuration: { configured: true } });
+    vi.stubEnv("PITCH_API_KEY", "configured-key");
+    expect(getOracleSourceCatalog().find((source) => source.id === "pitchapi"))
+      .toMatchObject({ configuration: { configured: true } });
     expect(catalog.find((source) => source.id === "pitchapi")).toMatchObject({
       integration_status: "canonical-handler",
       canonical_stats: { state: "handler-registered", source_name: "PitchAPI", capabilities: expect.arrayContaining(["xg", "corners"]) },

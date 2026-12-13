@@ -31,8 +31,8 @@ All hosts are HTTPS on port 443.
 | `understat.com` | Understat handler — xG | no |
 | `api.openligadb.de` | OpenLigaDB handler — German football | no |
 | `soccer.highlightly.net` | Highlightly match lookup/statistics and `/api/highlights` — `x-rapidapi-key` auth | `HIGHLIGHTLY_KEY` |
-| `mcp.strikerapi.com` | StrikerAPI native match lookup and boxscore (`/v1/list_games`, `/v1/get_game`) — `x-api-key` auth | `STRIKERAPI_API_KEY` |
-| `api.pitchapi.dev` | PitchAPI native date lookup and match statistics (`/v1/date/{date}`, `/v1/matches/{id}/stats`) — `X-API-KEY` auth | `PITCHAPI_API_KEY` |
+| `mcp.strikerapi.com` | StrikerAPI native match lookup and boxscore (`/v1/list_games`, `/v1/get_game`) — `x-api-key` auth | `STRIKER_API_KEY` |
+| `api.pitchapi.dev` | PitchAPI native date lookup and match statistics (`/v1/date/{date}`, `/v1/matches/{id}/stats`) — `X-API-KEY` auth | `PITCH_API_KEY` |
 | `worldcup2026-api.vercel.app` | worldcup2026 handler | no |
 | `www.tennis-data.co.uk` | Tennis odds layer — per-tournament CSVs (HTTP, not HTTPS) | no |
 

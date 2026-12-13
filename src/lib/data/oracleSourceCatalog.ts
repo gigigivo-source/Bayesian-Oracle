@@ -189,9 +189,9 @@ export const ORACLE_SOURCE_CATALOG: readonly OracleSourceDefinition[] = [
   canonical("highlightly", "Highlightly", "Highlightly", [], "src/lib/data/sources/highlightly.ts",
     "Canonical keyed match/statistics handler; resolves provider-native match IDs.", [["HIGHLIGHTLY_KEY"]]),
   canonical("strikerapi", "StrikerAPI", "StrikerAPI", [], "src/lib/data/sources/strikerApi.ts",
-    "Native keyed match-stat handler. It resolves a unique provider-native game ID before fetching xG/boxscore fields; odds in the provider response are intentionally excluded.", [["STRIKERAPI_API_KEY"]]),
+    "Native keyed match-stat handler. It resolves a unique provider-native game ID before fetching xG/boxscore fields; odds in the provider response are intentionally excluded.", [["STRIKER_API_KEY"]]),
   canonical("pitchapi", "PitchAPI", "PitchAPI", [], "src/lib/data/sources/pitchApi.ts",
-    "Native keyed match-stat handler. It resolves a unique UTC-date fixture and validates the provider match ID, ordered team names, and full-match stats before contributing fields.", [["PITCHAPI_API_KEY"]]),
+    "Native keyed match-stat handler. It resolves a unique UTC-date fixture and validates the provider match ID, ordered team names, and full-match stats before contributing fields.", [["PITCH_API_KEY"]]),
   canonical("github-datasets", "GitHubDatasets", "GitHubDatasets", ["historical-results", "research-datasets"], "src/lib/data/sources/githubDatasets.ts",
     "Canonical historical fallback for published Big-Five seasons. It uses limited schochastics/football-data season files, not the separate 1.2M-match Parquet dataset; optional GITHUB_TOKEN raises the GitHub API rate limit."),
 

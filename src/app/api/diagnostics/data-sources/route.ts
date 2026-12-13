@@ -94,13 +94,13 @@ const PROBES: Record<StatSourceName, SourceProbe> = {
   "StrikerAPI": {
     host: "mcp.strikerapi.com",
     url: "https://mcp.strikerapi.com/",
-    keyEnv: ["STRIKERAPI_API_KEY"],
+    keyEnv: ["STRIKER_API_KEY"],
     note: "match statistics use a provider-native game ID; odds in the provider response are excluded",
   },
   "PitchAPI": {
     host: "api.pitchapi.dev",
     url: `https://api.pitchapi.dev/v1/date/${new Date().toISOString().slice(0, 10)}?status=played`,
-    keyEnv: ["PITCHAPI_API_KEY"],
+    keyEnv: ["PITCH_API_KEY"],
     note: "match statistics use a provider-native ID and a verified full-match period",
   },
   "worldcup2026": {

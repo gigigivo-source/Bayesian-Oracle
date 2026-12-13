@@ -114,13 +114,13 @@ const PROBES: Probe[] = [
     host: "mcp.strikerapi.com",
     url: "https://mcp.strikerapi.com/",
     usedBy: "StrikerAPI canonical match-stat lookup and boxscore",
-    requiresKey: "STRIKERAPI_API_KEY",
+    requiresKey: "STRIKER_API_KEY",
   },
   {
     host: "api.pitchapi.dev",
     url: `https://api.pitchapi.dev/v1/date/${new Date().toISOString().slice(0, 10)}?status=played`,
     usedBy: "PitchAPI canonical fixture lookup and match statistics",
-    requiresKey: "PITCHAPI_API_KEY",
+    requiresKey: "PITCH_API_KEY",
   },
   {
     host: "worldcup2026-api.vercel.app",

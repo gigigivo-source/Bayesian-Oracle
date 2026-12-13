@@ -106,8 +106,8 @@ const ENV_KEYS = [
   "DATAFCC_ENDPOINT",
   "THESPORTSDB_KEY",
   "HIGHLIGHTLY_KEY",
-  "STRIKERAPI_API_KEY",
-  "PITCHAPI_API_KEY",
+  "STRIKER_API_KEY",
+  "PITCH_API_KEY",
 ] as const;
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -116,6 +116,8 @@ beforeEach(() => {
   delete process.env.RAPIDAPI_KEY;
   delete process.env.API_FOOTBALL_BASE;
   delete process.env.BZOOIRO_KEY;
+  delete process.env.STRIKER_API_KEY;
+  delete process.env.PITCH_API_KEY;
   clearFixtureIdCache();
   resetFbrefRateLimiter();
   resetTheSportsDbNotice();
