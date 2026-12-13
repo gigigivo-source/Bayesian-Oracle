@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+  MAX_HISTORY_SOURCE_TIMEOUT_MS,
   MAX_SOURCE_TIMEOUT_MS,
   createUniversalAskOrchestrator,
   type MockSourceAdapter,
@@ -60,6 +61,7 @@ function mockSource(options: {
   reliability?: number;
   credentials_available?: boolean;
   timeout_ms?: number;
+  timeout_class?: MockSourceAdapter["timeout_class"];
 }): MockSourceAdapter {
   return {
     source_name: options.source_name,
@@ -69,6 +71,7 @@ function mockSource(options: {
     reliability: options.reliability ?? 0.95,
     credentials_available: options.credentials_available ?? true,
     ...(options.timeout_ms === undefined ? {} : { timeout_ms: options.timeout_ms }),
+    ...(options.timeout_class === undefined ? {} : { timeout_class: options.timeout_class }),
   };
 }
 
@@ -237,6 +240,43 @@ describe("Universal Ask orchestration", () => {
     expect(observedSignal?.aborted).toBe(true);
     expect(statusOf(result, "team_xG")).toBe("exhausted");
     expect(failureReasonOf(result, "team_xG")).toContain("timeout");
+  });
+
+  it("allows the explicit history timeout class beyond 3000 ms without lifting the standard ceiling", async () => {
+    vi.useFakeTimers();
+    let observedSignal: AbortSignal | undefined;
+    let markStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    let resolveFetch: ((response: MockSourceAdapterResponse) => void) | undefined;
+    const pending = new Promise<MockSourceAdapterResponse>((resolve) => { resolveFetch = resolve; });
+    const source = mockSource({
+      source_name: "HistoryBudget",
+      supports: ["team_xG"],
+      timeout_ms: MAX_HISTORY_SOURCE_TIMEOUT_MS,
+      timeout_class: "history",
+      fetch: async (_request, context) => {
+        observedSignal = context.signal;
+        markStarted?.();
+        return pending;
+      },
+    });
+    const handle = createUniversalAskOrchestrator().ask({
+      fixture: FIXTURE,
+      requested_fields: ["team_xG"],
+    }, [source], { global_deadline_ms: 100 });
+
+    await started;
+    await vi.advanceTimersByTimeAsync(100);
+    await handle.initial;
+    await vi.advanceTimersByTimeAsync(MAX_SOURCE_TIMEOUT_MS);
+
+    expect(MAX_HISTORY_SOURCE_TIMEOUT_MS).toBe(10_000);
+    expect(observedSignal?.aborted).toBe(false);
+    resolveFetch?.(observationsFor({ fixture: FIXTURE, fields: ["team_xG"] }, "HistoryBudget"));
+    const result = await handle.completion;
+
+    expect(statusOf(result, "team_xG")).toBe("observed");
+    expect(observedSignal?.aborted).toBe(false);
   });
 
   it("opens the provider circuit on its second failure, cools down, then permits a new call", async () => {
