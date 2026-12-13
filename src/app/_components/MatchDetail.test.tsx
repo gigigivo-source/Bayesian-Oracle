@@ -30,7 +30,7 @@ describe("MatchDetail deep-stat provenance labels", () => {
     expect(info).toMatchObject({
       value: "1.24",
       status: "MODEL ESTIMATE",
-      source: "Source: Model Estimate (Odds-Derived)",
+      source: "Source: Model Estimate",
     });
     expect(info.detail).toContain("Poisson λ forecast");
   });
@@ -38,8 +38,42 @@ describe("MatchDetail deep-stat provenance labels", () => {
   it("does not attribute a model estimate to provider inputs", () => {
     const info = deepStatCellInfo(statsWithHomeXgProvenance("model_estimate", ["ESPN"]), "home", "xg", 1.2);
 
-    expect(info.source).toBe("Source: Model Estimate (Odds-Derived)");
+    expect(info.source).toBe("Source: Model Estimate");
     expect(info.detail).not.toContain("Sources: ESPN");
+  });
+
+  it("reads exact provider labels from canonical fieldSources", () => {
+    const stats = {
+      homeXga: 0.74,
+      homeShotsAvg: 13,
+      metadata: {
+        fieldSources: {
+          home: { xga: "StrikerAPI", shots: "PitchAPI" },
+          away: {},
+        },
+      },
+      provenance: {
+        fields: {
+          home: {
+            xga: { basis: "provider_stat", sourceNames: [], sampleSize: null, note: "Provider xGA." },
+            shots: { basis: "provider_stat", sourceNames: [], sampleSize: null, note: "Provider shots." },
+          },
+          away: {},
+        },
+      },
+    } as unknown as DeepStatsVector;
+
+    expect(deepStatCellInfo(stats, "home", "xga", stats.homeXga).source).toBe("Source: StrikerAPI");
+    expect(deepStatCellInfo(stats, "home", "shots", stats.homeShotsAvg).source).toBe("Source: PitchAPI");
+  });
+
+  it("labels a shot-derived proxy as a model estimate rather than its input provider", () => {
+    const stats = statsWithHomeXgProvenance("provider_stat", ["PitchAPI"]);
+    stats.provenance!.fields.home.xg!.basis = "shot_proxy";
+
+    const info = deepStatCellInfo(stats, "home", "xg", 1.236);
+
+    expect(info.source).toBe("Source: Model Estimate");
   });
 
   it("suppresses a number when field provenance is absent", () => {

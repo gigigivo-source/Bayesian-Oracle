@@ -1422,6 +1422,18 @@ const CANONICAL_STATUS_KEY: Partial<Record<DeepStatsField, string>> = {
   corners: "corner_average_per_game",
 };
 
+const CANONICAL_SOURCE_FIELD: Partial<Record<DeepStatsField, "xga" | "shots">> = {
+  xga: "xga",
+  shots: "shots",
+};
+
+function usableProviderName(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const name = value.trim();
+  const normalized = name.toLowerCase();
+  return normalized.includes("unknown") || normalized.includes("synthetic") ? null : name;
+}
+
 /** Resolve a visible deep-stat value without inferring provider attribution. */
 export function deepStatCellInfo(
   stats: DeepStatsVector,
@@ -1436,10 +1448,22 @@ export function deepStatCellInfo(
   const lifecycle = metric ? lookup?.fieldStatuses[metric] : undefined;
   const pendingSources = metric ? lookup?.fieldPendingSources?.[metric] ?? [] : [];
   const hasNumber = typeof rawValue === "number" && Number.isFinite(rawValue) && rawValue >= 0;
-  const hasAttributedLineage = Boolean(lineage && lineage.sourceNames.length > 0);
+  const canonicalSourceField = CANONICAL_SOURCE_FIELD[field];
+  const metadataSource = canonicalSourceField
+    ? usableProviderName(stats.metadata?.fieldSources?.[side]?.[canonicalSourceField])
+    : null;
+  const lineageSources = (lineage?.sourceNames ?? [])
+    .map(usableProviderName)
+    .filter((name): name is string => name !== null);
+  const sourceNames = lineageSources.length > 0
+    ? lineageSources
+    : metadataSource ? [metadataSource] : [];
+  const hasAttributedLineage = sourceNames.length > 0;
+  const isModelDerived = lineage?.basis === "model_estimate" ||
+    lineage?.basis === "market_derived" || lineage?.basis === "shot_proxy";
 
-  if (hasNumber && lineage?.basis === "model_estimate") {
-    const source = "Source: Model Estimate (Odds-Derived)";
+  if (hasNumber && isModelDerived && lineage) {
+    const source = "Source: Model Estimate";
     return {
       value: field === "possession"
         ? `${rawValue.toFixed(0)}%`
@@ -1451,10 +1475,11 @@ export function deepStatCellInfo(
     };
   }
 
-  if (hasNumber && hasAttributedLineage && lineage) {
+  if (hasNumber && hasAttributedLineage) {
     const value = field === "possession"
       ? `${rawValue.toFixed(0)}%`
       : rawValue.toFixed(field === "xg" || field === "xga" || field === "goalsFor" || field === "goalsAgainst" ? 2 : 1);
+    const basis = lineage?.basis ?? "provider_stat";
     const statusByBasis: Record<DeepStatsFieldProvenance["basis"], { status: string; tone: string }> = {
       provider_stat: { status: "SOURCED", tone: "text-emerald-300" },
       historical_average: { status: "HISTORICAL", tone: "text-sky-300" },
@@ -1463,13 +1488,18 @@ export function deepStatCellInfo(
       shot_proxy: { status: "PROXY", tone: "text-amber-300" },
       model_estimate: { status: "DERIVED", tone: "text-amber-300" },
     };
-    const badge = statusByBasis[lineage.basis];
-    const sampleNote = lineage.sampleSize !== null ? ` Sample: ${lineage.sampleSize}.` : "";
+    const badge = statusByBasis[basis];
+    const sampleNote = lineage?.sampleSize !== null && lineage?.sampleSize !== undefined
+      ? ` Sample: ${lineage.sampleSize}.`
+      : "";
+    const note = lineage?.note ?? `Provider-supplied ${field} statistic.`;
+    const source = `Source: ${sourceNames.join(" + ")}`;
     return {
       value,
       status: badge.status,
       tone: badge.tone,
-      detail: `${lineage.note} Sources: ${lineage.sourceNames.join(", ")}.${sampleNote}`,
+      source,
+      detail: `${note} ${source}.${sampleNote}`,
     };
   }
 
