@@ -1,8 +1,10 @@
 # Network allowlist — outbound hosts
 
-The stats aggregator is entirely dependent on outbound HTTPS. When egress is
-blocked, every source returns `network-error`, the aggregator fills zero fields
-and `/api/stats/...` returns `stats: null` for **every** league.
+The canonical stats service uses outbound HTTPS for its live provider adapters.
+When egress is blocked, those providers return `network-error`; configured local
+or operator-managed sources may still contribute, but `/api/stats/...` can be
+partial or return `stats: null`. Connectivity checks distinguish egress failure
+from a provider that answered without usable match data.
 
 That failure is indistinguishable from "this league has no data" unless you
 check connectivity — which is exactly what `GET /api/diagnostics/connectivity`
@@ -26,12 +28,12 @@ All hosts are HTTPS on port 443.
 | `raw.githubusercontent.com` | StatsBomb handler; tennis Sackmann season CSVs (`/api/tennis/predictions`) | no |
 | `api.github.com` | GitHubDatasets historical JSON and OpenFootball fixture/history fallbacks; explicitly invoked local archive tools use a pinned public mirror | no (optional `GITHUB_TOKEN` raises the API rate limit) |
 | `a.espncdn.com` | Team/league crests (UI imagery) | no |
-| `www.thesportsdb.com` | TheSportsDB handler | no (free tier) |
-| `fbref.com` | FBref handler — advanced stats | no |
+| `www.thesportsdb.com` | TheSportsDB fixture/catalogue and team-context consumers (not canonical match stats) | no (free-tier test key default; optional `THESPORTSDB_KEY`) |
+| `r2.thesportsdb.com` | TheSportsDB team-crest image CDN | no |
 | `understat.com` | Understat handler — xG | no |
 | `api.openligadb.de` | OpenLigaDB handler — German football | no |
 | `soccer.highlightly.net` | Highlightly match lookup/statistics and `/api/highlights` — `x-rapidapi-key` auth | `HIGHLIGHTLY_KEY` |
-| `mcp.strikerapi.com` | StrikerAPI native match lookup and boxscore (`/v1/list_games`, `/v1/get_game`) — `x-api-key` auth | `STRIKER_API_KEY` |
+| `mcp.strikerapi.com` | StrikerAPI native match lookup, history and boxscore (`/v1/list_games`, `/v1/get_game`) — `x-api-key` auth | `STRIKER_API_KEY` (local adapter aliases: `STRIKERAPI_API_KEY`, `STRIKERAPI_KEY`, `STRIKER_API_TOKEN`; alias names are not provider-defined) |
 | `api.pitchapi.dev` | PitchAPI native date lookup and match statistics (`/v1/date/{date}`, `/v1/matches/{id}/stats`) — `X-API-KEY` auth | `PITCH_API_KEY` |
 | `worldcup2026-api.vercel.app` | worldcup2026 handler | no |
 | `www.tennis-data.co.uk` | Tennis odds layer — per-tournament CSVs (HTTP, not HTTPS) | no |
@@ -41,16 +43,16 @@ source endpoints. Each `ORACLE_SOURCE_<ID>_URL` must use HTTPS; add that endpoin
 host to the deployment egress allowlist before setting it. Optional credentials
 belong in the matching `ORACLE_SOURCE_<ID>_TOKEN`, never in the URL.
 
-### FBref WAF responses
+### Deregistered canonical-stat providers
 
-The FBref handler already sends browser-like `User-Agent` and `Referer` headers
-and throttles requests to one per second. A persistent HTTP 403 can still mean
-the deployment's egress IP is blocked by FBref's WAF; changing request headers
-or adding delay cannot guarantee access through that network block. FBref treats
-403 as a source-level miss, records it in the attempt trace, and returns control
-to the unchanged aggregator priority walk, which proceeds to later eligible
-sources such as Understat. No source failure aborts the full chain, and no stats
-are synthesized to hide a WAF block.
+FBref and TheSportsDB are not registered for canonical match-stat fetching,
+and neither is included in the per-source stats health probes. The FBref
+normalizer is retained for reference/tests but has no active production stats
+path. TheSportsDB's `www` host remains in use by separate fixture/catalogue and
+team-context integrations, while `r2.thesportsdb.com` serves crest images; those
+consumers are intentionally preserved. The general connectivity diagnostic does
+not currently probe these adjacent TheSportsDB paths, so its summary is not proof
+that TheSportsDB fixture/profile/crest egress is available.
 
 ### `soccer.highlightly.net` unreachable
 
@@ -95,7 +97,7 @@ requests. Allowlisting it verbatim would leave several sources blocked:
 | Quoted | Actual | Note |
 |---|---|---|
 | `sportscore.io` | `sportscore.com` | `sportscore.io` appears only in a comment in `src/lib/data/sources/sportscore.ts` as a spec alternative. The live `BASE` constant is `https://sportscore.com`, overridable via `SPORTSCORE_BASE`. Allowlist `.com`; add `.io` only if you set that override. |
-| `api.thesportsdb.com` | `www.thesportsdb.com` | The handler calls `www.`, not `api.`. |
+| `api.thesportsdb.com` | `www.thesportsdb.com` | Fixture/team-context REST calls use `www.`; the separate crest CDN is `r2.thesportsdb.com`. These are not canonical match-stat requests. |
 | `openligadb.de` | `api.openligadb.de` | Bare domain will not match the API subdomain in a host-exact allowlist. |
 | *(absent)* | `site.api.espn.com` | **Missing from the quoted list.** This supplies the fixture feed itself — without it there are no matches to fetch stats for, so the entire app is empty regardless of the other ten hosts. |
 | *(absent)* | `soccer.highlightly.net` | **Missing.** The documented Highlightly football API base is `https://soccer.highlightly.net`, not `api.highlightly.com`. |
@@ -121,7 +123,9 @@ status" on the empty state.
 curl -s localhost:3000/api/diagnostics/connectivity | jq '.summary, .blockedHosts'
 ```
 
-`summary.allReachable: true` means egress is correctly configured. Any host in
+`summary.allReachable: true` means every host in that diagnostic's probe list
+answered; it does not attest hosts that are intentionally not probed, including
+TheSportsDB's separate fixture/profile/crest paths. Any listed host in
 `blockedHosts` is still firewalled. A host counts as reachable if it answers at
 all — `404`, `429` and `5xx` all prove the connection succeeded; only
 `network-error` and `timeout` indicate a block.

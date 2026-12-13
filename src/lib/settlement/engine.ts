@@ -1,11 +1,12 @@
 // ĞIGI GIVØ — Settlement engine.
 //
 // Settles pending accumulator slips, daily picks and value bets from real
-// final scores (ESPN scoreboard feed) + the FULL multi-source boxscore for
-// every finished match (see ./results — ESPN boxscore endpoint + SportScore →
-// API-Football /fixtures/statistics → StatsBomb → FBref → TheSportsDB →
-// Understat → … all registered sources, first-wins merged, memo-cached so
-// repeated runs don't re-fetch). Markets are resolved against real data only:
+// final scores (ESPN scoreboard feed) + the FULL canonical multi-source
+// boxscore for every finished match (see ./results — ESPN summary plus the 14
+// registered match-stat sources, first-wins merged and memo-cached so repeated
+// runs don't re-fetch). FBref and TheSportsDB are not canonical stats sources;
+// TheSportsDB's separate fixture/profile/crest integrations remain. Markets are
+// resolved against real data only:
 //   · score-backed markets settle immediately on the final score;
 //   · stat-backed markets (corners/cards/shots/throw-ins/offside/saves…)
 //     settle as soon as any source supplies the stat;

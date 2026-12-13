@@ -283,7 +283,7 @@ describe("Sure Corners data quality & confidence annotations", () => {
       context: {},
       metadata: {
         source: "SportScore",
-        sources: ["SportScore", "API-Football", "FBref"],
+        sources: ["SportScore", "API-Football", "Understat"],
       },
     } as any);
 
@@ -296,7 +296,7 @@ describe("Sure Corners data quality & confidence annotations", () => {
 
     for (const market of data.matches[0].markets) {
       expect(market.dataQuality).toBe("real");
-      expect(market.dataSourceDetail).toBe("SportScore + API-Football + FBref (Real)");
+      expect(market.dataSourceDetail).toBe("SportScore + API-Football + Understat (Real)");
       expect(market.confidenceScore).toBe(100);
       expect(market.confidenceBreakdown.dataQualityPoints).toBe(40);
       expect(market.confidenceBreakdown.sourceAgreementPoints).toBe(30);
@@ -362,7 +362,7 @@ describe("Sure Corners data quality & confidence annotations", () => {
         return {
           home: { avgCornersPerGame: 6.4, xg: 1.7, possession: 55 },
           away: { avgCornersPerGame: 5.8, xg: 1.3, possession: 45 },
-          metadata: { source: "SportScore", sources: ["SportScore", "API-Football", "FBref"] },
+          metadata: { source: "SportScore", sources: ["SportScore", "API-Football", "Understat"] },
         } as any;
       }
       // No source could supply data → the route falls back to the synthetic

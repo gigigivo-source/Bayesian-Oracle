@@ -12,7 +12,7 @@ A `200` with `[]`, `null`, or mock data is a **fail**. That is the whole point.
 
 `BZOOIRO_KEY` remains active for Bzzoiro xG enrichment and consensus-odds paths. The existing free-key odds response is explicitly attributed as consensus, not as a named bookmaker quote; provider coverage and quota depend on the account. The Value Accumulator uses a matching The Odds API bookmaker quote where available and retains the existing Bzzoiro consensus fallback for markets/fixtures without one.
 
-API-Football uses RapidAPI credentials (`RAPIDAPI_KEY`, with legacy `API_FOOTBALL_KEY` / `FOOTBALL_API_KEY` aliases). StrikerAPI and PitchAPI are optional direct match-stat handlers gated by `STRIKER_API_KEY` and `PITCH_API_KEY`; live access, account entitlements, and match coverage still need to be verified with the relevant accounts. `THE_ODDS_API_KEY` (or `ODDS_API_KEY`) enables The Odds API. `FOOTBALL_DATA_KEY`, `HIGHLIGHTLY_KEY`, and the other keys in `.env.example` apply only to the feeds that explicitly use them. A configured key alone does not guarantee provider coverage or a successful response.
+API-Football uses RapidAPI credentials (`RAPIDAPI_KEY`, with legacy `API_FOOTBALL_KEY` / `FOOTBALL_API_KEY` aliases). The StrikerAPI adapter reads `STRIKER_API_KEY` or its local environment aliases (`STRIKERAPI_API_KEY`, `STRIKERAPI_KEY`, `STRIKER_API_TOKEN`); those alias names are not provider-defined and have not been independently verified. PitchAPI uses `PITCH_API_KEY`; both are optional direct match-stat handlers. Live access, account entitlements, and match coverage still need to be verified with the relevant accounts. `THE_ODDS_API_KEY` (or `ODDS_API_KEY`) enables The Odds API. `FOOTBALL_DATA_KEY`, `HIGHLIGHTLY_KEY`, and the other keys in `.env.example` apply only to the feeds that explicitly use them. A configured key alone does not guarantee provider coverage or a successful response.
 
 ## 1. Start the app
 
@@ -67,7 +67,7 @@ Exit code is `1` if anything failed, `0` only when everything is ✅/⚠️ with
 | `DATABASE_URL` | `/api/health`, `/api/slips`, `/api/performance`, `/api/value-bets` | Neon dashboard → connection string |
 | `RAPIDAPI_KEY` (legacy aliases: `API_FOOTBALL_KEY`, `FOOTBALL_API_KEY`) | API-Football stats/fixtures helpers | RapidAPI dashboard |
 | `FOOTBALL_DATA_KEY` | `/api/standings` | football-data.org/client/register (10 req/min free) |
-| `STRIKER_API_KEY` | canonical match-stat handler (`mcp.strikerapi.com`) | strikerapi.com account and terms |
+| `STRIKER_API_KEY` (aliases: `STRIKERAPI_API_KEY`, `STRIKERAPI_KEY`, `STRIKER_API_TOKEN`) | canonical match-stat handler (`mcp.strikerapi.com`) | strikerapi.com account and terms |
 | `PITCH_API_KEY` | canonical match-stat handler (`api.pitchapi.dev`) | pitchapi.dev account and terms |
 | `BZOOIRO_KEY` | Value Accumulator / V4 consensus fallback and xG paths | sports.bzzoiro.com (free-key coverage/quota applies) |
 | `THE_ODDS_API_KEY` (`ODDS_API_KEY` legacy alias) | Value Accumulator live bookmaker quotes and other explicitly wired odds endpoints | the-odds-api.com |

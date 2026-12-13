@@ -1,9 +1,10 @@
 // ĞIGI GIVØ — Network connectivity diagnostics.
 //
-// Probes every external host the stats aggregator depends on and reports
-// whether it is reachable from THIS environment. Use it to distinguish
-// "the league genuinely has no data" from "egress to the data source is
-// blocked" — the two look identical from /api/stats (both yield null).
+// Probes a selected set of external hosts used by canonical stats and shared
+// feature integrations. This is an egress spot-check, not an exhaustive list of
+// every runtime dependency; the per-source endpoint reports stats registry
+// health. Use the probe results to distinguish an unreachable host from a
+// provider that answered without usable match data.
 //
 //   GET /api/diagnostics/connectivity
 //   GET /api/diagnostics/connectivity?timeout=3000
@@ -12,6 +13,7 @@
 // writes, caches, or mutates aggregator state.
 
 import { fetchWithTimeout } from "@/lib/data/http";
+import { STRIKER_API_KEY_ENV_ALIASES } from "@/lib/data/sources/strikerApi";
 
 export const dynamic = "force-dynamic";
 
@@ -85,16 +87,6 @@ const PROBES: Probe[] = [
     usedBy: "ESPN fixture feed (schedule / event IDs)",
   },
   {
-    host: "www.thesportsdb.com",
-    url: "https://www.thesportsdb.com/api/v1/json/3/all_leagues.php",
-    usedBy: "TheSportsDB handler",
-  },
-  {
-    host: "fbref.com",
-    url: "https://fbref.com/en/",
-    usedBy: "FBref handler (advanced stats)",
-  },
-  {
     host: "understat.com",
     url: "https://understat.com/",
     usedBy: "Understat handler (xG)",
@@ -113,8 +105,9 @@ const PROBES: Probe[] = [
   {
     host: "mcp.strikerapi.com",
     url: "https://mcp.strikerapi.com/",
-    usedBy: "StrikerAPI canonical match-stat lookup and boxscore",
-    requiresKey: "STRIKER_API_KEY",
+    usedBy: "StrikerAPI canonical match-stat lookup, history and boxscore",
+    requiresKey: STRIKER_API_KEY_ENV_ALIASES[0],
+    keyAliases: STRIKER_API_KEY_ENV_ALIASES.slice(1),
   },
   {
     host: "api.pitchapi.dev",

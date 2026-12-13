@@ -11,6 +11,7 @@
 // are parsed only for recognized stat keys/titles; half-period totals are not
 // mistaken for full-match observations.
 
+import type { HttpResult } from "../http";
 import type { SourceContext, SourceHandler } from "./context";
 import {
   asArray,
@@ -21,10 +22,20 @@ import {
   roundTo,
   teamNamesMatch,
 } from "./shared";
-import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField } from "../types";
+import type {
+  MatchStatsQuery,
+  PartialTeamStats,
+  SourcePayload,
+  StatsFieldSampleSizes,
+  StatField,
+} from "../types";
 
 const BASE = "https://api.pitchapi.dev/v1";
 const MAX_REQUEST_TIMEOUT_MS = 3_000;
+const HISTORICAL_STATS_CONCURRENCY = 4;
+const LEAGUE_MATCH_CACHE_TTL_MS = 10 * 60_000;
+const MATCH_STATS_CACHE_TTL_MS = 6 * 60 * 60_000;
+const MAX_PITCHAPI_CACHE_ENTRIES = 500;
 
 type NumericStatField = Exclude<keyof PartialTeamStats, "cleanSheet">;
 
@@ -117,6 +128,30 @@ interface ResolvedMatch {
   id: string;
 }
 
+interface ResolvedPitchApiFixture extends ResolvedMatch {
+  leagueId: string;
+  season: string | null;
+  homeTeamId: string;
+  awayTeamId: string;
+  homeName: string;
+  awayName: string;
+  kickoffMs: number;
+}
+
+interface TimedPayload {
+  payload: unknown;
+  expiresAt: number;
+}
+
+const leagueMatchCache = new Map<string, TimedPayload>();
+const matchStatsCache = new Map<string, TimedPayload>();
+
+/** Clear provider subrequest caches between deterministic adapter tests. */
+export function clearPitchApiCachesForTests(): void {
+  leagueMatchCache.clear();
+  matchStatsCache.clear();
+}
+
 function normalizedKey(value: unknown): string {
   const text = asString(value);
   return text ? text.toLowerCase().replace(/[^a-z0-9]/g, "") : "";
@@ -133,6 +168,20 @@ function utcDay(value: unknown): string | null {
   }
   const milliseconds = Date.parse(text);
   return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString().slice(0, 10) : null;
+}
+
+function utcTimestampMs(value: unknown): number | null {
+  const text = asString(value);
+  if (!text || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(text)) {
+    return null;
+  }
+  const milliseconds = Date.parse(text);
+  return Number.isFinite(milliseconds) ? milliseconds : null;
+}
+
+function isFutureFixture(value: unknown, nowMs: number): boolean {
+  const kickoff = utcTimestampMs(value);
+  return kickoff !== null && kickoff > nowMs;
 }
 
 function dataBody(payload: unknown): Record<string, unknown> | null {
@@ -179,6 +228,54 @@ export function resolvePitchApiMatch(
     ) continue;
     if (!teamNamesMatch(homeName, match.homeTeam) || !teamNamesMatch(awayName, match.awayTeam)) continue;
     found.set(id, { id });
+  }
+  return found.size === 1 ? [...found.values()][0] : null;
+}
+
+/** Resolve the target fixture plus its league/team IDs for point-in-time averages. */
+export function resolvePitchApiFixtureForAverage(
+  payload: unknown,
+  match: MatchStatsQuery,
+): ResolvedPitchApiFixture | null {
+  const targetDay = utcDay(match.date);
+  const { body, rows } = matchRows(payload);
+  if (!targetDay || !body) return null;
+  const envelopeDay = body.date == null ? targetDay : utcDay(body.date);
+  if (envelopeDay !== targetDay) return null;
+
+  const expectedKickoffMs = utcTimestampMs(match.date);
+  if (expectedKickoffMs === null) return null;
+  const found = new Map<string, ResolvedPitchApiFixture>();
+  for (const raw of rows) {
+    const row = asRecord(raw);
+    if (!row) continue;
+    const id = asString(row.id ?? row.match_id);
+    const homeNode = asRecord(row.home_team ?? row.homeTeam ?? row.home);
+    const awayNode = asRecord(row.away_team ?? row.awayTeam ?? row.away);
+    const homeName = rowTeamName(homeNode);
+    const awayName = rowTeamName(awayNode);
+    const rowDay = utcDay(row.time_utc ?? row.date ?? body.date ?? targetDay);
+    const kickoffMs = utcTimestampMs(row.time_utc);
+    const leagueNode = asRecord(row.league) ?? asRecord(body.league);
+    const leagueId = asString(leagueNode?.id ?? row.league_id);
+    const homeTeamId = asString(homeNode?.id ?? homeNode?.team_id);
+    const awayTeamId = asString(awayNode?.id ?? awayNode?.team_id);
+    if (
+      !id || !homeName || !awayName || rowDay !== targetDay || kickoffMs !== expectedKickoffMs ||
+      !leagueId || !homeTeamId || !awayTeamId ||
+      !teamNamesMatch(homeName, match.homeTeam) ||
+      !teamNamesMatch(awayName, match.awayTeam)
+    ) continue;
+    found.set(id, {
+      id,
+      leagueId,
+      season: asString(leagueNode?.season),
+      homeTeamId,
+      awayTeamId,
+      homeName,
+      awayName,
+      kickoffMs,
+    });
   }
   return found.size === 1 ? [...found.values()][0] : null;
 }
@@ -335,6 +432,270 @@ function mapPitchApiStats(
   return hasAny ? { home, away } : null;
 }
 
+function readTimedPayload(cache: Map<string, TimedPayload>, key: string): unknown | undefined {
+  const entry = cache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    cache.delete(key);
+    return undefined;
+  }
+  return structuredClone(entry.payload);
+}
+
+function writeTimedPayload(
+  cache: Map<string, TimedPayload>,
+  key: string,
+  payload: unknown,
+  ttlMs: number,
+): void {
+  cache.set(key, { payload: structuredClone(payload), expiresAt: Date.now() + ttlMs });
+  while (cache.size > MAX_PITCHAPI_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value as string | undefined;
+    if (!oldest) break;
+    cache.delete(oldest);
+  }
+}
+
+async function getLeagueMatches(
+  leagueId: string,
+  season: string | null,
+  headers: Record<string, string>,
+  ctx: SourceContext,
+): Promise<HttpResult> {
+  const cacheKey = `${leagueId}:${season ?? "current"}`;
+  const cached = readTimedPayload(leagueMatchCache, cacheKey);
+  if (cached !== undefined) return { status: "ok", data: cached, httpStatus: 200 };
+  const url = new URL(`${BASE}/leagues/${encodeURIComponent(leagueId)}/matches`);
+  url.searchParams.set("status", "all");
+  if (season) url.searchParams.set("season", season);
+  const result = await ctx.http(url.toString(), {
+    headers,
+    timeoutMs: requestTimeout(ctx),
+  });
+  if (result.status === "ok") {
+    writeTimedPayload(leagueMatchCache, cacheKey, result.data, LEAGUE_MATCH_CACHE_TTL_MS);
+  }
+  return result;
+}
+
+async function getMatchStats(
+  matchId: string,
+  headers: Record<string, string>,
+  ctx: SourceContext,
+): Promise<HttpResult> {
+  const cached = readTimedPayload(matchStatsCache, matchId);
+  if (cached !== undefined) return { status: "ok", data: cached, httpStatus: 200 };
+  const result = await ctx.http(`${BASE}/matches/${encodeURIComponent(matchId)}/stats`, {
+    headers,
+    timeoutMs: requestTimeout(ctx),
+  });
+  if (result.status === "ok") {
+    writeTimedPayload(matchStatsCache, matchId, result.data, MATCH_STATS_CACHE_TTL_MS);
+  }
+  return result;
+}
+
+function leagueMatchRows(payload: unknown): { season: string | null; rows: Record<string, unknown>[] } {
+  const body = dataBody(payload);
+  const league = asRecord(body?.league);
+  return {
+    season: asString(league?.season),
+    rows: asArray(body?.matches).map(asRecord).filter((row): row is Record<string, unknown> => row !== null),
+  };
+}
+
+function completedMatchScore(row: Record<string, unknown>, side: "home" | "away"): number | null {
+  const team = asRecord(row[`${side}_team`] ?? row[`${side}Team`] ?? row[side]);
+  const score = asRecord(row.score);
+  return nonNegativeNumber(row[`score_${side}`] ?? row[`${side}_score`] ??
+    team?.score ?? team?.goals ?? score?.[side]);
+}
+
+function isCompletedMatch(row: Record<string, unknown>): boolean {
+  const status = normalizedKey(row.status);
+  const completedStatuses = new Set([
+    "played", "finished", "completed", "complete", "fulltime", "ft", "final", "aet",
+    "afterextratime", "finishedafterextratime", "afterpenalties", "finishedafterpenalties",
+    "penaltiesfinished", "pens",
+  ]);
+  return completedStatuses.has(status) &&
+    completedMatchScore(row, "home") !== null &&
+    completedMatchScore(row, "away") !== null;
+}
+
+function mean(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  return roundTo(values.reduce((sum, value) => sum + value, 0) / values.length, 3);
+}
+
+async function mapWithConcurrency<T>(
+  values: readonly T[],
+  concurrency: number,
+  worker: (value: T, index: number) => Promise<void>,
+): Promise<void> {
+  let nextIndex = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= values.length) return;
+      await worker(values[index], index);
+    }
+  }));
+}
+
+async function fetchSeasonToDateAverages(
+  match: MatchStatsQuery,
+  target: ResolvedPitchApiFixture,
+  headers: Record<string, string>,
+  ctx: SourceContext,
+): Promise<SourcePayload | null> {
+  const leagueResult = await getLeagueMatches(target.leagueId, target.season, headers, ctx);
+  if (leagueResult.status !== "ok") {
+    reportHttpFailure(ctx, leagueResult.status, leagueResult.httpStatus, "season fixture lookup");
+    return null;
+  }
+
+  const { season, rows } = leagueMatchRows(leagueResult.data);
+  const targetRows = rows.filter((row) => asString(row.id ?? row.match_id) === target.id);
+  const seasonTarget = targetRows.length === 1 ? targetRows[0] : null;
+  const seasonTargetHome = seasonTarget && asRecord(seasonTarget.home_team);
+  const seasonTargetAway = seasonTarget && asRecord(seasonTarget.away_team);
+  const seasonTargetKickoff = seasonTarget && utcTimestampMs(seasonTarget.time_utc);
+  if (
+    !season || (target.season !== null && target.season !== season) || !seasonTarget ||
+    asString(seasonTargetHome?.id) !== target.homeTeamId ||
+    asString(seasonTargetAway?.id) !== target.awayTeamId ||
+    seasonTargetKickoff !== target.kickoffMs ||
+    !teamNamesMatch(rowTeamName(seasonTargetHome), match.homeTeam) ||
+    !teamNamesMatch(rowTeamName(seasonTargetAway), match.awayTeam)
+  ) {
+    ctx.reportFailure?.("identity-mismatch");
+    ctx.log("[PitchAPI] The target fixture was not uniquely verified inside the selected league season; season averages were skipped.");
+    return null;
+  }
+
+  const previousMatchesById = new Map<string, Record<string, unknown>>();
+  for (const row of rows) {
+    const id = asString(row.id ?? row.match_id);
+    const home = asRecord(row.home_team);
+    const away = asRecord(row.away_team);
+    const homeId = asString(home?.id);
+    const awayId = asString(away?.id);
+    const homeName = rowTeamName(home);
+    const awayName = rowTeamName(away);
+    const kickoff = utcTimestampMs(row.time_utc);
+    const rowSeason = asString(asRecord(row.league)?.season ?? row.season);
+    const involvesTargetHome = homeId === target.homeTeamId
+      ? teamNamesMatch(homeName, match.homeTeam)
+      : awayId === target.homeTeamId && teamNamesMatch(awayName, match.homeTeam);
+    const involvesTargetAway = homeId === target.awayTeamId
+      ? teamNamesMatch(homeName, match.awayTeam)
+      : awayId === target.awayTeamId && teamNamesMatch(awayName, match.awayTeam);
+    if (
+      !id || id === target.id || !homeId || !awayId || !homeName || !awayName ||
+      kickoff === null || kickoff >= target.kickoffMs ||
+      (rowSeason !== null && rowSeason !== season) || !isCompletedMatch(row) ||
+      (!involvesTargetHome && !involvesTargetAway)
+    ) continue;
+    previousMatchesById.set(id, row);
+  }
+  const previousMatches = [...previousMatchesById.values()];
+  if (previousMatches.length === 0) {
+    ctx.reportFailure?.("provider-no-data");
+    ctx.log(`[PitchAPI] No completed team fixtures were available before ${new Date(target.kickoffMs).toISOString()} in season ${season}.`);
+    return null;
+  }
+
+  const homeXg: number[] = [];
+  const homeXga: number[] = [];
+  const awayXg: number[] = [];
+  const awayXga: number[] = [];
+  let usableMatchCount = 0;
+  let stopOnRateLimit = false;
+
+  await mapWithConcurrency(previousMatches, HISTORICAL_STATS_CONCURRENCY, async (fixture) => {
+    if (stopOnRateLimit) return;
+    const id = asString(fixture.id ?? fixture.match_id);
+    const homeNode = asRecord(fixture.home_team);
+    const awayNode = asRecord(fixture.away_team);
+    const homeName = rowTeamName(homeNode);
+    const awayName = rowTeamName(awayNode);
+    const kickoff = asString(fixture.time_utc);
+    if (!id || !homeName || !awayName || !kickoff) return;
+
+    const statsResult = await getMatchStats(id, headers, ctx);
+    if (statsResult.status !== "ok") {
+      reportHttpFailure(ctx, statsResult.status, statsResult.httpStatus, `historical match ${id} statistics`);
+      if (statsResult.status === "rate-limited") stopOnRateLimit = true;
+      return;
+    }
+
+    const historicalQuery: MatchStatsQuery = {
+      leagueSlug: match.leagueSlug,
+      eventId: `pitch:${id}`,
+      homeTeam: homeName,
+      awayTeam: awayName,
+      date: kickoff,
+      state: "post",
+    };
+    const stats = mapPitchApiStats(statsResult.data, id, fixture, historicalQuery);
+    const matchHomeXg = stats?.home.xg;
+    const matchAwayXg = stats?.away.xg;
+    const previousHomeId = asString(homeNode?.id);
+    const previousAwayId = asString(awayNode?.id);
+    const hasUsableXg = (value: unknown): value is number =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0;
+    if (!hasUsableXg(matchHomeXg) && !hasUsableXg(matchAwayXg)) return;
+    usableMatchCount++;
+
+    if (previousHomeId === target.homeTeamId) {
+      if (hasUsableXg(matchHomeXg)) homeXg.push(matchHomeXg);
+      if (hasUsableXg(matchAwayXg)) homeXga.push(matchAwayXg);
+    } else if (previousAwayId === target.homeTeamId) {
+      if (hasUsableXg(matchAwayXg)) homeXg.push(matchAwayXg);
+      if (hasUsableXg(matchHomeXg)) homeXga.push(matchHomeXg);
+    }
+    if (previousHomeId === target.awayTeamId) {
+      if (hasUsableXg(matchHomeXg)) awayXg.push(matchHomeXg);
+      if (hasUsableXg(matchAwayXg)) awayXga.push(matchAwayXg);
+    } else if (previousAwayId === target.awayTeamId) {
+      if (hasUsableXg(matchAwayXg)) awayXg.push(matchAwayXg);
+      if (hasUsableXg(matchHomeXg)) awayXga.push(matchHomeXg);
+    }
+  });
+
+  const payload: SourcePayload = { home: {}, away: {} };
+  const sampleSizes: StatsFieldSampleSizes = { home: {}, away: {} };
+  const homeXgAverage = mean(homeXg);
+  const homeXgaAverage = mean(homeXga);
+  const awayXgAverage = mean(awayXg);
+  const awayXgaAverage = mean(awayXga);
+  if (homeXgAverage !== null) payload.home.xg = homeXgAverage;
+  if (homeXgaAverage !== null) payload.home.xga = homeXgaAverage;
+  if (awayXgAverage !== null) payload.away.xg = awayXgAverage;
+  if (awayXgaAverage !== null) payload.away.xga = awayXgaAverage;
+  if (homeXg.length > 0) sampleSizes.home.xg = homeXg.length;
+  if (homeXga.length > 0) sampleSizes.home.xga = homeXga.length;
+  if (awayXg.length > 0) sampleSizes.away.xg = awayXg.length;
+  if (awayXga.length > 0) sampleSizes.away.xga = awayXga.length;
+
+  const hasAnyAverage = homeXgAverage !== null || homeXgaAverage !== null ||
+    awayXgAverage !== null || awayXgaAverage !== null;
+  if (!hasAnyAverage) {
+    ctx.reportFailure?.("provider-no-data");
+    ctx.log(`[PitchAPI] No usable full-match xG rows were available from ${previousMatches.length} completed pre-kickoff fixtures in season ${season}.`);
+    return null;
+  }
+
+  ctx.reportMeasurementBasis?.("average");
+  ctx.reportFieldSampleSizes?.(sampleSizes);
+  ctx.log(
+    `[PitchAPI] Pre-match average in season ${season}: ${usableMatchCount}/${previousMatches.length} prior fixtures had at least one usable xG value; ` +
+    `usable samples home xG/xGA=${homeXg.length}/${homeXga.length}, away xG/xGA=${awayXg.length}/${awayXga.length}.`,
+  );
+  return payload;
+}
+
 function requestTimeout(ctx: SourceContext): number {
   return Math.max(1, Math.min(ctx.timeoutMs, MAX_REQUEST_TIMEOUT_MS));
 }
@@ -363,17 +724,38 @@ export const pitchApiSource: SourceHandler = {
 
   available: (match, ctx) => Boolean(
     ctx.env("PITCH_API_KEY") &&
-    match.state !== "pre" &&
-    utcDay(match.date),
+    utcDay(match.date) &&
+    (match.state !== "pre" || isFutureFixture(match.date, ctx.now())),
   ),
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
     const apiKey = ctx.env("PITCH_API_KEY");
     const day = utcDay(match.date);
-    if (!apiKey || !day || match.state === "pre") return null;
+    if (!apiKey || !day) return null;
 
     const headers = { "X-API-KEY": apiKey };
     try {
+      if (match.state === "pre") {
+        if (!isFutureFixture(match.date, ctx.now())) return null;
+        const preMatchDateUrl = new URL(`${BASE}/date/${encodeURIComponent(day)}`);
+        preMatchDateUrl.searchParams.set("status", "all");
+        const preMatchDateResult = await ctx.http(preMatchDateUrl.toString(), {
+          headers,
+          timeoutMs: requestTimeout(ctx),
+        });
+        if (preMatchDateResult.status !== "ok") {
+          reportHttpFailure(ctx, preMatchDateResult.status, preMatchDateResult.httpStatus, "pre-match fixture lookup");
+          return null;
+        }
+        const target = resolvePitchApiFixtureForAverage(preMatchDateResult.data, match);
+        if (!target) {
+          ctx.reportFailure?.("provider-no-data");
+          ctx.log(`[PitchAPI] No unique upcoming/played fixture with league and team IDs matched ${day} ${match.homeTeam} vs ${match.awayTeam}.`);
+          return null;
+        }
+        return await fetchSeasonToDateAverages(match, target, headers, ctx);
+      }
+
       const dateUrl = new URL(`${BASE}/date/${encodeURIComponent(day)}`);
       dateUrl.searchParams.set("status", "played");
       const dateResult = await ctx.http(dateUrl.toString(), {
@@ -392,11 +774,7 @@ export const pitchApiSource: SourceHandler = {
         return null;
       }
 
-      const statsUrl = `${BASE}/matches/${encodeURIComponent(providerMatch.id)}/stats`;
-      const statsResult = await ctx.http(statsUrl, {
-        headers,
-        timeoutMs: requestTimeout(ctx),
-      });
+      const statsResult = await getMatchStats(providerMatch.id, headers, ctx);
       if (statsResult.status !== "ok") {
         reportHttpFailure(ctx, statsResult.status, statsResult.httpStatus, "match-stat lookup");
         return null;

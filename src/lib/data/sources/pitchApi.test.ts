@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HttpRequestOptions, HttpResult } from "../http";
 import type { SourceContext } from "./context";
 import type { MatchStatsQuery } from "../types";
-import { pitchApiSource, resolvePitchApiMatch } from "./pitchApi";
+import { clearPitchApiCachesForTests, pitchApiSource, resolvePitchApiMatch } from "./pitchApi";
 
 const MATCH: MatchStatsQuery = {
   leagueSlug: "eng.1",
@@ -26,6 +26,12 @@ const DATE_FIXTURES = {
       score_away: 0,
     }],
   },
+};
+
+const PRE_MATCH: MatchStatsQuery = {
+  ...MATCH,
+  date: "2026-09-02T19:00:00.000Z",
+  state: "pre",
 };
 
 const MATCH_STATS = {
@@ -112,6 +118,10 @@ function makeContext(
 
 const ok = (data: unknown): HttpResult => ({ status: "ok", data, httpStatus: 200 });
 
+beforeEach(() => {
+  clearPitchApiCachesForTests();
+});
+
 describe("PitchAPI native match-stat handler", () => {
   it("resolves a unique provider fixture and maps only its verified full-match stats", async () => {
     const reports = { basis: vi.fn(), failure: vi.fn(), rateLimit: vi.fn() };
@@ -180,6 +190,167 @@ describe("PitchAPI native match-stat handler", () => {
     expect(pitchApiSource.available({ ...MATCH, date: "invalid" }, keyed)).toBe(false);
     expect(await pitchApiSource.fetch({ ...MATCH, state: "pre" }, keyed)).toBeNull();
     expect(http).not.toHaveBeenCalled();
+  });
+
+  it("averages only completed current-season matches strictly before the verified kickoff", async () => {
+    const targetFixture = {
+      id: "m_pitch_target",
+      time_utc: PRE_MATCH.date,
+      status: "scheduled",
+      league: { id: "league-1", season: "2026" },
+      home_team: { id: "pitch-home", name: "Arsenal FC" },
+      away_team: { id: "pitch-away", name: "Chelsea" },
+    };
+    const history = [
+      {
+        id: "arsenal-home",
+        time_utc: "2026-08-10T12:00:00.000Z",
+        status: "finished",
+        league: { season: "2026" },
+        home_team: { id: "pitch-home", name: "Arsenal" },
+        away_team: { id: "opp-1", name: "Liverpool" },
+        score_home: 2,
+        score_away: 1,
+      },
+      {
+        id: "arsenal-away",
+        time_utc: "2026-08-17T12:00:00.000Z",
+        status: "played",
+        league: { season: "2026" },
+        home_team: { id: "opp-2", name: "Manchester City" },
+        away_team: { id: "pitch-home", name: "Arsenal FC" },
+        score_home: 2,
+        score_away: 0,
+      },
+      {
+        id: "arsenal-partial",
+        time_utc: "2026-08-18T12:00:00.000Z",
+        status: "played",
+        league: { season: "2026" },
+        home_team: { id: "pitch-home", name: "Arsenal" },
+        away_team: { id: "opp-9", name: "Everton" },
+        score_home: 1,
+        score_away: 0,
+      },
+      {
+        id: "chelsea-home",
+        time_utc: "2026-08-11T12:00:00.000Z",
+        status: "finished",
+        league: { season: "2026" },
+        home_team: { id: "pitch-away", name: "Chelsea" },
+        away_team: { id: "opp-3", name: "Fulham" },
+        score_home: 1,
+        score_away: 0,
+      },
+      {
+        id: "chelsea-away",
+        time_utc: "2026-08-18T12:00:00.000Z",
+        status: "finished",
+        league: { season: "2026" },
+        home_team: { id: "opp-4", name: "Tottenham" },
+        away_team: { id: "pitch-away", name: "Chelsea" },
+        score_home: 2,
+        score_away: 0,
+      },
+      {
+        id: "same-kickoff",
+        time_utc: PRE_MATCH.date,
+        status: "finished",
+        league: { season: "2026" },
+        home_team: { id: "pitch-home", name: "Arsenal" },
+        away_team: { id: "opp-5", name: "West Ham" },
+        score_home: 1,
+        score_away: 0,
+      },
+      {
+        id: "future-game",
+        time_utc: "2026-09-03T12:00:00.000Z",
+        status: "finished",
+        league: { season: "2026" },
+        home_team: { id: "pitch-away", name: "Chelsea" },
+        away_team: { id: "opp-6", name: "Everton" },
+        score_home: 1,
+        score_away: 0,
+      },
+      {
+        id: "previous-season",
+        time_utc: "2026-07-20T12:00:00.000Z",
+        status: "finished",
+        league: { season: "2025" },
+        home_team: { id: "pitch-home", name: "Arsenal" },
+        away_team: { id: "opp-7", name: "Brighton" },
+        score_home: 3,
+        score_away: 0,
+      },
+      {
+        id: "not-completed",
+        time_utc: "2026-08-19T12:00:00.000Z",
+        status: "in_progress",
+        league: { season: "2026" },
+        home_team: { id: "pitch-away", name: "Chelsea" },
+        away_team: { id: "opp-8", name: "Newcastle" },
+        score_home: 1,
+        score_away: 0,
+      },
+      targetFixture,
+    ];
+    const dateFixtures = { data: { date: "2026-09-02", matches: [targetFixture] } };
+    const leagueMatches = {
+      data: { league: { id: "league-1", season: "2026" }, matches: history },
+    };
+    const statsById: Record<string, { home: number; away: number | null }> = {
+      "arsenal-home": { home: 1.5, away: 0.5 },
+      "arsenal-away": { home: 2, away: 1 },
+      "arsenal-partial": { home: 1.25, away: null },
+      "chelsea-home": { home: 1.2, away: 0.8 },
+      "chelsea-away": { home: 2, away: 1 },
+    };
+    const reports = { basis: vi.fn(), samples: vi.fn(), failure: vi.fn() };
+    const { context, calls } = makeContext("test-key", async (url) => {
+      if (url.includes("/date/")) return ok(dateFixtures);
+      if (url.includes("/leagues/league-1/matches")) return ok(leagueMatches);
+      const id = Object.keys(statsById).find((candidate) => url.includes(`/matches/${candidate}/stats`));
+      const values = id ? statsById[id] : null;
+      if (!id || !values) return { status: "not-found", httpStatus: 404 };
+      return ok({
+        data: {
+          match_id: id,
+          home_team: { name: history.find(({ id: matchId }) => matchId === id)?.home_team.name },
+          away_team: { name: history.find(({ id: matchId }) => matchId === id)?.away_team.name },
+          periods: [{
+            period: "Match",
+            groups: [{
+              group_name: "Expected goals",
+              items: [{ key: "expected_goals", home: String(values.home), away: String(values.away) }],
+            }],
+          }],
+        },
+      });
+    }, {
+      reportMeasurementBasis: reports.basis,
+      reportFieldSampleSizes: reports.samples,
+      reportFailure: reports.failure,
+    });
+
+    const result = await pitchApiSource.fetch(PRE_MATCH, context);
+
+    expect(result).toEqual({
+      home: { xg: 1.25, xga: 1.25 },
+      away: { xg: 1.1, xga: 1.4 },
+    });
+    expect(reports.basis).toHaveBeenCalledWith("average");
+    expect(reports.samples).toHaveBeenCalledWith({
+      home: { xg: 3, xga: 2 },
+      away: { xg: 2, xga: 2 },
+    });
+    expect(reports.failure).not.toHaveBeenCalled();
+    expect(calls[0].url).toBe("https://api.pitchapi.dev/v1/date/2026-09-02?status=all");
+    expect(calls[1].url).toBe("https://api.pitchapi.dev/v1/leagues/league-1/matches?status=all&season=2026");
+    expect(calls.slice(2).map(({ url }) => url)).toHaveLength(5);
+    expect(calls.slice(2).every(({ url }) =>
+      ["arsenal-home", "arsenal-away", "arsenal-partial", "chelsea-home", "chelsea-away"]
+        .some((id) => url.includes(`/matches/${id}/stats`)),
+    )).toBe(true);
   });
 
   it("refuses duplicate, reversed, not-started, and wrong-date fixtures", async () => {

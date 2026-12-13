@@ -1,11 +1,10 @@
 // ĞIGI GIVØ — Canonical match statistics.
 //
-// This module is the SINGLE SOURCE OF TRUTH for all stat consumption across
-// the ranking and settlement pipelines. Every active canonical handler
-// (SportScore, API-Football, Bzzoiro, ESPN, StatsBomb, datafc,
-// FBref, Understat, OpenLigaDB, Highlightly, StrikerAPI, PitchAPI,
-// worldcup2026, TheSportsDB, GitHubDatasets, Football-Data.org) is normalised into the shapes
-// below before it ever reaches the engine.
+// This module defines the shared stat shapes consumed by ranking and
+// settlement. The 14 active canonical handlers are registered in
+// `src/lib/data/sources/index.ts`; FBref and TheSportsDB stat normalizers remain
+// in the repository but are intentionally excluded from canonical match-stat
+// fetching. TheSportsDB's fixture, profile, and crest consumers are separate.
 //
 // Integrity contract (no mock data — ever):
 //   · Every field is REAL data from a source normaliser, or `null`.
@@ -14,6 +13,8 @@
 //     normalisation layer. Fallbacks (e.g. historical league averages) are an
 //     explicit, separately-weighted decision made by the CONSUMER (the
 //     selector), never a silent substitution here.
+
+import type { MeasurementBasis } from "./oracleContract";
 
 // ─── Team stats ───────────────────────────────────────────────────────────────
 
@@ -85,6 +86,10 @@ export interface CanonicalMatchStats {
     sources?: string[];
     /** Exact provider attribution for each populated side/field when available. */
     fieldSources?: StatsFieldSources;
+    /** Explicit observation/average basis retained per selected side/field. */
+    fieldMeasurementBasis?: StatsFieldMeasurementBases;
+    /** Number of usable source rows behind each selected average, when known. */
+    fieldSampleSizes?: StatsFieldSampleSizes;
   };
 }
 
@@ -92,8 +97,9 @@ export interface CanonicalMatchStats {
 
 /**
  * Every registered stats source, in the canonical display order used by the
- * aggregator's source-priority list. The aggregator's own priority order is the
- * runtime authority; this union only declares the set of known names.
+ * aggregator's source-priority list. The runtime registry is authoritative;
+ * this union also retains known names for legacy diagnostics/tests even when a
+ * normalizer is no longer registered for canonical match-stat fetching.
  */
 export type StatSourceName =
   | "SportScore"
@@ -198,6 +204,16 @@ export type StatField = StatKey | BooleanKey;
 export interface StatsFieldSources {
   home: Partial<Record<StatField, string>>;
   away: Partial<Record<StatField, string>>;
+}
+
+export interface StatsFieldMeasurementBases {
+  home: Partial<Record<StatField, MeasurementBasis>>;
+  away: Partial<Record<StatField, MeasurementBasis>>;
+}
+
+export interface StatsFieldSampleSizes {
+  home: Partial<Record<StatField, number>>;
+  away: Partial<Record<StatField, number>>;
 }
 
 // ─── Factories ────────────────────────────────────────────────────────────────

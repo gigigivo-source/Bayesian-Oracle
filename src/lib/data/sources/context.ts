@@ -7,7 +7,13 @@
 // without any network access.
 
 import type { HttpRequestOptions, HttpResult } from "../http";
-import type { MatchStatsQuery, SourcePayload, StatField, StatSourceName } from "../types";
+import type {
+  MatchStatsQuery,
+  SourcePayload,
+  StatsFieldSampleSizes,
+  StatField,
+  StatSourceName,
+} from "../types";
 import type { MeasurementBasis, SourceFailureReason } from "../oracleContract";
 
 /** Execution environment handed to each source normaliser. */
@@ -34,6 +40,8 @@ export interface SourceContext {
   reportFailure?: (reason: SourceFailureReason) => void;
   /** Explicit basis of the returned payload; prevents averages masquerading as match stats. */
   reportMeasurementBasis?: (basis: MeasurementBasis) => void;
+  /** Positive, per-side/per-field usable row counts for computed averages. */
+  reportFieldSampleSizes?: (sampleSizes: StatsFieldSampleSizes) => void;
 }
 
 /**

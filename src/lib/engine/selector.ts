@@ -839,8 +839,9 @@ export interface TeamTableInfo {
  * component of the match-level confidence gate.
  *
  * High-priority feeds (ESPN / SportScore / StatsBomb) are treated as high
- * confidence; official league APIs as medium; free/backfill aggregators
- * (TheSportsDB, API-Football free tier, …) as lower confidence.
+ * confidence; official league APIs as medium; lower-confidence free/context
+ * feeds (including TheSportsDB in its separate legacy context paths) and
+ * backfill aggregators such as the API-Football free tier.
  */
 export interface SourceQualityContext {
   /** Highest-priority source that contributed at least one real field. */

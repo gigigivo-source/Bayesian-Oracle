@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { REGISTERED_SOURCES } from "./sources";
+import { STRIKER_API_KEY_ENV_ALIASES } from "./sources/strikerApi";
 import {
   getOracleSourceCatalog,
   ORACLE_DATA_FEEDS,
@@ -48,7 +49,7 @@ describe("Oracle-wide source catalog", () => {
 
   it("keeps active canonical handlers separate from adjacent and catalog-only entries", () => {
     vi.stubEnv("BZOOIRO_KEY", "");
-    vi.stubEnv("STRIKER_API_KEY", "");
+    for (const name of STRIKER_API_KEY_ENV_ALIASES) vi.stubEnv(name, "");
     vi.stubEnv("PITCH_API_KEY", "");
     const catalog = getOracleSourceCatalog();
     const registered = catalog
@@ -65,6 +66,15 @@ describe("Oracle-wide source catalog", () => {
       integration_status: "canonical-handler",
       canonical_stats: { state: "not-applicable", capabilities: [] },
     });
+    expect(catalog.find((source) => source.id === "fbref")).toMatchObject({
+      integration_status: "optional-module-unwired",
+      canonical_stats: { state: "not-applicable", registered: false, capabilities: [] },
+    });
+    expect(catalog.find((source) => source.id === "the-sportsdb")).toMatchObject({
+      integration_status: "adjacent-integration",
+      feeds: expect.arrayContaining(["fixture-discovery", "match-context", "media-embeds"]),
+      canonical_stats: { state: "not-applicable", registered: false, capabilities: [] },
+    });
     expect(catalog.find((source) => source.id === "bzzoiro")).toMatchObject({
       integration_status: "canonical-handler",
       canonical_stats: { state: "handler-registered", source_name: "Bzzoiro", capabilities: ["xg", "xga"] },
@@ -76,6 +86,10 @@ describe("Oracle-wide source catalog", () => {
       configuration: { configured: false },
     });
     vi.stubEnv("STRIKER_API_KEY", "configured-key");
+    expect(getOracleSourceCatalog().find((source) => source.id === "strikerapi"))
+      .toMatchObject({ configuration: { configured: true } });
+    vi.stubEnv("STRIKER_API_KEY", "");
+    vi.stubEnv("STRIKERAPI_API_KEY", "configured-alias-key");
     expect(getOracleSourceCatalog().find((source) => source.id === "strikerapi"))
       .toMatchObject({ configuration: { configured: true } });
     vi.stubEnv("PITCH_API_KEY", "configured-key");

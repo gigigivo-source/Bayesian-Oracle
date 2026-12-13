@@ -25,8 +25,16 @@ import {
   type SourceSpeedTier,
 } from "./oracleOrchestrator";
 import { SOURCE_HANDLERS, REGISTERED_SOURCES } from "./sources";
+import { STRIKER_API_KEY_ENV_ALIASES } from "./sources/strikerApi";
 import type { SourceContext, SourceHandler } from "./sources/context";
-import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField, StatSourceName } from "./types";
+import type {
+  MatchStatsQuery,
+  PartialTeamStats,
+  SourcePayload,
+  StatsFieldSampleSizes,
+  StatField,
+  StatSourceName,
+} from "./types";
 
 export type OracleProviderSourceName = StatSourceName;
 
@@ -65,10 +73,10 @@ interface ProviderRegistration {
  * Batches of four keep a fixture's outbound fan-out bounded; the orchestrator
  * still applies its 3-second cap to every adapter and source HTTP call.
  */
-const DEFAULT_PROVIDER_PROFILE: Record<OracleProviderSourceName, {
+const DEFAULT_PROVIDER_PROFILE: Partial<Record<OracleProviderSourceName, {
   speed_tier: SourceSpeedTier;
   reliability: number;
-}> = {
+}>> = {
   SportScore: { speed_tier: "fast", reliability: 0.82 },
   "API-Football": { speed_tier: "fast", reliability: 0.82 },
   Bzzoiro: { speed_tier: "standard", reliability: 0.82 },
@@ -76,8 +84,6 @@ const DEFAULT_PROVIDER_PROFILE: Record<OracleProviderSourceName, {
   StatsBomb: { speed_tier: "standard", reliability: 0.82 },
   datafc: { speed_tier: "standard", reliability: 0.82 },
   worldcup2026: { speed_tier: "standard", reliability: 0.82 },
-  FBref: { speed_tier: "standard", reliability: 0.82 },
-  TheSportsDB: { speed_tier: "slow", reliability: 0.82 },
   Understat: { speed_tier: "slow", reliability: 0.82 },
   OpenLigaDB: { speed_tier: "slow", reliability: 0.82 },
   Highlightly: { speed_tier: "slow", reliability: 0.82 },
@@ -99,7 +105,7 @@ const REQUIRED_CREDENTIAL_GROUPS: Partial<
   "Football-Data.org": [["FOOTBALL_DATA_KEY"]],
   datafc: [["DATAFCC_ENDPOINT"]],
   Highlightly: [["HIGHLIGHTLY_KEY"]],
-  StrikerAPI: [["STRIKER_API_KEY"]],
+  StrikerAPI: [STRIKER_API_KEY_ENV_ALIASES],
   PitchAPI: [["PITCH_API_KEY"]],
 };
 
@@ -187,13 +193,8 @@ function classifyHttpResult(result: Awaited<ReturnType<SourceContext["http"]>>):
   }
 }
 
-function defaultMeasurementBasis(
-  providerName: OracleProviderSourceName,
-  match: MatchStatsQuery,
-): MeasurementBasis {
-  if (match.state === "pre") {
-    return providerName === "TheSportsDB" ? "rolling_average" : "season_average";
-  }
+function defaultMeasurementBasis(match: MatchStatsQuery): MeasurementBasis {
+  if (match.state === "pre") return "season_average";
   return "match_observation";
 }
 
@@ -224,8 +225,8 @@ function providerRegistrations(priority?: readonly string[]): ProviderRegistrati
   const ordered = providerOrder(priority);
   return ordered.flatMap((source_name, index) => {
     const handler = SOURCE_HANDLERS[source_name];
-    if (!handler) return [];
     const profile = DEFAULT_PROVIDER_PROFILE[source_name];
+    if (!handler || !profile) return [];
     // Priority affects the compatibility merge order. Speed tiers also keep
     // the provider batches bounded while preserving the requested first wave.
     const speed_tier: SourceSpeedTier = index < 4 ? "fast" : index < 8 ? "standard" : "slow";
@@ -268,6 +269,7 @@ function createProviderAdapter(
       let httpFailure: SourceFailureReason | undefined;
       let explicitFailure: SourceFailureReason | undefined;
       let measurementBasis: MeasurementBasis | undefined;
+      let fieldSampleSizes: StatsFieldSampleSizes = { home: {}, away: {} };
       let lastHttpStatus: number | undefined;
       const noteHttpFailure = (reason: SourceFailureReason) => {
         const priority: Record<SourceFailureReason, number> = {
@@ -321,6 +323,17 @@ function createProviderAdapter(
           measurementBasis = basis;
           context.reportMeasurementBasis?.(basis);
         },
+        reportFieldSampleSizes: (sampleSizes) => {
+          fieldSampleSizes = { home: {}, away: {} };
+          for (const side of ["home", "away"] as const) {
+            for (const [field, count] of Object.entries(sampleSizes?.[side] ?? {})) {
+              if (Number.isInteger(count) && Number(count) > 0) {
+                fieldSampleSizes[side][field as StatField] = Number(count);
+              }
+            }
+          }
+          context.reportFieldSampleSizes?.(fieldSampleSizes);
+        },
       };
       const getFailure = (): SourceFailureReason | undefined => explicitFailure ?? httpFailure;
 
@@ -343,7 +356,7 @@ function createProviderAdapter(
         };
       }
 
-      const basis = measurementBasis ?? defaultMeasurementBasis(provider.source_name, options.match);
+      const basis = measurementBasis ?? defaultMeasurementBasis(options.match);
       try {
         options.on_payload?.({
           source_name: provider.source_name,
@@ -390,7 +403,7 @@ function createProviderAdapter(
               timestamp,
               as_of_date: asOfDate,
               measurement_basis: basis,
-              sample_size: null,
+              sample_size: fieldSampleSizes[team.orientation][legacyField] ?? null,
             },
           });
         }

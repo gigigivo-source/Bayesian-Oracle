@@ -4,6 +4,8 @@ Scope: the build task *"Oracle Performance Fix & Real Data Enforcement (No
 Synthetic, No Fake)"*. Constitution rules applied: §4 *Never fake it*, the
 3000 ms external-call ceiling, the "no new features" constraint.
 
+> Historical snapshot: the findings below describe the implementation at the time of this performance pass. The current canonical match-stat registry has 14 handlers; FBref and TheSportsDB stats normalizers are deregistered, while TheSportsDB's separate fixture/profile/crest consumers remain. See [`SOURCE_COVERAGE_MATRIX.md`](./SOURCE_COVERAGE_MATRIX.md) for current source scope and precedence.
+
 **Verdict on the brief's premises:** most of Step 2's targets were real. Two
 were not as described and are called out explicitly below (the xG proxy, and
 Step 3.1's `runOracleAllModesWithStandings`).

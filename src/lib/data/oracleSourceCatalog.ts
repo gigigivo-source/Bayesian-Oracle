@@ -8,6 +8,7 @@
 // usable coverage for a given fixture.
 
 import { REGISTERED_SOURCES, SOURCE_HANDLERS } from "./sources";
+import { STRIKER_API_KEY_ENV_ALIASES } from "./sources/strikerApi";
 import { CANONICAL_METRIC_KEYS, type CanonicalMetricKey } from "./oracleContract";
 import type { StatField, StatSourceName } from "./types";
 
@@ -178,10 +179,24 @@ export const ORACLE_SOURCE_CATALOG: readonly OracleSourceDefinition[] = [
     "Canonical handler for an operator-owned JSON sidecar; it does not install or call a third-party Python package.", [["DATAFCC_ENDPOINT"]]),
   canonical("worldcup2026", "worldcup2026", "worldcup2026", ["historical-results"], "src/lib/data/sources/worldcup2026.ts",
     "Canonical completed-match score supplement for supported World Cup slugs; not the separate FIFA master/PMSR datasets."),
-  canonical("fbref", "FBref", "FBref", ["historical-results"], "src/lib/data/sources/fbref.ts",
-    "Canonical mapped-competition handler; pre-match use is limited to season-to-date corner/card averages."),
-  canonical("the-sportsdb", "TheSportsDB REST", "TheSportsDB", [], "src/lib/data/sources/thesportsdb.ts",
-    "Canonical REST handler with sparse event stats and a rate-limited public key fallback. The separate MCP wrapper is not wired."),
+  {
+    id: "fbref",
+    name: "FBref",
+    kind: "provider",
+    feeds: ["historical-results"],
+    integration_status: "optional-module-unwired",
+    code_refs: ["src/lib/data/sources/fbref.ts"],
+    notes: "The normalizer is retained for reference/tests but is deregistered from canonical match-stat fetching; no FBref stats or health probe is run.",
+  },
+  adjacent("the-sportsdb", "TheSportsDB REST", "provider",
+    ["fixture-discovery", "match-context", "media-embeds"],
+    [
+      "src/lib/engine/oracle.ts",
+      "src/app/api/fixtures/core.ts",
+      "src/lib/engine/dataMesh.ts",
+      "src/lib/crests.ts",
+    ],
+    "Canonical match-stat fetching is disabled. Separate legacy fixture, team-profile, and crest integrations remain active; the stats/connectivity health probes are removed."),
   canonical("understat", "Understat", "Understat", ["historical-results"], "src/lib/data/sources/understat.ts",
     "Canonical Big-Five xG handler; pre-match values use completed rows strictly before kickoff."),
   canonical("openligadb", "OpenLigaDB", "OpenLigaDB", ["fixture-discovery", "historical-results"], "src/lib/data/sources/openligadb.ts",
@@ -189,7 +204,7 @@ export const ORACLE_SOURCE_CATALOG: readonly OracleSourceDefinition[] = [
   canonical("highlightly", "Highlightly", "Highlightly", [], "src/lib/data/sources/highlightly.ts",
     "Canonical keyed match/statistics handler; resolves provider-native match IDs.", [["HIGHLIGHTLY_KEY"]]),
   canonical("strikerapi", "StrikerAPI", "StrikerAPI", [], "src/lib/data/sources/strikerApi.ts",
-    "Native keyed match-stat handler. It resolves a unique provider-native game ID before fetching xG/boxscore fields; odds in the provider response are intentionally excluded.", [["STRIKER_API_KEY"]]),
+    "Native keyed match-stat handler; accepts STRIKER_API_KEY and the adapter's local environment aliases, whose provider-side naming has not been independently verified. It resolves a unique provider-native game ID before fetching xG/boxscore fields; odds in the provider response are intentionally excluded.", [STRIKER_API_KEY_ENV_ALIASES]),
   canonical("pitchapi", "PitchAPI", "PitchAPI", [], "src/lib/data/sources/pitchApi.ts",
     "Native keyed match-stat handler. It resolves a unique UTC-date fixture and validates the provider match ID, ordered team names, and full-match stats before contributing fields.", [["PITCH_API_KEY"]]),
   canonical("github-datasets", "GitHubDatasets", "GitHubDatasets", ["historical-results", "research-datasets"], "src/lib/data/sources/githubDatasets.ts",
@@ -278,7 +293,7 @@ export const ORACLE_SOURCE_CATALOG: readonly OracleSourceDefinition[] = [
   catalogOnly("sportscore-mcp", "SportScore MCP wrapper", "mcp-tool", ["match-context", "canonical-match-stats"],
     "The canonical registry uses SportScore REST, not the named MCP server/wrapper."),
   catalogOnly("thesportsdb-mcp", "TheSportsDB MCP server", "mcp-tool", ["match-context", "canonical-match-stats"],
-    "The canonical registry uses TheSportsDB REST, not the named MCP server."),
+    "No MCP wrapper is wired. TheSportsDB canonical match-stat fetching is disabled; legacy fixture/profile/crest integrations use separate REST paths."),
 
   catalogOnly("openplay", "OpenPlay", "dataset", ["historical-results", "research-datasets", "canonical-match-stats"],
     "No direct OpenPlay dataset adapter was found."),

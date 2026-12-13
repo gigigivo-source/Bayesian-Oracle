@@ -1,4 +1,5 @@
 import type { CanonicalMatchStats } from "@/lib/data/types";
+import { MEASUREMENT_BASES, type MeasurementBasis } from "@/lib/data/oracleContract";
 import type { DeepStatsProvenance } from "./types";
 
 /** Minimum source-backed advanced-stat slots required for betting qualification. */
@@ -48,10 +49,22 @@ function hasProviderAttribution(source: unknown): source is string {
   return !normalized.includes("unknown") && !normalized.includes("synthetic");
 }
 
+function isQualifiedMeasurementBasis(
+  basis: unknown,
+): basis is MeasurementBasis {
+  // Preserve compatibility with legacy source metadata that predates explicit
+  // field bases, while recognizing computed season-to-date averages as real
+  // evidence when their source attribution is present.
+  return basis === undefined ||
+    (typeof basis === "string" && MEASUREMENT_BASES.includes(basis as MeasurementBasis));
+}
+
 /**
  * Derive the betting gate from canonical raw stats using exact field lineage.
  * A populated value with only match-level source metadata is not sufficient;
  * explicit zeroes remain valid observations when a provider supplied them.
+ * Point-in-time averages qualify when the provider and their measurement basis
+ * have both survived the adapter-to-canonical-stats path.
  */
 export function canonicalStatsAdvancedEvidence(
   stats: CanonicalMatchStats | null | undefined,
@@ -62,8 +75,9 @@ export function canonicalStatsAdvancedEvidence(
   ): boolean => {
     const value = stats?.[side][field];
     const source = stats?.metadata.fieldSources?.[side]?.[field];
+    const basis = stats?.metadata.fieldMeasurementBasis?.[side]?.[field];
     return typeof value === "number" && Number.isFinite(value) && value >= 0 &&
-      hasProviderAttribution(source);
+      hasProviderAttribution(source) && isQualifiedMeasurementBasis(basis);
   };
 
   return buildAdvancedEvidence({

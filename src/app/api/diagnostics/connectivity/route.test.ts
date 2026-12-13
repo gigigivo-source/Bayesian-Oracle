@@ -6,6 +6,7 @@ vi.mock("@/lib/data/http", () => ({
 
 import { GET } from "./route";
 import { fetchWithTimeout } from "@/lib/data/http";
+import { STRIKER_API_KEY_ENV_ALIASES } from "@/lib/data/sources/strikerApi";
 
 const KEY_ENV_NAMES = [
   "RAPIDAPI_KEY",
@@ -13,7 +14,7 @@ const KEY_ENV_NAMES = [
   "FOOTBALL_API_KEY",
   "THE_ODDS_API_KEY",
   "ODDS_API_KEY",
-  "STRIKER_API_KEY",
+  ...STRIKER_API_KEY_ENV_ALIASES,
   "PITCH_API_KEY",
 ] as const;
 
@@ -76,13 +77,39 @@ describe("GET /api/diagnostics/connectivity key aliases", () => {
     },
   );
 
-  it.each([
-    ["STRIKER_API_KEY", "mcp.strikerapi.com"],
-    ["PITCH_API_KEY", "api.pitchapi.dev"],
-  ])("reports %s for the matching provider probe", async (keyName, host) => {
-    vi.stubEnv(keyName, "configured");
-    const result = await getKeyStatus(host);
-    expect(result).toMatchObject({ requiresKey: keyName, keyConfigured: true });
+  it("does not probe deregistered FBref or TheSportsDB stats hosts", async () => {
+    const response = await GET(
+      new Request("http://localhost/api/diagnostics/connectivity"),
+    );
+    const payload = (await response.json()) as ConnectivityPayload;
+    const hosts = payload.results.map(({ host }) => host);
+
+    expect(hosts).not.toContain("fbref.com");
+    expect(hosts).not.toContain("www.thesportsdb.com");
+    expect(vi.mocked(fetchWithTimeout).mock.calls.some(([url]) =>
+      String(url).includes("fbref.com") || String(url).includes("thesportsdb.com"),
+    )).toBe(false);
+  });
+
+  it("reports STRIKER_API_KEY for the matching provider probe", async () => {
+    vi.stubEnv("STRIKER_API_KEY", "configured");
+    const result = await getKeyStatus("mcp.strikerapi.com");
+    expect(result).toMatchObject({ requiresKey: "STRIKER_API_KEY", keyConfigured: true });
+  });
+
+  it.each(STRIKER_API_KEY_ENV_ALIASES.slice(1))(
+    "recognizes %s as a StrikerAPI key alias",
+    async (keyName) => {
+      vi.stubEnv(keyName, "configured");
+      const result = await getKeyStatus("mcp.strikerapi.com");
+      expect(result).toMatchObject({ requiresKey: "STRIKER_API_KEY", keyConfigured: true });
+    },
+  );
+
+  it("reports PITCH_API_KEY for the matching provider probe", async () => {
+    vi.stubEnv("PITCH_API_KEY", "configured");
+    const result = await getKeyStatus("api.pitchapi.dev");
+    expect(result).toMatchObject({ requiresKey: "PITCH_API_KEY", keyConfigured: true });
   });
 
   it("does not treat whitespace-only aliases as configured keys", async () => {

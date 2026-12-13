@@ -57,8 +57,10 @@ const env = (name: string): string => (process.env[name] ?? "").trim();
 
 // ─── Historical stats priority (Part 5) ──────────────────────────────────────
 // Live APIs rarely serve matches older than a few days. For backfill, the
-// aggregator tries the GitHub-backed sources FIRST, then falls through to the
-// live sources for whatever they still serve.
+// canonical stats service tries the GitHub-backed sources FIRST, then falls
+// through to the remaining registered handlers. This is a priority subset, not
+// a separate registry; omitted active sources are appended by the service, while
+// deregistered FBref/TheSportsDB stats normalizers cannot be requested here.
 const GITHUB_FIRST_PRIORITY = [
   "StatsBomb",
   "GitHubDatasets",
@@ -66,8 +68,6 @@ const GITHUB_FIRST_PRIORITY = [
   "API-Football",
   "datafc",
   "worldcup2026",
-  "FBref",
-  "TheSportsDB",
   "OpenLigaDB",
   "Highlightly",
   "Understat",

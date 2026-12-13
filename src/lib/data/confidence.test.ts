@@ -24,7 +24,7 @@ describe("confidence score", () => {
         dataQuality: "real",
         sourceCount: 3,
         completenessPct: 100,
-        sourceNames: ["SportScore", "API-Football", "FBref"],
+        sourceNames: ["SportScore", "API-Football", "Understat"],
       }).confidenceScore,
     ).toBe(100);
 
@@ -109,9 +109,9 @@ describe("confidence score", () => {
         dataQuality: "real",
         sourceCount: 3,
         completenessPct: 100,
-        sourceNames: ["SportScore", "API-Football", "FBref"],
+        sourceNames: ["SportScore", "API-Football", "Understat"],
       }).dataSourceDetail,
-    ).toBe("SportScore + API-Football + FBref (Real)");
+    ).toBe("SportScore + API-Football + Understat (Real)");
 
     expect(
       assessMarketConfidence({

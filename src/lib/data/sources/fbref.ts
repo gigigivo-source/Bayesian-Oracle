@@ -1,11 +1,15 @@
 // ĞIGI GIVØ — FBref normaliser (scraped, via direct fetch).
 //
+// Retained for reference/regression tests only: it is intentionally absent from
+// SOURCE_HANDLERS and is not called by canonical match-stat fetching or health
+// diagnostics.
+//
 // Match stats:  https://fbref.com/en/matches/{match_id}/   ("Team Stats" table)
 // Season avgs:  https://fbref.com/en/comps/{league_id}/    (squad tables)
 //
 // FBref aggressively blocks datacenter scrapers, so every parse is defensive
-// and fail-soft: on any unrecognised markup this source returns null and the
-// aggregator moves on. No value is ever guessed.
+// and fail-soft: on any unrecognised markup this normalizer returns null. No
+// value is ever guessed.
 //
 // ─── Match id resolution ────────────────────────────────────────────────────
 // FBref match ids are short hex strings and CANNOT be derived from ESPN event
