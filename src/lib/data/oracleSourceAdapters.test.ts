@@ -177,7 +177,8 @@ describe("real provider adapters through Universal Ask", () => {
     expect(byName.get("StrikerAPI")?.timeout_ms).toBe(MAX_SOURCE_TIMEOUT_MS);
     expect(byName.get("PitchAPI")?.timeout_ms).toBe(MAX_SOURCE_TIMEOUT_MS);
     expect(preMatchByName.get("StrikerAPI")).toMatchObject({
-      timeout_ms: MAX_SOURCE_TIMEOUT_MS,
+      timeout_class: "history",
+      timeout_ms: MAX_HISTORY_SOURCE_TIMEOUT_MS,
     });
     expect(preMatchByName.get("PitchAPI")).toMatchObject({
       timeout_class: "history",
@@ -484,9 +485,14 @@ describe("real provider adapters through Universal Ask", () => {
       },
       target,
     ];
-    const xgById: Record<string, { home: number; away: number }> = {
-      "pitch-adapter-arsenal-prev": { home: 1.25, away: 0.6 },
-      "pitch-adapter-chelsea-prev": { home: 0.7, away: 1.1 },
+    const statsById: Record<string, {
+      home: number;
+      away: number;
+      homeCorners: number;
+      awayCorners: number;
+    }> = {
+      "pitch-adapter-arsenal-prev": { home: 1.25, away: 0.6, homeCorners: 5, awayCorners: 3 },
+      "pitch-adapter-chelsea-prev": { home: 0.7, away: 1.1, homeCorners: 8, awayCorners: 4 },
     };
     const { context, calls } = makeContext({
       pitchApiKey: "mock-pitch-key",
@@ -505,8 +511,8 @@ describe("real provider adapters through Universal Ask", () => {
             data: { data: { league: { id: "pitch-adapter-league", season: "2026" }, matches: history } },
           };
         }
-        const id = Object.keys(xgById).find((candidate) => url.includes(`/matches/${candidate}/stats`));
-        const values = id ? xgById[id] : null;
+        const id = Object.keys(statsById).find((candidate) => url.includes(`/matches/${candidate}/stats`));
+        const values = id ? statsById[id] : null;
         const fixture = id ? history.find((row) => row.id === id) : null;
         if (!id || !values || !fixture) return { status: "not-found", httpStatus: 404 };
         return {
@@ -519,14 +525,24 @@ describe("real provider adapters through Universal Ask", () => {
               away_team: fixture.away_team,
               periods: [{
                 period: "Match",
-                groups: [{
-                  group_name: "Expected goals",
-                  items: [{
-                    key: "expected_goals",
-                    home: String(values.home),
-                    away: String(values.away),
-                  }],
-                }],
+                groups: [
+                  {
+                    group_name: "Expected goals",
+                    items: [{
+                      key: "expected_goals",
+                      home: String(values.home),
+                      away: String(values.away),
+                    }],
+                  },
+                  {
+                    group_name: "Attacking",
+                    items: [{
+                      key: "corners",
+                      home: String(values.homeCorners),
+                      away: String(values.awayCorners),
+                    }],
+                  },
+                ],
               }],
             },
           },
@@ -534,15 +550,42 @@ describe("real provider adapters through Universal Ask", () => {
       },
     });
     const adapter = adapterFor("PitchAPI", preMatch, context, MAX_HISTORY_SOURCE_TIMEOUT_MS);
-    const result = await ask(adapter, ["team_xG", "team_xGA"]);
+    const result = await ask(adapter, [
+      "team_xG",
+      "team_xGA",
+      "goals_scored",
+      "goals_conceded",
+      "corner_average_per_game",
+    ]);
 
     expect(result.fields.team_xG?.status).toBe("observed");
     expect(result.fields.team_xGA?.status).toBe("observed");
+    expect(result.fields.goals_scored?.status).toBe("observed");
+    expect(result.fields.goals_conceded?.status).toBe("observed");
+    expect(result.fields.corner_average_per_game?.status).toBe("observed");
     expect(observationsFor(result, "team_xG")?.map(({ value }) => value)).toEqual([1.25, 1.1]);
     expect(observationsFor(result, "team_xGA")?.map(({ value }) => value)).toEqual([0.6, 0.7]);
-    expect(observationsFor(result, "team_xG")?.[0].measurement_basis).toBe("average");
+    expect(observationsFor(result, "team_xG")?.[0].measurement_basis).toBe("season_average");
     expect(observationsFor(result, "team_xG")?.map(({ provenance }) => provenance.sample_size)).toEqual([1, 1]);
     expect(observationsFor(result, "team_xGA")?.map(({ provenance }) => provenance.sample_size)).toEqual([1, 1]);
+
+    const goalsScored = observationsFor(result, "goals_scored");
+    const goalsConceded = observationsFor(result, "goals_conceded");
+    const corners = observationsFor(result, "corner_average_per_game");
+    expect(goalsScored?.map(({ value }) => value)).toEqual([2, 0]);
+    expect(goalsConceded?.map(({ value }) => value)).toEqual([1, 1]);
+    expect(goalsScored?.every(({ unit, measurement_basis }) =>
+      unit === "goals" && measurement_basis === "season_average",
+    )).toBe(true);
+    expect(goalsConceded?.every(({ unit, measurement_basis }) =>
+      unit === "goals" && measurement_basis === "season_average",
+    )).toBe(true);
+    expect(corners?.map(({ value }) => value)).toEqual([5, 4]);
+    expect(corners?.every(({ unit, measurement_basis }) =>
+      unit === "corners_per_game" && measurement_basis === "season_average",
+    )).toBe(true);
+    expect([...(goalsScored ?? []), ...(goalsConceded ?? []), ...(corners ?? [])]
+      .map(({ provenance }) => provenance.sample_size)).toEqual([1, 1, 1, 1, 1, 1]);
     expect(calls.every(({ options }) =>
       (options?.timeoutMs ?? MAX_SOURCE_TIMEOUT_MS) <= MAX_SOURCE_TIMEOUT_MS,
     )).toBe(true);

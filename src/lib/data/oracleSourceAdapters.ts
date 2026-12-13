@@ -58,7 +58,7 @@ export interface OracleSourceAdapterFactoryOptions {
   on_payload?: (event: OracleSourcePayloadEvent) => void;
   /** Injectable clock for deterministic provenance in tests. */
   now?: () => number;
-  /** Aggregate budget; standard adapters cap at 3000 ms, pre-match PitchAPI history at 10000 ms. */
+  /** Aggregate budget; standard adapters cap at 3000 ms, pre-match StrikerAPI/PitchAPI history at 10000 ms. */
   timeout_ms?: Partial<Record<OracleProviderSourceName, number>>;
 }
 
@@ -94,10 +94,10 @@ const DEFAULT_PROVIDER_PROFILE: Partial<Record<OracleProviderSourceName, {
   "Football-Data.org": { speed_tier: "slow", reliability: 0.82 },
 };
 
-// PitchAPI builds pre-match averages from several historical stats calls.
-// Give this bounded fan-out time to use returned history while keeping each
+// StrikerAPI and PitchAPI build pre-match averages from bounded historical
+// request fan-outs. Give them time to use returned history while keeping each
 // individual HTTP request capped at MAX_SOURCE_TIMEOUT_MS.
-const HISTORY_BUDGET_SOURCES = new Set<OracleProviderSourceName>(["PitchAPI"]);
+const HISTORY_BUDGET_SOURCES = new Set<OracleProviderSourceName>(["StrikerAPI", "PitchAPI"]);
 
 /**
  * Each inner group is an OR (API-Football accepts either key); groups are AND.
