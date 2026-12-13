@@ -5,6 +5,8 @@
 **Commit audited:** `ec01c9b`
 **Code modified:** none (`git status` clean — observation only)
 
+> Historical snapshot: this report preserves the source inventory and probe results as of 2026-08-24. The current canonical match-stat registry has 14 handlers; FBref and TheSportsDB stats normalizers are deregistered, while TheSportsDB's separate fixture/profile/crest consumers remain. See [`docs/SOURCE_COVERAGE_MATRIX.md`](docs/SOURCE_COVERAGE_MATRIX.md) for current precedence and scope.
+
 ---
 
 ## ⚠️ Read this first — the audit is BLOCKED, not FAILED

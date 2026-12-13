@@ -1,12 +1,12 @@
 // ĞIGI GIVØ — Stats source registry.
 //
-// Registers the 16 native canonical match-stat normalizers in priority order.
+// Registers the 14 active native canonical match-stat normalizers in priority order.
 // This map is intentionally TeamStats-only. The broader typed, multi-feed
 // canonical source-handler registry (including odds, fixtures, standings, Elo,
 // datasets, and scouting) is in ./canonical.ts. League-, state-, and
 // identifier-scoped stat handlers use cheap no-network availability gates.
-// ESPN contributes native-event summary boxscores; FBref includes pre-match
-// season-to-date corners/cards; GitHubDatasets is a historical fallback.
+// ESPN contributes native-event summary boxscores; GitHubDatasets is a historical
+// fallback. FBref and TheSportsDB stats normalizers are intentionally deregistered.
 
 import type { SourceHandler } from "./context";
 import type { StatField, StatSourceName } from "../types";
@@ -18,8 +18,6 @@ import { espnSource } from "./espn";
 import { statsbombSource } from "./statsbomb";
 import { datafcSource } from "./datafc";
 import { worldcup2026Source } from "./worldcup2026";
-import { fbrefSource } from "./fbref";
-import { thesportsdbSource } from "./thesportsdb";
 import { understatSource } from "./understat";
 import { openligadbSource } from "./openligadb";
 import { highlightlySource } from "./highlightly";
@@ -49,11 +47,6 @@ export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   "datafc": datafcSource,
   // Registered for completed World Cup fixtures only; gated by tournament slug.
   "worldcup2026": worldcup2026Source,
-  // Active mapped-league xG/shots fallback: match reports post-match, plus one
-  // pre-match squad-average request for corners/cards.
-  "FBref": fbrefSource,
-  // Uses the public free test key when THESPORTSDB_KEY is unset (rate-limited).
-  "TheSportsDB": thesportsdbSource,
   // Active Big-Five xG source: completed fixtures use match events; upcoming
   // fixtures use only team averages from completed season rows before kickoff.
   "Understat": understatSource,

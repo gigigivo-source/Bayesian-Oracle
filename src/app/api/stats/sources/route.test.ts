@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { STRIKER_API_KEY_ENV_ALIASES } from "@/lib/data/sources/strikerApi";
 import { GET } from "./route";
 
 
@@ -8,7 +9,7 @@ afterEach(() => {
 
 describe("GET /api/stats/sources", () => {
   it("returns the canonical registry plus all adjacent/catalogued football feeds without probing providers", async () => {
-    vi.stubEnv("STRIKER_API_KEY", "");
+    for (const name of STRIKER_API_KEY_ENV_ALIASES) vi.stubEnv(name, "");
     vi.stubEnv("PITCH_API_KEY", "");
     const response = await GET();
     const body = await response.json() as {

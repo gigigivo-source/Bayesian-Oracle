@@ -15,7 +15,6 @@ import {
   clearFixtureIdCache,
   clearTeamIdCache,
 } from "./sources/apiFootball";
-import { resetTheSportsDbRateLimitForTests } from "./sources/thesportsdb";
 import type { SourceContext } from "./sources/context";
 import type { MatchStatsQuery } from "./types";
 import {
@@ -51,11 +50,6 @@ const UNDERSTAT_MATCH: MatchStatsQuery = {
   eventId: "understat:88002",
 };
 
-const THESPORTSDB_MATCH: MatchStatsQuery = {
-  ...API_MATCH,
-  eventId: "tsdb:88003",
-};
-
 const NOW = Date.parse("2026-08-21T20:15:00Z");
 
 type MockHttp = (url: string, options?: HttpRequestOptions) => Promise<HttpResult>;
@@ -65,6 +59,7 @@ function makeContext(options: {
   apiKey?: string;
   bzzoiroKey?: string;
   strikerApiKey?: string;
+  strikerApiKeyAlias?: { name: string; value: string };
   pitchApiKey?: string;
 }): { context: SourceContext; calls: Array<{ url: string; options?: HttpRequestOptions }> } {
   const calls: Array<{ url: string; options?: HttpRequestOptions }> = [];
@@ -77,6 +72,7 @@ function makeContext(options: {
       if (name === "API_FOOTBALL_KEY") return options.apiKey ?? "";
       if (name === "BZOOIRO_KEY") return options.bzzoiroKey ?? "";
       if (name === "STRIKER_API_KEY") return options.strikerApiKey ?? "";
+      if (options.strikerApiKeyAlias?.name === name) return options.strikerApiKeyAlias.value;
       if (name === "PITCH_API_KEY") return options.pitchApiKey ?? "";
       return "";
     },
@@ -136,7 +132,6 @@ function failureReasons(
 beforeEach(() => {
   clearFixtureIdCache();
   clearTeamIdCache();
-  resetTheSportsDbRateLimitForTests();
   vi.stubGlobal("fetch", vi.fn(async () => {
     throw new Error("Live fetch is forbidden in oracle source adapter tests");
   }));
@@ -148,7 +143,7 @@ afterEach(() => {
 });
 
 describe("real provider adapters through Universal Ask", () => {
-  it("registers all legacy sources, keeps priority overrides exhaustive, and exposes key gates", () => {
+  it("registers active canonical stats sources, keeps priority overrides exhaustive, and exposes key gates", () => {
     const { context } = makeContext({ http: vi.fn(async () => ({
       status: "ok" as const,
       httpStatus: 200,
@@ -156,8 +151,8 @@ describe("real provider adapters through Universal Ask", () => {
     })) });
     const expectedSources = [
       "SportScore", "API-Football", "Bzzoiro", "ESPN", "StatsBomb", "datafc",
-      "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
-      "StrikerAPI", "PitchAPI", "GitHubDatasets", "Football-Data.org",
+      "worldcup2026", "Understat", "OpenLigaDB", "Highlightly", "StrikerAPI", "PitchAPI",
+      "GitHubDatasets", "Football-Data.org",
     ];
     const options = {
       fixture: FIXTURE,
@@ -194,6 +189,16 @@ describe("real provider adapters through Universal Ask", () => {
       context_for_source: () => configuredStrikerContext,
     }).find((adapter) => adapter.source_name === "StrikerAPI");
     expect(configuredStriker?.credentials_available).toBe(true);
+
+    const aliasedStrikerContext = makeContext({
+      strikerApiKeyAlias: { name: "STRIKERAPI_KEY", value: "mock-striker-alias" },
+      http: vi.fn(async () => ({ status: "empty" as const, httpStatus: 200 })),
+    }).context;
+    const aliasedStriker = createOracleSourceAdapters({
+      ...options,
+      context_for_source: () => aliasedStrikerContext,
+    }).find((adapter) => adapter.source_name === "StrikerAPI");
+    expect(aliasedStriker?.credentials_available).toBe(true);
 
     const configuredPitchContext = makeContext({
       pitchApiKey: "mock-pitch-key",
@@ -425,87 +430,23 @@ describe("real provider adapters through Universal Ask", () => {
     expect(observationsFor(result, "team_xG")?.[0].measurement_basis).toBe("season_average");
   });
 
-  it("passes TheSportsDB goals and raw corners through after verifying event identity", async () => {
-    const { context, calls } = makeContext({
-      http: async (url) => {
-        expect(url).toContain("/lookupevent.php?id=88003");
-        return {
-          status: "ok",
-          httpStatus: 200,
-          data: {
-            events: [{
-              idEvent: "88003",
-              strHomeTeam: "Arsenal",
-              strAwayTeam: "Chelsea",
-              intHomeScore: "2",
-              intAwayScore: "1",
-              intHomeCorners: "7",
-              intAwayCorners: "4",
-            }],
-          },
-        };
-      },
+  it("does not create canonical stats adapters for deregistered providers", () => {
+    const { context } = makeContext({ http: vi.fn(async () => ({
+      status: "ok" as const,
+      httpStatus: 200,
+      data: {},
+    })) });
+    const names = getOracleSourceNames();
+    const adapters = createOracleSourceAdapters({
+      fixture: FIXTURE,
+      match: API_MATCH,
+      context_for_source: () => context,
     });
-    const adapter = adapterFor("TheSportsDB", THESPORTSDB_MATCH, context);
-    const result = await ask(adapter, ["goals_scored", "goals_conceded", "raw_corner_count"]);
 
-    expect(result.fields.goals_scored?.status).toBe("observed");
-    expect(result.fields.goals_conceded?.status).toBe("observed");
-    expect(result.fields.raw_corner_count?.status).toBe("observed");
-    expect(observationsFor(result, "goals_scored")?.map(({ value }) => value)).toEqual([2, 1]);
-    expect(observationsFor(result, "goals_conceded")?.map(({ value }) => value)).toEqual([1, 2]);
-    expect(observationsFor(result, "raw_corner_count")?.map(({ value }) => value)).toEqual([7, 4]);
-    expect(observationsFor(result, "raw_corner_count")?.[0].provenance.measurement_basis).toBe("match_observation");
-    expect(calls).toHaveLength(1);
-    expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
-  });
-
-  it("labels TheSportsDB's approved pre-match fallback as a rolling average", async () => {
-    const { context } = makeContext({
-      http: async (url) => {
-        if (url.includes("lookupevent.php?id=88003")) {
-          return {
-            status: "ok",
-            httpStatus: 200,
-            data: { events: [{
-              idEvent: "88003",
-              strHomeTeam: "Arsenal",
-              strAwayTeam: "Chelsea",
-              intHomeScore: null,
-              intAwayScore: null,
-            }] },
-          };
-        }
-        if (url.includes("searchteams.php?t=Arsenal")) {
-          return { status: "ok", httpStatus: 200, data: { teams: [{ idTeam: "1", strTeam: "Arsenal" }] } };
-        }
-        if (url.includes("searchteams.php?t=Chelsea")) {
-          return { status: "ok", httpStatus: 200, data: { teams: [{ idTeam: "2", strTeam: "Chelsea" }] } };
-        }
-        if (url.includes("eventslast.php?id=1")) {
-          return {
-            status: "ok",
-            httpStatus: 200,
-            data: { results: [{ strHomeTeam: "Arsenal", strAwayTeam: "Fulham", intHomeScore: "2", intAwayScore: "0" }] },
-          };
-        }
-        if (url.includes("eventslast.php?id=2")) {
-          return {
-            status: "ok",
-            httpStatus: 200,
-            data: { results: [{ strHomeTeam: "Chelsea", strAwayTeam: "Spurs", intHomeScore: "1", intAwayScore: "1" }] },
-          };
-        }
-        return { status: "not-found", httpStatus: 404 };
-      },
-    });
-    const adapter = adapterFor("TheSportsDB", { ...THESPORTSDB_MATCH, state: "pre" }, context);
-    const result = await ask(adapter, ["goals_scored", "goals_conceded"]);
-
-    expect(result.fields.goals_scored?.status).toBe("observed");
-    expect(observationsFor(result, "goals_scored")?.map(({ value }) => value)).toEqual([2, 1]);
-    expect(observationsFor(result, "goals_scored")?.[0].measurement_basis).toBe("rolling_average");
-    expect(adapter.supports).not.toContain("raw_corner_count");
+    expect(names).not.toContain("FBref");
+    expect(names).not.toContain("TheSportsDB");
+    expect(adapters.some(({ source_name }) => source_name === "FBref" || source_name === "TheSportsDB"))
+      .toBe(false);
   });
 
   it.each([
@@ -517,15 +458,6 @@ describe("real provider adapters through Universal Ask", () => {
       apiKey: "mock-api-key",
       result: { status: "timeout", httpStatus: null } as HttpResult,
       expected: "timeout" as const,
-    },
-    {
-      name: "provider no data",
-      source: "TheSportsDB" as const,
-      match: THESPORTSDB_MATCH,
-      field: "goals_scored" as const,
-      apiKey: undefined,
-      result: { status: "not-found", httpStatus: 404 } as HttpResult,
-      expected: "provider-no-data" as const,
     },
     {
       name: "environment unreachable",
@@ -586,38 +518,6 @@ describe("real provider adapters through Universal Ask", () => {
     expect(failureReasons(completed, "team_xG")).toContain("timeout");
   });
 
-  it.each([
-    ["429", { status: "rate-limited", httpStatus: 429 } as HttpResult],
-    ["403", { status: "http-error", httpStatus: 403, body: "Access denied" } as HttpResult],
-  ])("stops TheSportsDB pre-match fallback after a classified %s", async (_status, restrictedResult) => {
-    const { context, calls } = makeContext({ http: async () => restrictedResult });
-    const adapter = adapterFor("TheSportsDB", { ...THESPORTSDB_MATCH, state: "pre" }, context);
-    const result = await ask(adapter, ["goals_scored"]);
-
-    expect(result.fields.goals_scored?.status).toBe("exhausted");
-    expect(failureReasons(result, "goals_scored")).toContain("environment-unreachable");
-    expect(calls).toHaveLength(1);
-    expect(calls[0].url).toContain("lookupevent.php");
-  });
-
-  it("enforces TheSportsDB's 30-request rolling window before making the 31st request", async () => {
-    const { context, calls } = makeContext({
-      http: async () => ({ status: "not-found", httpStatus: 404 }),
-    });
-    const adapter = adapterFor("TheSportsDB", THESPORTSDB_MATCH, context);
-    let lastResponse: MockSourceAdapterResponse | undefined;
-
-    for (let requestNumber = 0; requestNumber < 31; requestNumber += 1) {
-      lastResponse = await adapter.fetch({ fixture: FIXTURE, fields: ["goals_scored"] }, {
-        signal: new AbortController().signal,
-      });
-    }
-
-    expect(calls).toHaveLength(30);
-    expect(lastResponse).toEqual({ kind: "failure", reason: "environment-unreachable" });
-    expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
-  });
-
   it("rejects an Understat page with a different fixture identity", async () => {
     const teamsData = { h: { title: "Liverpool" }, a: { title: "Chelsea" } };
     const shotsData = [{ h_a: "h", xG: 1.2, result: "Goal" }];
@@ -629,30 +529,6 @@ describe("real provider adapters through Universal Ask", () => {
 
     expect(result.fields.team_xG?.status).toBe("exhausted");
     expect(failureReasons(result, "team_xG")).toContain("identity-mismatch");
-  });
-
-  it("records a provider identity mismatch instead of accepting wrong-team stats", async () => {
-    const { context, calls } = makeContext({
-      http: async () => ({
-        status: "ok",
-        httpStatus: 200,
-        data: {
-          events: [{
-            idEvent: "88003",
-            strHomeTeam: "Liverpool",
-            strAwayTeam: "Chelsea",
-            intHomeScore: "2",
-            intAwayScore: "1",
-          }],
-        },
-      }),
-    });
-    const adapter = adapterFor("TheSportsDB", THESPORTSDB_MATCH, context);
-    const result = await ask(adapter, ["goals_scored"]);
-
-    expect(result.fields.goals_scored?.status).toBe("exhausted");
-    expect(failureReasons(result, "goals_scored")).toContain("identity-mismatch");
-    expect(calls).toHaveLength(1);
   });
 
   it("classifies API-Football 403 as an eligible attempt without a diagnostic retry", async () => {

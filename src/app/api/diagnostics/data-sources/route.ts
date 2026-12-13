@@ -19,6 +19,7 @@
 import { oracleStatsDiagnostics } from "@/lib/data/oracleStatsService";
 import { getOracleSourceCatalog } from "@/lib/data/oracleSourceCatalog";
 import { checkApiFootballKey } from "@/lib/data/sources/apiFootball";
+import { STRIKER_API_KEY_ENV_ALIASES } from "@/lib/data/sources/strikerApi";
 import { fetchWithTimeout } from "@/lib/data/http";
 import type { StatSourceName } from "@/lib/data/types";
 
@@ -34,7 +35,7 @@ interface SourceProbe {
   note?: string;
 }
 
-const PROBES: Record<StatSourceName, SourceProbe> = {
+const PROBES: Partial<Record<StatSourceName, SourceProbe>> = {
   "SportScore": {
     host: "sportscore.com",
     url: "https://sportscore.com/api/v1/sports",
@@ -70,11 +71,6 @@ const PROBES: Record<StatSourceName, SourceProbe> = {
     keyEnv: ["DATAFCC_ENDPOINT"],
     note: "self-hosted sidecar — probed only when DATAFCC_ENDPOINT is set",
   },
-  "FBref": {
-    host: "fbref.com",
-    url: "https://fbref.com/en/",
-    note: "403s from their WAF are environment issues; the handler logs them and moves on",
-  },
   "Understat": {
     host: "understat.com",
     url: "https://understat.com/",
@@ -94,7 +90,7 @@ const PROBES: Record<StatSourceName, SourceProbe> = {
   "StrikerAPI": {
     host: "mcp.strikerapi.com",
     url: "https://mcp.strikerapi.com/",
-    keyEnv: ["STRIKER_API_KEY"],
+    keyEnv: [...STRIKER_API_KEY_ENV_ALIASES],
     note: "match statistics use a provider-native game ID; odds in the provider response are excluded",
   },
   "PitchAPI": {
@@ -107,12 +103,6 @@ const PROBES: Record<StatSourceName, SourceProbe> = {
     host: "worldcup2026-api.vercel.app",
     url: "https://worldcup2026-api.vercel.app/api/teams",
     note: "World Cup feed only — other leagues are gated off before any request",
-  },
-  "TheSportsDB": {
-    host: "www.thesportsdb.com",
-    url: "https://www.thesportsdb.com/api/v1/json/3/all_leagues.php",
-    keyEnv: ["THESPORTSDB_KEY"],
-    note: "falls back to the public free test key \"3\" (rate-limited) when unset",
   },
   "GitHubDatasets": {
     host: "raw.githubusercontent.com",
@@ -174,12 +164,12 @@ export async function GET(req: Request) {
         };
       }
 
-      // Key validity: API-Football is verified live; TheSportsDB is always
-      // usable (free test key default); other keyed sources are env-based.
+      // Key validity: API-Football is verified live; other keyed sources are
+      // env-based. FBref and TheSportsDB are not part of canonical stats health.
       let keyValid: boolean | null;
-      if (s.source === "API-Football") keyValid = apiFootballKey.valid;
-      else if (s.source === "TheSportsDB") keyValid = true;
-      else keyValid = s.keyPresent;
+      if (s.source === "API-Football") {
+        keyValid = apiFootballKey.configured ? apiFootballKey.valid : s.keyPresent;
+      } else keyValid = s.keyPresent;
 
       let status: string;
       if (!s.registered) status = "no-handler";
@@ -259,8 +249,8 @@ export async function GET(req: Request) {
         summary.hostUnreachable > 0
           ? "One or more hosts are unreachable — an egress/allowlist problem. Add the hosts to the allowlist (docs/NETWORK_ALLOWLIST.md) and re-run GET /api/diagnostics/connectivity."
           : summary.keyMissingOrInvalid > 0
-            ? "One or more sources have a missing/invalid key — check .env.local. TheSportsDB always works via its free test key."
-            : "All sources are reachable and keyed. 'ok-no-data' means the host answered but has no record of recent matches (expected for historical sources).",
+            ? "One or more sources have a missing/invalid key — check .env.local."
+            : "All probed canonical stats sources are reachable and keyed. 'ok-no-data' means the host answered but has no record of recent matches (expected for historical sources).",
     },
     { headers: { "cache-control": "no-store" } },
   );

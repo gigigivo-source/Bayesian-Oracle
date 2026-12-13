@@ -32,14 +32,15 @@
 // At the end of EVERY walk a summary line is logged and stored for
 // GET /api/diagnostics/data-sources (diagnostics.perSourceFailures):
 //
-//   [aggregator] eng.1:401879288 — 16 sources tried.
-//     Failed: API-Football (403), TheSportsDB (no usable event stats), … → NO DATA
+//   [aggregator] eng.1:401879288 — 14 sources tried.
+//     Failed: API-Football (403), Understat (no usable event stats), … → NO DATA
 //
 // so a silent synthetic fallback can never happen again: every skipped or
 // failed source is named with its exact reason.
 
 import { fetchWithTimeout, type HttpResult } from "./http";
 import { SOURCE_HANDLERS } from "./sources";
+import { STRIKER_API_KEY_ENV_ALIASES } from "./sources/strikerApi";
 import type { SourceContext, SourceHandler } from "./sources/context";
 import {
   BOOLEAN_FIELDS,
@@ -68,34 +69,29 @@ import {
  *   5. StatsBomb        — open-data xG/shots fallback for completed top-five matches
  *   6. datafc           — optional keyed/self-hosted endpoint
  *   7. worldcup2026     — tournament-scoped supplement
- *   8. FBref            — mapped-league xG/shots match reports; pre-match averages
- *   9. TheSportsDB      — public/keyed tier
- *  10. Understat        — Big-5 pre-match team xG averages and completed match xG/shots
- *  11. OpenLigaDB       — German leagues only
- *  12. Highlightly      — keyed
- *  13. StrikerAPI       — keyed match stats and provider-model xG
- *  14. PitchAPI         — keyed match stats and provider-model xG
- *  15. GitHubDatasets   — historical fallback
- *  16. Football-Data.org — free-tier verified final scores (no xG/shot fields)
+ *   8. Understat        — Big-5 pre-match team xG averages and completed match xG/shots
+ *   9. OpenLigaDB       — German leagues only
+ *  10. Highlightly      — keyed
+ *  11. StrikerAPI       — keyed match stats and verified future-fixture averages
+ *  12. PitchAPI         — keyed match stats and pre-kickoff season averages
+ *  13. GitHubDatasets   — historical fallback
+ *  14. Football-Data.org — free-tier verified final scores (no xG/shot fields)
  *
  * League-scoped sources (Understat, OpenLigaDB) sit after the general ones:
  * their `available()` gate rejects every other league anyway, and where both
  * apply Understat's xG coverage is the richer signal.
  *
- * Scope-gated sources are registered but report unavailable outside their
- * league/state. FBref is registered for mapped leagues (pre-match requests use
- * season-to-date corners/cards only). For completed top-five matches, the
- * StatsBomb → FBref → Understat sequence remains in this full priority walk as
- * the xG/shots fallback chain: partial payloads keep walking until those fields
- * (and every other canonical field) are filled. For upcoming Big-Five matches,
- * Understat may add season-to-date xG/goals averages from completed rows before
- * kickoff. GitHubDatasets is an active, season-gated historical fallback; its
- * current/upcoming requests are skipped without network traffic.
+ * FBref and TheSportsDB are intentionally absent from canonical match-stat
+ * priority. TheSportsDB's separate fixture, profile, and crest consumers remain
+ * independent. For upcoming Big-Five matches, Understat may add season-to-date
+ * xG/goals averages from completed rows before kickoff. GitHubDatasets is an
+ * active, season-gated historical fallback; its current/upcoming requests are
+ * skipped without network traffic.
  */
 const DEFAULT_PRIORITY: StatSourceName[] = [
   "SportScore", "API-Football", "Bzzoiro", "ESPN", "StatsBomb", "datafc",
-  "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB",
-  "Highlightly", "StrikerAPI", "PitchAPI", "GitHubDatasets", "Football-Data.org",
+  "worldcup2026", "Understat", "OpenLigaDB", "Highlightly", "StrikerAPI",
+  "PitchAPI", "GitHubDatasets", "Football-Data.org",
 ];
 
 /**
@@ -103,16 +99,16 @@ const DEFAULT_PRIORITY: StatSourceName[] = [
  * false — "key missing (RAPIDAPI_KEY)" vs "not applicable to this league"
  * are two completely different failures with two completely different fixes.
  *
- * Note: TheSportsDB is deliberately NOT listed — the handler falls back to
- * the public free test key "3" when THESPORTSDB_KEY is unset, so a missing
- * env var is a rate-limit situation, never a hard skip.
+ * FBref and TheSportsDB are deliberately absent from this canonical stats
+ * path; TheSportsDB fixture/profile/crest consumers remain separate and its
+ * stats/connectivity probes are not run.
  */
 const SOURCE_ENV_REQUIREMENTS: Partial<Record<StatSourceName, string[]>> = {
   "API-Football": ["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"],
   "Bzzoiro": ["BZOOIRO_KEY"],
   "Football-Data.org": ["FOOTBALL_DATA_KEY"],
   "Highlightly": ["HIGHLIGHTLY_KEY"],
-  "StrikerAPI": ["STRIKER_API_KEY"],
+  "StrikerAPI": [...STRIKER_API_KEY_ENV_ALIASES],
   "PitchAPI": ["PITCH_API_KEY"],
   "datafc": ["DATAFCC_ENDPOINT"],
 };
@@ -1075,9 +1071,9 @@ export class StatsAggregator {
    * End-of-walk bookkeeping + the summary log that MUST appear at the end of
    * every aggregator call:
    *
-   *   [aggregator] eng.1:401879288 — 16 sources tried. Failed: API-Football (403),
-   *     TheSportsDB (no usable event stats), … → NO DATA
-   *   [aggregator] eng.1:401879288 — 16 sources tried. Failed: StatsBomb (no data)
+   *   [aggregator] eng.1:401879288 — 14 sources tried. Failed: API-Football (403),
+   *     Understat (no usable event stats), … → NO DATA
+   *   [aggregator] eng.1:401879288 — 14 sources tried. Failed: StatsBomb (no data)
    *     → source API-Football (52 fields)
    *
    * Every failed source carries its exact reason; the same trace is stored in

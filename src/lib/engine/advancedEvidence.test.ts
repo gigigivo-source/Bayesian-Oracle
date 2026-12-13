@@ -68,6 +68,37 @@ describe("source-backed advanced evidence", () => {
     expect(evidence.observedTotal).toBe(6);
   });
 
+  it("keeps the explicit average basis on pre-match xG/xGA eligible for the betting gate", () => {
+    const stats = makeStats();
+    stats.home.xg = 1.2;
+    stats.home.xga = 0.8;
+    stats.away.xg = 1.0;
+    stats.away.xga = 0.9;
+    stats.metadata.fieldMeasurementBasis = {
+      home: { xg: "average", xga: "average" },
+      away: { xg: "average", xga: "average" },
+    };
+
+    const evidence = canonicalStatsAdvancedEvidence(stats);
+
+    expect(evidence.qualified).toBe(true);
+    expect(evidence.home).toEqual({ xg: true, xga: true, shots: false });
+    expect(evidence.away).toEqual({ xg: true, xga: true, shots: false });
+  });
+
+  it("rejects an unknown field measurement basis even when value attribution exists", () => {
+    const stats = makeStats();
+    stats.home.xg = 1.2;
+    stats.metadata.fieldMeasurementBasis = {
+      home: { xg: "invented" as never },
+      away: {},
+    };
+
+    const evidence = canonicalStatsAdvancedEvidence(stats);
+
+    expect(evidence.home.xg).toBe(false);
+  });
+
   it("rejects missing, unknown, synthetic, and non-finite field sources or values", () => {
     const stats = makeStats();
     stats.home.xg = 1.2;

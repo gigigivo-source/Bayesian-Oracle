@@ -26,12 +26,11 @@ const MIN_HANDICAP_PROBABILITY = 0.85;
 const MIN_CORNER_WINNER_PROBABILITY = 0.80;
 const MIN_EMPIRICAL_CALIBRATION_SAMPLES = 8;
 const LOOKAHEAD_DAYS = 7;
-// Timeout note: the multi-source stats aggregator enforces its own per-source
-// timeout budget (and skips a timed-out source). This route deliberately does
-// NOT impose a shorter ceiling on the aggregator call, so every configured
-// source (SportScore, API-Football, StatsBomb, FBref, TheSportsDB, Understat,
-// OpenLigaDB, Highlightly, …) is tried in priority order before a fixture is
-// rejected for lack of statistics.
+// Timeout note: the canonical stats service enforces a bounded per-source
+// budget and skips a timed-out source. This route deliberately does NOT impose
+// a shorter ceiling on the service call, so every eligible registered source
+// is tried before a fixture is rejected for lack of statistics. FBref and
+// TheSportsDB are not in that canonical match-stat registry.
 const PROFILE_TIMEOUT_MS = 25_000;
 const TEAM_CORNER_LINES = [5.5, 6.5, 7.5, 8.5] as const;
 const TOTAL_CORNER_LINES = [6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5] as const;

@@ -172,7 +172,7 @@ describe("runEngineFromRealWithProfiles — source lifecycle availability", () =
         reason: status === "deferred"
           ? "Eligible provider requests remain pending."
           : "Every eligible provider request completed without usable data.",
-        sourcesAttempted: ["StatsBomb", "FBref"],
+        sourcesAttempted: ["StatsBomb", "Understat"],
         sourcesContributed: [],
         fieldStatuses: status === "deferred"
           ? { team_xG: "deferred" }

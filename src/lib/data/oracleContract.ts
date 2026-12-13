@@ -20,6 +20,7 @@ export type CanonicalMetricKey = (typeof CANONICAL_METRIC_KEYS)[number];
 
 export const MEASUREMENT_BASES = [
   "match_observation",
+  "average",
   "season_average",
   "rolling_average",
   "historical_average",

@@ -15,6 +15,8 @@ import {
   type MatchStatsQuery,
   type PartialTeamStats,
   type SourcePayload,
+  type StatsFieldMeasurementBases,
+  type StatsFieldSampleSizes,
   type StatField,
   type StatKey,
   type StatSourceName,
@@ -47,6 +49,7 @@ import { createOracleAcademyAdapter, ORACLE_ACADEMY_SOURCE } from "./oracleAcade
 import { createConfiguredPythonBypassAdapters } from "./pythonScraperAdapters";
 import { createConfiguredOracleCanonicalStatsAdapters } from "./sources/canonical";
 import { SOURCE_HANDLERS, REGISTERED_SOURCES } from "./sources";
+import { STRIKER_API_KEY_ENV_ALIASES } from "./sources/strikerApi";
 import { fetchWithTimeout, type HttpResult } from "./http";
 import type { SourceContext } from "./sources/context";
 import type {
@@ -94,7 +97,7 @@ const SOURCE_CREDENTIAL_GROUPS: Partial<
   "Football-Data.org": [["FOOTBALL_DATA_KEY"]],
   datafc: [["DATAFCC_ENDPOINT"]],
   Highlightly: [["HIGHLIGHTLY_KEY"]],
-  StrikerAPI: [["STRIKER_API_KEY"]],
+  StrikerAPI: [STRIKER_API_KEY_ENV_ALIASES],
   PitchAPI: [["PITCH_API_KEY"]],
 };
 
@@ -257,6 +260,16 @@ function cloneFieldSources(fieldSources: StatsFieldSources): StatsFieldSources {
   return { home: { ...fieldSources.home }, away: { ...fieldSources.away } };
 }
 
+function cloneFieldMeasurementBases(
+  fieldMeasurementBasis: StatsFieldMeasurementBases,
+): StatsFieldMeasurementBases {
+  return { home: { ...fieldMeasurementBasis.home }, away: { ...fieldMeasurementBasis.away } };
+}
+
+function cloneFieldSampleSizes(fieldSampleSizes: StatsFieldSampleSizes): StatsFieldSampleSizes {
+  return { home: { ...fieldSampleSizes.home }, away: { ...fieldSampleSizes.away } };
+}
+
 function cloneFieldFetchMethods(fieldFetchMethods: StatsFieldFetchMethods): StatsFieldFetchMethods {
   return { home: { ...fieldFetchMethods.home }, away: { ...fieldFetchMethods.away } };
 }
@@ -294,6 +307,12 @@ function cloneResult(result: OracleStatsFetchResult, fromCache = result.from_cac
             ...(result.stats.metadata.sources ? { sources: [...result.stats.metadata.sources] } : {}),
             ...(result.stats.metadata.fieldSources
               ? { fieldSources: cloneFieldSources(result.stats.metadata.fieldSources) }
+              : {}),
+            ...(result.stats.metadata.fieldMeasurementBasis
+              ? { fieldMeasurementBasis: cloneFieldMeasurementBases(result.stats.metadata.fieldMeasurementBasis) }
+              : {}),
+            ...(result.stats.metadata.fieldSampleSizes
+              ? { fieldSampleSizes: cloneFieldSampleSizes(result.stats.metadata.fieldSampleSizes) }
               : {}),
           },
         }
@@ -418,6 +437,8 @@ function mergeLegacyPayloads(
 } {
   const stats = emptyCanonicalMatchStats(match);
   const fieldSources: StatsFieldSources = { home: {}, away: {} };
+  const fieldMeasurementBasis: StatsFieldMeasurementBases = { home: {}, away: {} };
+  const fieldSampleSizes: StatsFieldSampleSizes = { home: {}, away: {} };
   const selectedSourceFields = new Map<string, number>();
   const addSelected = (source: string) => selectedSourceFields.set(source, (selectedSourceFields.get(source) ?? 0) + 1);
 
@@ -464,6 +485,10 @@ function mergeLegacyPayloads(
       if (destination[field] !== null) continue;
       destination[field] = observation.value;
       fieldSources[side][field] = observation.provenance.source_name;
+      fieldMeasurementBasis[side][field] = observation.measurement_basis;
+      if (observation.provenance.sample_size !== null) {
+        fieldSampleSizes[side][field] = observation.provenance.sample_size;
+      }
       addSelected(observation.provenance.source_name);
     }
   }
@@ -482,6 +507,12 @@ function mergeLegacyPayloads(
   stats.metadata.source = primarySource ?? "unknown";
   stats.metadata.sources = sources;
   stats.metadata.fieldSources = cloneFieldSources(fieldSources);
+  if (Object.keys(fieldMeasurementBasis.home).length > 0 || Object.keys(fieldMeasurementBasis.away).length > 0) {
+    stats.metadata.fieldMeasurementBasis = cloneFieldMeasurementBases(fieldMeasurementBasis);
+  }
+  if (Object.keys(fieldSampleSizes.home).length > 0 || Object.keys(fieldSampleSizes.away).length > 0) {
+    stats.metadata.fieldSampleSizes = cloneFieldSampleSizes(fieldSampleSizes);
+  }
   stats.metadata.fetchedAt = nowIso();
   stats.metadata.matchDate = match.date.slice(0, 10);
   stats.metadata.leagueSlug = match.leagueSlug;

@@ -22,13 +22,14 @@
 //      event id at all — those are matched on their "Home vs Away" label).
 //   2. Boxscore supply — when a match finishes, settlement needs the FULL
 //      boxscore (corners, cards, shots, throw-ins …), not just the final
-//      score. Every fetch goes through the multi-source stats aggregator,
-//      which walks the complete registered source chain in priority order
-//      (SportScore/ESPN feed → API-Football /fixtures/statistics → StatsBomb
-//      open data → datafc → FBref → TheSportsDB → Understat → OpenLigaDB →
-//      Highlightly → GitHubDatasets → …), merges the best values first-wins,
-//      and caches successful merges (2h TTL) plus per-source rate-limit
-//      cooldowns. Whatever the chain leaves null is filled from the same ESPN
+//      score. Every fetch goes through the canonical stats service, which
+//      walks the 14 registered match-stat sources in priority order (SportScore,
+//      API-Football, Bzzoiro, ESPN, StatsBomb, datafc, worldcup2026, Understat,
+//      OpenLigaDB, Highlightly, StrikerAPI, PitchAPI, GitHubDatasets, and
+//      Football-Data.org), merges the best values first-wins, and caches
+//      successful merges (2h TTL) plus per-source rate-limit cooldowns.
+//      FBref and TheSportsDB are not in this canonical stats chain; TheSportsDB
+//      fixture/profile/crest consumers remain separate. Whatever the chain leaves null is filled from the same ESPN
 //      summary payload (its boxscore is the priority-1 per-match source and is
 //      fetched with the same derived league slug). On top of that this module
 //      keeps its own memo cache so repeated settlement runs never re-fetch:

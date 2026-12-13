@@ -512,9 +512,10 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
 
       // FULL boxscore supply for settlement: the summary-first ESPN boxscore
       // (getSettlementBoxscore asks under the match's own derived league slug)
-      // plus the multi-source aggregator walk (API-Football /fixtures/
-      // statistics, StatsBomb, FBref, TheSportsDB, Understat, … — first-wins,
-      // memo-cached, so repeated settlement runs never re-fetch).
+      // plus the 14-source canonical match-stat walk (first-wins and
+      // memo-cached, so repeated settlement runs never re-fetch). FBref and
+      // TheSportsDB stats are not registered; TheSportsDB's separate fixture,
+      // profile, and crest consumers remain untouched.
       const canonicalStats = (await getSettlementBoxscore(matchResult)).stats;
       const boxscore = statsToBoxscore(canonicalStats);
       evaluateFinishedMatch(fx, pred, boxscore);

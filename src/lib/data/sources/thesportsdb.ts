@@ -1,4 +1,8 @@
-// ĞIGI GIVØ — TheSportsDB normaliser (free tier key).
+// ĞIGI GIVØ — legacy TheSportsDB stats normaliser (free tier key).
+//
+// This normalizer is retained for reference/regression tests but is not in
+// SOURCE_HANDLERS and is not called by canonical match-stat fetching. Separate
+// fixture, team-profile, and crest integrations use independent code paths.
 //
 // Endpoints (https://www.thesportsdb.com/api/v1/json/{key}):
 //   · lookupevent.php?id={eventId}  — single event → {events:[{strHomeTeam,
@@ -29,8 +33,8 @@
 // Maps goals and any per-event stat fields the payload carries (shots, corners,
 // cards, fouls, saves). TheSportsDB's event objects are sparse, so most of
 // those stay null — never fabricated. For pre-match fixtures (no scores yet)
-// the eventslast fallback contributes last-5 per-match goal averages,
-// consistent with the other sources' pre-match historical paths.
+// the eventslast fallback contributes last-5 per-match goal averages. This
+// standalone behavior does not make the normalizer an active canonical source.
 
 import type { HttpResult } from "../http";
 import type { SourceContext, SourceHandler } from "./context";

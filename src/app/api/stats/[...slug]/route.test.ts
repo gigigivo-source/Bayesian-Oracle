@@ -5,6 +5,7 @@ vi.mock("@/lib/apiAuth", () => ({
 }));
 
 import { resetOracleStatsServiceForTests } from "@/lib/data/oracleStatsService";
+import { STRIKER_API_KEY_ENV_ALIASES } from "@/lib/data/sources/strikerApi";
 import { GET } from "./route";
 
 const API_FOOTBALL_RESPONSE = {
@@ -53,7 +54,7 @@ beforeEach(() => {
     "BZOOIRO_KEY",
     "DATAFCC_ENDPOINT",
     "HIGHLIGHTLY_KEY",
-    "STRIKER_API_KEY",
+    ...STRIKER_API_KEY_ENV_ALIASES,
     "PITCH_API_KEY",
   ]) vi.stubEnv(name, "");
   vi.stubEnv("API_FOOTBALL_KEY", "mock-api-key");
@@ -117,7 +118,7 @@ describe("GET /api/stats/{leagueSlug}/{eventId} — Universal Ask integration", 
     ]);
     expect(firstBody.version).toBe(2);
     expect(firstBody.initialDeadlineExpired).toBe(false);
-    expect(firstBody.sourcePriority).toHaveLength(16);
+    expect(firstBody.sourcePriority).toHaveLength(14);
     expect(firstBody.attempts.find(({ source }) => source === "API-Football")).toMatchObject({
       status: "ok",
     });
@@ -148,12 +149,12 @@ describe("GET /api/stats/{leagueSlug}/{eventId} — Universal Ask integration", 
       "stats:eng.1:apif:88001:post:asof:2026-08-21T19%3A00%3A00Z:" +
         "team:eng-1:arsenal:team:eng-1:chelsea:priority:" +
         "Understat,SportScore,API-Football,Bzzoiro,ESPN,StatsBomb,datafc," +
-        "worldcup2026,FBref,TheSportsDB,OpenLigaDB,Highlightly,StrikerAPI,PitchAPI," +
+        "worldcup2026,OpenLigaDB,Highlightly,StrikerAPI,PitchAPI," +
         "GitHubDatasets,Football-Data.org",
     );
     expect(body.sourcePriority[0]).toBe("Understat");
     expect(body.sourceReadiness[0]).toMatchObject({ source: "Understat", priority: 0 });
-    expect(body.sourceReadiness).toHaveLength(16);
+    expect(body.sourceReadiness).toHaveLength(14);
     // A priority hint reorders the full source chain; API-Football remains eligible.
     expect(body.stats.home.xg).toBe(1.42);
   });

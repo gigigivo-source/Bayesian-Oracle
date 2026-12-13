@@ -77,6 +77,7 @@ import {
   oracleStatsCacheKey,
   peekOracleStats,
   resetOracleStatsServiceForTests,
+  type OracleStatsProviderAdapter,
 } from "./oracleStatsService";
 import type { MatchStatsQuery } from "./types";
 
@@ -255,6 +256,71 @@ describe("oracleStatsService production compatibility path", () => {
     }));
     // The only fetch calls above are the stubbed live-provider HTTP boundary.
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves explicit average basis and field sample sizes in canonical match metadata", async () => {
+    const identity = canonicalIdentityForStatsQuery(QUERY);
+    const observation = (
+      metric: "team_xG" | "team_xGA",
+      canonicalTeamId: string,
+      orientation: "home" | "away",
+      value: number,
+    ) => ({
+      metric,
+      value,
+      unit: "goals",
+      measurement_basis: "average",
+      subject: {
+        entity_type: "team",
+        canonical_team_id: canonicalTeamId,
+        canonical_competition_id: identity.canonical_competition_id,
+        canonical_event_id: identity.canonical_event_id,
+        home_away_orientation: orientation,
+      },
+      provenance: {
+        source_name: "point-in-time-average",
+        timestamp: "2026-08-21T20:15:00.000Z",
+        as_of_date: "2026-08-21",
+        measurement_basis: "average",
+        sample_size: 7,
+      },
+    });
+    const adapter: OracleStatsProviderAdapter = {
+      source_name: "point-in-time-average",
+      supports: ["team_xG", "team_xGA"],
+      speed_tier: "fast",
+      reliability: 0.9,
+      credentials_available: true,
+      timeout_ms: 500,
+      fetch: async () => ({
+        kind: "observations",
+        observations: [
+          observation("team_xG", identity.canonical_home_team_id, "home", 1.3),
+          observation("team_xGA", identity.canonical_home_team_id, "home", 0.8),
+          observation("team_xG", identity.canonical_away_team_id, "away", 1.1),
+          observation("team_xGA", identity.canonical_away_team_id, "away", 1.4),
+        ],
+      }),
+    };
+
+    const result = await fetchOracleStats(QUERY, {
+      provider_adapters: [adapter],
+      force: true,
+      global_deadline_ms: 500,
+    });
+
+    expect(result.stats?.metadata.fieldMeasurementBasis).toEqual({
+      home: { xg: "average", xga: "average" },
+      away: { xg: "average", xga: "average" },
+    });
+    expect(result.stats?.metadata.fieldSampleSizes).toEqual({
+      home: { xg: 7, xga: 7 },
+      away: { xg: 7, xga: 7 },
+    });
+    expect(result.fieldSources).toEqual({
+      home: { xg: "point-in-time-average", xga: "point-in-time-average" },
+      away: { xg: "point-in-time-average", xga: "point-in-time-average" },
+    });
   });
 
   it("schedules a configured catalog source through the canonical stats lifecycle", async () => {

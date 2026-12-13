@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { StatsAggregator } from "./aggregator";
 import { REGISTERED_SOURCES, SOURCE_CAPABILITIES } from "./sources";
+import { STRIKER_API_KEY_ENV_ALIASES } from "./sources/strikerApi";
 import type { SourceHandler } from "./sources/context";
 import type { MatchStatsQuery } from "./types";
 
@@ -75,7 +76,7 @@ describe("StatsAggregator fallback chain", () => {
   it("continues through more than five applicable sources to fill a still-null xG field", async () => {
     const sourceNames: SourceHandler["name"][] = [
       "SportScore", "API-Football", "StatsBomb",
-      "datafc", "worldcup2026", "FBref", "TheSportsDB",
+      "datafc", "worldcup2026", "Understat", "Highlightly",
     ];
     const calls: string[] = [];
     const handlers = Object.fromEntries(sourceNames.map((name) => [name, {
@@ -84,7 +85,7 @@ describe("StatsAggregator fallback chain", () => {
       available: () => true,
       fetch: async () => {
         calls.push(name);
-        return name === "TheSportsDB" ? { home: { xg: 1.6 }, away: { xg: 0.9 } } : null;
+        return name === "Highlightly" ? { home: { xg: 1.6 }, away: { xg: 0.9 } } : null;
       },
     }])) as Partial<Record<SourceHandler["name"], SourceHandler>>;
     const agg = new StatsAggregator({ handlers, log: () => {} });
@@ -95,12 +96,12 @@ describe("StatsAggregator fallback chain", () => {
     expect(trace.attempts.map((attempt) => attempt.source)).toEqual(sourceNames);
     expect(trace.stats?.home.xg).toBe(1.6);
     expect(trace.stats?.away.xg).toBe(0.9);
-    expect(trace.fieldSources.home.xg).toBe("TheSportsDB");
-    expect(trace.fieldSources.away.xg).toBe("TheSportsDB");
+    expect(trace.fieldSources.home.xg).toBe("Highlightly");
+    expect(trace.fieldSources.away.xg).toBe("Highlightly");
   });
 
-  it("walks registered StatsBomb, FBref, and Understat when xG/shots remain unresolved", async () => {
-    const strongSources: SourceHandler["name"][] = ["StatsBomb", "FBref", "Understat"];
+  it("walks registered StatsBomb, Understat, and PitchAPI when xG/shots remain unresolved", async () => {
+    const strongSources: SourceHandler["name"][] = ["StatsBomb", "Understat", "PitchAPI"];
     const calls: string[] = [];
     const log: string[] = [];
     const handlers = Object.fromEntries(strongSources.map((name) => [name, {
@@ -113,11 +114,11 @@ describe("StatsAggregator fallback chain", () => {
           ctx.log("StatsBomb left xG/shots null");
           return { home: { goals: 1 }, away: { goals: 0 } };
         }
-        if (name === "FBref") {
-          ctx.log("FBref xG fallback queried while xG was unresolved");
+        if (name === "Understat") {
+          ctx.log("Understat xG fallback queried while xG was unresolved");
           return { home: { xg: 1.6 }, away: { xg: 0.9 } };
         }
-        ctx.log("Understat shots fallback queried while shots were unresolved");
+        ctx.log("PitchAPI shots fallback queried while shots were unresolved");
         return { home: { shots: 14 }, away: { shots: 9 } };
       },
     }])) as Partial<Record<SourceHandler["name"], SourceHandler>>;
@@ -125,8 +126,8 @@ describe("StatsAggregator fallback chain", () => {
     const priority = agg.prioritySnapshot();
 
     expect(REGISTERED_SOURCES).toEqual(expect.arrayContaining(strongSources));
-    expect(priority.indexOf("StatsBomb")).toBeLessThan(priority.indexOf("FBref"));
-    expect(priority.indexOf("FBref")).toBeLessThan(priority.indexOf("Understat"));
+    expect(priority.indexOf("StatsBomb")).toBeLessThan(priority.indexOf("Understat"));
+    expect(priority.indexOf("Understat")).toBeLessThan(priority.indexOf("PitchAPI"));
     for (const source of strongSources) {
       expect(SOURCE_CAPABILITIES[source]).toContain("xg");
       expect(SOURCE_CAPABILITIES[source]).toContain("shots");
@@ -143,10 +144,10 @@ describe("StatsAggregator fallback chain", () => {
     expect(trace.stats?.away.xg).toBe(0.9);
     expect(trace.stats?.home.shots).toBe(14);
     expect(trace.stats?.away.shots).toBe(9);
-    expect(trace.fieldSources.home.xg).toBe("FBref");
-    expect(trace.fieldSources.home.shots).toBe("Understat");
-    expect(log).toContain("[stats:FBref] FBref xG fallback queried while xG was unresolved");
-    expect(log).toContain("[stats:Understat] Understat shots fallback queried while shots were unresolved");
+    expect(trace.fieldSources.home.xg).toBe("Understat");
+    expect(trace.fieldSources.home.shots).toBe("PitchAPI");
+    expect(log).toContain("[stats:Understat] Understat xG fallback queried while xG was unresolved");
+    expect(log).toContain("[stats:PitchAPI] PitchAPI shots fallback queried while shots were unresolved");
   });
 
   it("returns null when no source contributes anything", async () => {
@@ -302,7 +303,7 @@ describe("StatsAggregator fallback chain", () => {
       }),
     };
     const historicalSource: SourceHandler = {
-      name: "TheSportsDB",
+      name: "GitHubDatasets",
       capabilities: ["goals", "avgCornersPerGame"],
       available: () => true,
       fetch: async () => {
@@ -311,7 +312,7 @@ describe("StatsAggregator fallback chain", () => {
       },
     };
     const agg = new StatsAggregator({
-      handlers: { "API-Football": completeApiFootball, "TheSportsDB": historicalSource },
+      handlers: { "API-Football": completeApiFootball, "GitHubDatasets": historicalSource },
     });
 
     const stats = await agg.fetch(MATCH);
@@ -362,18 +363,18 @@ describe("StatsAggregator fallback chain", () => {
       fetch: async () => ({ home: { corners: 12 }, away: { corners: 11 } }),
     };
     const low: SourceHandler = {
-      name: "TheSportsDB",
+      name: "PitchAPI",
       capabilities: ["corners", "goals"],
       available: () => true,
       fetch: async () => ({ home: { corners: 1, goals: 2 }, away: { corners: 1, goals: 1 } }),
     };
-    const agg = new StatsAggregator({ handlers: { "SportScore": high, "TheSportsDB": low } });
+    const agg = new StatsAggregator({ handlers: { "SportScore": high, "PitchAPI": low } });
     const stats = await agg.fetch(MATCH);
-    // Corners come from the higher-priority SportScore; goals filled by TheSportsDB.
+    // Corners come from the higher-priority SportScore; goals are filled by PitchAPI.
     expect(stats!.home.corners).toBe(12);
     expect(stats!.away.corners).toBe(11);
     expect(stats!.home.goals).toBe(2);
-    expect(stats!.metadata.source).toBe("SportScore"); // 2 fields vs 4? SportScore=2 corners, TSDB=2 goals+... tie → priority wins
+    expect(stats!.metadata.source).toBe("SportScore"); // equal contribution counts; priority breaks the tie
   });
 });
 
@@ -459,9 +460,9 @@ describe("StatsAggregator failure attribution", () => {
   });
 
   it("marks a handler that bails before the network as no-requests", async () => {
-    const agg = new StatsAggregator({ handlers: { FBref: neverReturns } });
+    const agg = new StatsAggregator({ handlers: { Understat: neverReturns } });
 
-    const attempt = (await agg.fetchWithTrace(MATCH)).attempts.find((a) => a.source === "FBref")!;
+    const attempt = (await agg.fetchWithTrace(MATCH)).attempts.find((a) => a.source === "Understat")!;
     expect(attempt.reason).toBe("no-requests");
     expect(attempt.http).toEqual([]);
   });
@@ -588,8 +589,11 @@ describe("StatsAggregator priority and readiness", () => {
   });
 
   it("exposes per-source env readiness without touching the network", () => {
-    const originalStrikerApiKey = process.env.STRIKER_API_KEY;
+    const originalStrikerApiKeys = new Map(
+      STRIKER_API_KEY_ENV_ALIASES.map((name) => [name, process.env[name]]),
+    );
     const originalPitchApiKey = process.env.PITCH_API_KEY;
+    for (const name of STRIKER_API_KEY_ENV_ALIASES) delete process.env[name];
     delete process.env.API_FOOTBALL_KEY;
     delete process.env.FOOTBALL_API_KEY;
     delete process.env.RAPIDAPI_KEY;
@@ -606,14 +610,16 @@ describe("StatsAggregator priority and readiness", () => {
     expect(byName["API-Football"].requiresEnv).toEqual(["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"]);
     expect(byName["Highlightly"].keyPresent).toBe(true);
     expect(byName["StrikerAPI"].keyPresent).toBe(true);
-    expect(byName["StrikerAPI"].requiresEnv).toEqual(["STRIKER_API_KEY"]);
+    expect(byName["StrikerAPI"].requiresEnv).toEqual([...STRIKER_API_KEY_ENV_ALIASES]);
     expect(byName["PitchAPI"].keyPresent).toBe(true);
     expect(byName["PitchAPI"].requiresEnv).toEqual(["PITCH_API_KEY"]);
     expect(readiness.map((r) => r.priority)).toEqual(readiness.map((_, i) => i + 1));
 
     delete process.env.HIGHLIGHTLY_KEY;
-    if (originalStrikerApiKey === undefined) delete process.env.STRIKER_API_KEY;
-    else process.env.STRIKER_API_KEY = originalStrikerApiKey;
+    for (const [name, value] of originalStrikerApiKeys) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     if (originalPitchApiKey === undefined) delete process.env.PITCH_API_KEY;
     else process.env.PITCH_API_KEY = originalPitchApiKey;
   });
@@ -634,11 +640,11 @@ describe("StatsAggregator priority and readiness", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("registers the full sixteen-source chain and gates historical/scope-specific handlers", () => {
+  it("registers the fourteen-source chain and gates historical/scope-specific handlers", () => {
     expect(REGISTERED_SOURCES).toEqual([
       "SportScore", "API-Football", "Bzzoiro", "ESPN", "StatsBomb", "datafc",
-      "worldcup2026", "FBref", "TheSportsDB", "Understat", "OpenLigaDB", "Highlightly",
-      "StrikerAPI", "PitchAPI", "GitHubDatasets", "Football-Data.org",
+      "worldcup2026", "Understat", "OpenLigaDB", "Highlightly", "StrikerAPI", "PitchAPI",
+      "GitHubDatasets", "Football-Data.org",
     ]);
     expect(SOURCE_CAPABILITIES?.Understat).toContain("shots");
     expect(SOURCE_CAPABILITIES?.OpenLigaDB).toEqual(["goals", "goalsConceded", "cleanSheet"]);
@@ -665,13 +671,10 @@ describe("StatsAggregator priority and readiness", () => {
     expect(worldCupPost.worldcup2026.applicable).toBe(true);
     expect(englishPost.worldcup2026.applicable).toBe(false);
 
-    // FBref is registered for mapped leagues; pre-match fixtures use its
-    // season-to-date corners/cards only, not a nonexistent match report.
-    expect(englishPre.FBref.registered).toBe(true);
-    expect(englishPre.FBref.applicable).toBe(true);
-    expect(englishPost.FBref.registered).toBe(true);
-    expect(englishPost.FBref.applicable).toBe(true);
-    // GitHubDatasets is active in the 16-source registry, but this 2026 fixture
+    // These two retained normalizers are not in the canonical match-stat registry.
+    expect(englishPre.FBref).toBeUndefined();
+    expect(englishPre.TheSportsDB).toBeUndefined();
+    // GitHubDatasets is active in the 14-source registry, but this 2026 fixture
     // is outside the published historical seasons and is skipped without I/O.
     expect(englishPre.GitHubDatasets.registered).toBe(true);
     expect(englishPre.GitHubDatasets.applicable).toBe(false);
@@ -689,20 +692,20 @@ describe("StatsAggregator priority and readiness", () => {
 
 describe("StatsAggregator parallel walk", () => {
   it("fetches sources at the same priority level concurrently", async () => {
-    // FBref → fouls, Understat → corners: the second cannot shadow the first.
+    // Understat → fouls, PitchAPI → corners: disjoint fields share one wave.
     const slow = (name: SourceHandler["name"]): SourceHandler => ({
       name,
-      capabilities: [name === "FBref" ? "fouls" : "corners"],
+      capabilities: [name === "Understat" ? "fouls" : "corners"],
       available: () => true,
       fetch: async () => {
         await new Promise((r) => setTimeout(r, 60));
-        return name === "FBref"
+        return name === "Understat"
           ? { home: { fouls: 11 }, away: { fouls: 12 } }
           : { home: { corners: 6 }, away: {} };
       },
     });
 
-    const agg = new StatsAggregator({ handlers: { FBref: slow("FBref"), Understat: slow("Understat") } });
+    const agg = new StatsAggregator({ handlers: { Understat: slow("Understat"), PitchAPI: slow("PitchAPI") } });
     const started = Date.now();
     const result = await agg.fetchWithTrace(MATCH);
     const elapsed = Date.now() - started;
@@ -728,11 +731,11 @@ describe("StatsAggregator parallel walk", () => {
       },
     });
     const agg = new StatsAggregator({
-      handlers: { SportScore: both("SportScore", 12), FBref: both("FBref", 3) },
+      handlers: { SportScore: both("SportScore", 12), Understat: both("Understat", 3) },
     });
     const stats = await agg.fetch(MATCH);
     expect(stats!.home.corners).toBe(12);
-    expect(order).toEqual(["SportScore", "FBref"]);
+    expect(order).toEqual(["SportScore", "Understat"]);
   });
 
   it("defaults the per-source budget to the 3000 ms constitution ceiling", async () => {

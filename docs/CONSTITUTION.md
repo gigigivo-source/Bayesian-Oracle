@@ -85,7 +85,7 @@ These are operational and architectural rules. They have the same force as the s
 - **No API keys the user does not have.**
 - **3000 ms ceiling** on external calls. **Circuit breaker trips at 2 fails.** **Never block on ESPN.**
 - **Orchestration:** Use bounded, field-aware waves for the "Universal Ask". Set per-source timeouts and global deadlines. Do not block the UI; use versioned partial results if necessary.
-- **TheSportsDB: 30 requests/minute.**
+- **TheSportsDB adjacent fixture/profile/crest consumers: 30 requests/minute.** TheSportsDB is not registered for canonical match-stat fetching.
 - **Sandbox Rule:** Do not assume data is missing just because a sandbox cannot reach it. Distinguish between environment-unreachable, credential-unavailable, provider-no-data, and confirmed logic failure. Only claim logic failure when verified.
 - **Termux is the deployment target.** Vercel check status is irrelevant.
 - **No native Android APK.**

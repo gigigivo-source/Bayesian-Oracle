@@ -42,6 +42,7 @@ import {
   resetTheSportsDbRateLimitForTests,
 } from "./thesportsdb";
 import { HIGHLIGHTLY_CAPABILITIES, highlightlySource } from "./highlightly";
+import { STRIKER_API_KEY_ENV_ALIASES } from "./strikerApi";
 import { datafcSource } from "./datafc";
 import { githubDatasetsSource } from "./githubDatasets";
 import { SPORTSCORE_CAPABILITIES, sportscoreSource } from "./sportscore";
@@ -106,7 +107,7 @@ const ENV_KEYS = [
   "DATAFCC_ENDPOINT",
   "THESPORTSDB_KEY",
   "HIGHLIGHTLY_KEY",
-  "STRIKER_API_KEY",
+  ...STRIKER_API_KEY_ENV_ALIASES,
   "PITCH_API_KEY",
 ] as const;
 const savedEnv: Record<string, string | undefined> = {};
@@ -116,7 +117,7 @@ beforeEach(() => {
   delete process.env.RAPIDAPI_KEY;
   delete process.env.API_FOOTBALL_BASE;
   delete process.env.BZOOIRO_KEY;
-  delete process.env.STRIKER_API_KEY;
+  for (const name of STRIKER_API_KEY_ENV_ALIASES) delete process.env[name];
   delete process.env.PITCH_API_KEY;
   clearFixtureIdCache();
   resetFbrefRateLimiter();
@@ -355,10 +356,12 @@ describe("SportScore", () => {
   });
 });
 
-// ─── TheSportsDB: free test key default (Problem 5) ──────────────────────────
+// ─── Standalone legacy TheSportsDB stats normalizer ─────────────────────────
+// The normalizer remains covered but is intentionally absent from the canonical
+// match-stat registry; separate fixture/profile/crest integrations are unaffected.
 
-describe("TheSportsDB", () => {
-  it("always available and falls back to the free test key 3 with a log", async () => {
+describe("standalone TheSportsDB normalizer", () => {
+  it("uses the free test key 3 when invoked directly and logs the rate limit", async () => {
     delete process.env.THESPORTSDB_KEY;
     const { calls } = stubFetch([
       {
@@ -392,7 +395,7 @@ describe("TheSportsDB", () => {
     expect(lines.some((l) => l.includes("[TheSportsDB] Using free test key (rate-limited)."))).toBe(true);
   });
 
-  it("enforces the 30-request rolling window on the shared source handler", async () => {
+  it("enforces the 30-request rolling window when the standalone normalizer is invoked", async () => {
     delete process.env.THESPORTSDB_KEY;
     const { calls } = stubFetch([{
       match: /lookupevent[.]php[?]id=/,
@@ -411,17 +414,6 @@ describe("TheSportsDB", () => {
     expect(calls).toHaveLength(30);
     expect(reportRateLimit).toHaveBeenCalledTimes(1);
     expect(calls.every((url) => url.includes("/api/v1/json/3/lookupevent.php"))).toBe(true);
-
-    const aggregator = new StatsAggregator({
-      handlers: { TheSportsDB: thesportsdbSource },
-      log: () => {},
-    });
-    const trace = await aggregator.fetchWithTrace(
-      { ...MATCH, eventId: "tsdb:123999", state: "post" },
-      { force: true },
-    );
-    expect(trace.attempts.find((attempt) => attempt.source === "TheSportsDB")?.reason)
-      .toBe("rate-limited");
   });
 
   it("falls back to searchteams + eventslast last-5 averages when the event has no scores yet (pre-match)", async () => {
@@ -482,42 +474,21 @@ describe("TheSportsDB", () => {
     expect(lines.some((l) => l.includes("eventslast last-5"))).toBe(true);
   });
 
-  it("merges TheSportsDB pre-match averages through the aggregator with field attribution", async () => {
-    delete process.env.THESPORTSDB_KEY;
-    const { calls } = stubFetch([
-      {
-        match: /\/api\/v1\/json\/3\/lookupevent\.php\?id=999/,
-        body: { events: [{
-          idEvent: "999", strHomeTeam: "Arsenal", strAwayTeam: "Chelsea",
-          intHomeScore: null, intAwayScore: null,
-        }] },
-      },
-      { match: /searchteams\.php\?t=Arsenal/, body: { teams: [{ idTeam: "133604", strTeam: "Arsenal" }] } },
-      { match: /searchteams\.php\?t=Chelsea/, body: { teams: [{ idTeam: "133610", strTeam: "Chelsea" }] } },
-      {
-        match: /eventslast\.php\?id=133604/,
-        body: { results: [
-          { strHomeTeam: "Arsenal", strAwayTeam: "Fulham", intHomeScore: "2", intAwayScore: "0" },
-          { strHomeTeam: "Liverpool", strAwayTeam: "Arsenal", intHomeScore: "1", intAwayScore: "1" },
-        ] },
-      },
-      {
-        match: /eventslast\.php\?id=133610/,
-        body: { results: [
-          { strHomeTeam: "Chelsea", strAwayTeam: "Spurs", intHomeScore: "1", intAwayScore: "1" },
-        ] },
-      },
-    ]);
-    const agg = new StatsAggregator({ handlers: { TheSportsDB: thesportsdbSource }, log: () => {} });
+  it("does not run TheSportsDB stats through the canonical aggregator", async () => {
+    const { calls } = stubFetch([]);
+    const aggregator = new StatsAggregator({
+      handlers: { TheSportsDB: thesportsdbSource },
+      log: () => {},
+    });
 
-    const trace = await agg.fetchWithTrace({ ...MATCH, eventId: "tsdb:999", state: "pre" });
+    const trace = await aggregator.fetchWithTrace(
+      { ...MATCH, eventId: "tsdb:999", state: "pre" },
+      { force: true },
+    );
 
-    expect(trace.stats?.home.goals).toBeCloseTo(1.5, 2);
-    expect(trace.stats?.away.goals).toBeCloseTo(1, 2);
-    expect(trace.fieldSources.home.goals).toBe("TheSportsDB");
-    expect(trace.fieldSources.away.goalsConceded).toBe("TheSportsDB");
-    expect(trace.attempts.find((attempt) => attempt.source === "TheSportsDB")?.fields).toBeGreaterThan(0);
-    expect(calls.some((url) => url.includes("eventslast.php?id=133604"))).toBe(true);
+    expect(trace.stats).toBeNull();
+    expect(trace.attempts.some((attempt) => attempt.source === "TheSportsDB")).toBe(false);
+    expect(calls).toHaveLength(0);
   });
 
   it.each(["in", "post"] as const)(
@@ -533,12 +504,12 @@ describe("TheSportsDB", () => {
           }] },
         },
       ]);
-      const agg = new StatsAggregator({ handlers: { TheSportsDB: thesportsdbSource }, log: () => {} });
+      const payload = await thesportsdbSource.fetch(
+        { ...MATCH, eventId: "tsdb:999", state },
+        makeCtx({}, []),
+      );
 
-      const trace = await agg.fetchWithTrace({ ...MATCH, eventId: "tsdb:999", state });
-
-      expect(trace.stats).toBeNull();
-      expect(trace.attempts.find((attempt) => attempt.source === "TheSportsDB")?.fields).toBe(0);
+      expect(payload).toBeNull();
       expect(calls).toHaveLength(1);
       expect(calls.some((url) => url.includes("eventslast.php"))).toBe(false);
     },
@@ -679,7 +650,7 @@ describe("FBref", () => {
     }
   });
 
-  it("logs clearly and moves on when FBref 403s the schedule lookup", async () => {
+  it("logs clearly and returns no payload when the standalone FBref parser gets a 403", async () => {
     stubFetch([
       { match: /\/comps\/9\/schedule\//, status: 403, body: "Access denied" },
     ]);
@@ -880,25 +851,25 @@ describe("Understat", () => {
     });
   });
 
-  it("continues from an FBref WAF 403 to Understat and attributes pre-match xG", async () => {
+  it("continues from an API-Football 403 to Understat and attributes pre-match xG", async () => {
     const html = germanLeagueHtml();
+    process.env.RAPIDAPI_KEY = "test-key";
     const { calls } = stubFetch([
-      { match: /fbref\.com\/en\/comps\/20\//, status: 403, body: "Forbidden by WAF" },
+      { match: /api-football-v1\.p\.rapidapi\.com/, status: 403, body: "Forbidden by plan" },
       { match: /understat\.com\/league\/Bundesliga\/2026/, body: html },
     ]);
     const lines: string[] = [];
     const aggregator = new StatsAggregator({
-      handlers: { FBref: fbrefSource, Understat: understatSource },
-      sourceTimeoutMs: 4_000,
+      handlers: { "API-Football": apiFootballSource, Understat: understatSource },
       log: (line) => lines.push(line),
     });
 
     const trace = await aggregator.fetchWithTrace(germanPreMatch, {
-      priority: ["FBref", "Understat"],
+      priority: ["API-Football", "Understat"],
       force: true,
     });
 
-    expect(calls.some((url) => url.includes("/comps/20/"))).toBe(true);
+    expect(calls.some((url) => url.includes("api-football-v1.p.rapidapi.com"))).toBe(true);
     expect(calls.some((url) => url.includes("/league/Bundesliga/2026"))).toBe(true);
     expect(calls.some((url) => url.includes("/match/"))).toBe(false);
     expect(trace.cacheKey).toBe("stats:ger.1:401884711:pre");
@@ -914,9 +885,8 @@ describe("Understat", () => {
       home: { xg: "Understat", xga: "Understat" },
       away: { xg: "Understat", xga: "Understat" },
     });
-    expect(trace.attempts.find((attempt) => attempt.source === "FBref")?.reason).toBe("http-error");
+    expect(trace.attempts.find((attempt) => attempt.source === "API-Football")?.reason).toBe("http-error");
     expect(trace.attempts.find((attempt) => attempt.source === "Understat")?.reason).toBe("merged");
-    expect(lines.some((line) => line.includes("FBref WAF blocked"))).toBe(true);
     expect(lines.some((line) => line.includes("Used only completed Bundesliga matches before kickoff"))).toBe(true);
     expect(lines.some((line) => line.includes("NO DATA (null)"))).toBe(false);
   });
@@ -1081,13 +1051,12 @@ describe("aggregator summary + diagnostics", () => {
     const result = await agg.fetchWithTrace(MATCH);
     expect(result.stats).toBeNull();
 
-    // The walk covers the full 16-slot priority list; unregistered slots are
-    // named as failures too (here "no handler"), so every source is accounted
-    // for in the summary line.
+    // The walk covers all 14 active canonical stats slots; unregistered
+    // handlers are named as failures too (here "no handler").
     const summary = lines.find((l) => l.startsWith("[aggregator]"));
     expect(summary).toBeTruthy();
     expect(summary).toContain("eng.1:401879288");
-    expect(summary).toContain("16 sources tried");
+    expect(summary).toContain("14 sources tried");
     expect(summary).toContain("SportScore (id unresolved)");
     expect(summary).toContain("API-Football (no key)");
     // No baseline is synthesised any more: the summary names the null result.
@@ -1101,7 +1070,7 @@ describe("aggregator summary + diagnostics", () => {
     expect(bySource["API-Football"].reason).toBe("key-missing");
     expect(bySource["API-Football"].short).toBe("no key");
     // Every priority slot appears exactly once.
-    expect(diag.perSourceFailures).toHaveLength(16);
+    expect(diag.perSourceFailures).toHaveLength(14);
   });
 
   it("names HTTP 403 failures with their status code in the summary + trace", async () => {
@@ -1109,7 +1078,7 @@ describe("aggregator summary + diagnostics", () => {
       { match: /example\.invalid/, status: 403, body: { error: "denied" } },
     ]);
     const fetching: SourceHandler = {
-      name: "FBref",
+      name: "Understat",
       capabilities: ["xg"],
       available: () => true,
       fetch: async (_m, ctx) => {
@@ -1119,20 +1088,20 @@ describe("aggregator summary + diagnostics", () => {
     };
     const lines: string[] = [];
     const agg = new StatsAggregator({
-      handlers: { FBref: fetching },
+      handlers: { Understat: fetching },
       log: (m) => lines.push(m),
     });
     await agg.fetchWithTrace(MATCH);
 
     const summary = lines.find((l) => l.startsWith("[aggregator]"))!;
-    expect(summary).toContain("FBref (403)");
+    expect(summary).toContain("Understat (403)");
 
     const diag = agg.diagnostics();
-    const fbrefFailure = diag.perSourceFailures.find((f) => f.source === "FBref")!;
-    expect(fbrefFailure.httpStatus).toBe(403);
-    expect(fbrefFailure.reason).toBe("http-error");
+    const understatFailure = diag.perSourceFailures.find((f) => f.source === "Understat")!;
+    expect(understatFailure.httpStatus).toBe(403);
+    expect(understatFailure.reason).toBe("http-error");
     // A 403 response proves the host answered — reachability is recorded.
-    expect(diag.sources.find((s) => s.source === "FBref")?.lastReachableAt).toBeTruthy();
+    expect(diag.sources.find((s) => s.source === "Understat")?.lastReachableAt).toBeTruthy();
   });
 
   it("arms a cooldown when a source reports a rate limit (403-style quota)", async () => {
