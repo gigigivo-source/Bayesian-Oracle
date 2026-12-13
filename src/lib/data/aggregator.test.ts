@@ -499,6 +499,28 @@ describe("StatsAggregator failure attribution", () => {
     expect(attempt.detail).toMatch(/not applicable to eng\.1/);
   });
 
+  it("treats STRIKER_API_KEY as configured when the StrikerAPI match gate rejects the fixture", async () => {
+    const originalStrikerApiKey = process.env.STRIKER_API_KEY;
+    process.env.STRIKER_API_KEY = "configured-test-key";
+
+    try {
+      const gated: SourceHandler = {
+        name: "StrikerAPI",
+        capabilities: ["xg"],
+        available: () => false,
+        fetch: async () => null,
+      };
+      const agg = new StatsAggregator({ handlers: { StrikerAPI: gated }, log: () => {} });
+      const attempt = (await agg.fetchWithTrace(MATCH)).attempts.find((a) => a.source === "StrikerAPI")!;
+
+      expect(attempt.reason).toBe("not-applicable");
+      expect(attempt.detail).toContain("not applicable to eng.1");
+    } finally {
+      if (originalStrikerApiKey === undefined) delete process.env.STRIKER_API_KEY;
+      else process.env.STRIKER_API_KEY = originalStrikerApiKey;
+    }
+  });
+
   it("logs one line per source attempt plus the walk header", async () => {
     stubFetch(() => json(200, { statistics: [] }));
     delete process.env.API_FOOTBALL_KEY;
@@ -566,10 +588,14 @@ describe("StatsAggregator priority and readiness", () => {
   });
 
   it("exposes per-source env readiness without touching the network", () => {
+    const originalStrikerApiKey = process.env.STRIKER_API_KEY;
+    const originalPitchApiKey = process.env.PITCH_API_KEY;
     delete process.env.API_FOOTBALL_KEY;
     delete process.env.FOOTBALL_API_KEY;
     delete process.env.RAPIDAPI_KEY;
     delete process.env.BZOOIRO_KEY;
+    process.env.STRIKER_API_KEY = "configured-test-key";
+    process.env.PITCH_API_KEY = "configured-pitch-test-key";
     process.env.HIGHLIGHTLY_KEY = "test-key";
 
     const readiness = new StatsAggregator().sourceReadiness(MATCH);
@@ -579,9 +605,17 @@ describe("StatsAggregator priority and readiness", () => {
     expect(byName["API-Football"].keyPresent).toBe(false);
     expect(byName["API-Football"].requiresEnv).toEqual(["RAPIDAPI_KEY", "API_FOOTBALL_KEY", "FOOTBALL_API_KEY"]);
     expect(byName["Highlightly"].keyPresent).toBe(true);
+    expect(byName["StrikerAPI"].keyPresent).toBe(true);
+    expect(byName["StrikerAPI"].requiresEnv).toEqual(["STRIKER_API_KEY"]);
+    expect(byName["PitchAPI"].keyPresent).toBe(true);
+    expect(byName["PitchAPI"].requiresEnv).toEqual(["PITCH_API_KEY"]);
     expect(readiness.map((r) => r.priority)).toEqual(readiness.map((_, i) => i + 1));
 
     delete process.env.HIGHLIGHTLY_KEY;
+    if (originalStrikerApiKey === undefined) delete process.env.STRIKER_API_KEY;
+    else process.env.STRIKER_API_KEY = originalStrikerApiKey;
+    if (originalPitchApiKey === undefined) delete process.env.PITCH_API_KEY;
+    else process.env.PITCH_API_KEY = originalPitchApiKey;
   });
 
   it("checks whether an xG-capable handler is available without fetching it", () => {

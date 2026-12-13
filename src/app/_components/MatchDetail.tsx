@@ -1422,12 +1422,13 @@ const CANONICAL_STATUS_KEY: Partial<Record<DeepStatsField, string>> = {
   corners: "corner_average_per_game",
 };
 
-function deepStatCellInfo(
+/** Resolve a visible deep-stat value without inferring provider attribution. */
+export function deepStatCellInfo(
   stats: DeepStatsVector,
   side: "home" | "away",
   field: DeepStatsField,
   rawValue: number | null | undefined,
-): { value: string; status: string; detail: string; tone: string } {
+): { value: string; status: string; detail: string; tone: string; source?: string } {
   const provenance = stats.provenance;
   const lineage: DeepStatsFieldProvenance | undefined = provenance?.fields[side][field];
   const lookup = provenance?.statsLookup;
@@ -1436,6 +1437,19 @@ function deepStatCellInfo(
   const pendingSources = metric ? lookup?.fieldPendingSources?.[metric] ?? [] : [];
   const hasNumber = typeof rawValue === "number" && Number.isFinite(rawValue) && rawValue >= 0;
   const hasAttributedLineage = Boolean(lineage && lineage.sourceNames.length > 0);
+
+  if (hasNumber && lineage?.basis === "model_estimate") {
+    const source = "Source: Model Estimate (Odds-Derived)";
+    return {
+      value: field === "possession"
+        ? `${rawValue.toFixed(0)}%`
+        : rawValue.toFixed(field === "xg" || field === "xga" || field === "goalsFor" || field === "goalsAgainst" ? 2 : 1),
+      status: "MODEL ESTIMATE",
+      tone: "text-amber-300",
+      source,
+      detail: `${source}. ${lineage.note}`,
+    };
+  }
 
   if (hasNumber && hasAttributedLineage && lineage) {
     const value = field === "possession"
@@ -1475,14 +1489,6 @@ function deepStatCellInfo(
       value: "—",
       status: "UNVERIFIED",
       tone: "text-amber-300",
-      detail: lineage.note,
-    };
-  }
-  if (hasNumber && lineage?.basis === "model_estimate") {
-    return {
-      value: "—",
-      status: "MODEL ONLY",
-      tone: "text-slate-400",
       detail: lineage.note,
     };
   }
@@ -1598,6 +1604,11 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
                   <td className="py-2 text-left align-top">
                     <div className="font-bold text-amber-300">{home.value}</div>
                     <div className={`mt-0.5 text-[9px] font-bold ${home.tone}`} title={home.detail}>{home.status}</div>
+                    {home.source ? (
+                      <div data-testid={`deep-stat-${row.field}-home-source`} className="mt-0.5 max-w-[150px] break-words text-[8px] leading-tight text-slate-500" title={home.detail}>
+                        {home.source}
+                      </div>
+                    ) : null}
                   </td>
                   <td className="py-2 px-3 text-slate-400 font-sans">
                     <div>{row.label}</div>
@@ -1608,6 +1619,11 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
                   <td className="py-2 text-right align-top">
                     <div className="font-bold text-amber-300">{away.value}</div>
                     <div className={`mt-0.5 text-[9px] font-bold ${away.tone}`} title={away.detail}>{away.status}</div>
+                    {away.source ? (
+                      <div data-testid={`deep-stat-${row.field}-away-source`} className="mt-0.5 max-w-[150px] break-words text-[8px] leading-tight text-slate-500" title={away.detail}>
+                        {away.source}
+                      </div>
+                    ) : null}
                   </td>
                 </tr>
               );

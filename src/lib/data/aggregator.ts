@@ -112,8 +112,8 @@ const SOURCE_ENV_REQUIREMENTS: Partial<Record<StatSourceName, string[]>> = {
   "Bzzoiro": ["BZOOIRO_KEY"],
   "Football-Data.org": ["FOOTBALL_DATA_KEY"],
   "Highlightly": ["HIGHLIGHTLY_KEY"],
-  "StrikerAPI": ["STRIKERAPI_API_KEY"],
-  "PitchAPI": ["PITCHAPI_API_KEY"],
+  "StrikerAPI": ["STRIKER_API_KEY"],
+  "PitchAPI": ["PITCH_API_KEY"],
   "datafc": ["DATAFCC_ENDPOINT"],
 };
 
@@ -386,10 +386,12 @@ const TOTAL_STAT_SLOTS = (STAT_FIELDS.length + BOOLEAN_FIELDS.length) * 2;
 
 // ─── Failure attribution ──────────────────────────────────────────────────────
 
-/** Env vars a source needs that are currently unset ("" counts as unset). */
+/** Missing credential alternatives; any configured alias satisfies the group. */
 function missingEnvVars(source: string): string[] {
   const required = SOURCE_ENV_REQUIREMENTS[source as StatSourceName] ?? [];
-  return required.filter((name) => (process.env[name] ?? "").trim().length === 0);
+  return required.some((name) => (process.env[name] ?? "").trim().length > 0)
+    ? []
+    : required;
 }
 
 /** Compact render of a source's HTTP calls, e.g. `2 calls: network-error ×2`. */

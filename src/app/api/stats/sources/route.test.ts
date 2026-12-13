@@ -8,8 +8,8 @@ afterEach(() => {
 
 describe("GET /api/stats/sources", () => {
   it("returns the canonical registry plus all adjacent/catalogued football feeds without probing providers", async () => {
-    vi.stubEnv("STRIKERAPI_API_KEY", "");
-    vi.stubEnv("PITCHAPI_API_KEY", "");
+    vi.stubEnv("STRIKER_API_KEY", "");
+    vi.stubEnv("PITCH_API_KEY", "");
     const response = await GET();
     const body = await response.json() as {
       scope: string;

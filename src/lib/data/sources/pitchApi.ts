@@ -3,7 +3,7 @@
 // Native REST contract (https://pitchapi.dev/docs):
 //   GET /v1/date/{date}?status=played
 //   GET /v1/matches/{providerMatchId}/stats
-// Auth: X-API-KEY (PITCHAPI_API_KEY).
+// Auth: X-API-KEY (PITCH_API_KEY).
 //
 // The canonical fixture ID is never used as a PitchAPI match ID. We resolve a
 // unique ordered home/away fixture for the UTC date, then verify the returned
@@ -362,13 +362,13 @@ export const pitchApiSource: SourceHandler = {
   capabilities: PITCHAPI_CAPABILITIES,
 
   available: (match, ctx) => Boolean(
-    ctx.env("PITCHAPI_API_KEY") &&
+    ctx.env("PITCH_API_KEY") &&
     match.state !== "pre" &&
     utcDay(match.date),
   ),
 
   async fetch(match, ctx): Promise<SourcePayload | null> {
-    const apiKey = ctx.env("PITCHAPI_API_KEY");
+    const apiKey = ctx.env("PITCH_API_KEY");
     const day = utcDay(match.date);
     if (!apiKey || !day || match.state === "pre") return null;
 

@@ -101,7 +101,7 @@ function makeContext(
       calls.push({ url, options });
       return http(url, options);
     },
-    env: (name) => name === "PITCHAPI_API_KEY" ? apiKey : "",
+    env: (name) => name === "PITCH_API_KEY" ? apiKey : "",
     timeoutMs: 3_000,
     now: () => Date.parse("2026-08-21T20:15:00Z"),
     log: vi.fn(),
