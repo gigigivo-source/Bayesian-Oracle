@@ -19,6 +19,8 @@ import {
 } from "./oracleContract";
 
 export const MAX_SOURCE_TIMEOUT_MS = 3_000;
+/** Aggregate budget for bounded multi-request pre-match history providers. */
+export const MAX_HISTORY_SOURCE_TIMEOUT_MS = 10_000;
 export const CIRCUIT_BREAKER_FAILURE_THRESHOLD = 2;
 
 export type SourceSpeedTier = "fast" | "standard" | "slow";
@@ -42,9 +44,11 @@ export type MockSourceAdapterResponse =
   | { kind: "failure"; reason: MockAdapterFailureReason; http_status?: number };
 
 /**
- * Interface only: Phase 2 callers/tests inject mocks. No concrete adapters are
- * implemented here. A configured timeout may be shorter than, never greater
- * than, the global 3000 ms ceiling.
+ * Interface only: Phase 2 callers/tests inject mocks. Concrete providers are
+ * implemented in oracleSourceAdapters.ts. Standard adapters have a 3000 ms
+ * aggregate ceiling; the explicit `history` class allows bounded multi-request
+ * history adapters up to 10 seconds. Each external HTTP request remains capped
+ * at 3000 ms in the source context.
  */
 export interface MockSourceAdapter {
   source_name: string;
@@ -54,6 +58,8 @@ export interface MockSourceAdapter {
   reliability: number;
   credentials_available: boolean;
   timeout_ms?: number;
+  /** Opt-in aggregate budget for a bounded multi-request historical average. */
+  timeout_class?: "history";
   /** Run only after ordinary source waves, and only for fields without evidence. */
   fallback_only?: boolean;
   /** For a fallback-only adapter, require an ordinary source to fail with this HTTP status. */
@@ -414,7 +420,10 @@ function isSourceFailureReason(value: unknown): value is SourceFailureReason {
 }
 
 function timeoutFor(source: MockSourceAdapter): number {
-  return Math.min(source.timeout_ms ?? MAX_SOURCE_TIMEOUT_MS, MAX_SOURCE_TIMEOUT_MS);
+  const maximum = source.timeout_class === "history"
+    ? MAX_HISTORY_SOURCE_TIMEOUT_MS
+    : MAX_SOURCE_TIMEOUT_MS;
+  return Math.min(source.timeout_ms ?? MAX_SOURCE_TIMEOUT_MS, maximum);
 }
 
 function sameCanonicalSubject(

@@ -6,6 +6,8 @@ Synthetic, No Fake)"*. Constitution rules applied: §4 *Never fake it*, the
 
 > Historical snapshot: the findings below describe the implementation at the time of this performance pass. The current canonical match-stat registry has 14 handlers; FBref and TheSportsDB stats normalizers are deregistered, while TheSportsDB's separate fixture/profile/crest consumers remain. See [`SOURCE_COVERAGE_MATRIX.md`](./SOURCE_COVERAGE_MATRIX.md) for current source scope and precedence.
 
+> Current canonical-oracle timeout note: PitchAPI's pre-match historical-average adapter may use up to a 10,000 ms aggregate budget so its bounded multi-request fan-out can complete. Each individual HTTP request remains capped at 3,000 ms; StrikerAPI and other adapters retain the standard 3,000 ms aggregate budget. This later exception does not change the historical legacy-aggregator measurement below.
+
 **Verdict on the brief's premises:** most of Step 2's targets were real. Two
 were not as described and are called out explicitly below (the xG proxy, and
 Step 3.1's `runOracleAllModesWithStandings`).

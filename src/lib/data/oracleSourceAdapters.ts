@@ -19,6 +19,7 @@ import {
   type SourceFailureReason,
 } from "./oracleContract";
 import {
+  MAX_HISTORY_SOURCE_TIMEOUT_MS,
   MAX_SOURCE_TIMEOUT_MS,
   type MockSourceAdapter,
   type MockSourceAdapterResponse,
@@ -57,7 +58,7 @@ export interface OracleSourceAdapterFactoryOptions {
   on_payload?: (event: OracleSourcePayloadEvent) => void;
   /** Injectable clock for deterministic provenance in tests. */
   now?: () => number;
-  /** Per-provider request budget; every value is capped at the 3000 ms ceiling. */
+  /** Aggregate budget; standard adapters cap at 3000 ms, pre-match PitchAPI history at 10000 ms. */
   timeout_ms?: Partial<Record<OracleProviderSourceName, number>>;
 }
 
@@ -92,6 +93,11 @@ const DEFAULT_PROVIDER_PROFILE: Partial<Record<OracleProviderSourceName, {
   GitHubDatasets: { speed_tier: "slow", reliability: 0.82 },
   "Football-Data.org": { speed_tier: "slow", reliability: 0.82 },
 };
+
+// PitchAPI builds pre-match averages from several historical stats calls.
+// Give this bounded fan-out time to use returned history while keeping each
+// individual HTTP request capped at MAX_SOURCE_TIMEOUT_MS.
+const HISTORY_BUDGET_SOURCES = new Set<OracleProviderSourceName>(["PitchAPI"]);
 
 /**
  * Each inner group is an OR (API-Football accepts either key); groups are AND.
@@ -249,9 +255,12 @@ function createProviderAdapter(
   const supports = appliesToMatch
     ? CANONICAL_METRIC_KEYS.filter((metric) => metricSupportsMatch(metric, provider, options.match))
     : [];
+  const usesHistoryBudget = options.match.state === "pre" &&
+    HISTORY_BUDGET_SOURCES.has(provider.source_name);
+  const timeoutCeiling = usesHistoryBudget ? MAX_HISTORY_SOURCE_TIMEOUT_MS : MAX_SOURCE_TIMEOUT_MS;
   const timeoutMs = Math.min(
-    options.timeout_ms?.[provider.source_name] ?? MAX_SOURCE_TIMEOUT_MS,
-    MAX_SOURCE_TIMEOUT_MS,
+    options.timeout_ms?.[provider.source_name] ?? timeoutCeiling,
+    timeoutCeiling,
   );
 
   return {
@@ -260,6 +269,7 @@ function createProviderAdapter(
     speed_tier: provider.speed_tier,
     reliability: provider.reliability,
     credentials_available: hasCredentials,
+    ...(usesHistoryBudget ? { timeout_class: "history" as const } : {}),
     timeout_ms: timeoutMs,
     fetch: async ({ fixture, fields }, { signal }): Promise<MockSourceAdapterResponse> => {
       if (!sameFixture(fixture, options.fixture)) {

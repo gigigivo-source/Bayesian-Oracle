@@ -131,7 +131,7 @@ export interface OracleStatsFetchOptions {
   priority?: readonly string[];
   /** Bypass the result cache for explicit refresh operations. */
   force?: boolean;
-  /** Initial-response deadline; all adapters still have a 3000 ms hard cap. */
+  /** Deadline for the v1 snapshot; source timeouts are bounded independently. */
   global_deadline_ms?: number;
   /** Offline/test source mesh; when present, no registered provider or Academy adapter is constructed. */
   provider_adapters?: readonly OracleStatsProviderAdapter[];
@@ -578,10 +578,14 @@ function statusForAttempt(
   if (event?.skipped === "credential-unavailable") return "unavailable";
   if (event?.skipped === "circuit-open") return "cooldown";
   if (!isApplicable) return "unavailable";
-  if (hasPayload || event?.succeeded) return "ok";
+  if (event?.succeeded) return "ok";
   if (reason === "key-missing") return "unavailable";
   if (reason === "cooldown") return "cooldown";
+  // A partial normalized payload must not mask a failure when no field was
+  // accepted into the canonical/compatibility merge (for example, a history
+  // request timed out before it produced a usable canonical observation).
   if (reason === "network-error" || reason === "timeout" || reason === "identity-mismatch") return "error";
+  if (hasPayload) return "ok";
   return "empty";
 }
 

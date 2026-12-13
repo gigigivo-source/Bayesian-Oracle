@@ -112,8 +112,9 @@ async function handle(params: StatsRouteParams, req: Request): Promise<Response>
   }
 
   // The network path is authenticated. Universal Ask schedules eligible
-  // source adapters with a 3000 ms cap per provider; refresh bypasses the
-  // orchestration result cache but never bypasses provider access controls.
+  // source adapters with bounded timeouts: each HTTP request stays under the
+  // 3000 ms ceiling, while PitchAPI pre-match history fan-out may take up to
+  // 10000 ms in aggregate. Refresh bypasses cache, not access controls.
   // Cache hits above stay public because they are memory reads only.
   const denied = requireAppAuth(req);
   if (denied) return denied;

@@ -323,6 +323,98 @@ describe("oracleStatsService production compatibility path", () => {
     });
   });
 
+  it("reports a partial normalized payload as an error when a timeout yielded no canonical field", async () => {
+    const adapter: OracleStatsProviderAdapter = {
+      source_name: "partial-history-provider",
+      supports: ["team_xG"],
+      speed_tier: "fast",
+      reliability: 0.9,
+      credentials_available: true,
+      timeout_ms: 500,
+      legacy_payload: {
+        home: { xg: 1.24 },
+        away: { xg: 1.07 },
+      },
+      fetch: async () => ({
+        kind: "observations",
+        // The adapter payload collector sees normalized xG, but the response
+        // contains no matching canonical team_xG observation to merge.
+        observations: [{ metric: "team_xGA" }],
+        field_failures: { team_xG: "timeout" },
+      }),
+    };
+
+    const result = await fetchOracleStats(QUERY, {
+      provider_adapters: [adapter],
+      force: true,
+      global_deadline_ms: 500,
+    });
+
+    expect(result.stats).toBeNull();
+    expect(result.attempts).toContainEqual(expect.objectContaining({
+      source: "partial-history-provider",
+      status: "error",
+      fields: 0,
+      detail: "provider returned normalized fields, but none won the compatibility merge",
+      reason: "timeout",
+    }));
+  });
+
+  it("keeps a partial source successful when one canonical field was observed despite another timeout", async () => {
+    const identity = canonicalIdentityForStatsQuery(QUERY);
+    const observation = (teamId: string, orientation: "home" | "away", value: number) => ({
+      metric: "team_xG",
+      value,
+      unit: "goals",
+      measurement_basis: "average",
+      subject: {
+        entity_type: "team",
+        canonical_team_id: teamId,
+        canonical_competition_id: identity.canonical_competition_id,
+        canonical_event_id: identity.canonical_event_id,
+        home_away_orientation: orientation,
+      },
+      provenance: {
+        source_name: "partial-history-success",
+        timestamp: "2026-08-21T20:15:00.000Z",
+        as_of_date: "2026-08-21",
+        measurement_basis: "average",
+        sample_size: 4,
+      },
+    });
+    const adapter: OracleStatsProviderAdapter = {
+      source_name: "partial-history-success",
+      supports: ["team_xG", "team_xGA"],
+      speed_tier: "fast",
+      reliability: 0.9,
+      credentials_available: true,
+      timeout_ms: 500,
+      fetch: async () => ({
+        kind: "observations",
+        observations: [
+          observation(identity.canonical_home_team_id, "home", 1.2),
+          observation(identity.canonical_away_team_id, "away", 1.1),
+        ],
+        field_failures: { team_xGA: "timeout" },
+      }),
+    };
+
+    const result = await fetchOracleStats(QUERY, {
+      provider_adapters: [adapter],
+      force: true,
+      global_deadline_ms: 500,
+    });
+
+    expect(result.stats?.home.xg).toBe(1.2);
+    expect(result.stats?.away.xg).toBe(1.1);
+    expect(result.attempts).toContainEqual(expect.objectContaining({
+      source: "partial-history-success",
+      status: "ok",
+      fields: 2,
+      reason: "timeout",
+    }));
+  });
+
   it("schedules a configured catalog source through the canonical stats lifecycle", async () => {
     harness.failAll = true;
     vi.stubEnv("ORACLE_SOURCE_FOTMOB_LIVE_API_URL", "https://sidecar.example.test/fotmob-stats");
