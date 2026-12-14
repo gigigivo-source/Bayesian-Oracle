@@ -14,11 +14,12 @@
 // NOTE: hitRate / roi / trend values are PERCENT NUMBERS (e.g. 62.5 = 62.5%).
 
 import { db } from "@/db";
-import { performanceLog, rankingForecastSnapshots, savedSlips, valueBetLog } from "@/db/schema";
+import { accumulatorPerformance, performanceLog, rankingForecastSnapshots, savedSlips, valueBetLog } from "@/db/schema";
 import { and, eq, gte, inArray, isNull } from "drizzle-orm";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import { dedupeMatchRows, dedupeValueBetRows, RANKING_MODES, toMode } from "@/lib/performance/modeAnalytics";
 import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
+import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -69,9 +70,9 @@ export interface LeagueMetrics {
   settledBets: number;
   // Percent numbers.
   hitRate: number;        // wins / (wins + losses) * 100
-  roi: number | null;     // realized P&L / total recorded stake * 100 (null without settled P&L)
-  // Money metrics (settled staked products: value bets + slips).
-  totalStake: number;     // all recorded stake, including pending products
+  roi: number | null;     // realized P&L / settled stake * 100 (null without settled P&L)
+  // Money metrics (value bets + slips).
+  totalStake: number;     // non-void recorded stake, including pending products
   totalPnl: number | null; // null when there is no settled, staked P&L
   last7DaysPnl: number | null;
   last30DaysPnl: number | null;
@@ -92,7 +93,7 @@ export interface LeagueMetrics {
   sourceBreakdown: {
     picks: { total: number; wins: number; losses: number; pushes: number; voids: number; pending: number };
     valueBets: { total: number; wins: number; losses: number; voids: number; pending: number };
-    slips: { total: number; wins: number; losses: number; pending: number };
+    slips: { total: number; wins: number; losses: number; voids: number; pending: number };
   };
 }
 
@@ -167,6 +168,17 @@ async function loadWindow(since: Date) {
       inArray(savedSlips.rankingMode, [...RANKING_MODES]),
     )).limit(5000),
   ]);
+  const slipAuditRows = slipRows.length > 0
+    ? await db.select().from(accumulatorPerformance)
+        .where(inArray(accumulatorPerformance.slipId, slipRows.map((row) => row.id)))
+        .limit(5000)
+    : [];
+  const slipAuditById = new Map(slipAuditRows.map((row) => [row.slipId, row]));
+  const auditedSlipRows = slipRows.map((row) => ({
+    ...row,
+    settlement: slipAuditById.get(row.id) ?? null,
+  }));
+
   const rawPerf = mergePerformanceSnapshotRows(joinedPerf);
 
   // Each finished match carries up to one performance row PER ranking mode
@@ -176,7 +188,7 @@ async function loadWindow(since: Date) {
   // most recent — so a match's 10 picks (and a bet's stake) count exactly once.
   const perfRows = dedupeMatchRows(rawPerf);
   const vbRows = dedupeValueBetRows(rawVb);
-  return { perfRows, vbRows, slipRows };
+  return { perfRows, vbRows, slipRows: auditedSlipRows };
 }
 
 function nameFor(slug: string | null, storedName: string | null, fallback: string): string {
@@ -260,11 +272,22 @@ export function groupRecords(perfRows: Awaited<ReturnType<typeof loadWindow>>["p
     if (row.isPreMatch !== true || !toMode(row.rankingMode)) continue;
     const slug = row.leagueSlug ?? "unknown";
     const a = get(slug, nameFor(row.leagueSlug, row.competitionName, row.name));
-    const stake = row.stake ?? 0;
-    const pnl = row.status === "won" ? stake * row.combinedOdds - stake
+    const audit = row.settlement;
+    const stake = audit?.stake ?? row.stake ?? 0;
+    const odds = audit && (row.status === "won" || row.status === "void")
+      ? audit.combinedOdds
+      : audit?.combinedOdds ?? row.combinedOdds;
+    const pnl = audit?.pnl ?? (row.status === "won" ? stake * (odds ?? 1) - stake
       : row.status === "lost" ? -stake
-      : null;
-    a.slips.push({ date: row.createdAt.toISOString().slice(0, 10), stake, odds: row.combinedOdds, pnl, status: row.status, name: row.name });
+      : null);
+    a.slips.push({
+      date: row.createdAt.toISOString().slice(0, 10),
+      stake,
+      odds: odds ?? 1,
+      pnl,
+      status: row.status,
+      name: row.name,
+    });
   }
 
   return groups;
@@ -296,19 +319,24 @@ export function buildMetrics(a: Accumulator, days: number): LeagueMetrics {
     else if (vb.outcome === "lost") vbLosses++;
     else if (vb.outcome === "void") vbVoids++;
     else vbPending++;
-    vbStake += vb.stake;
-    vbStakeWeightedOdds += vb.stake * vb.odds;
+    if (vb.outcome !== "void") {
+      vbStake += vb.stake;
+      vbStakeWeightedOdds += vb.stake * vb.odds;
+    }
     evs.push(vb.prob * vb.odds - 1);
   }
 
   // ── Slips ──
-  let slipWins = 0, slipLosses = 0, slipPending = 0, slipStake = 0, slipStakeWeightedOdds = 0;
+  let slipWins = 0, slipLosses = 0, slipVoids = 0, slipPending = 0, slipStake = 0, slipStakeWeightedOdds = 0;
   for (const s of a.slips) {
     if (s.status === "won") slipWins++;
     else if (s.status === "lost") slipLosses++;
+    else if (s.status === "void") slipVoids++;
     else slipPending++;
-    slipStake += s.stake;
-    slipStakeWeightedOdds += s.stake * s.odds;
+    if (s.status !== "void") {
+      slipStake += s.stake;
+      slipStakeWeightedOdds += s.stake * s.odds;
+    }
   }
 
   const totalWins = pickWins + vbWins + slipWins;
@@ -317,7 +345,7 @@ export function buildMetrics(a: Accumulator, days: number): LeagueMetrics {
   const settledBets = totalWins + totalLosses;
   const totalStake = vbStake + slipStake;
   const realizedValueBets = a.valueBets.filter((v) =>
-    v.stake > 0 && v.pnl !== null && ["won", "lost", "void"].includes(v.outcome.toLowerCase()),
+    v.stake > 0 && v.pnl !== null && ["won", "lost"].includes(v.outcome.toLowerCase()),
   );
   const realizedSlips = a.slips.filter((s) =>
     s.stake > 0 && s.pnl !== null && (s.status === "won" || s.status === "lost"),
@@ -326,6 +354,7 @@ export function buildMetrics(a: Accumulator, days: number): LeagueMetrics {
     ...realizedValueBets.map((v) => ({ stake: v.stake, pnl: v.pnl! })),
     ...realizedSlips.map((s) => ({ stake: s.stake, pnl: s.pnl! })),
   ];
+  const realizedStake = realizedRows.reduce((sum, row) => sum + row.stake, 0);
   const totalPnl = realizedRows.length > 0
     ? realizedRows.reduce((sum, row) => sum + row.pnl, 0)
     : null;
@@ -395,11 +424,11 @@ export function buildMetrics(a: Accumulator, days: number): LeagueMetrics {
     totalWins,
     totalLosses,
     totalPushes: pickPushes,
-    totalVoids: pickVoids + vbVoids,
+    totalVoids: pickVoids + vbVoids + slipVoids,
     totalPending: pickPending + vbPending + slipPending,
     settledBets,
     hitRate: settledRate(totalWins, totalLosses),
-    roi: totalPnl !== null && totalStake > 0 ? (totalPnl / totalStake) * 100 : null,
+    roi: totalPnl !== null && realizedStake > 0 ? (totalPnl / realizedStake) * 100 : null,
     totalStake,
     totalPnl: totalPnl === null ? null : Math.round(totalPnl * 100) / 100,
     last7DaysPnl: last7DaysPnl === null ? null : Math.round(last7DaysPnl * 100) / 100,
@@ -417,7 +446,7 @@ export function buildMetrics(a: Accumulator, days: number): LeagueMetrics {
     sourceBreakdown: {
       picks: { total: a.picks.length, wins: pickWins, losses: pickLosses, pushes: pickPushes, voids: pickVoids, pending: pickPending },
       valueBets: { total: a.valueBets.length, wins: vbWins, losses: vbLosses, voids: vbVoids, pending: vbPending },
-      slips: { total: a.slips.length, wins: slipWins, losses: slipLosses, pending: slipPending },
+      slips: { total: a.slips.length, wins: slipWins, losses: slipLosses, voids: slipVoids, pending: slipPending },
     },
   };
 }
@@ -578,7 +607,7 @@ export function buildBets(a: Accumulator): BetRow[] {
       market: "Accumulator Slip",
       selection: s.status.toUpperCase(),
       odds: s.odds,
-      result: s.status === "won" ? "HIT" : s.status === "lost" ? "MISS" : "PENDING",
+      result: s.status === "won" ? "HIT" : s.status === "lost" ? "MISS" : s.status === "void" ? "VOID" : "PENDING",
       pnl: s.pnl,
       source: "slip",
     });
@@ -592,6 +621,8 @@ export function buildBets(a: Accumulator): BetRow[] {
 // ─── Route ────────────────────────────────────────────────────────────────────
 
 export async function GET(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   try {
     const url = new URL(req.url);
     const leagueSlug = url.searchParams.get("leagueSlug")?.trim() || null;

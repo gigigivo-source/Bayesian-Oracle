@@ -13,6 +13,56 @@ export interface TeamContext {
   away: string;
 }
 
+export type DoubleChanceCode = "1X" | "12" | "X2";
+
+export interface DirectDoubleChanceOdds {
+  /** Direct decimal prices exactly as returned by Bzzoiro's consensus market. */
+  doubleChance: Partial<Record<DoubleChanceCode, number>>;
+  provider: string;
+}
+
+/**
+ * Extract executable Double Chance prices only from Bzzoiro's direct consensus
+ * rows. 1X2 rows, named-book rows, invalid prices, and conflicting duplicate
+ * selections are omitted rather than reconstructed or guessed.
+ */
+export function extractDirectDoubleChanceOdds(
+  bookmakerMarkets: readonly VaBookmakerOdds[],
+): DirectDoubleChanceOdds | null {
+  const candidates = new Map<DoubleChanceCode, Set<number>>();
+  const codes = new Set<DoubleChanceCode>(["1X", "12", "X2"]);
+
+  for (const row of bookmakerMarkets) {
+    if (row.bookmaker.trim().toLowerCase() !== "consensus") continue;
+    if (normalize(row.marketLabel) !== "double chance") continue;
+
+    const outcome = (row.outcome ?? "").trim().toUpperCase();
+    const selection = row.selection.trim().toUpperCase();
+    const code = codes.has(outcome as DoubleChanceCode)
+      ? outcome as DoubleChanceCode
+      : codes.has(selection as DoubleChanceCode)
+        ? selection as DoubleChanceCode
+        : null;
+    if (!code || !Number.isFinite(row.odds) || row.odds <= 1) continue;
+
+    const prices = candidates.get(code) ?? new Set<number>();
+    prices.add(row.odds);
+    candidates.set(code, prices);
+  }
+
+  const doubleChance: DirectDoubleChanceOdds["doubleChance"] = {};
+  for (const [code, prices] of candidates) {
+    // A conflicting aggregate payload is ambiguous; skip that selection.
+    if (prices.size === 1) {
+      const [price] = prices;
+      if (price !== undefined) doubleChance[code] = price;
+    }
+  }
+  return Object.keys(doubleChance).length > 0
+    ? { doubleChance, provider: "Bzzoiro Consensus" }
+    : null;
+}
+
 // Explicit map table for common pairs
 // Key: normalized engine market base, Value: array of possible bookmaker market labels (normalized)
 //

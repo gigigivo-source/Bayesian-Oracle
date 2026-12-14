@@ -119,7 +119,7 @@ const first5Market: First5Market = {
   fairOdds: 1.13,
   yes: side("Yes", 0.1148),
   no: side("No", 0.8852),
-  isGuaranteed: false,
+  isHighProbability: true,
   confidence: "MEDIUM",
   expectedInWindow: 0.122,
   expectedPerMatch: 2.6,

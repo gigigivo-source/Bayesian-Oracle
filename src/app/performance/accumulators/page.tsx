@@ -2,6 +2,7 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { PerformanceShell } from "@/app/_components/perf/PerformanceShell";
+import { AuthRequiredNotice } from "@/app/_components/AuthRequiredNotice";
 import { PnLTrendChart, Sparkline, type TrendPoint } from "@/app/_components/perf/charts";
 import { AccuracyBreakdown, type FactorStat } from "@/app/_components/perf/AccuracyBreakdown";
 import {
@@ -38,7 +39,9 @@ interface AccaLeg {
   hitRate?: number;
   family?: string;
   date?: string;
-  outcome?: string; // HIT | MISS | PENDING
+  outcome?: string; // HIT | MISS | PUSH | VOID | PENDING
+  odds?: number | string;
+  finalScore?: string;
 }
 
 interface Slip {
@@ -47,6 +50,9 @@ interface Slip {
   slipType: string; // highhit | value
   picks: AccaLeg[];
   combinedOdds: number;
+  effectiveOdds?: number | null;
+  actualReturn?: number | null;
+  pnl?: number | null;
   combinedProb: number;
   stake: number | null;
   status: string; // pending | won | lost | void
@@ -69,8 +75,8 @@ function stakeOf(s: Slip): number {
 
 /** Net P&L for a settled slip. */
 function slipPnl(s: Slip): number | null {
-  if (s.status === "won") return stakeOf(s) * (s.combinedOdds ?? 1) - stakeOf(s);
-  if (s.status === "lost") return -stakeOf(s);
+  if (s.status === "won") return s.pnl ?? (s.actualReturn ?? stakeOf(s) * (s.effectiveOdds ?? s.combinedOdds ?? 1)) - stakeOf(s);
+  if (s.status === "lost") return s.pnl ?? -stakeOf(s);
   return null;
 }
 
@@ -99,12 +105,19 @@ export default function AccumulatorsPerformancePage() {
   const [slips, setSlips] = useState<Slip[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
 
   const load = useCallback(() => {
+    setAuthRequired(false);
     // Fetch-only: all state updates happen asynchronously in the promise chain
     // (initial `loading` already defaults to true via useState).
     fetch("/api/slips")
       .then((r) => {
+        if (r.status === 401) {
+          setAuthRequired(true);
+          setSlips([]);
+          throw new Error("Authorization required");
+        }
         if (!r.ok) throw new Error(`Slips API returned ${r.status}`);
         return r.json() as Promise<SlipsResponse>;
       })
@@ -130,6 +143,8 @@ export default function AccumulatorsPerformancePage() {
     >
       {loading ? (
         <LoadingState label="Loading accumulator slips…" />
+      ) : authRequired ? (
+        <AuthRequiredNotice onRetry={retry} />
       ) : error ? (
         <ErrorState message={error} onRetry={retry} />
       ) : slips.length === 0 ? (
@@ -156,18 +171,21 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
   const voids = slips.filter((s) => s.status === "void");
   const pending = slips.filter((s) => s.status === "pending");
 
-  const winRate = settled.length > 0 ? won.length / settled.length : 0;
-  const totalStaked = settled.reduce((s, r) => s + stakeOf(r), 0);
-  const totalReturns = won.reduce((s, r) => s + stakeOf(r) * (r.combinedOdds ?? 1), 0);
-  const totalPnl = totalReturns - totalStaked;
-  const roi = totalStaked > 0 ? (totalPnl / totalStaked) * 100 : 0;
+  const winRate = settled.length > 0 ? won.length / settled.length : null;
+  const performanceSettled = slips.filter((s) => s.status === "won" || s.status === "lost");
+  const totalStaked = performanceSettled.reduce((s, r) => s + stakeOf(r), 0);
+  const totalReturns = won.reduce((s, r) => s + (r.actualReturn ?? stakeOf(r) * (r.effectiveOdds ?? r.combinedOdds ?? 1)), 0);
+  const totalPnl = performanceSettled.reduce((sum, r) => sum + (r.pnl ?? (r.status === "won"
+    ? (r.actualReturn ?? stakeOf(r) * (r.effectiveOdds ?? r.combinedOdds ?? 1)) - stakeOf(r)
+    : -stakeOf(r))), 0);
+  const roi = totalStaked > 0 ? (totalPnl / totalStaked) * 100 : null;
 
-  // Average combined odds (stake-weighted, settled)
+  // Average effective combined odds (stake-weighted, settled wins/losses only).
   const avgOdds = useMemo(() => {
-    const w = settled.reduce((s, r) => s + stakeOf(r) * (r.combinedOdds ?? 1), 0);
-    const t = settled.reduce((s, r) => s + stakeOf(r), 0);
+    const w = performanceSettled.reduce((s, r) => s + stakeOf(r) * (r.effectiveOdds ?? r.combinedOdds ?? 1), 0);
+    const t = performanceSettled.reduce((s, r) => s + stakeOf(r), 0);
     return t > 0 ? w / t : 0;
-  }, [settled]);
+  }, [performanceSettled]);
 
   const avgLegs = slips.length > 0 ? slips.reduce((s, r) => s + r.picks.length, 0) / slips.length : 0;
 
@@ -235,7 +253,7 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
     arr.sort((a, b) => {
       let cmp = 0;
       if (sortKey === "date") cmp = dateKey(a).localeCompare(dateKey(b));
-      else if (sortKey === "odds") cmp = (a.combinedOdds ?? 0) - (b.combinedOdds ?? 0);
+      else if (sortKey === "odds") cmp = (a.effectiveOdds ?? a.combinedOdds ?? 0) - (b.effectiveOdds ?? b.combinedOdds ?? 0);
       else cmp = (slipPnl(a) ?? -Infinity) - (slipPnl(b) ?? -Infinity);
       return sortDir === "asc" ? cmp : -cmp;
     });
@@ -257,28 +275,28 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
         <StatCard label="Total Slips" value={slips.length} sub={`${settled.length} settled · ${pending.length} pending`} tone="neutral" />
         <StatCard
           label="Win Rate"
-          value={settled.length > 0 ? pct(winRate, 0) : "—"}
-          sub={`${won.length}W / ${lost.length}L`}
-          tone={winRate >= 0.5 ? "positive" : winRate > 0 ? "warning" : "neutral"}
+          value={winRate === null ? "—" : pct(winRate, 0)}
+          sub={`${won.length}W / ${lost.length}L / ${voids.length} void/refunded`}
+          tone={winRate === null ? "neutral" : winRate >= 0.5 ? "positive" : winRate > 0 ? "warning" : "negative"}
         />
         <StatCard
           label="Total P&L"
-          value={signedCurrency(totalPnl)}
-          sub={`of ${signedCurrency(totalStaked)} staked`}
-          tone={totalPnl >= 0 ? "positive" : "negative"}
+          value={performanceSettled.length > 0 ? signedCurrency(totalPnl) : "—"}
+          sub={performanceSettled.length > 0 ? `of ${signedCurrency(totalStaked)} settled stake` : "No settled win/loss stake"}
+          tone={performanceSettled.length === 0 ? "neutral" : totalPnl >= 0 ? "positive" : "negative"}
         />
         <StatCard
           label="ROI"
-          value={`${roi >= 0 ? "+" : ""}${roi.toFixed(1)}%`}
-          sub={`${signedCurrency(totalReturns)} returned`}
-          tone={roi >= 0 ? "positive" : "negative"}
+          value={roi === null ? "—" : `${roi >= 0 ? "+" : ""}${roi.toFixed(1)}%`}
+          sub={roi === null ? "No settled win/loss stake" : `${signedCurrency(totalReturns)} returned; void refunds excluded`}
+          tone={roi === null ? "neutral" : roi >= 0 ? "positive" : "negative"}
         />
       </div>
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-4">
         <StatCard
           label="Avg Combined Odds"
-          value={settled.length > 0 ? avgOdds.toFixed(2) : "—"}
+          value={avgOdds > 0 ? avgOdds.toFixed(2) : "—"}
           sub={`stake-weighted, settled`}
           tone="info"
         />
@@ -401,7 +419,7 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
                           </span>
                         </td>
                         <td className="px-3 py-2 text-center font-mono text-slate-200">{s.picks.length}</td>
-                        <td className="px-3 py-2 text-right font-mono text-slate-100">{(s.combinedOdds ?? 1).toFixed(2)}</td>
+                        <td className="px-3 py-2 text-right font-mono text-slate-100">{(s.effectiveOdds ?? s.combinedOdds ?? 1).toFixed(2)}</td>
                         <td className="px-3 py-2 text-center">
                           <ResultBadge result={result} label={label} />
                         </td>

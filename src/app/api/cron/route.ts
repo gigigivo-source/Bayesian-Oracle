@@ -4,6 +4,8 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { requireCronAuth } from "@/lib/apiAuth";
 import type { FixtureLite } from "@/lib/espn";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
+import { settleAccumulator } from "@/db/queries/settlement";
+import { settleAccumulatorOutcomes } from "@/lib/settlement/accumulator";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -138,17 +140,20 @@ async function runVerification() {
         matchLabel?: string;
         marketName?: string;
         selection?: string;
+        odds?: number | string;
       };
       if (!Array.isArray(slip.picks) || slip.picks.length === 0) continue;
       const picks = slip.picks as PickShape[];
-      let allSettled = true;
-      let allHit     = true;
+      const settledLegs: Array<{ pick: PickShape; outcome: "HIT" | "MISS" | "VOID" | "PENDING" }> = [];
 
       for (const pick of picks) {
-        if (!pick?.fixtureId || !pick?.leagueSlug) { allSettled = false; continue; }
+        if (!pick?.fixtureId || !pick?.leagueSlug) {
+          settledLegs.push({ pick, outcome: "PENDING" });
+          continue;
+        }
         const mr = await getMatch(pick.leagueSlug, pick.fixtureId);
         if (!mr || !mr.finished || mr.homeScore === null || mr.awayScore === null) {
-          allSettled = false;
+          settledLegs.push({ pick, outcome: "PENDING" });
           continue;
         }
 
@@ -164,29 +169,27 @@ async function runVerification() {
           mr.box,
           mr.homeScore + mr.awayScore,
         );
-        if (outcome === "PENDING") { allSettled = false; continue; }
-        if (outcome === "MISS") allHit = false;
+        settledLegs.push({ pick, outcome });
       }
 
-      if (allSettled) {
-        const stakeSnapshot = slip.stake === null
-          ? isNull(savedSlips.stake)
-          : eq(savedSlips.stake, slip.stake);
-        const updated = await db
-          .update(savedSlips)
-          .set({ status: allHit ? "won" : "lost" })
-          .where(and(
-            eq(savedSlips.id, slip.id),
-            eq(savedSlips.status, "pending"),
-            eq(savedSlips.name, slip.name),
-            eq(savedSlips.slipType, slip.slipType),
-            eq(savedSlips.combinedOdds, slip.combinedOdds),
-            stakeSnapshot,
-            sql`${savedSlips.picks} = ${JSON.stringify(slip.picks)}::jsonb`,
-          ))
-          .returning({ id: savedSlips.id });
-        if (updated[0]) slipsSettled++;
+      const decision = settleAccumulatorOutcomes({
+        legs: settledLegs.map(({ pick, outcome }) => ({ outcome, odds: pick.odds })),
+        combinedOdds: slip.combinedOdds,
+        stake: slip.stake,
+      });
+      if (decision.kind === "pending") continue;
+      if (decision.kind === "manual_review") {
+        console.warn(`[Cron] Slip #${slip.id} requires manual review (${decision.reason}); left pending.`);
+        continue;
       }
+
+      const { status, wonLegs, lostLegs, voidLegs, effectiveOdds, stake, returnAmount, pnl } = decision;
+      const changed = await settleAccumulator(slip, {
+        status, wonLegs, lostLegs, voidLegs, effectiveOdds, stake,
+        returnAmount, pnl,
+        legResults: settledLegs.map(({ pick, outcome }) => ({ ...pick, outcome })),
+      });
+      if (changed) slipsSettled++;
     }
   } catch {
     // slip settlement is best-effort; don't abort the whole job
@@ -278,7 +281,7 @@ function settlePick(
   fx: FixtureLite,
   box: Record<string, number> | null,
   total: number | null,
-): "HIT" | "MISS" | "PENDING" {
+): "HIT" | "MISS" | "VOID" | "PENDING" {
   const hn = fx.home.name;
   const an = fx.away.name;
   const hScore = parseNonNegativeIntegerScore(fx.home.score);
@@ -287,8 +290,8 @@ function settlePick(
   const lineM = name.match(/O\/U\s+([\d.]+)/);
   const line = lineM ? Number(lineM[1]) : NaN;
   const isOver = selection.startsWith("Over");
-  const ou = (value: number): "HIT" | "MISS" =>
-    (isOver ? value > line : value < line) ? "HIT" : "MISS";
+  const ou = (value: number): "HIT" | "MISS" | "VOID" =>
+    value === line ? "VOID" : (isOver ? value > line : value < line) ? "HIT" : "MISS";
   const totalBoxStat = (homeKey: string, awayKey: string): number | null => {
     const home = box?.[homeKey];
     const away = box?.[awayKey];

@@ -17,6 +17,8 @@ import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import { fetchTheOddsApiBookPrices } from "@/lib/theOddsApiMarket";
 import type { MarketBookPrice } from "@/lib/market-odds";
+import { fetchOddsForEvent, isBzzoiroConfigured, resolveBzzoiroEvent } from "@/lib/va/oddsFetcher";
+import { extractDirectDoubleChanceOdds, type DirectDoubleChanceOdds } from "@/lib/va/marketMap";
 import { withMonitoring } from "@/lib/monitoring";
 import { simulateMatch } from "@/lib/data/monteCarlo";
 import { getRhoForLeague } from "@/lib/data/dixonColes";
@@ -333,10 +335,28 @@ async function persistAndEvaluate(
   return { boxscore, forecastSnapshotId };
 }
 
+/** Fetch Bzzoiro's direct free-consensus Double Chance rows for a pre-match fixture. */
+async function fetchDirectDoubleChanceOdds(fixture: FixtureLite): Promise<DirectDoubleChanceOdds | null> {
+  if (fixture.state !== "pre" || !isBzzoiroConfigured()) return null;
+  try {
+    const resolution = await resolveBzzoiroEvent({
+      date: fixture.date,
+      home: { name: fixture.home.name },
+      away: { name: fixture.away.name },
+    });
+    if (!resolution.eventId) return null;
+    const rows = await fetchOddsForEvent(resolution.eventId);
+    return extractDirectDoubleChanceOdds(rows);
+  } catch {
+    // Optional quote enrichment never blocks or fails the match prediction.
+    return null;
+  }
+}
+
 /**
- * ESPN summary/pickcenter and The Odds API free-tier 1X2 enrichment. Shared
- * across ranking modes for the fixture; unnamed ESPN fallbacks stay attributed
- * to ESPN, and The Odds API's matched bookmaker lines retain their book names.
+ * ESPN summary/pickcenter and The Odds API 1X2 prices, plus Bzzoiro's direct
+ * consensus Double Chance rows. Shared across ranking modes for the fixture;
+ * every market remains attributed to the provider that supplied its quote.
  */
 async function enrichBookmakerOdds(
   fixture: FixtureLite,
@@ -391,14 +411,17 @@ async function enrichBookmakerOdds(
     // keep whatever odds we already have
   }
 
-  const oddsApiPrices = fixture.state === "pre"
-    ? await fetchTheOddsApiBookPrices(
-        fixture.leagueSlug,
-        fixture.home.name,
-        fixture.away.name,
-        fixture.date,
-      )
-    : [];
+  const [oddsApiPrices, directDoubleChance] = await Promise.all([
+    fixture.state === "pre"
+      ? fetchTheOddsApiBookPrices(
+          fixture.leagueSlug,
+          fixture.home.name,
+          fixture.away.name,
+          fixture.date,
+        )
+      : Promise.resolve([] as MarketBookPrice[]),
+    fetchDirectDoubleChanceOdds(fixture),
+  ]);
   const multiBookOdds = oddsApiPrices.map((price) => ({
     bookmaker: price.bookmaker,
     homeOdds: price.home,
@@ -418,6 +441,16 @@ async function enrichBookmakerOdds(
         awayML: decimalToAmericanOdds(best.away),
       };
     }
+  }
+
+  // Attach only Bzzoiro's direct market-specific prices. Do not derive Double
+  // Chance odds from the ESPN or The Odds API 1X2 prices above.
+  if (directDoubleChance) {
+    bookOdds = {
+      ...(bookOdds ?? { provider: directDoubleChance.provider }),
+      doubleChance: directDoubleChance.doubleChance,
+      doubleChanceProvider: directDoubleChance.provider,
+    };
   }
 
   return { bookOdds, multiBookOdds };

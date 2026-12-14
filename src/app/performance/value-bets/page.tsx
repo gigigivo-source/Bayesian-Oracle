@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { PerformanceShell } from "@/app/_components/perf/PerformanceShell";
+import { AuthRequiredNotice } from "@/app/_components/AuthRequiredNotice";
 import { PnLTrendChart, Sparkline, type TrendPoint } from "@/app/_components/perf/charts";
 import { AccuracyBreakdown, type FactorStat } from "@/app/_components/perf/AccuracyBreakdown";
 import { LEAGUE_MAP } from "@/lib/leagues";
@@ -96,12 +97,19 @@ export default function ValueBetsPerformancePage() {
   const [data, setData] = useState<ValueBetsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
 
   const load = useCallback(() => {
+    setAuthRequired(false);
     // Fetch-only: all state updates happen asynchronously in the promise chain
     // (initial `loading` already defaults to true via useState).
     fetch("/api/value-bets")
       .then((r) => {
+        if (r.status === 401) {
+          setAuthRequired(true);
+          setData(null);
+          throw new Error("Authorization required");
+        }
         if (!r.ok) throw new Error(`Value bets API returned ${r.status}`);
         return r.json() as Promise<ValueBetsResponse>;
       })
@@ -127,6 +135,8 @@ export default function ValueBetsPerformancePage() {
     >
       {loading ? (
         <LoadingState label="Loading value bet tracker…" />
+      ) : authRequired ? (
+        <AuthRequiredNotice onRetry={retry} />
       ) : error ? (
         <ErrorState message={error} onRetry={retry} />
       ) : !data || data.bets.length === 0 ? (

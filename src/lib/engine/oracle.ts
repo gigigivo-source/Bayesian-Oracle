@@ -1423,43 +1423,32 @@ function mkMarket(
   explanation?: MarketExplanation
 ): Market {
   const clampedHr = Math.min(Math.max(hitRate, 0.01), 0.99);
-  const ci = 0.07 * (1 - Math.abs(clampedHr - 0.5) * 1.5);
-  const ciLower = Math.max(0.01, clampedHr - ci);
-  const ciUpper = Math.min(0.99, clampedHr + ci);
   const fairOdds = parseFloat((1 / clampedHr).toFixed(2));
-  const fairOddsWorst = parseFloat((1 / ciLower).toFixed(2));
-  const mqs = parseFloat((clampedHr >= 0.80 ? 8 + clampedHr * 2 : clampedHr * 10).toFixed(1));
-  const di = Math.abs(clampedHr - 0.5) > 0.2 ? 0.03 : 0.08;
-  // Letter grade: A ≥ 88%, B ≥ 75%, C ≥ 60%, D < 60%
-  const grade = clampedHr >= 0.88 ? "A" : clampedHr >= 0.75 ? "B" : clampedHr >= 0.60 ? "C" : "D";
+  // Historical outcomes may calibrate the point estimate, but this path does
+  // not estimate per-market sampling uncertainty or independent model spread.
   const confidence: "HIGH" | "MEDIUM" | "LOW" = clampedHr >= 0.75 ? "HIGH" : clampedHr >= 0.60 ? "MEDIUM" : "LOW";
-  const bookMargin = 1.065;
-  const bookImplied = 1 / (fairOdds * bookMargin);
-  const valueEdge = parseFloat((clampedHr - bookImplied).toFixed(4));
-  const kelly = valueEdge > 0 ? parseFloat(((clampedHr - (1 - clampedHr) / (fairOdds * bookMargin - 1))).toFixed(4)) : 0;
 
   return {
     id: `mkt_${++_mktIdx}`,
     name,
     selection,
     hitRate:       clampedHr,
-    ciLower,
-    ciUpper,
-    ciWidth:       ciUpper - ciLower,
+    ciLower:       null,
+    ciUpper:       null,
+    ciWidth:       null,
+    uncertaintyStatus: "not_empirically_calibrated",
     fairOdds,
-    fairOddsBest:  parseFloat((1 / ciUpper).toFixed(2)),
-    fairOddsWorst,
-    mqs,
-    disagreementIndex: di,
-    grade,
+    fairOddsBest:  null,
+    fairOddsWorst: null,
+    mqs:           null,
+    disagreementIndex: null,
+    grade:         "UNRATED",
     confidence,
     rejected:      clampedHr < 0.50,
     niche:         false,
     reason,
     family,
     outcome,
-    valueEdge,
-    kelly,
     explanation,
   };
 }
@@ -2045,11 +2034,14 @@ export function runOracle(
     // Recompute derived fields that depend on hitRate
     const clampedHr = Math.min(Math.max(m.hitRate, 0.01), 0.99);
     m.fairOdds      = parseFloat((1 / clampedHr).toFixed(2));
-    const ci        = 0.07 * (1 - Math.abs(clampedHr - 0.5) * 1.5);
-    m.ciLower       = Math.max(0.01, clampedHr - ci);
-    m.ciUpper       = Math.min(0.99, clampedHr + ci);
-    m.fairOddsWorst = parseFloat((1 / m.ciLower).toFixed(2));
-    m.mqs           = parseFloat((clampedHr >= 0.80 ? 8 + clampedHr * 2 : clampedHr * 10).toFixed(1));
+    // Calibration adjusts the point estimate only. Do not fabricate a fixed
+    // interval around it or turn that interval into a worst-case price.
+    m.ciLower       = null;
+    m.ciUpper       = null;
+    m.ciWidth       = null;
+    m.fairOddsBest  = null;
+    m.fairOddsWorst = null;
+    m.mqs           = null;
   }
 
   // Sort by hitRate desc (full registry order — selection is independent)
@@ -2112,8 +2104,10 @@ export function runOracle(
   const top10 = selection.top10;
   // Chip-only families (Consecutive Goals) are excluded from every ranked
   // output — including the safe-mode tiers and the value-pick list.
-  const safeMode = qualified.filter((m) => !isRankingExcluded(m) && m.hitRate >= 0.80 && m.disagreementIndex < 0.08);
-  const ultraSafe = qualified.filter((m) => !isRankingExcluded(m) && m.hitRate >= 0.88 && m.ciLower >= 0.82);
+  // Compatibility fields only. The former "safe" tiers depended on
+  // fabricated uncertainty bounds and are intentionally disabled.
+  const safeMode: Market[] = [];
+  const ultraSafe: Market[] = [];
 
   // Family counts
   const familyCounts: Record<string, number> = {};
@@ -2176,7 +2170,7 @@ export function runOracle(
     `xG model: Poisson with league prior μ=${prior.avgGoals.toFixed(2)}, home boost +${(homeBoost*100).toFixed(0)}%`,
     `${markets.length} markets generated across 18 families`,
     `${qualified.length} qualified (hitRate ≥ 50%), ${rejected.length} rejected`,
-    `Confidence intervals: ±${(0.07*100).toFixed(0)}% at 95% level`,
+    "Empirical confidence intervals: unavailable; displayed probabilities are model point estimates.",
     `Data source: ${enrichment
       ? `multi-source aggregator (${[...new Set(Object.values(enrichment.fieldSources))].join(" + ")}) + ESPN public API — real data only`
       : "ESPN public API — real fixtures, real scores"}`,

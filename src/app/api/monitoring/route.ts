@@ -13,7 +13,9 @@ export const maxDuration = 60;
  *  - recent errors
  *  - active ALERTS (DB down, error spike) with severity
  */
-export async function GET() {
+export async function GET(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   const nowIso = new Date().toISOString();
   const alerts: Array<{ severity: "critical" | "warning"; message: string }> = [];
 

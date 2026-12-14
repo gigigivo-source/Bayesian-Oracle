@@ -34,6 +34,10 @@ export interface BookmakerOdds {
   spreadHome?:    number;   // American ML for home spread
   spreadAway?:    number;   // American ML for away spread
   spreadLine?:    number;   // e.g. -2.5
+  /** Direct decimal quotes; never synthesized from 1X2 prices. */
+  doubleChance?:  Partial<Record<"1X" | "12" | "X2", number>>;
+  /** Source for the direct Double Chance quotes when it differs from `provider`. */
+  doubleChanceProvider?: string;
   // Opening odds for CLV tracking
   openHomeML?:    number;
   openAwayML?:    number;
@@ -45,7 +49,7 @@ export interface BookmakerOdds {
 export interface ValueBet {
   market:                 Market;
   oracleProbability:      number;  // our calibrated probability
-  bookImpliedProbability: number;  // bookmaker's implied prob (after devig)
+  bookImpliedProbability: number;  // raw implied probability from the matched bookmaker quote
   valueEdge:              number;  // oracle − book (positive = value)
   bookDecimalOdds:        number;  // what the bookmaker pays
   kellyStake:             number;  // optimal stake as fraction of bankroll
@@ -103,8 +107,38 @@ export function findValueBets(
       }
     }
 
-    // Match Result / Double Chance
-    else if (m.name.startsWith("Match Result") || m.name.includes("Double Chance")) {
+    // Double Chance is a distinct bookmaker market. 1X2 prices cannot be
+    // used to reconstruct its executable quote: DC margin allocation and
+    // market-specific pricing are not determined by the three 1X2 prices.
+    if (m.name.includes("Double Chance")) {
+      const dcKey = m.name.includes("1X") ? "1X" : m.name.includes("X2") ? "X2" : m.name.includes("12") ? "12" : null;
+      const dcDecimal = dcKey ? odds.doubleChance?.[dcKey] : undefined;
+      if (typeof dcDecimal === "number" && Number.isFinite(dcDecimal) && dcDecimal > 1) {
+        const implied = 1 / dcDecimal;
+        const edge = m.hitRate - implied;
+        if (edge > 0) {
+          const b = dcDecimal - 1;
+          const kelly = Math.max(0, Math.min(b > 0 ? (b * m.hitRate - (1 - m.hitRate)) / b : 0, 0.25));
+          valueBets.push({
+            market: m,
+            oracleProbability: m.hitRate,
+            bookImpliedProbability: implied,
+            valueEdge: edge,
+            bookDecimalOdds: dcDecimal,
+            kellyStake: kelly,
+            expectedROI: m.hitRate * (dcDecimal - 1) - (1 - m.hitRate),
+            clvDirection: null,
+            provider: odds.doubleChanceProvider ?? odds.provider ?? "Unknown",
+          });
+        }
+      }
+      // Without a direct market-specific quote, omit it; never fall through to
+      // a Home/Draw/Away price or a de-vigged synthetic DC price.
+      continue;
+    }
+
+    // Match Result
+    else if (m.name.startsWith("Match Result")) {
       if ((m.selection.includes(homeName) || m.selection.includes("Home")) && odds.homeML) {
         bookOddsML = odds.homeML;
         if (odds.openHomeML)
@@ -115,33 +149,6 @@ export function findValueBets(
         bookOddsML = odds.awayML;
         if (odds.openAwayML)
           clv = mlToDecimal(odds.awayML) < mlToDecimal(odds.openAwayML) ? "STEAM" : "DRIFT";
-      }
-
-      // Double Chance: derive implied prob from de-vigged 1X2 components
-      if (m.name.includes("Double Chance") && odds.homeML && odds.drawML && odds.awayML) {
-        const pH = mlToImpliedProb(odds.homeML);
-        const pD = mlToImpliedProb(odds.drawML);
-        const pA = mlToImpliedProb(odds.awayML);
-        const tot = pH + pD + pA;
-        const fairH = pH / tot, fairD = pD / tot, fairA = pA / tot;
-
-        const pushDc = (implied: number) => {
-          const dcDecimal = 1 / implied;
-          const edge      = m.hitRate - implied;
-          const b         = dcDecimal - 1;
-          const kelly     = Math.max(0, Math.min(b > 0 ? (b * m.hitRate - (1 - m.hitRate)) / b : 0, 0.25));
-          valueBets.push({
-            market: m, oracleProbability: m.hitRate, bookImpliedProbability: implied,
-            valueEdge: edge, bookDecimalOdds: dcDecimal, kellyStake: kelly,
-            expectedROI: m.hitRate * (dcDecimal - 1) - (1 - m.hitRate),
-            clvDirection: null, provider: odds.provider ?? "Unknown",
-          });
-        };
-
-        if      (m.name.includes("1X")) pushDc(fairH + fairD);
-        else if (m.name.includes("X2")) pushDc(fairD + fairA);
-        else if (m.name.includes("12")) pushDc(fairH + fairA);
-        continue;
       }
     }
 

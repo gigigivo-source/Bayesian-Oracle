@@ -1,10 +1,13 @@
 import { db } from "@/db";
 import { savedSlips } from "@/db/schema";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
 import { requireSchedulerAuth } from "@/lib/apiAuth";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
+import { evaluateLegDetailed, type MatchResult } from "@/lib/settlement/evaluate";
+import { settleAccumulatorOutcomes } from "@/lib/settlement/accumulator";
+import { settleAccumulator } from "@/db/queries/settlement";
 
 export const dynamic = "force-dynamic";
 
@@ -34,67 +37,88 @@ export async function POST(request: Request) {
       parseNonNegativeIntegerScore(fixture.away.score) !== null,
     );
 
-    // Build lookup: "teamA vs teamB" → { home, away }
-    const scoreMap = new Map<string, { home: number; away: number }>();
+    // Build lookup: "teamA vs teamB" → the shared settlement result shape.
+    const scoreMap = new Map<string, MatchResult>();
     for (const f of finished) {
-      const hGoals = parseNonNegativeIntegerScore(f.home.score)!;
-      const aGoals = parseNonNegativeIntegerScore(f.away.score)!;
-      scoreMap.set(`${f.home.name} vs ${f.away.name}`.toLowerCase(), { home: hGoals, away: aGoals });
-      scoreMap.set(`${f.away.name} vs ${f.home.name}`.toLowerCase(), { home: aGoals, away: hGoals });
+      const homeScore = parseNonNegativeIntegerScore(f.home.score)!;
+      const awayScore = parseNonNegativeIntegerScore(f.away.score)!;
+      const result: MatchResult = {
+        eventId: f.id,
+        leagueSlug: f.leagueSlug,
+        date: f.date,
+        homeName: f.home.name,
+        awayName: f.away.name,
+        homeScore,
+        awayScore,
+      };
+      scoreMap.set(`${f.home.name} vs ${f.away.name}`.toLowerCase(), result);
+      scoreMap.set(`${f.away.name} vs ${f.home.name}`.toLowerCase(), {
+        ...result,
+        homeName: f.away.name,
+        awayName: f.home.name,
+        homeScore: awayScore,
+        awayScore: homeScore,
+      });
+      scoreMap.set(f.id, result);
     }
 
     let verified = 0;
+    let settled = 0;
+    let manualReview = 0;
 
     for (const slip of pending) {
       if (!Array.isArray(slip.picks) || slip.picks.length === 0) continue;
       const picks = slip.picks as Array<{
-        matchLabel:  string;
+        matchLabel?: string;
         marketName?: string;
-        selection:   string;
-        hitRate:     number;
+        selection?: string;
+        odds?: number | string;
+        fixtureId?: string;
       }>;
+      const evaluated = picks.map((pick) => {
+        const result = pick.matchLabel
+          ? scoreMap.get(pick.matchLabel.toLowerCase())
+          : undefined;
+        const matched = result ?? (pick.fixtureId ? scoreMap.get(pick.fixtureId) : undefined);
+        const evaluation = matched
+          ? evaluateLegDetailed({ marketName: pick.marketName, selection: pick.selection }, matched, null)
+          : { outcome: "pending" as const, push: false };
+        const outcome = evaluation.outcome === "won" ? "HIT"
+          : evaluation.outcome === "lost" ? "MISS"
+            : evaluation.push ? "PUSH"
+              : evaluation.outcome === "void" ? "VOID" : "PENDING";
+        return { pick, matched, evaluation, outcome };
+      });
 
-      let allSettled = true;
-      let allHit     = true;
-
-      for (const pick of picks) {
-        if (!pick?.matchLabel) { allSettled = false; continue; }
-
-        const score = scoreMap.get(pick.matchLabel.toLowerCase());
-        if (!score) { allSettled = false; continue; }
-
-        const total = score.home + score.away;
-        const line  = parseFloat((pick.marketName ?? "").split("O/U ")[1] ?? "");
-
-        if (!isNaN(line)) {
-          const isOver = pick.selection.startsWith("Over");
-          if (isOver ? total <= line : total >= line) allHit = false;
-        }
-        // Non O/U markets without a line: conservatively treated as hit
+      const decision = settleAccumulatorOutcomes({
+        legs: evaluated.map(({ pick, evaluation }) => ({ outcome: evaluation.outcome, odds: pick.odds })),
+        combinedOdds: slip.combinedOdds,
+        stake: slip.stake,
+      });
+      if (decision.kind === "pending") continue;
+      if (decision.kind === "manual_review") {
+        manualReview++;
+        console.warn(`[Verify slips] Slip #${slip.id} requires manual review (${decision.reason}); left pending.`);
+        continue;
       }
 
-      if (allSettled) {
-        const stakeSnapshot = slip.stake === null
-          ? isNull(savedSlips.stake)
-          : eq(savedSlips.stake, slip.stake);
-        const updated = await db
-          .update(savedSlips)
-          .set({ status: allHit ? "won" : "lost" })
-          .where(and(
-            eq(savedSlips.id, slip.id),
-            eq(savedSlips.status, "pending"),
-            eq(savedSlips.name, slip.name),
-            eq(savedSlips.slipType, slip.slipType),
-            eq(savedSlips.combinedOdds, slip.combinedOdds),
-            stakeSnapshot,
-            sql`${savedSlips.picks} = ${JSON.stringify(slip.picks)}::jsonb`,
-          ))
-          .returning({ id: savedSlips.id });
-        if (updated[0]) verified++;
+      const { status, wonLegs, lostLegs, voidLegs, effectiveOdds, stake, returnAmount, pnl } = decision;
+      const changed = await settleAccumulator(slip, {
+        status, wonLegs, lostLegs, voidLegs, effectiveOdds, stake,
+        returnAmount, pnl,
+        legResults: evaluated.map(({ pick, matched, outcome }) => ({
+          ...pick,
+          outcome,
+          finalScore: matched ? `${matched.homeScore}-${matched.awayScore}` : undefined,
+        })),
+      });
+      if (changed) {
+        verified++;
+        settled++;
       }
     }
 
-    return Response.json({ verified, totalPending: pending.length });
+    return Response.json({ verified, settled, manualReview, totalPending: pending.length });
   } catch {
     return Response.json({ error: "Slip verification failed", verified: 0 }, { status: 500 });
   }

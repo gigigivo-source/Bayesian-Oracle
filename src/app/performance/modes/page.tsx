@@ -6,20 +6,27 @@ import { Suspense, useCallback, useState } from "react";
 import { ModesDashboard } from "@/app/_components/perf/ModesDashboard";
 import { DashboardSkeleton } from "@/app/_components/perf/modes";
 import { PerformanceShell } from "@/app/_components/perf/PerformanceShell";
+import { AuthRequiredNotice } from "@/app/_components/AuthRequiredNotice";
 
 export default function RankingModePerformancePage() {
   const [refreshing, setRefreshing] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     setRefreshError(null);
+    setAuthRequired(false);
     try {
       // Force fresh calculation on server - bypasses 1-hour cache
       const res = await fetch("/api/performance/modes?refresh=true&days=30", {
         cache: "no-store",
       });
+      if (res.status === 401) {
+        setAuthRequired(true);
+        return;
+      }
       if (!res.ok) {
         throw new Error(`Refresh failed with ${res.status}`);
       }
@@ -83,7 +90,14 @@ export default function RankingModePerformancePage() {
         )}
 
         {/* Key forces remount to fetch fresh data after refresh */}
-        <ModesDashboard key={refreshKey} />
+        {authRequired ? (
+          <AuthRequiredNotice onRetry={() => {
+            setAuthRequired(false);
+            setRefreshKey((key) => key + 1);
+          }} />
+        ) : (
+          <ModesDashboard key={refreshKey} />
+        )}
       </PerformanceShell>
     </Suspense>
   );

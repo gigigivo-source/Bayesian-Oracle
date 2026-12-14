@@ -4,14 +4,23 @@ import {
   valueBetLog, valueBetPerformance,
 } from "@/db/schema";
 import { and, eq, isNull, sql } from "drizzle-orm";
+import type { AccumulatorSlipStatus } from "@/lib/settlement/accumulator";
 
 export type PendingAccumulator = typeof savedSlips.$inferSelect;
 export type PendingDailyPick = typeof dailyPicks.$inferSelect;
 export type PendingValueBet = typeof valueBetLog.$inferSelect;
 
 export interface AccumulatorSettlement {
-  status: "won" | "lost"; wonLegs: number; lostLegs: number; voidLegs: number;
-  returnAmount: number; pnl: number; legResults: unknown;
+  status: AccumulatorSlipStatus;
+  wonLegs: number;
+  lostLegs: number;
+  voidLegs: number;
+  /** Null for a loss; otherwise the effective post-void decimal price. */
+  effectiveOdds: number | null;
+  stake: number;
+  returnAmount: number;
+  pnl: number;
+  legResults: unknown;
 }
 export interface DailyPickSettlement {
   hits: number; misses: number; voids: number; homeScore: number; awayScore: number; pickResults: unknown;
@@ -38,8 +47,12 @@ export async function settleAccumulator(slip: PendingAccumulator, value: Accumul
     const stakeSnapshot = slip.stake === null
       ? isNull(savedSlips.stake)
       : eq(savedSlips.stake, slip.stake);
-    const changed = await tx.update(savedSlips).set({ status: value.status })
-      .where(and(
+    const changed = await tx.update(savedSlips).set({
+      status: value.status,
+      // Keep the user's original price on a loss, but publish the effective
+      // price for a winning partial-void ticket (1.0 for an all-void refund).
+      ...(value.effectiveOdds === null ? {} : { combinedOdds: value.effectiveOdds }),
+    }).where(and(
         eq(savedSlips.id, slip.id),
         eq(savedSlips.status, "pending"),
         eq(savedSlips.name, slip.name),
@@ -54,7 +67,9 @@ export async function settleAccumulator(slip: PendingAccumulator, value: Accumul
       slipId: slip.id, name: slip.name, slipType: slip.slipType,
       totalLegs: Array.isArray(slip.picks) ? slip.picks.length : 0,
       wonLegs: value.wonLegs, lostLegs: value.lostLegs, voidLegs: value.voidLegs,
-      combinedOdds: slip.combinedOdds, stake: slip.stake ?? 0, status: value.status,
+      combinedOdds: value.effectiveOdds ?? slip.combinedOdds,
+      stake: value.stake ?? slip.stake ?? 0,
+      status: value.status,
       returnAmount: value.returnAmount, pnl: value.pnl, legResults: value.legResults,
     }).onConflictDoNothing({ target: accumulatorPerformance.slipId });
     return true;

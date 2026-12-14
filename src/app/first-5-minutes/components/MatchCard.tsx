@@ -16,7 +16,7 @@ export function MatchCard({
     marketFilter === "all"
       ? match.markets
       : match.markets.filter((market) => market.key === marketFilter);
-  const guaranteed = match.markets.some((market) => market.isGuaranteed);
+  const highProbability = match.markets.some((market) => market.isHighProbability);
 
   return (
     <article
@@ -57,9 +57,12 @@ export function MatchCard({
         >
           📊 {match.statsSource}
         </span>
-        {guaranteed && (
-          <span className="inline-flex items-center gap-1 rounded-full border border-amber-300/50 bg-gradient-to-r from-amber-400/25 to-yellow-300/15 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-amber-200 motion-safe:animate-pulse">
-            ⚡ ✅ Sure Bet
+        {highProbability && (
+          <span
+            title="At least one listed market has a model-estimated outcome hit rate of 80% or higher. This is not a guarantee."
+            className="inline-flex items-center gap-1 rounded-full border border-amber-300/50 bg-gradient-to-r from-amber-400/25 to-yellow-300/15 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-amber-200 motion-safe:animate-pulse"
+          >
+            ⚡ High Probability
           </span>
         )}
       </div>

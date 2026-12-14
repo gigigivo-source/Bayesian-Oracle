@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { AuthRequiredNotice } from "@/app/_components/AuthRequiredNotice";
 import { Card, ErrorState, Section, cn } from "@/app/_components/perf/ui";
 import { formatUtcTime } from "@/app/_components/ui";
 import {
@@ -93,6 +94,7 @@ export function ModesDashboard() {
   const [data, setData] = useState<ModesApiResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
 
   const [mode, setMode] = useState<RankingModeKey>("A");
   const [range, setRange] = useState<string>("30");
@@ -131,8 +133,14 @@ export function ModesDashboard() {
   const load = useCallback((q: string) => {
     setLoading(true);
     setError(null);
+    setAuthRequired(false);
     fetch(`/api/performance/modes?${q}`)
       .then(async (res) => {
+        if (res.status === 401) {
+          setAuthRequired(true);
+          setData(null);
+          throw new Error("Authorization required");
+        }
         if (!res.ok) throw new Error(`Ranking mode API returned ${res.status}`);
         const json = (await res.json()) as ModesApiResponse & { error?: string };
         if (!json.ok) throw new Error(json.error ?? "The performance service returned an error.");
@@ -501,6 +509,8 @@ export function ModesDashboard() {
 
       {loading && !data ? (
         <DashboardSkeleton />
+      ) : authRequired ? (
+        <AuthRequiredNotice onRetry={() => load(query)} />
       ) : error && !data ? (
         <ErrorState message={error} onRetry={() => load(query)} />
       ) : data && active ? (
