@@ -664,8 +664,8 @@ function Header({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
             <button
               type="button"
               role="menuitem"
-              title="multi-match arbitrage — guaranteed profit across 2 or 3 different matches"
-              aria-label="Arbitrage — multi-match arbitrage opportunities"
+              title="same-match 1X2 arbitrage opportunities using bookmaker prices"
+              aria-label="Same-Match 1X2 Arbitrage opportunities"
               onClick={() => {
                 router.push("/arbitrage");
                 setMenuOpen(false);
@@ -676,7 +676,7 @@ function Header({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
                 <div className="text-sm font-medium leading-tight">⚖️ Arbitrage</div>
                 <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-emerald-300">ARB</span>
               </div>
-              <div className="text-[11px] mt-0.5 leading-snug text-slate-500">Guaranteed profit across 2–3 matches</div>
+              <div className="text-[11px] mt-0.5 leading-snug text-slate-500">Same-match 1X2 arbitrage based on bookmaker prices</div>
             </button>
             <button
               type="button"
@@ -3955,7 +3955,7 @@ function OddsCalculator() {
             </div>
             <div className="flex flex-col sm:flex-row sm:justify-between gap-1 text-xs font-mono bg-emerald-500/10 border border-emerald-500/20 rounded px-3 py-2">
               <span className="text-slate-300">Total stake: ${dutchResult.totalStake}</span>
-              <span className="text-emerald-300 font-bold">Guaranteed return: ${dutchResult.guaranteedReturn.toFixed(2)}</span>
+              <span className="text-emerald-300 font-bold">Indicative return if a listed selection wins: ${dutchResult.guaranteedReturn.toFixed(2)}</span>
               <span className="text-slate-400">Margin: {dutchResult.margin}</span>
             </div>
           </div>
