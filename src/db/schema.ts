@@ -346,7 +346,7 @@ export const savedSlips = pgTable("saved_slips", {
   combinedOdds:    real("combined_odds").notNull(),
   combinedProb:    real("combined_prob").notNull(),
   stake:           real("stake"),
-  status:          text("status").notNull(),     // pending | won | lost
+  status:          text("status").notNull(),     // pending | won | lost | void
   /** Explicit ranking mode; nullable for legacy/manual slips and never guessed. */
   rankingMode:     text("ranking_mode"),
   // Only server-generated or exact-fixture-verified slips may enter mode reports.

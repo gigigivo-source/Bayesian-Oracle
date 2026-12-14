@@ -422,7 +422,7 @@ export function SummaryCards({
           value={summary.roi !== null ? money(summary.totalPnl) : "—"}
           tone={summary.roi !== null ? tone(summary.totalPnl) : "neutral"}
           sub={summary.roi !== null
-            ? `stake ${currency(summary.totalStake)} · return ${currency(summary.totalReturn)}`
+            ? `settled stake ${currency(summary.realizedStake)} · return ${currency(summary.totalReturn)}`
             : summary.totalStake > 0
               ? `stake ${currency(summary.totalStake)} · awaiting settled outcomes`
               : "ranked picks are un-staked; no realized P&L"}
@@ -440,7 +440,7 @@ export function SummaryCards({
           tone={tone(summary.roi)}
           sub={summary.roi === null
             ? summary.totalStake > 0 ? "awaiting settled staked outcomes" : "no settled stake data in range"
-            : "P&L ÷ total stake"}
+            : "P&L ÷ settled stake"}
         />
         <StatCard
           label="Average Odds"
@@ -524,10 +524,10 @@ export function SummaryCards({
           sub={`per winning bet ${summary.profitPerWinningBet !== null ? signedCurrency(summary.profitPerWinningBet) : "—"}`}
         />
         <StatCard
-          label="Total Return vs Stake"
+          label="Return vs Settled Stake"
           value={summary.roi !== null ? (
             <span className="tabular-nums text-sm">
-              {currency(summary.totalReturn)} / {currency(summary.totalStake)}
+              {currency(summary.totalReturn)} / {currency(summary.realizedStake)}
             </span>
           ) : "—"}
           sub={summary.roi !== null

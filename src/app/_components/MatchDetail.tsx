@@ -832,7 +832,6 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                 { id: "sec-deep-stats", label: "Deep Stats" },
                 { id: "sec-top-pick", label: "Top Pick" },
                 { id: "sec-top-10", label: "Top 10 Picks" },
-                { id: "sec-safe-modes", label: "Safe Modes" },
                 { id: "sec-lineups", label: "Lineups & H2H" },
                 { id: "sec-registry", label: `Full Registry (${result.totalMarkets})` },
               ].map((s) => (
@@ -1000,9 +999,9 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                     <ConfidenceBar value={result.top1[0].hitRate} lower={result.top1[0].ciLower} upper={result.top1[0].ciUpper} />
                   </div>
                   <div className="mt-3 text-sm text-slate-300 flex flex-wrap gap-4 font-mono">
-                    <span>Fair Odds (Worst Case): <strong className="text-amber-300">{result.top1[0].fairOddsWorst.toFixed(2)}</strong></span>
-                    <span>MQS: <strong className="text-slate-100">{result.top1[0].mqs.toFixed(1)}/10</strong></span>
-                    <span>Disagreement Index: <strong className="text-slate-100">{(result.top1[0].disagreementIndex * 100).toFixed(1)}%</strong></span>
+                    <span>Model Fair Odds (Point Estimate): <strong className="text-amber-300">{result.top1[0].fairOdds?.toFixed(2) ?? "—"}</strong></span>
+                    <span>Empirical quality grade: <strong className="text-slate-100">{result.top1[0].grade === "UNRATED" ? "Not rated" : result.top1[0].grade}</strong></span>
+                    <span>Empirical confidence interval: <strong className="text-slate-100">{result.top1[0].uncertaintyStatus === "empirical" ? "Available" : "Not available"}</strong></span>
                   </div>
                 </div>
               </Section>
@@ -1102,16 +1101,6 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                 </div>
               </Section>
             )}
-
-            {/* Safe / Ultra-Safe Modes */}
-            <div id="sec-safe-modes" className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              <Section title="SAFE MODE" subtitle="Hit Rate > 80% · DI < 8% · Tight CI">
-                {result.safeMode.length ? <MarketTable markets={result.safeMode} /> : <Empty />}
-              </Section>
-              <Section title="ULTRA-SAFE MODE" subtitle="Hit Rate > 93% · CI-Lower > 88%">
-                {result.ultraSafe.length ? <MarketTable markets={result.ultraSafe} /> : <Empty />}
-              </Section>
-            </div>
 
             {/* Lineups & H2H */}
             <div id="sec-lineups" className="space-y-4">
@@ -1280,7 +1269,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
 
             {/* Calibration & Rejections */}
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              <Section title="REJECTED MARKETS" subtitle="Grade D (entropy/disagreement penalties)">
+              <Section title="REJECTED MARKETS" subtitle="Rejected by point-probability entropy or minimum data-completeness gate">
                 {result.rejected.length ? (
                   <div className="grid grid-cols-1 gap-1.5 max-h-60 overflow-y-auto pr-1">
                     {result.rejected.map((m) => (

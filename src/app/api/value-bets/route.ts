@@ -92,7 +92,9 @@ function safeNumber(value: unknown, fallback = 0): number {
 }
 
 // ─── GET: fetch all value bets with performance stats ─────────────────────────
-export async function GET() {
+export async function GET(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   try {
     const bets = await db.select().from(valueBetLog).orderBy(desc(valueBetLog.createdAt)).limit(200);
 

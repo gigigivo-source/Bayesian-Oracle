@@ -1,13 +1,16 @@
 import { db } from "@/db";
-import { performanceLog, rankingForecastSnapshots, savedSlips, dailyPicks } from "@/db/schema";
+import { accumulatorPerformance, performanceLog, rankingForecastSnapshots, savedSlips, dailyPicks } from "@/db/schema";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { requireAppAuth } from "@/lib/apiAuth";
 import { dedupeMatchRows, RANKING_MODES } from "@/lib/performance/modeAnalytics";
 import { verifiedActualScore } from "@/lib/performance/resultState";
 import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   try {
     // Only verified pre-kickoff, feature-less A/B/C/D snapshots feed the
     // ranking accuracy dashboard. Fetch enough rows to recover 100 distinct
@@ -186,7 +189,8 @@ export async function GET() {
       recentMatches:  [],
       leagueBreakdown: [],
       accumulatorPerformance: {
-        total: 0, won: 0, lost: 0, pending: 0, roi: 0, winRate: 0, slips: [],
+        total: 0, won: 0, lost: 0, void: 0, pending: 0, roi: null, winRate: null,
+        totalStaked: 0, totalReturns: 0, totalPnl: 0, slips: [],
       },
     });
   }
@@ -201,50 +205,83 @@ async function getAccaPerformance() {
       .from(savedSlips)
       .orderBy(desc(savedSlips.createdAt))
       .limit(100);
+    const auditRows = slips.length > 0
+      ? await db.select().from(accumulatorPerformance)
+          .where(inArray(accumulatorPerformance.slipId, slips.map((slip) => slip.id)))
+      : [];
+    const auditBySlipId = new Map(auditRows.map((row) => [row.slipId, row]));
 
     function calcStats(filtered: typeof slips) {
-      const won     = filtered.filter((s) => s.status === "won");
-      const lost    = filtered.filter((s) => s.status === "lost");
+      const won = filtered.filter((s) => s.status === "won");
+      const lost = filtered.filter((s) => s.status === "lost");
+      const voids = filtered.filter((s) => s.status === "void");
       const pending = filtered.filter((s) => s.status === "pending");
+      const performanceSettled = filtered.filter((s) => s.status === "won" || s.status === "lost");
       const settled = won.length + lost.length;
-      const totalStaked   = filtered
-        .filter((s) => s.status !== "pending")
-        .reduce((sum, s) => sum + (s.stake ?? 10), 0);
-      const totalReturns  = won
-        .reduce((sum, s) => sum + (s.stake ?? 10) * (s.combinedOdds ?? 1), 0);
+      const totalStaked = performanceSettled.reduce((sum, slip) => sum + (slip.stake ?? 10), 0);
+      const totalReturns = won.reduce((sum, slip) => {
+        const audit = auditBySlipId.get(slip.id);
+        return sum + (audit?.returnAmount ?? (slip.stake ?? 10) * (audit?.combinedOdds ?? slip.combinedOdds ?? 1));
+      }, 0);
+      const totalPnl = performanceSettled.reduce((sum, slip) => {
+        const audit = auditBySlipId.get(slip.id);
+        const stake = slip.stake ?? 10;
+        const pnl = audit?.pnl ?? (slip.status === "won"
+          ? (audit?.returnAmount ?? stake * (audit?.combinedOdds ?? slip.combinedOdds ?? 1)) - stake
+          : -stake);
+        return sum + pnl;
+      }, 0);
       return {
-        total:        filtered.length,
-        won:          won.length,
-        lost:         lost.length,
-        pending:      pending.length,
+        total: filtered.length,
+        won: won.length,
+        lost: lost.length,
+        void: voids.length,
+        pending: pending.length,
         settled,
-        winRate:      settled > 0 ? (won.length / settled) * 100 : 0,
-        roi:          totalStaked > 0 ? ((totalReturns - totalStaked) / totalStaked) * 100 : 0,
+        winRate: settled > 0 ? (won.length / settled) * 100 : null,
+        roi: totalStaked > 0 ? (totalPnl / totalStaked) * 100 : null,
         totalStaked,
         totalReturns,
-        slips: filtered.slice(0, 20).map((s) => ({
-          id:              s.id,
-          name:            s.name,
-          type:            s.slipType,
-          legs:            (s.picks as unknown[]).length,
-          odds:            s.combinedOdds,
-          prob:            s.combinedProb,
-          stake:           s.stake,
-          status:          s.status,
-          potentialReturn: (s.stake ?? 10) * (s.combinedOdds ?? 1),
-        })),
+        totalPnl,
+        slips: filtered.slice(0, 20).map((slip) => {
+          const audit = auditBySlipId.get(slip.id);
+          const stake = slip.stake ?? 10;
+          const savedOdds = audit?.combinedOdds ?? slip.combinedOdds ?? 1;
+          const effectiveOdds = audit && (audit.status === "won" || audit.status === "void")
+            ? audit.combinedOdds
+            : null;
+          const payoutOdds = effectiveOdds ?? savedOdds;
+          const actualReturn = audit?.returnAmount ?? (slip.status === "won" ? stake * payoutOdds : null);
+          const pnl = audit?.pnl ?? (slip.status === "won"
+            ? (actualReturn ?? stake * payoutOdds) - stake
+            : slip.status === "lost" ? -stake : null);
+          return {
+            id: slip.id,
+            name: slip.name,
+            type: slip.slipType,
+            legs: Array.isArray(slip.picks) ? slip.picks.length : 0,
+            odds: effectiveOdds ?? savedOdds,
+            effectiveOdds,
+            prob: slip.combinedProb,
+            stake: slip.stake,
+            status: slip.status,
+            potentialReturn: stake * (slip.combinedOdds ?? 1),
+            actualReturn,
+            pnl,
+          };
+        }),
       };
     }
 
     return {
-      all:     calcStats(slips),
+      all: calcStats(slips),
       highHit: calcStats(slips.filter((s) => s.slipType === "highhit")),
-      value:   calcStats(slips.filter((s) => s.slipType === "value")),
+      value: calcStats(slips.filter((s) => s.slipType === "value")),
     };
   } catch {
     const empty = {
-      total: 0, won: 0, lost: 0, pending: 0, settled: 0,
-      roi: 0, winRate: 0, totalStaked: 0, totalReturns: 0, slips: [],
+      total: 0, won: 0, lost: 0, void: 0, pending: 0, settled: 0,
+      roi: null, winRate: null, totalStaked: 0, totalReturns: 0, totalPnl: 0, slips: [],
     };
     return { all: empty, highHit: empty, value: empty };
   }

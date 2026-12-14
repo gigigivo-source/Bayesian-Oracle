@@ -93,8 +93,13 @@ const CONCURRENCY = 8;
  * ceiling is only ever approached once per cold start.
  */
 const REALDATA_TIMEOUT_MS = 60_000;
-/** Hit-rate threshold that flips the "Likely Guaranteed" flag. */
-export const GUARANTEED_HIT_RATE = 0.95;
+/** Model hit-rate threshold for the non-guarantee "High Probability" label. */
+export const HIGH_PROBABILITY_HIT_RATE = 0.8;
+
+/** Return true only for a finite model hit rate at or above the display threshold. */
+export function isHighProbabilityHitRate(hitRate: number): boolean {
+  return Number.isFinite(hitRate) && hitRate >= HIGH_PROBABILITY_HIT_RATE;
+}
 /** Finished matches behind each Bzzoiro rolling xG average. */
 const Xg_LAST_N = 5;
 
@@ -148,8 +153,8 @@ export interface First5Market {
   /** Dual-outcome payload — both sides are always populated. */
   yes: First5OutcomeSide;
   no: First5OutcomeSide;
-  /** True when either side has hit rate ≥ 95%. */
-  isGuaranteed: boolean;
+  /** True when the selected side's model hit rate is at least 80%; not a guarantee. */
+  isHighProbability: boolean;
   confidence: Confidence;
   /** λ for the 5-minute window. */
   expectedInWindow: number;
@@ -257,6 +262,27 @@ function toTimestamp(value: unknown): number {
   return NaN;
 }
 
+/** Keep previously persisted JSON responses aligned with the current API contract. */
+function normalizeCachedFirst5Response(response: First5MinutesResponse): First5MinutesResponse {
+  if (!Array.isArray(response.matches)) return response;
+  return {
+    ...response,
+    matches: response.matches.map((match) => ({
+      ...match,
+      markets: Array.isArray(match.markets)
+        ? match.markets.map((market) => {
+            const normalized = {
+              ...market,
+              isHighProbability: isHighProbabilityHitRate(market.hitRate),
+            } as First5Market & { isGuaranteed?: unknown };
+            delete normalized.isGuaranteed;
+            return normalized;
+          })
+        : [],
+    })),
+  };
+}
+
 /**
  * Read the persisted scan response (cache_key = 'default'). Returns the body
  * when it is inside the stored TTL. The generatedAt guard also enforces the
@@ -295,7 +321,7 @@ async function readDbCache(): Promise<First5MinutesResponse | null> {
     if (ageMs >= generatedTtlMs) return null;
 
     console.info(`[First5] DB cache HIT (age: ${formatAge(ageMs)})`);
-    return parsed;
+    return normalizeCachedFirst5Response(parsed);
   } catch (error) {
     console.warn(`[First5] DB cache READ failed: ${error instanceof Error ? error.message : String(error)}`);
     return null;
@@ -810,7 +836,7 @@ export function atLeastOne(lambda: number): number {
  *   LOW    < 60%
  */
 export function confidenceFor(probability: number): Confidence {
-  if (probability >= 0.8) return "HIGH";
+  if (probability >= HIGH_PROBABILITY_HIT_RATE) return "HIGH";
   if (probability >= 0.6) return "MEDIUM";
   return "LOW";
 }
@@ -1056,7 +1082,7 @@ function buildMarket(
     fairOdds: selected.fairOdds,
     yes,
     no,
-    isGuaranteed: yes.hitRate >= GUARANTEED_HIT_RATE || no.hitRate >= GUARANTEED_HIT_RATE,
+    isHighProbability: isHighProbabilityHitRate(selected.hitRate),
     confidence: selected.confidence,
     expectedInWindow: round(lambdaWindow),
     expectedPerMatch: round(perMatch, 2),

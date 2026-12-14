@@ -173,9 +173,12 @@ export function MarketTile({ market }: { market: First5Market }) {
           >
             📊 {market.dataSourceDetail || market.statsSource}
           </span>
-          {market.isGuaranteed && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-amber-300/50 bg-gradient-to-r from-amber-400/30 to-yellow-300/20 px-2 py-0.5 text-[9px] font-extrabold uppercase tracking-wider text-amber-200 shadow-[0_0_14px_rgba(251,191,36,0.45)] motion-safe:animate-pulse">
-              ⚡ 🔥 Likely Guaranteed
+          {market.isHighProbability && (
+            <span
+              title="The model estimates an 80% or higher hit rate for the selected outcome. This is not a guarantee."
+              className="inline-flex items-center gap-1 rounded-full border border-amber-300/50 bg-gradient-to-r from-amber-400/30 to-yellow-300/20 px-2 py-0.5 text-[9px] font-extrabold uppercase tracking-wider text-amber-200 shadow-[0_0_14px_rgba(251,191,36,0.45)] motion-safe:animate-pulse"
+            >
+              ⚡ High Probability
             </span>
           )}
         </div>

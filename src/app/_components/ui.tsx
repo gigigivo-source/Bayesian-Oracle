@@ -219,12 +219,14 @@ export function GradeBadge({ grade }: { grade: string }) {
     HIGH:   "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
     MEDIUM: "bg-amber-500/20 text-amber-300 border-amber-500/40",
     LOW:    "bg-rose-500/20 text-rose-300 border-rose-500/40",
+    UNRATED: "bg-slate-500/15 text-slate-300 border-slate-500/30",
   };
-  // Map legacy grades to letters for display
-  const label = grade === "HIGH" ? "A" : grade === "MEDIUM" ? "B" : grade === "LOW" ? "C" : grade;
+  // Map legacy grades to letters for display; UNRATED is deliberately neutral.
+  const label = grade === "HIGH" ? "A" : grade === "MEDIUM" ? "B" : grade === "LOW" ? "C" : grade === "UNRATED" ? "N/A" : grade;
   return (
     <span
-      className={`inline-flex h-5 w-5 items-center justify-center rounded border text-[11px] font-bold ${
+      title={grade === "UNRATED" ? "No empirical uncertainty grade is available" : undefined}
+      className={`inline-flex ${grade === "UNRATED" ? "px-1.5" : "h-5 w-5"} items-center justify-center rounded border text-[10px] font-bold ${
         colors[grade] ?? colors.D
       }`}
     >
@@ -239,8 +241,8 @@ export function ConfidenceBar({
   upper,
 }: {
   value: number;
-  lower?: number;
-  upper?: number;
+  lower?: number | null;
+  upper?: number | null;
 }) {
   const finiteValue = typeof value === "number" && Number.isFinite(value)
     ? Math.min(1, Math.max(0, value))
@@ -267,7 +269,10 @@ export function ConfidenceBar({
     ? rawMargin
     : null;
   return (
-    <span className={`font-mono text-xs ${hue}`}>
+    <span
+      title={margin === null ? "Model point estimate; no empirical confidence interval is available." : undefined}
+      className={`font-mono text-xs ${hue}`}
+    >
       {bars} {pct(finiteValue)}
       {margin !== null ? ` ± ${formatStat(margin, 1, "—")}%` : ""}
     </span>
@@ -328,7 +333,7 @@ export function MarketTable({
                   <div className="font-bold text-amber-300 mb-1 font-mono">1. WHY QUALIFIED</div>
                   <p className="text-slate-300 leading-relaxed text-[11px]">
                     {m.explanation?.whyQualified ??
-                      "Passed 5-step gate with low agent disagreement & tight Wilson score CI."}
+                      "Model-estimated probability; no empirical confidence interval or market-specific grade is available."}
                   </p>
                 </div>
                 <div className="rounded-lg border border-slate-700 p-2.5">
@@ -354,17 +359,17 @@ export function MarketTable({
 
               <div className="mt-2.5 flex items-center justify-between text-[11px] font-mono text-slate-500 pt-2 border-t border-slate-700">
                 <span>
-                  Fair Odds Worst:{" "}
-                  <strong className="text-slate-300">{formatFixed(m.fairOddsWorst, 2)}</strong>
+                  Model Fair Odds (Point Estimate):{" "}
+                  <strong className="text-slate-300">{formatFixed(m.fairOdds, 2)}</strong>
                 </span>
                 <span>
-                  MQS Score:{" "}
-                  <strong className="text-slate-300">{formatFixed(m.mqs, 1)}/10</strong>
+                  Empirical Quality Score:{" "}
+                  <strong className="text-slate-300">{m.mqs === null ? "Not rated" : `${formatFixed(m.mqs, 1)}/10`}</strong>
                 </span>
                 <span>
-                  Disagreement Index:{" "}
+                  Ensemble Disagreement:{" "}
                   <strong className="text-slate-300">
-                    {formatPercentPoints(m.disagreementIndex)}
+                    {m.disagreementIndex === null ? "Not measured" : formatPercentPoints(m.disagreementIndex)}
                   </strong>
                 </span>
               </div>
@@ -385,9 +390,9 @@ export function MarketTable({
               <tr>
                 <th className="px-3 py-2.5">Market &amp; Rationale</th>
                 <th className="px-3 py-2.5">Pick</th>
-                <th className="px-3 py-2.5">Hit Rate (90% CI)</th>
-                <th className="px-3 py-2.5 text-right">Fair Odds</th>
-                <th className="px-3 py-2.5 text-right">MQS</th>
+                <th className="px-3 py-2.5">Model Probability (Point Estimate)</th>
+                <th className="px-3 py-2.5 text-right">Model Fair Odds</th>
+                <th className="px-3 py-2.5 text-right">Model Quality</th>
                 <th className="px-3 py-2.5 text-center">Grade</th>
               </tr>
             </thead>
@@ -422,15 +427,15 @@ export function MarketTable({
                   <td className="px-3 py-2.5">
                     <div className="font-bold font-mono text-emerald-300">{pct(m.hitRate)}</div>
                     <div className="text-[11px] font-mono text-slate-500">
-                      [{pct(m.ciLower)} – {pct(m.ciUpper)}]
+                      No empirical interval
                     </div>
                   </td>
                   <td className="px-3 py-2.5 text-right font-mono text-slate-200 font-bold">
-                    {formatFixed(m.fairOddsWorst, 2)}
-                    <span className="text-[10px] text-slate-500 font-normal"> (worst)</span>
+                    {formatFixed(m.fairOdds, 2)}
+                    <span className="text-[10px] text-slate-500 font-normal"> (point estimate)</span>
                   </td>
                   <td className="px-3 py-2.5 text-right font-mono text-slate-300">
-                    {formatFixed(m.mqs, 1)}
+                    {m.mqs === null ? "Not rated" : formatFixed(m.mqs, 1)}
                   </td>
                   <td className="px-3 py-2.5 text-center">
                     <GradeBadge grade={m.grade} />

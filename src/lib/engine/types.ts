@@ -5,7 +5,7 @@ import type { CorrectScoreGrid } from "./markets";
 
 // ─── Primitive aliases ────────────────────────────────────────────────────────
 
-export type Grade = "A" | "B" | "C" | "D";
+export type Grade = "A" | "B" | "C" | "D" | "UNRATED";
 
 /** Letter-grade alias used by UI badge components */
 export type MarketGrade = Grade;
@@ -42,7 +42,7 @@ export interface LockedMatchObject {
 // ─── Market explanation (3-part rationale) ────────────────────────────────────
 
 export interface PickExplanation {
-  /** E.g. "Passed Poisson validation, DI 2.1% < 5%, MQS 9.4/10, Wilson CI [96.2%–99.1%]" */
+  /** Why the market remains eligible; does not imply empirical calibration. */
   whyQualified:        string;
   /** E.g. "Arsenal xG 2.45 vs Coventry GA 1.67/90 yields λ=2.45 home goals expectation." */
   whySelectedForMatch: string;
@@ -61,20 +61,22 @@ export interface Market {
   family:            string;
   selection:         string;
   hitRate:           number;
-  ciLower:           number;
-  ciUpper:           number;
-  ciWidth:           number;
-  // Odds — both old and new fields kept so all callers work
-  fairOddsBest:      number;   // 1 / ciUpper (best-case odds)
-  fairOddsWorst:     number;   // 1 / ciLower (worst-case odds)
-  fairOdds?:         number;   // 1 / hitRate (legacy point estimate)
+  /** Legacy interval fields stay present but are null until empirically estimated. */
+  ciLower:           number | null;
+  ciUpper:           number | null;
+  ciWidth:           number | null;
+  uncertaintyStatus?: "not_empirically_calibrated" | "empirical";
+  // Point-estimate fair odds are not bookmaker prices or interval bounds.
+  fairOddsBest:      number | null;
+  fairOddsWorst:     number | null;
+  fairOdds?:         number;   // 1 / hitRate point estimate
   marketOdds?:       number;   // bookmaker odds if available
   valueEdge?:        number;   // oracle prob − book implied prob
   kelly?:            number;   // fractional Kelly stake
-  mqs:               number;   // market quality score 0..10
+  mqs:               number | null;
   grade:             Grade;
   confidence:        "HIGH" | "MEDIUM" | "LOW";
-  disagreementIndex: number;
+  disagreementIndex: number | null;
   rejected:          boolean;
   rejectReason?:     string;
   niche:             boolean;

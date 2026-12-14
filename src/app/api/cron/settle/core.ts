@@ -62,6 +62,7 @@ import { captureError } from "@/lib/monitoring";
 import { evaluateFinishedMatch } from "@/lib/engine";
 import { toMode } from "@/lib/performance/modeAnalytics";
 import { verifiedActualScore } from "@/lib/performance/resultState";
+import { settleAccumulatorOutcomes } from "@/lib/settlement/accumulator";
 import { runOracleWithStandings } from "@/lib/engine/oracle";
 import type { RankingMode } from "@/lib/engine/selector";
 import { LEAGUE_MAP } from "@/lib/leagues";
@@ -901,46 +902,74 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
   for (const slip of queues.accumulators) {
     try {
       if (!Array.isArray(slip.picks) || slip.picks.length === 0) { pass.stillPending++; continue; }
-      interface Leg { fixtureId?: string; leagueSlug?: string; matchLabel?: string; date?: string; marketName?: string; selection?: string }
+      interface Leg {
+        fixtureId?: string; leagueSlug?: string; matchLabel?: string; date?: string;
+        marketName?: string; selection?: string; odds?: number | string; outcome?: string;
+      }
       const legs = slip.picks as Leg[];
-
-      let allSettled = true;
-      let allHit     = true;
-      const evaluated: Array<{ outcome: string; push?: boolean }> = [];
+      const evaluated: Array<{
+        leg: Leg;
+        outcome: "won" | "lost" | "void" | "pending";
+        odds?: number | string;
+        push: boolean;
+        result?: MatchResult | null;
+      }> = [];
       const legLabels: string[] = [];
 
       for (const leg of legs) {
-        if (!leg?.fixtureId || !leg?.leagueSlug) { allSettled = false; continue; }
+        if (!leg?.fixtureId || !leg?.leagueSlug) {
+          const evaluation = { outcome: "pending" as const, push: false };
+          countMarket(null, evaluation);
+          evaluated.push({ leg, outcome: evaluation.outcome, odds: leg?.odds, push: false });
+          legLabels.push(`${leg?.matchLabel ?? "Unknown match"} · ${(leg?.marketName ?? "Unknown market").trim()}: PENDING`);
+          continue;
+        }
         const result = await resolve(leg.fixtureId, leg.leagueSlug, leg.matchLabel ?? "", leg.date ?? "");
-        if (!result) { allSettled = false; continue; }
+        if (!result) {
+          const evaluation = { outcome: "pending" as const, push: false };
+          countMarket(null, evaluation);
+          evaluated.push({ leg, outcome: evaluation.outcome, odds: leg.odds, push: false });
+          legLabels.push(`${leg.matchLabel ?? "Unknown match"} · ${(leg.marketName ?? "Unknown market").trim()}: PENDING`);
+          continue;
+        }
         const stats = await resolveStats(result);
         const evaluation = evaluateLegDetailed({ marketName: leg.marketName, selection: leg.selection }, result, stats);
         countMarket(result, evaluation);
         legLabels.push(
           `${(leg.matchLabel ?? `${result.homeName} vs ${result.awayName}`)} · ${(leg.marketName ?? "Unknown market").trim()}: ${settlementStatusLabel(evaluation)}`,
         );
-        evaluated.push({ outcome: evaluation.outcome, push: evaluation.push });
-        if (evaluation.outcome === "pending") allSettled = false;
-        if (evaluation.outcome === "lost") allHit = false;
+        evaluated.push({ leg, outcome: evaluation.outcome, odds: leg.odds, push: evaluation.push, result });
       }
       logMarkets(`Slip #${slip.id}`, legLabels);
-      if (!allSettled || evaluated.length !== legs.length) { pass.stillPending++; continue; }
 
-      const wonLegs  = evaluated.filter((l) => l.outcome === "won").length;
-      const lostLegs = evaluated.filter((l) => l.outcome === "lost").length;
-      const voidLegs = evaluated.filter((l) => l.outcome === "void").length;
-      const stake = slip.stake ?? 0;
-      const status = allHit ? "won" as const : "lost" as const;
-      const returnAmount = status === "won" ? stake * slip.combinedOdds : 0;
+      const decision = settleAccumulatorOutcomes({
+        legs: evaluated.map(({ outcome, odds }) => ({ outcome, odds })),
+        combinedOdds: slip.combinedOdds,
+        stake: slip.stake,
+      });
+      if (decision.kind === "pending") { pass.stillPending++; continue; }
+      if (decision.kind === "manual_review") {
+        console.warn(`[Settle] Slip #${slip.id} requires manual review (${decision.reason}); left pending.`);
+        pass.stillPending++;
+        continue;
+      }
+
+      const { status, wonLegs, lostLegs, voidLegs, effectiveOdds, stake, returnAmount, pnl } = decision;
       const changed = await settleAccumulator(slip, {
-        status, wonLegs, lostLegs, voidLegs,
-        returnAmount, pnl: returnAmount - stake,
-        legResults: legs,
+        status, wonLegs, lostLegs, voidLegs, effectiveOdds, stake,
+        returnAmount, pnl,
+        legResults: evaluated.map(({ leg, outcome, result }) => ({
+          ...leg,
+          outcome,
+          finalScore: result ? `${result.homeScore}-${result.awayScore}` : undefined,
+        })),
       });
       if (changed) {
         pass.accumulators++;
         recordResolved(slip.leagueSlug);
-        if (status === "won") pass.won++; else pass.lost++;
+        if (status === "won") pass.won++;
+        else if (status === "lost") pass.lost++;
+        else pass.void++;
       }
     } catch {
       pass.failed++;

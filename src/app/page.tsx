@@ -18,6 +18,7 @@ import {
 
 import { FixtureCard, formatUtcDate, useUtcClock, utcDateKey } from "./_components/ui";
 import { ErrorBoundary } from "./_components/ErrorBoundary";
+import { AuthRequiredNotice } from "./_components/AuthRequiredNotice";
 import { InstallBanner } from "./_components/InstallBanner";
 
 // The match modal is ~1,300 lines of markup + the whole engine type surface and
@@ -1814,12 +1815,23 @@ function ValueBetsPage() {
   const [stats, setStats]         = useState<ValueBetStats | null>(null);
   const [loading, setLoading]     = useState(true);
   const [verifying, setVerifying] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
   const [verifyResult, setVerifyResult] = useState<{ settled: number; won: number; lost: number; totalPnl: number } | null>(null);
 
   // Fetch-only: all state updates happen asynchronously in the promise chain
   // (initial `loading` already defaults to true).
   const load = useCallback(() => {
-    fetch("/api/value-bets").then(r => r.json()).then((d: { bets: ValueBet[]; stats: ValueBetStats }) => {
+    setAuthRequired(false);
+    fetch("/api/value-bets").then((r) => {
+      if (r.status === 401) {
+        setAuthRequired(true);
+        setBets([]);
+        setStats(null);
+        throw new Error("Authorization required");
+      }
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    }).then((d: { bets: ValueBet[]; stats: ValueBetStats }) => {
       setBets(d.bets ?? []); setStats(d.stats ?? null);
     }).catch(() => {}).finally(() => setLoading(false));
   }, []);
@@ -1830,6 +1842,7 @@ function ValueBetsPage() {
     setVerifying(true);
     try {
       const res = await fetch("/api/value-bets/verify", { method: "POST" });
+      if (res.status === 401) { setAuthRequired(true); return; }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json() as { settled: number; won: number; lost: number; totalPnl: number };
       setVerifyResult(d);
@@ -1843,6 +1856,7 @@ function ValueBetsPage() {
   }
 
   if (loading) return <LoadingGrid label="Loading value bet tracker…" />;
+  if (authRequired) return <AuthRequiredNotice onRetry={() => { setLoading(true); load(); }} />;
 
   return (
     <div className="space-y-6">
@@ -2344,6 +2358,7 @@ interface PerfData {
 function PerformanceDashboard() {
   const [data, setData]           = useState<PerfData | null>(null);
   const [loading, setLoading]     = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
   const [accuracy, setAccuracy]   = useState<{ cumulative?: { accuracy: number; accuracyPct: string; matches: number; trend: string }; rolling7d?: { accuracyPct: string }; daily?: Array<{ date: string; accuracy: number; matches: number }> } | null>(null);
   const [calibData, setCalibData] = useState<{ families?: Array<{ family: string; observedPct: string; currentCoeff: number; suggestedCoeff: number; action: string; total: number }> } | null>(null);
   const [activeSubTab, setActiveSubTab] = useState<"overview" | "accuracy" | "calibration">("overview");
@@ -2351,18 +2366,32 @@ function PerformanceDashboard() {
 
   const refreshPerformance = useCallback(() => {
     return fetch("/api/performance")
-      .then((r) => r.json())
-      .then((d: PerfData) => setData(d))
+      .then((r) => {
+        if (r.status === 401) {
+          setAuthRequired(true);
+          setData(null);
+          return null;
+        }
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json() as Promise<PerfData>;
+      })
+      .then((d) => {
+        if (d) {
+          setAuthRequired(false);
+          setData(d);
+        }
+      })
       .catch(() => {});
   }, []);
 
   useEffect(() => {
-    fetch("/api/performance").then((r) => r.json()).then((d: PerfData) => setData(d)).catch(() => setData(null)).finally(() => setLoading(false));
+    refreshPerformance().finally(() => setLoading(false));
     fetch("/api/accuracy?days=30").then((r) => r.json()).then(setAccuracy).catch(() => {});
     fetch("/api/calibrate").then((r) => r.json()).then(setCalibData).catch(() => {});
-  }, []);
+  }, [refreshPerformance]);
 
   if (loading) return <LoadingGrid label="Loading performance records..." />;
+  if (authRequired) return <AuthRequiredNotice onRetry={() => { setLoading(true); refreshPerformance().finally(() => setLoading(false)); }} />;
 
   if (!data || data.totalMatches === 0) {
     return (
@@ -2620,7 +2649,7 @@ function PerformanceDashboard() {
           <div className="mb-2 inline-block bg-slate-900 rounded-lg px-3 py-1.5">
             <h3 className="text-sm font-bold text-white">Accumulator Performance</h3>
           </div>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5 mb-3">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-7 mb-3">
             <div className="bg-slate-900 rounded-lg p-3 text-center">
               <div className="text-xl font-extrabold font-mono text-amber-300">{accaPerf.total}</div>
               <div className="text-[10px] text-slate-400">Total Slips</div>
@@ -2634,14 +2663,22 @@ function PerformanceDashboard() {
               <div className="text-[10px] text-slate-400">Lost</div>
             </div>
             <div className="bg-slate-900 rounded-lg p-3 text-center">
-              <div className={`text-xl font-extrabold font-mono ${accaPerf.winRate >= 50 ? "text-emerald-300" : "text-rose-300"}`}>
-                {accaPerf.winRate.toFixed(0)}%
+              <div className="text-xl font-extrabold font-mono text-slate-300">{accaPerf.void}</div>
+              <div className="text-[10px] text-slate-400">Void / Refunded</div>
+            </div>
+            <div className="bg-slate-900 rounded-lg p-3 text-center">
+              <div className="text-xl font-extrabold font-mono text-amber-300">{accaPerf.pending}</div>
+              <div className="text-[10px] text-slate-400">Pending</div>
+            </div>
+            <div className="bg-slate-900 rounded-lg p-3 text-center">
+              <div className={`text-xl font-extrabold font-mono ${accaPerf.winRate === null ? "text-slate-400" : accaPerf.winRate >= 50 ? "text-emerald-300" : "text-rose-300"}`}>
+                {accaPerf.winRate === null ? "—" : `${accaPerf.winRate.toFixed(0)}%`}
               </div>
               <div className="text-[10px] text-slate-400">Win Rate</div>
             </div>
             <div className="bg-slate-900 rounded-lg p-3 text-center">
-              <div className={`text-xl font-extrabold font-mono ${accaPerf.roi >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
-                {accaPerf.roi >= 0 ? "+" : ""}{accaPerf.roi.toFixed(1)}%
+              <div className={`text-xl font-extrabold font-mono ${accaPerf.roi === null ? "text-slate-400" : accaPerf.roi >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                {accaPerf.roi === null ? "—" : `${accaPerf.roi >= 0 ? "+" : ""}${accaPerf.roi.toFixed(1)}%`}
               </div>
               <div className="text-[10px] text-slate-400">ROI</div>
             </div>
@@ -2654,9 +2691,13 @@ function PerformanceDashboard() {
                   <span className="text-slate-400 ml-2">{s.legs} legs | odds {s.odds?.toFixed(2)}</span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="text-slate-400 font-mono">${(s.stake ?? 10).toFixed(0)} → ${s.potentialReturn?.toFixed(2)}</span>
+                  <span className="text-slate-400 font-mono">
+                    ${(s.stake ?? 10).toFixed(0)} → {s.status === "pending" ? `$${s.potentialReturn.toFixed(2)} quoted` : s.actualReturn === null ? "payout unavailable" : `$${s.actualReturn.toFixed(2)} returned`}
+                  </span>
                   <span className={`rounded px-2 py-0.5 text-[10px] font-bold font-mono ${
-                    s.status === "won" ? "bg-emerald-500/20 text-emerald-300" : s.status === "lost" ? "bg-rose-500/20 text-rose-300" : "bg-amber-500/20 text-amber-300"
+                    s.status === "won" ? "bg-emerald-500/20 text-emerald-300" :
+                    s.status === "lost" ? "bg-rose-500/20 text-rose-300" :
+                    s.status === "void" ? "bg-slate-500/20 text-slate-300" : "bg-amber-500/20 text-amber-300"
                   }`}>{s.status.toUpperCase()}</span>
                 </div>
               </div>
@@ -2888,7 +2929,9 @@ interface AccaPick {
   leagueSlug?: string;
   valueEdge?: number;
   bookOdds?: number;
-  outcome?: "HIT" | "MISS" | "PENDING";
+  outcome?: "HIT" | "MISS" | "PUSH" | "VOID" | "PENDING";
+  odds?: number | string;
+  finalScore?: string;
 }
 
 interface Acca {
@@ -2907,16 +2950,19 @@ interface SavedSlip {
   slipType: string;
   picks: AccaPick[];
   combinedOdds: number;
+  effectiveOdds?: number | null;
+  actualReturn?: number | null;
+  pnl?: number | null;
   combinedProb: number;
-  stake: number;
+  stake: number | null;
   status: string;
   createdAt: string;
 }
 
 type AccaStats = {
-  total: number; won: number; lost: number; pending: number; settled: number;
-  winRate: number; roi: number; totalStaked: number; totalReturns: number;
-  slips: Array<{ id: number; name: string; type: string; legs: number; odds: number; prob: number; stake: number | null; status: string; potentialReturn: number }>;
+  total: number; won: number; lost: number; void: number; pending: number; settled: number;
+  winRate: number | null; roi: number | null; totalStaked: number; totalReturns: number; totalPnl: number;
+  slips: Array<{ id: number; name: string; type: string; legs: number; odds: number; prob: number; stake: number | null; status: string; potentialReturn: number; actualReturn: number | null; pnl: number | null }>;
 };
 
 function AccumulatorPage() {
@@ -2927,11 +2973,13 @@ function AccumulatorPage() {
   const [accaMessage, setAccaMessage] = useState<string | null>(null);
   const [accaTab, setAccaTab]           = useState<"highhit" | "value" | "slips" | "performance">("highhit");
   const [savedSlips, setSavedSlips]     = useState<SavedSlip[]>([]);
+  const [authRequired, setAuthRequired] = useState(false);
   const [verifying, setVerifying]       = useState(false);
   const [verifyMsg, setVerifyMsg]       = useState<string | null>(null);
   const [perfData, setPerfData]         = useState<{ all: AccaStats; highHit: AccaStats; value: AccaStats } | null>(null);
 
   const loadAll = useCallback(() => {
+    setAuthRequired(false);
     fetch("/api/accumulator").then(r => r.json()).then((d: {
       accumulators: Acca[];
       totalMatchesAnalysed: number;
@@ -2943,8 +2991,24 @@ function AccumulatorPage() {
       setSourceRejectedMatches(d.sourceRejectedMatches ?? 0);
       setAccaMessage(d.message ?? null);
     }).catch(() => {}).finally(() => setLoading(false));
-    fetch("/api/slips").then(r => r.json()).then((d: { slips: SavedSlip[] }) => setSavedSlips(d.slips ?? [])).catch(() => {});
-    fetch("/api/performance").then(r => r.json()).then((d: { accumulatorPerformance?: { all: AccaStats; highHit: AccaStats; value: AccaStats } }) => {
+    fetch("/api/slips").then((r) => {
+      if (r.status === 401) {
+        setAuthRequired(true);
+        setSavedSlips([]);
+        throw new Error("Authorization required");
+      }
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    }).then((d: { slips: SavedSlip[] }) => setSavedSlips(d.slips ?? [])).catch(() => {});
+    fetch("/api/performance").then((r) => {
+      if (r.status === 401) {
+        setAuthRequired(true);
+        setPerfData(null);
+        throw new Error("Authorization required");
+      }
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    }).then((d: { accumulatorPerformance?: { all: AccaStats; highHit: AccaStats; value: AccaStats } }) => {
       setPerfData(d.accumulatorPerformance ?? null);
     }).catch(() => {});
   }, []);
@@ -2998,10 +3062,16 @@ function AccumulatorPage() {
   const pendingSlips  = savedSlips.filter(s => s.status === "pending");
   const wonSlips      = savedSlips.filter(s => s.status === "won");
   const lostSlips     = savedSlips.filter(s => s.status === "lost");
-  const totalStaked   = savedSlips.filter(s => s.status !== "pending").reduce((s, r) => s + (r.stake ?? 10), 0);
-  const totalReturns  = wonSlips.reduce((s, r) => s + (r.stake ?? 10) * (r.combinedOdds ?? 1), 0);
-  const overallPnl    = totalReturns - totalStaked;
-  const winRate       = (wonSlips.length + lostSlips.length) > 0 ? (wonSlips.length / (wonSlips.length + lostSlips.length)) * 100 : 0;
+  const voidSlips     = savedSlips.filter(s => s.status === "void");
+  const performanceSlips = savedSlips.filter(s => s.status === "won" || s.status === "lost");
+  const overallPnl = performanceSlips.length > 0
+    ? performanceSlips.reduce((sum, r) => sum + (r.pnl ?? (r.status === "won"
+      ? (r.actualReturn ?? (r.stake ?? 10) * (r.effectiveOdds ?? r.combinedOdds ?? 1)) - (r.stake ?? 10)
+      : -(r.stake ?? 10))), 0)
+    : null;
+  const winRate = (wonSlips.length + lostSlips.length) > 0
+    ? (wonSlips.length / (wonSlips.length + lostSlips.length)) * 100
+    : null;
 
   if (loading) return <LoadingGrid label="Scanning upcoming matches…" />;
 
@@ -3022,8 +3092,9 @@ function AccumulatorPage() {
               <span className="text-slate-400">Pending: <strong className="text-amber-300">{pendingSlips.length}</strong></span>
               <span className="text-slate-400">Won: <strong className="text-emerald-300">{wonSlips.length}</strong></span>
               <span className="text-slate-400">Lost: <strong className="text-rose-300">{lostSlips.length}</strong></span>
-              <span className="text-slate-400">Win Rate: <strong className={winRate >= 50 ? "text-emerald-300" : "text-rose-300"}>{winRate.toFixed(0)}%</strong></span>
-              <span className="text-slate-400">P&L: <strong className={overallPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{overallPnl >= 0 ? "+" : ""}${overallPnl.toFixed(2)}</strong></span>
+              <span className="text-slate-400">Refunded: <strong className="text-slate-300">{voidSlips.filter(s => s.actualReturn !== null && s.actualReturn !== undefined).length}</strong></span>
+              <span className="text-slate-400">Win Rate: <strong className={winRate === null ? "text-slate-400" : winRate >= 50 ? "text-emerald-300" : "text-rose-300"}>{winRate === null ? "—" : `${winRate.toFixed(0)}%`}</strong></span>
+              <span className="text-slate-400">P&L: <strong className={overallPnl === null ? "text-slate-400" : overallPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{overallPnl === null ? "—" : `${overallPnl >= 0 ? "+" : ""}$${overallPnl.toFixed(2)}`}</strong></span>
             </div>
           )}
         </div>
@@ -3086,7 +3157,9 @@ function AccumulatorPage() {
       {/* ── MY SLIPS ── */}
       {accaTab === "slips" && (
         <div className="space-y-3">
-          {savedSlips.length === 0 ? (
+          {authRequired ? (
+            <AuthRequiredNotice onRetry={loadAll} />
+          ) : savedSlips.length === 0 ? (
             <div className="bg-slate-900 rounded-lg p-10 text-center">
               <div className="text-2xl mb-3">📋</div>
               <div className="text-sm font-bold text-slate-300 mb-2">No slips tracked yet</div>
@@ -3103,14 +3176,17 @@ function AccumulatorPage() {
       {/* ── PERFORMANCE ── */}
       {accaTab === "performance" && (
         <div className="space-y-6">
+          {authRequired ? <AuthRequiredNotice onRetry={loadAll} /> : (
+            <>
           {/* Stats grid */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             {[
               { label: "Total Slips",  val: String(savedSlips.length),          color: "text-white" },
               { label: "Won",          val: String(wonSlips.length),            color: "text-emerald-300" },
               { label: "Lost",         val: String(lostSlips.length),           color: "text-rose-300" },
-              { label: "Win Rate",     val: `${winRate.toFixed(0)}%`,           color: winRate >= 50 ? "text-emerald-300" : "text-rose-300" },
-              { label: "P&L",          val: `${overallPnl >= 0 ? "+" : ""}$${overallPnl.toFixed(2)}`, color: overallPnl >= 0 ? "text-emerald-300" : "text-rose-300" },
+              { label: "Void / Refunded", val: String(voidSlips.length),        color: "text-slate-300" },
+              { label: "Win Rate",     val: winRate === null ? "—" : `${winRate.toFixed(0)}%`, color: winRate === null ? "text-slate-400" : winRate >= 50 ? "text-emerald-300" : "text-rose-300" },
+              { label: "P&L",          val: overallPnl === null ? "—" : `${overallPnl >= 0 ? "+" : ""}$${overallPnl.toFixed(2)}`, color: overallPnl === null ? "text-slate-400" : overallPnl >= 0 ? "text-emerald-300" : "text-rose-300" },
             ].map((c) => (
               <div key={c.label} className="bg-slate-900 rounded-lg p-3 text-center border border-slate-700">
                 <div className={`text-xl font-extrabold font-mono ${c.color}`}>{c.val}</div>
@@ -3139,6 +3215,8 @@ function AccumulatorPage() {
               Performance data builds automatically as slips are verified after matches.
             </div>
           )}
+            </>
+          )}
         </div>
       )}
     </div>
@@ -3158,9 +3236,15 @@ function SavedSlipCard({
   const misses  = picks.filter(p => p.outcome === "MISS").length;
   const pending = picks.filter(p => !p.outcome || p.outcome === "PENDING").length;
   const allSettled = pending === 0 && picks.length > 0;
+  const hasAuditedEffectiveOdds = slip.effectiveOdds !== null && slip.effectiveOdds !== undefined;
+  const effectiveOdds = hasAuditedEffectiveOdds ? slip.effectiveOdds! : slip.combinedOdds;
+  const oddsLabel = slip.status === "pending" ? "quoted" : hasAuditedEffectiveOdds ? "effective" : "saved";
+  const actualReturn = slip.actualReturn ?? (slip.status === "won" ? (slip.stake ?? 10) * effectiveOdds : null);
+  const shownPnl = slip.pnl ?? (slip.status === "won" ? (actualReturn ?? 0) - (slip.stake ?? 10) : slip.status === "lost" ? -(slip.stake ?? 10) : null);
 
   const statusColor = slip.status === "won"  ? "border-l-emerald-500" :
                       slip.status === "lost" ? "border-l-rose-500" :
+                      slip.status === "void" ? "border-l-slate-500" :
                                                "border-l-amber-500";
 
   return (
@@ -3171,7 +3255,7 @@ function SavedSlipCard({
           <div>
             <div className="text-sm font-bold text-white">{slip.name}</div>
             <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-              {picks.length} legs · odds {slip.combinedOdds?.toFixed(2)} · {formatUtcDate(slip.createdAt)}
+              {picks.length} legs · {oddsLabel} odds {effectiveOdds?.toFixed(2)} · {formatUtcDate(slip.createdAt)}
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -3191,19 +3275,17 @@ function SavedSlipCard({
             <span className={`rounded px-2 py-0.5 text-[10px] font-bold font-mono ${
               slip.status === "won"     ? "bg-emerald-500/20 text-emerald-300" :
               slip.status === "lost"   ? "bg-rose-500/20 text-rose-300" :
+              slip.status === "void"   ? "bg-slate-500/20 text-slate-300" :
               allSettled               ? "bg-amber-500/20 text-amber-300" :
                                          "bg-slate-700/50 text-slate-400"
             }`}>
-              {slip.status === "won" ? "WON ✓" : slip.status === "lost" ? "LOST ✗" : allSettled ? "SETTLED" : `${pending} PENDING`}
+              {slip.status === "won" ? "WON ✓" : slip.status === "lost" ? "LOST ✗" : slip.status === "void" ? actualReturn === null ? "CANCELLED" : "VOID · REFUNDED" : allSettled ? "SETTLED" : `${pending} PENDING`}
             </span>
-            {/* P&L */}
-            {slip.status === "won" && (
-              <span className="text-xs font-mono text-emerald-300 font-bold">
-                +${((slip.stake ?? 10) * slip.combinedOdds - (slip.stake ?? 10)).toFixed(2)}
+            {/* Realised P&L excludes full-void refunds from win/loss samples. */}
+            {shownPnl !== null && (
+              <span className={`text-xs font-mono font-bold ${shownPnl > 0 ? "text-emerald-300" : shownPnl < 0 ? "text-rose-300" : "text-slate-300"}`}>
+                {shownPnl >= 0 ? "+" : ""}${shownPnl.toFixed(2)}
               </span>
-            )}
-            {slip.status === "lost" && (
-              <span className="text-xs font-mono text-rose-300 font-bold">-${(slip.stake ?? 10).toFixed(2)}</span>
             )}
           </div>
         </div>
@@ -3211,7 +3293,7 @@ function SavedSlipCard({
         {/* Stake editor inline */}
         <div className="mt-2 flex items-center gap-2" onClick={e => e.stopPropagation()}>
           <span className="text-[10px] text-slate-500 font-mono">Stake:</span>
-          {editingStake ? (
+          {editingStake && slip.status === "pending" ? (
             <div className="flex gap-1 items-center">
               <input value={stakeVal} onChange={e => setStakeVal(e.target.value)} type="number" min="1"
                 className="w-16 rounded bg-slate-900 border border-slate-700 px-2 py-0.5 text-xs text-white outline-none font-mono" />
@@ -3219,10 +3301,14 @@ function SavedSlipCard({
                 className={`${ACTION_AMBER} min-w-[44px] px-2 py-0.5 text-[10px]`}>Save</button>
               <button onClick={() => setEditingStake(false)} className={`${OUTLINE_ROSE} min-w-[44px] px-1.5 py-0.5 text-[10px]`}>✕</button>
             </div>
-          ) : (
+          ) : slip.status === "pending" ? (
             <button onClick={() => setEditingStake(true)} className="cursor-pointer select-none text-[10px] text-amber-300 font-mono transition-all duration-200 hover:text-amber-200 active:scale-95">
-              ${slip.stake ?? 10} → ${((slip.stake ?? 10) * slip.combinedOdds).toFixed(2)} · <span className="underline">edit</span>
+              ${slip.stake ?? 10} → ${((slip.stake ?? 10) * effectiveOdds).toFixed(2)} · <span className="underline">edit</span>
             </button>
+          ) : (
+            <span className="text-[10px] text-slate-400 font-mono">
+              Stake ${slip.stake ?? 10} · return {actualReturn === null ? "not audited" : `$${actualReturn.toFixed(2)}`}
+            </span>
           )}
         </div>
       </button>
@@ -3503,16 +3589,27 @@ function BankrollTracker() {
   const [type, setType] = useState("deposit");
   const [accountBalance, setAccountBalance] = useState("");
   const [loading, setLoading] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
 
   // Fetch-only: all state updates happen asynchronously in the promise chain
   // (initial `loading` already defaults to true).
   const load = useCallback(() => {
-    fetch("/api/bankroll").then(r => r.json()).then((d: typeof data) => setData(d)).catch(() => {}).finally(() => setLoading(false));
+    setAuthRequired(false);
+    fetch("/api/bankroll").then((r) => {
+      if (r.status === 401) {
+        setAuthRequired(true);
+        setData(null);
+        throw new Error("Authorization required");
+      }
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    }).then((d: typeof data) => setData(d)).catch(() => {}).finally(() => setLoading(false));
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
   if (loading) return <LoadingGrid label="Loading bankroll..." />;
+  if (authRequired) return <AuthRequiredNotice onRetry={() => { setLoading(true); load(); }} />;
 
   async function submit() {
     if (!amount || !desc) return;
@@ -3877,13 +3974,15 @@ function AccaPerfBlock({ data }: { data: AccaStats }) {
   );
   return (
     <div className="space-y-3">
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-7">
         {[
           { val: String(data.total),                                              label: "Total",    color: "text-amber-300" },
           { val: String(data.won),                                                label: "Won",      color: "text-emerald-300" },
           { val: String(data.lost),                                               label: "Lost",     color: "text-rose-300" },
-          { val: `${data.winRate.toFixed(0)}%`,                                   label: "Win Rate", color: data.winRate >= 50 ? "text-emerald-300" : "text-rose-300" },
-          { val: `${data.roi >= 0 ? "+" : ""}${data.roi.toFixed(1)}%`,           label: "ROI",      color: data.roi >= 0 ? "text-emerald-300" : "text-rose-300" },
+          { val: String(data.void),                                               label: "Void / Refunded", color: "text-slate-300" },
+          { val: String(data.pending),                                            label: "Pending",  color: "text-amber-300" },
+          { val: data.winRate === null ? "—" : `${data.winRate.toFixed(0)}%`,     label: "Win Rate", color: data.winRate === null ? "text-slate-400" : data.winRate >= 50 ? "text-emerald-300" : "text-rose-300" },
+          { val: data.roi === null ? "—" : `${data.roi >= 0 ? "+" : ""}${data.roi.toFixed(1)}%`, label: "ROI", color: data.roi === null ? "text-slate-400" : data.roi >= 0 ? "text-emerald-300" : "text-rose-300" },
         ].map((c) => (
           <div key={c.label} className="bg-slate-900 rounded-lg p-2.5 text-center">
             <div className={`text-lg font-extrabold font-mono ${c.color}`}>{c.val}</div>
@@ -3897,13 +3996,19 @@ function AccaPerfBlock({ data }: { data: AccaStats }) {
             <div key={s.id} className="flex items-center justify-between px-3 py-2 text-xs">
               <div>
                 <span className="text-white font-medium truncate max-w-[200px] inline-block">{s.name}</span>
-                <span className="text-slate-400 ml-2 font-mono">{s.legs ? `${s.legs} legs` : ""}{s.odds ? ` · ${s.odds.toFixed(2)}` : ""}</span>
-              </div>
-              <span className={`rounded px-2 py-0.5 text-[10px] font-bold font-mono ${
-                s.status === "won"     ? "bg-emerald-500/20 text-emerald-300" :
-                s.status === "lost"   ? "bg-rose-500/20 text-rose-300" :
-                                         "bg-amber-500/20 text-amber-300"
-              }`}>{s.status.toUpperCase()}</span>
+                  <span className="text-slate-400 ml-2 font-mono">{s.legs ? `${s.legs} legs` : ""}{s.odds ? ` · odds ${s.odds.toFixed(2)}` : ""}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-400 font-mono">
+                    ${(s.stake ?? 10).toFixed(0)} → {s.status === "pending" ? `$${s.potentialReturn.toFixed(2)} quoted` : s.actualReturn === null ? "payout unavailable" : `$${s.actualReturn.toFixed(2)} returned`}
+                  </span>
+                  <span className={`rounded px-2 py-0.5 text-[10px] font-bold font-mono ${
+                    s.status === "won" ? "bg-emerald-500/20 text-emerald-300" :
+                    s.status === "lost" ? "bg-rose-500/20 text-rose-300" :
+                    s.status === "void" ? "bg-slate-500/20 text-slate-300" :
+                    "bg-amber-500/20 text-amber-300"
+                  }`}>{s.status.toUpperCase()}</span>
+                </div>
             </div>
           ))}
         </div>

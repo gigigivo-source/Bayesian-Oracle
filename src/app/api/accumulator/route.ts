@@ -68,7 +68,7 @@ interface AccaPick {
   /**
    * Where `bookOdds` came from.
    *   "book"          — a real bookmaker price; valueEdge is a true market edge.
-   *   "model_derived" — 1/ciLower, the app's OWN confidence bound. Not a market
+   *   "model_derived" — 1/hitRate, the app's own model point price. Not a market
    *                     price; valueEdge is a property of the model, not an edge.
    */
   oddsSource: "book" | "model_derived";
@@ -238,18 +238,18 @@ export async function GET(req: Request) {
             marketName: m.name,
             selection: m.selection,
             hitRate: m.hitRate,
-            fairOdds: m.fairOddsWorst,
+            fairOdds: m.fairOdds ?? 1 / m.hitRate,
             reason: m.reason ?? "",
             family: m.family,
             fixtureId: fx.id,
             isElite,
             // C4: never present the model's own price as a book price. When no
             // real bookmaker odds exist for this fixture, the fallback is
-            // 1/ciLower — the app's confidence bound, not a market. It is
-            // labelled as such, and its valueEdge is 0 because a model cannot
-            // have an edge against itself.
+            // Point-estimate model odds are never presented as bookmaker
+            // prices. The fallback is explicitly tagged model_derived, and
+            // its valueEdge remains 0 because a model cannot beat itself.
             valueEdge: val?.valueEdge ?? 0,
-            bookOdds: val?.bookDecimalOdds ?? m.fairOddsWorst,
+            bookOdds: val?.bookDecimalOdds ?? (m.fairOdds ?? 1 / m.hitRate),
             oddsSource: val ? "book" : "model_derived",
             rankingMode,
           } satisfies AccaPick;

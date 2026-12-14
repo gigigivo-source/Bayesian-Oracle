@@ -95,7 +95,10 @@ export interface ModeBet {
 
 /** Settled rows with real stake and a recorded P&L are the only money outcomes. */
 function isRealizedStakedBet(bet: ModeBet): boolean {
-  return bet.stake !== null && bet.stake > 0 && bet.pnl !== null && bet.result !== "PENDING";
+  // A full-void accumulator is a refunded stake, not a win/loss sample and
+  // must not dilute ROI or other realized-bet denominators.
+  return bet.stake !== null && bet.stake > 0 && bet.pnl !== null &&
+    bet.result !== "PENDING" && bet.result !== "VOID";
 }
 
 // ─── Small math helpers ───────────────────────────────────────────────────────
@@ -416,9 +419,12 @@ export interface ModeSummary {
   /** wins / (wins + losses) — the headline hit rate (percent). */
   hitRate: number;
   totalPnl: number;
+  /** Non-void recorded stake, including pending exposure. */
   totalStake: number;
+  /** Stake attached to settled outcomes used for money metrics and ROI. */
+  realizedStake: number;
   totalReturn: number;
-  /** Realized P&L ÷ recorded stake (percent), null without settled staked outcomes. */
+  /** Realized P&L ÷ settled staked outcomes (percent), null without such outcomes. */
   roi: number | null;
   /** P&L per settled bet (money), null without settled bets. */
   profitPerBet: number | null;
@@ -612,12 +618,11 @@ export function buildTierSummary(
   const settled = wins + losses;
   const total = scoped.length;
 
-  const staked = scoped.filter((b) => b.stake !== null && b.stake > 0);
-  const realizedStaked = staked.filter(isRealizedStakedBet);
-  const totalStake = sum(staked.map((b) => b.stake ?? 0));
+  const realizedStaked = scoped.filter(isRealizedStakedBet);
+  const realizedStake = sum(realizedStaked.map((b) => b.stake ?? 0));
   const totalPnl = sum(realizedStaked.map((b) => b.pnl ?? 0));
 
-  const withOdds = scoped.filter((b) => b.odds !== null && b.odds > 0);
+  const withOdds = scoped.filter((b) => b.result !== "VOID" && b.odds !== null && b.odds > 0);
   const stakeWeighted = withOdds.filter((b) => b.stake !== null && b.stake > 0);
   const stakeWeightSum = sum(stakeWeighted.map((b) => b.stake ?? 0));
   const averageOdds =
@@ -638,7 +643,7 @@ export function buildTierSummary(
   const maxDd = drawdown(daily);
   const hasSettledStakedProducts = realizedStaked.length > 0;
   const consistencyScore = hasSettledStakedProducts
-    ? calculateConsistencyScore(daily, realizedStaked, maxDd, totalStake)
+    ? calculateConsistencyScore(daily, realizedStaked, maxDd, realizedStake)
     : null;
   const sharpeRatio = hasSettledStakedProducts ? calculateSharpeRatio(daily.map((d) => d.pnl)) : null;
   const profitFactor = hasSettledStakedProducts ? calculateProfitFactor(realizedStaked) : null;
@@ -653,7 +658,7 @@ export function buildTierSummary(
     voids,
     hitRate: round(percent(wins, settled), 2),
     pnl: hasSettledStakedProducts ? round(totalPnl, 2) : null,
-    roi: hasSettledStakedProducts && totalStake > 0 ? round(percent(totalPnl, totalStake), 2) : null,
+    roi: hasSettledStakedProducts && realizedStake > 0 ? round(percent(totalPnl, realizedStake), 2) : null,
     averageOdds,
     averageEv,
     pushRate: round(percent(pushes, total), 2),
@@ -691,8 +696,10 @@ export function summarise(
   const settled = wins + losses;
 
   const staked = bets.filter((b) => b.stake !== null && b.stake > 0);
+  const performanceStaked = staked.filter((b) => b.result !== "VOID");
   const realizedStaked = staked.filter(isRealizedStakedBet);
-  const totalStake = sum(staked.map((b) => b.stake ?? 0));
+  const totalStake = sum(performanceStaked.map((b) => b.stake ?? 0));
+  const realizedStake = sum(realizedStaked.map((b) => b.stake ?? 0));
   const totalPnl = sum(realizedStaked.map((b) => b.pnl ?? 0));
   const totalReturn = sum(realizedStaked.map((b) => b.returnAmount ?? 0));
 
@@ -700,7 +707,7 @@ export function summarise(
   const profitPerWinningBet =
     winningBets.length > 0 ? round(sum(winningBets.map((b) => b.pnl ?? 0)) / winningBets.length, 3) : null;
 
-  const withOdds = bets.filter((b) => b.odds !== null && b.odds > 0);
+  const withOdds = bets.filter((b) => b.result !== "VOID" && b.odds !== null && b.odds > 0);
   const stakeWeighted = withOdds.filter((b) => b.stake !== null && b.stake > 0);
   const stakeWeightSum = sum(stakeWeighted.map((b) => b.stake ?? 0));
   const averageOdds =
@@ -780,14 +787,14 @@ export function summarise(
   const financialLosses = realizedStaked.filter((b) => b.result === "LOSS").length;
   const financialHitRate = round(percent(financialWins, financialWins + financialLosses), 2);
   const hasSettledStakedProducts = realizedStaked.length > 0;
-  const roi = hasSettledStakedProducts && totalStake > 0
-    ? round(percent(totalPnl, totalStake), 2)
+  const roi = hasSettledStakedProducts && realizedStake > 0
+    ? round(percent(totalPnl, realizedStake), 2)
     : null;
   const sharpeRatio = hasSettledStakedProducts ? calculateSharpeRatio(daily.map((d) => d.pnl)) : null;
   const profitFactor = hasSettledStakedProducts ? calculateProfitFactor(realizedStaked) : null;
   const recoveryFactor = hasSettledStakedProducts ? calculateRecoveryFactor(totalPnl, maxDrawdownVal) : null;
   const consistencyScore = hasSettledStakedProducts
-    ? calculateConsistencyScore(daily, realizedStaked, maxDrawdownVal, totalStake)
+    ? calculateConsistencyScore(daily, realizedStaked, maxDrawdownVal, realizedStake)
     : null;
   // Financial composites use settled staked outcomes only. Un-staked ranking
   // picks still contribute to the report's forecast hit rate, but never to
@@ -797,7 +804,7 @@ export function summarise(
         financialHitRate,
         roi,
         totalPnl,
-        totalStake,
+        realizedStake,
         consistencyScore,
         realizedStaked.length,
       )
@@ -819,13 +826,14 @@ export function summarise(
     hitRate,
     totalPnl: round(totalPnl, 2),
     totalStake: round(totalStake, 2),
+    realizedStake: round(realizedStake, 2),
     totalReturn: round(totalReturn, 2),
     roi,
-    profitPerBet: realizedStaked.length > 0 && totalStake > 0
+    profitPerBet: realizedStaked.length > 0 && realizedStake > 0
       ? round(totalPnl / realizedStaked.length, 3)
       : null,
     profitPerWinningBet,
-    averageStake: staked.length > 0 ? round(totalStake / staked.length, 2) : null,
+    averageStake: performanceStaked.length > 0 ? round(totalStake / performanceStaked.length, 2) : null,
     averageOdds,
     averageOddsUnweighted: withOdds.length
       ? round(sum(withOdds.map((b) => b.odds ?? 0)) / withOdds.length, 3)
@@ -926,9 +934,10 @@ export function breakdownBy(
     .map(([key, group]) => {
       const wins = group.bets.filter((b) => b.result === "WIN").length;
       const losses = group.bets.filter((b) => b.result === "LOSS").length;
-      const pnl = sum(group.bets.map((b) => b.pnl ?? 0));
-      const stake = sum(group.bets.map((b) => b.stake ?? 0));
-      const withOdds = group.bets.filter((b) => b.odds !== null);
+      const realizedBets = group.bets.filter(isRealizedStakedBet);
+      const pnl = sum(realizedBets.map((b) => b.pnl ?? 0));
+      const stake = sum(realizedBets.map((b) => b.stake ?? 0));
+      const withOdds = group.bets.filter((b) => b.result !== "VOID" && b.odds !== null);
       return {
         key,
         label: group.label,
@@ -1291,10 +1300,9 @@ export function buildWindows(bets: ModeBet[], now: Date): WindowSummary[] {
     const scoped = since ? bets.filter((b) => b.date >= since) : bets;
     const wins = scoped.filter((b) => b.result === "WIN").length;
     const losses = scoped.filter((b) => b.result === "LOSS").length;
-    const staked = scoped.filter((b) => b.stake !== null && b.stake > 0);
-    const realizedStaked = staked.filter(isRealizedStakedBet);
+    const realizedStaked = scoped.filter(isRealizedStakedBet);
     const pnl = sum(realizedStaked.map((b) => b.pnl ?? 0));
-    const stake = sum(staked.map((b) => b.stake ?? 0));
+    const stake = sum(realizedStaked.map((b) => b.stake ?? 0));
     return {
       key: spec.key,
       label: spec.label,
@@ -1815,6 +1823,10 @@ export interface SavedSlipLike {
   competitionName: string | null;
   picks: unknown;
   combinedOdds: number;
+  /** Effective post-void decimal odds and settlement cashflows, when audited. */
+  effectiveOdds?: number | null;
+  returnAmount?: number | null;
+  pnl?: number | null;
   combinedProb: number;
   stake: number | null;
   status: string;
@@ -1929,16 +1941,23 @@ export function betFromSlipRow(row: SavedSlipLike): ModeBet | null {
   const picks = Array.isArray(row.picks) ? row.picks : [];
   const result = toResult(row.status);
   const stake = row.stake ?? null;
-  const pnl =
+  const odds = row.effectiveOdds ?? row.combinedOdds;
+  const pnl = row.pnl ?? (
     stake === null
       ? null
       : result === "WIN"
-        ? round(stake * (row.combinedOdds - 1), 2)
+        ? round(stake * (odds - 1), 2)
         : result === "LOSS"
           ? -stake
           : result === "PUSH" || result === "VOID"
             ? 0
-            : null;
+            : null
+  );
+  const returnAmount = row.returnAmount ?? (
+    result === "WIN" && stake !== null ? round(stake * odds, 2)
+      : result === "VOID" && stake !== null ? stake
+        : null
+  );
   const market = `Accumulator (${picks.length || "—"} legs)`;
 
   return {
@@ -1950,12 +1969,12 @@ export function betFromSlipRow(row: SavedSlipLike): ModeBet | null {
     market,
     marketFamily: "Accumulators",
     selection: "All legs win",
-    odds: row.combinedOdds,
+    odds,
     result,
     stake,
     pnl,
-    returnAmount: result === "WIN" && stake !== null ? round(stake * row.combinedOdds, 2) : null,
-    ev: row.combinedProb > 0 ? round(row.combinedProb * row.combinedOdds - 1, 4) : null,
+    returnAmount,
+    ev: row.combinedProb > 0 ? round(row.combinedProb * odds - 1, 4) : null,
     modelProb: row.combinedProb,
     mode,
     source: "slip",

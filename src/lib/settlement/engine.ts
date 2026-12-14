@@ -27,12 +27,13 @@ import {
   type LegEvaluation,
   type MatchResult,
 } from "./evaluate";
+import { settleAccumulatorOutcomes } from "./accumulator";
 import { fetchSettlementResults, getSettlementBoxscore, prefetchBoxscores, type ResultsProvider } from "./results";
 import type { CanonicalMatchStats } from "@/lib/data/types";
 
 interface StoredLeg {
   fixtureId?: string; eventId?: string; matchLabel?: string; match?: string;
-  marketName?: string; name?: string; selection?: string; outcome?: string;
+  marketName?: string; name?: string; selection?: string; outcome?: string; odds?: number | string;
 }
 
 /** Human status label per market — WIN | LOSS | PUSH | VOID (no stats) | PENDING. */
@@ -115,10 +116,9 @@ async function processAccumulator(
   results: ResultsProvider,
   tally: MarketTally,
   matches: Set<string>,
-): Promise<"won" | "lost" | null> {
+): Promise<"won" | "lost" | "void" | null> {
   if (!Array.isArray(slip.picks) || slip.picks.length === 0) return null;
   const legs = await Promise.all(slip.picks.map((leg) => evaluateStoredLeg(leg as StoredLeg, results)));
-  const outcomes = legs.map((leg) => leg.evaluation.outcome);
   for (const leg of legs) {
     recordTally(tally, leg.evaluation);
     if (leg.result && leg.evaluation.outcome !== "pending") matches.add(`${leg.result.leagueSlug}|${leg.result.eventId}`);
@@ -127,22 +127,27 @@ async function processAccumulator(
     `Slip ${slip.name ? `"${slip.name}"` : `#${slip.id}`}`,
     legs.map((leg) => `${leg.matchLabel ?? leg.match ?? legMarketLabel(leg)} · ${legMarketLabel(leg)}: ${settlementStatusLabel(leg.evaluation)}`),
   );
-  const hasLoss = outcomes.includes("lost");
-  const resolved = outcomes.every((outcome) => outcome !== "pending");
-  // A losing leg makes an accumulator irreversibly lost. A winning slip waits
-  // until every leg is final.
-  if (!hasLoss && !resolved) return null;
+  const decision = settleAccumulatorOutcomes({
+    legs: legs.map((leg) => ({ outcome: leg.evaluation.outcome, odds: leg.odds })),
+    combinedOdds: slip.combinedOdds,
+    stake: slip.stake,
+  });
+  if (decision.kind === "pending") return null;
+  if (decision.kind === "manual_review") {
+    console.warn(`[Settle] Slip #${slip.id} requires manual review (${decision.reason}); left pending.`);
+    return null;
+  }
 
-  const status = hasLoss ? "lost" : "won";
-  const stake = slip.stake ?? 0;
-  const returnAmount = status === "won" ? stake * slip.combinedOdds : 0;
+  const { status, wonLegs, lostLegs, voidLegs, effectiveOdds, stake, returnAmount, pnl } = decision;
   const changed = await settleAccumulator(slip, {
     status,
-    wonLegs: outcomes.filter((x) => x === "won").length,
-    lostLegs: outcomes.filter((x) => x === "lost").length,
-    voidLegs: outcomes.filter((x) => x === "void").length,
+    wonLegs,
+    lostLegs,
+    voidLegs,
+    effectiveOdds,
+    stake,
     returnAmount,
-    pnl: returnAmount - stake,
+    pnl,
     legResults: legs.map(({ result: _result, evaluation, ...leg }) => ({
       ...leg,
       outcome: evaluation.outcome,
@@ -259,7 +264,12 @@ export async function runSettlementEngine(): Promise<SettlementSummary> {
 
   for (const slip of queues.accumulators) {
     const outcome = await processAccumulator(slip, results, tally, matches);
-    if (outcome) { accumulators++; outcome === "won" ? won++ : lost++; }
+    if (outcome) {
+      accumulators++;
+      if (outcome === "won") won++;
+      else if (outcome === "lost") lost++;
+      else voidCount++;
+    }
   }
   for (const row of queues.dailyPicks) if (await processDailyPick(row, results, tally, matches)) dailyPicks++;
   for (const row of queues.valueBets) {

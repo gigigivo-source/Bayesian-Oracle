@@ -5,6 +5,8 @@ import {
   confidenceFor,
   fairOddsFor,
   getTeamXgCached,
+  HIGH_PROBABILITY_HIT_RATE,
+  isHighProbabilityHitRate,
   type First5MinutesResponse,
 } from "./core";
 import * as espn from "@/lib/espn";
@@ -408,10 +410,17 @@ function buildScannedBody(): First5MinutesResponse {
 
 describe("First 5 Minutes model helpers", () => {
   it("maps confidence from probability thresholds", () => {
-    expect(confidenceFor(0.8)).toBe("HIGH");
+    expect(confidenceFor(HIGH_PROBABILITY_HIT_RATE)).toBe("HIGH");
     expect(confidenceFor(0.79)).toBe("MEDIUM");
     expect(confidenceFor(0.6)).toBe("MEDIUM");
     expect(confidenceFor(0.59)).toBe("LOW");
+  });
+
+  it("flags model hit rates at or above 80% without treating them as guarantees", () => {
+    expect(HIGH_PROBABILITY_HIT_RATE).toBe(0.8);
+    expect(isHighProbabilityHitRate(0.8)).toBe(true);
+    expect(isHighProbabilityHitRate(0.7999)).toBe(false);
+    expect(isHighProbabilityHitRate(Number.NaN)).toBe(false);
   });
 
   it("computes only model fair odds as 1 / p and Poisson P(Yes)", () => {
@@ -462,7 +471,9 @@ describe("First 5 Minutes API (real-data-only)", () => {
       expect(market.no.fairOdds).toBeGreaterThan(1);
       expect(market).not.toHaveProperty("odds");
       expect(market.yes).not.toHaveProperty("odds1xBet");
-      expect(typeof market.isGuaranteed).toBe("boolean");
+      expect(typeof market.isHighProbability).toBe("boolean");
+      expect(market.isHighProbability).toBe(market.hitRate >= HIGH_PROBABILITY_HIT_RATE);
+      expect(market).not.toHaveProperty("isGuaranteed");
     }
   });
 
@@ -569,6 +580,22 @@ describe("First 5 Minutes DB-backed cache", () => {
 
     // A HIT served from the DB row never rewrites the cache.
     expect(dbState.writes).toHaveLength(0);
+  });
+
+  it("normalizes legacy cached guarantee flags to the current high-probability contract", async () => {
+    const legacy = buildScannedBody();
+    legacy.matches[0].markets = [{
+      id: "fx-scan-goal",
+      hitRate: 0.8852,
+      isGuaranteed: false,
+    } as unknown as First5MinutesResponse["matches"][number]["markets"][number]];
+    seedDbCacheRow(new Date(Date.now() + 60 * 60 * 1000), legacy);
+
+    const data = await getFirst5(urlFor("legacy-flags"));
+
+    expect(data.cache.hit).toBe(true);
+    expect(data.matches[0].markets[0].isHighProbability).toBe(true);
+    expect(data.matches[0].markets[0]).not.toHaveProperty("isGuaranteed");
   });
 
   it("does not launch settlement work on an in-memory cache hit", async () => {

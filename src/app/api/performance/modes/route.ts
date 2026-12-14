@@ -21,7 +21,7 @@
 // tested); this route only loads rows, normalises them and applies filters.
 
 import { db } from "@/db";
-import { performanceLog, rankingForecastSnapshots, savedSlips, valueBetLog } from "@/db/schema";
+import { accumulatorPerformance, performanceLog, rankingForecastSnapshots, savedSlips, valueBetLog } from "@/db/schema";
 import { and, eq, gte, inArray, isNull, lte } from "drizzle-orm";
 import {
   RANKING_MODES,
@@ -37,6 +37,7 @@ import {
   type RankingModeKey,
 } from "@/lib/performance/modeAnalytics";
 import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
+import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -79,6 +80,8 @@ function parseWindow(url: URL): { from: string; to: string | null; days: string 
 }
 
 export async function GET(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   try {
     const url = new URL(req.url);
     const isRefresh = url.searchParams.get("refresh") === "true";
@@ -151,6 +154,12 @@ export async function GET(req: Request) {
         inArray(savedSlips.rankingMode, [...RANKING_MODES]),
       )).limit(5000),
     ]);
+    const slipPerformanceRows = slipRows.length > 0
+      ? await db.select().from(accumulatorPerformance)
+          .where(inArray(accumulatorPerformance.slipId, slipRows.map((row) => row.id)))
+          .limit(5000)
+      : [];
+    const slipPerformanceById = new Map(slipPerformanceRows.map((row) => [row.slipId, row]));
 
     const perfRows = mergePerformanceSnapshotRows(joinedPerfRows);
 
@@ -184,7 +193,13 @@ export async function GET(req: Request) {
       if (bet) bets.push(bet);
     }
     for (const row of slipRows) {
-      const bet = betFromSlipRow(row);
+      const audit = slipPerformanceById.get(row.id);
+      const bet = betFromSlipRow({
+        ...row,
+        effectiveOdds: audit?.combinedOdds ?? null,
+        returnAmount: audit?.returnAmount ?? null,
+        pnl: audit?.pnl ?? null,
+      });
       if (bet) bets.push(bet);
     }
 

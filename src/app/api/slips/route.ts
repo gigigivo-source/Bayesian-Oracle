@@ -1,6 +1,6 @@
 import { db } from "@/db";
-import { savedSlips } from "@/db/schema";
-import { and, desc, eq } from "drizzle-orm";
+import { accumulatorPerformance, savedSlips } from "@/db/schema";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { asNumber, asRecord } from "@/lib/data/sources/shared";
 import { requireAppAuth } from "@/lib/apiAuth";
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
@@ -10,7 +10,9 @@ import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 export const dynamic = "force-dynamic";
 
 const SLIP_TYPES = new Set(["highhit", "value"]);
-const SLIP_STATUSES = new Set(["pending", "won", "lost", "void"]);
+// The operator may cancel/delete a pending slip, but settlement outcomes are
+// written only by the shared accumulator settlement path.
+const MANUAL_SLIP_STATUSES = new Set(["void"]);
 
 function badRequest(error: string): Response {
   return Response.json({ error }, { status: 400 });
@@ -34,14 +36,34 @@ function serverError(label: string, err: unknown): Response {
   return Response.json({ error: "Database request failed" }, { status: 500 });
 }
 
-export async function GET() {
+export async function GET(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   try {
     const slips = await db
       .select()
       .from(savedSlips)
       .orderBy(desc(savedSlips.createdAt))
       .limit(20);
-    return Response.json({ slips });
+    const auditRows = slips.length > 0
+      ? await db.select().from(accumulatorPerformance)
+          .where(inArray(accumulatorPerformance.slipId, slips.map((slip) => slip.id)))
+      : [];
+    const auditBySlipId = new Map(auditRows.map((row) => [row.slipId, row]));
+    return Response.json({
+      slips: slips.map((slip) => {
+        const audit = auditBySlipId.get(slip.id);
+        return {
+          ...slip,
+          effectiveOdds: audit && (audit.status === "won" || audit.status === "void")
+            ? audit.combinedOdds
+            : null,
+          actualReturn: audit?.returnAmount ?? null,
+          pnl: audit?.pnl ?? null,
+          ...(audit && Array.isArray(audit.legResults) ? { picks: audit.legResults } : {}),
+        };
+      }),
+    });
   } catch (err) {
     return serverError("Slips GET error:", err);
   }
@@ -234,8 +256,8 @@ export async function PUT(req: Request) {
   const updates: { status?: string; stake?: number | null } = {};
 
   if (data.status !== undefined) {
-    if (typeof data.status !== "string" || !SLIP_STATUSES.has(data.status)) {
-      return badRequest("Invalid status");
+    if (typeof data.status !== "string" || !MANUAL_SLIP_STATUSES.has(data.status)) {
+      return badRequest("Only manual cancellation to void is allowed; settlement outcomes are verified automatically.");
     }
     updates.status = data.status;
   }

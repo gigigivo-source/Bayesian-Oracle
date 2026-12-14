@@ -291,14 +291,43 @@ describe("summarise & tier breakdowns", () => {
     expect(s.hitRate).toBeCloseTo(66.67, 1);
   });
 
-  it("computes money metrics and volatility rating", () => {
+  it("computes realized money metrics and volatility rating", () => {
     expect(s.totalPnl).toBe(-4);
     expect(s.totalStake).toBe(60);
+    expect(s.realizedStake).toBe(50); // settled stake includes the push, but not pending stake
     expect(s.totalReturn).toBe(46);
-    expect(s.roi).toBeCloseTo(-6.67, 1);
+    expect(s.roi).toBeCloseTo(-8, 1);
     expect(s.volatilityRating).toBeDefined();
     expect(s.consistencyScore).toBeDefined();
     expect(s.overallScore).toBeDefined();
+  });
+
+  it("uses audited effective payouts and settled stake only for ROI while excluding full void refunds", () => {
+    const cashflows = [
+      bet({ id: "partial-void-win", date: "2026-08-01", result: "WIN", stake: 20, odds: 1.75, pnl: 15, returnAmount: 35 }),
+      bet({ id: "loss", date: "2026-08-02", result: "LOSS", stake: 10, odds: 2.4, pnl: -10, returnAmount: 0 }),
+      bet({ id: "full-void", date: "2026-08-03", result: "VOID", stake: 15, odds: 1, pnl: 0, returnAmount: 15 }),
+      bet({ id: "pending", date: "2026-08-04", result: "PENDING", stake: 50, odds: 2, pnl: null, returnAmount: null }),
+    ];
+    const summary = summarise(cashflows, { tenOfTenHits: 0, matchesTracked: 0 });
+
+    expect(summary).toMatchObject({
+      wins: 1,
+      losses: 1,
+      voids: 1,
+      pending: 1,
+      totalStake: 80,
+      realizedStake: 30,
+      totalPnl: 5,
+      totalReturn: 35,
+    });
+    expect(summary.roi).toBeCloseTo(16.67, 2);
+    const allWindow = buildWindows(cashflows, new Date("2026-08-10T00:00:00Z")).find((w) => w.key === "all")!;
+    expect(allWindow).toMatchObject({ pnl: 5 });
+    expect(allWindow.roi).toBeCloseTo(16.67, 2);
+    const breakdown = breakdownBy(cashflows, () => ({ key: "all", label: "All" }))[0];
+    expect(breakdown).toMatchObject({ stake: 30, pnl: 5 });
+    expect(breakdown.roi).toBeCloseTo(16.67, 2);
   });
 
   it("does not fabricate a financial score for un-staked ranked picks", () => {
@@ -570,6 +599,65 @@ describe("row normalisers", () => {
       rankingMode: null,
       picks: [{ rankingMode: "A" }, { rankingMode: "B" }],
     })).toBeNull();
+  });
+
+  it("uses effective partial-void cashflows and excludes full-void refunds from win/loss money samples", () => {
+    const partialVoidWin = betFromSlipRow({
+      id: 4,
+      name: "Partial void",
+      leagueSlug: "eng.1",
+      competitionName: "Premier League",
+      picks: [{}, {}],
+      combinedOdds: 4.2,
+      effectiveOdds: 1.75,
+      combinedProb: 0.3,
+      stake: 20,
+      status: "won",
+      returnAmount: 35,
+      pnl: 15,
+      createdAt: new Date("2026-08-13T18:30:00Z"),
+      rankingMode: "C",
+      isPreMatch: true,
+    });
+    expect(partialVoidWin).toMatchObject({
+      result: "WIN",
+      odds: 1.75,
+      returnAmount: 35,
+      pnl: 15,
+    });
+
+    const fullVoid = betFromSlipRow({
+      id: 5,
+      name: "All void",
+      leagueSlug: "eng.1",
+      competitionName: "Premier League",
+      picks: [{}, {}],
+      combinedOdds: 1,
+      effectiveOdds: 1,
+      combinedProb: 0.3,
+      stake: 20,
+      status: "void",
+      returnAmount: 20,
+      pnl: 0,
+      createdAt: new Date("2026-08-14T18:30:00Z"),
+      rankingMode: "C",
+      isPreMatch: true,
+    })!;
+    const report = buildModeReport("C", [fullVoid], {
+      tenOfTenHits: 0,
+      matchesTracked: 1,
+      now: new Date("2026-08-15T00:00:00Z"),
+    });
+    expect(report.summary).toMatchObject({
+      wins: 0,
+      losses: 0,
+      voids: 1,
+      settledBets: 0,
+      totalStake: 0,
+      totalPnl: 0,
+      totalReturn: 0,
+      roi: null,
+    });
   });
 });
 

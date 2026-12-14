@@ -37,7 +37,7 @@ export interface First5Market {
   fairOdds: number;
   yes: First5OutcomeSide;
   no: First5OutcomeSide;
-  isGuaranteed: boolean;
+  isHighProbability: boolean;
   confidence: Confidence;
   expectedInWindow: number;
   expectedPerMatch: number;

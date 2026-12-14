@@ -3,18 +3,43 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   fetchScoreboard: vi.fn(),
   insertValues: vi.fn(),
+  slips: [] as Array<Record<string, unknown>>,
+  audits: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("@/db", () => ({
   db: {
+    select: () => {
+      let table = "";
+      const rows = () => table === "savedSlips" ? mocks.slips : mocks.audits;
+      const query = {
+        from(value: { name: string }) { table = value.name; return query; },
+        orderBy() { return query; },
+        where() { return query; },
+        limit() { return Promise.resolve(rows()); },
+        then(onFulfilled: (value: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) {
+          return Promise.resolve(rows()).then(onFulfilled, onRejected);
+        },
+      };
+      return query;
+    },
     insert: () => ({ values: mocks.insertValues }),
   },
 }));
-vi.mock("@/db/schema", () => ({ savedSlips: { name: "savedSlips", createdAt: "createdAt", id: "id" } }));
+vi.mock("@/db/schema", () => ({
+  savedSlips: { name: "savedSlips", createdAt: { name: "createdAt" }, id: { name: "id" } },
+  accumulatorPerformance: { name: "accumulatorPerformance", slipId: { name: "slipId" } },
+}));
+vi.mock("drizzle-orm", () => ({
+  and: (...conditions: unknown[]) => ({ op: "and", conditions }),
+  desc: (column: unknown) => ({ op: "desc", column }),
+  eq: (column: unknown, value: unknown) => ({ op: "eq", column, value }),
+  inArray: (column: unknown, value: unknown[]) => ({ op: "inArray", column, value }),
+}));
 vi.mock("@/lib/apiAuth", () => ({ requireAppAuth: () => null }));
 vi.mock("@/lib/espn", () => ({ fetchScoreboard: mocks.fetchScoreboard }));
 
-const { POST } = await import("./route");
+const { GET, POST } = await import("./route");
 
 function fixture(state: string, date: string, id = "event-1") {
   return {
@@ -46,6 +71,8 @@ beforeEach(() => {
   mocks.fetchScoreboard.mockReset();
   mocks.insertValues.mockReset();
   mocks.insertValues.mockResolvedValue(undefined);
+  mocks.slips = [];
+  mocks.audits = [];
 });
 
 describe("POST /api/slips provenance guard", () => {
@@ -108,5 +135,47 @@ describe("POST /api/slips provenance guard", () => {
     expect(response.status).toBe(400);
     expect(mocks.fetchScoreboard).not.toHaveBeenCalled();
     expect(mocks.insertValues).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("GET /api/slips audited settlement values", () => {
+  it("returns audited effective odds, actual return, P&L, and settled leg outcomes", async () => {
+    mocks.slips = [{
+      id: 42,
+      name: "Two-fold",
+      slipType: "highhit",
+      picks: [{ marketName: "Total Goals" }, { marketName: "Match Result" }],
+      combinedOdds: 1.75,
+      combinedProb: 0.3,
+      stake: 20,
+      status: "won",
+      createdAt: new Date("2026-12-12T12:00:00.000Z"),
+    }];
+    mocks.audits = [{
+      slipId: 42,
+      status: "won",
+      combinedOdds: 1.75,
+      returnAmount: 35,
+      pnl: 15,
+      legResults: [
+        { marketName: "Total Goals", outcome: "HIT", odds: 1.75 },
+        { marketName: "Match Result", outcome: "VOID", odds: 2.1 },
+      ],
+    }];
+
+    const response = await GET(new Request("https://app.test/api/slips"));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.slips[0]).toMatchObject({
+      id: 42,
+      effectiveOdds: 1.75,
+      actualReturn: 35,
+      pnl: 15,
+      picks: [
+        { outcome: "HIT" },
+        { outcome: "VOID" },
+      ],
+    });
   });
 });

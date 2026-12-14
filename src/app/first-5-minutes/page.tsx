@@ -231,10 +231,10 @@ export default function First5MinutesPage() {
     );
   }, [data]);
 
-  const guaranteedCount = useMemo(() => {
+  const highProbabilityCount = useMemo(() => {
     if (!data?.matches?.length) return 0;
     return data.matches.reduce(
-      (sum, match) => sum + match.markets.filter((market) => market.isGuaranteed).length,
+      (sum, match) => sum + match.markets.filter((market) => market.isHighProbability).length,
       0,
     );
   }, [data]);
@@ -414,7 +414,7 @@ export default function First5MinutesPage() {
                 {data.matches.length === 1 ? "" : "es"} ·{" "}
                 {publishedMarkets} markets published · {skippedFixtures} fixtures
                 skipped (no data) · {highConfidenceCount} HIGH confidence ·{" "}
-                {guaranteedCount} likely guaranteed
+                {highProbabilityCount} high-probability markets
               </span>
               <span className="font-mono">
                 Updated {formatDateTime(data.generatedAt)}

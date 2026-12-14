@@ -57,7 +57,7 @@ vi.mock("@/db", () => {
     mocks.dbTouched = true;
     return chain;
   };
-  return { db: { select: touch, insert: touch, update: touch, delete: touch } };
+  return { db: { select: touch, insert: touch, update: touch, delete: touch, execute: touch } };
 });
 
 // The protected routes' side effects are stubbed so a missing guard fails
@@ -102,7 +102,10 @@ function authed(url: string): Request {
 }
 
 /** Route modules, imported lazily so the mocks above are in place first. */
-async function route(path: string): Promise<{ POST?: (r: Request) => Promise<Response> }> {
+async function route(path: string): Promise<{
+  GET?: (r: Request) => Promise<Response>;
+  POST?: (r: Request) => Promise<Response>;
+}> {
   return (await import(`@/app/api/${path}/route`)) as never;
 }
 
@@ -126,6 +129,16 @@ const SCHEDULER_GUARDED = [
   "verify-slips",
 ] as const;
 
+const SENSITIVE_GETS = [
+  "monitoring",
+  "bankroll",
+  "slips",
+  "value-bets",
+  "performance",
+  "performance/modes",
+  "performance/leagues",
+] as const;
+
 const CRON_GUARDED = [
   "va/scan",
   "sure-corners/verify",
@@ -133,6 +146,16 @@ const CRON_GUARDED = [
 ] as const;
 
 const BACKFILL_GUARDED = ["backfill/performance"] as const;
+
+describe("sensitive GETs — production with no secret DENIES everyone", () => {
+  it.each(SENSITIVE_GETS)("%s GET returns 401 before touching the DB", async (path) => {
+    vi.stubEnv("NODE_ENV", "production");
+    const mod = await route(path);
+    const res = await mod.GET!(new Request(`https://app.test/api/${path}`));
+    expect(res.status).toBe(401);
+    expect(mocks.dbTouched).toBe(false);
+  });
+});
 
 describe("mutating routes — production with no secret DENIES everyone", () => {
   it.each(APP_GUARDED)("%s POST returns 401 and never touches the DB", async (path) => {

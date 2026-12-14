@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildMetrics } from "./core";
+import { buildBets, buildMetrics, groupRecords } from "./core";
 
 type LeagueAccumulator = Parameters<typeof buildMetrics>[0];
 
@@ -52,6 +52,77 @@ describe("league financial metrics", () => {
     expect(metrics.totalPnl).toBeNull();
     expect(metrics.last7DaysPnl).toBeNull();
     expect(metrics.roi).toBeNull();
+  });
+
+  it("uses audited accumulator payouts and excludes refunded void stake from ROI and hit-rate samples", () => {
+    const createdAt = new Date();
+    const rows = [
+      {
+        id: 41,
+        leagueSlug: "eng.1",
+        competitionName: "Premier League",
+        name: "Partial void win",
+        picks: [{}, {}],
+        combinedOdds: 4.2,
+        combinedProb: 0.3,
+        stake: 20,
+        status: "won",
+        createdAt,
+        isPreMatch: true,
+        rankingMode: "C",
+        settlement: { status: "won", combinedOdds: 1.75, stake: 20, returnAmount: 35, pnl: 15 },
+      },
+      {
+        id: 42,
+        leagueSlug: "eng.1",
+        competitionName: "Premier League",
+        name: "Full void refund",
+        picks: [{}, {}],
+        combinedOdds: 1,
+        combinedProb: 0.2,
+        stake: 15,
+        status: "void",
+        createdAt,
+        isPreMatch: true,
+        rankingMode: "C",
+        settlement: { status: "void", combinedOdds: 1, stake: 15, returnAmount: 15, pnl: 0 },
+      },
+      {
+        id: 43,
+        leagueSlug: "eng.1",
+        competitionName: "Premier League",
+        name: "Open slip",
+        picks: [{}, {}],
+        combinedOdds: 2,
+        combinedProb: 0.4,
+        stake: 40,
+        status: "pending",
+        createdAt,
+        isPreMatch: true,
+        rankingMode: "C",
+        settlement: null,
+      },
+    ];
+    const groups = groupRecords([], [], rows as unknown as Parameters<typeof groupRecords>[2]);
+    const league = groups.get("eng.1")!;
+    const metrics = buildMetrics(league, 30);
+    const slipRows = buildBets(league).filter((row) => row.source === "slip");
+
+    expect(slipRows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ odds: 1.75, pnl: 15, result: "HIT" }),
+      expect.objectContaining({ odds: 1, pnl: 0, result: "VOID" }),
+    ]));
+    expect(metrics).toMatchObject({
+      totalWins: 1,
+      totalLosses: 0,
+      totalVoids: 1,
+      totalPending: 1,
+      settledBets: 1,
+      totalStake: 60,
+      totalPnl: 15,
+      roi: 75,
+      sourceBreakdown: { slips: { total: 3, wins: 1, losses: 0, voids: 1, pending: 1 } },
+    });
   });
 
   it("preserves a real break-even result as zero once a staked product settles", () => {

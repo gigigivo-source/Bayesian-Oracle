@@ -6,7 +6,9 @@ import { requireAppAuth } from "@/lib/apiAuth";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-export async function GET() {
+export async function GET(req: Request) {
+  const denied = requireAppAuth(req);
+  if (denied) return denied;
   try {
     const rows = await db
       .select()

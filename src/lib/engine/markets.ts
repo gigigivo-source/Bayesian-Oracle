@@ -24,18 +24,13 @@ import {
   poissonSf,
   negBinomOver,
   betaBinomOver,
-  wilsonInterval,
-  coefficientOfVariation,
-  trimmedMean,
   binaryEntropy,
-  hashString,
-  seededRng,
   clamp,
   round,
 } from "./stats";
 import { dixonColesTau } from "../data/dixonColes";
 import type { LambdaSet } from "./lambdas";
-import type { LockedMatchObject, Market, Grade, PickExplanation } from "./types";
+import type { LockedMatchObject, Market, PickExplanation } from "./types";
 
 // ─── Dixon–Coles low-score correction (score-dependent markets) ───────────────
 //
@@ -326,14 +321,9 @@ export function probRunOfEither(goalShare: number, lambdaTotal: number, k = 3): 
 
 export class MarketEngine {
   private markets: Market[] = [];
-  private rng: () => number;
-  private effN: number;
   private counter = 0;
 
-  constructor(private match: LockedMatchObject, private lam: LambdaSet) {
-    this.rng  = seededRng(hashString(`${match.homeTeam}|${match.awayTeam}|${match.date}|mk`));
-    this.effN = Math.round(45 + (match.dataCompletenessScore / 100) * 90);
-  }
+  constructor(private match: LockedMatchObject, private lam: LambdaSet) {}
 
   // ─── Core factory ──────────────────────────────────────────────────────────
 
@@ -354,62 +344,44 @@ export class MarketEngine {
     const selection = pickA ? sideA : sideB;
     const base      = pickA ? pA : 1 - pA;
 
-    // L5: 8-agent ensemble consensus
-    const agents: number[] = [];
-    for (let i = 0; i < 8; i++) {
-      const jitter = (this.rng() - 0.5) * 0.05 * (1 + (this.match.fallbackMode ? 0.8 : 0));
-      agents.push(clamp(base + jitter, 0.001, 0.999));
-    }
-    const di  = coefficientOfVariation(agents);
-    let hit   = trimmedMean(agents, 0.1);
-    if (di >= 0.05 && di < 0.15) hit -= 0.015;
-    hit = clamp(hit, 0.001, 0.999);
-
-    const { lower, upper } = wilsonInterval(hit, this.effN);
-    const ciWidth  = upper - lower;
-    const entropy  = binaryEntropy(hit);
-
-    let mqs = 10 - di * 35 - ciWidth * 30 - entropy * 2.0 + (hit - 0.5) * 1.5;
-    mqs = clamp(mqs, 0, 10);
-
-    let grade: Grade;
-    let rejected      = false;
+    // This is a single model probability, not an independent agent ensemble.
+    // Do not add seeded jitter or infer sampling uncertainty from data
+    // completeness: neither produces an empirical confidence interval.
+    const hit = clamp(base, 0.001, 0.999);
+    const entropy = binaryEntropy(hit);
+    let rejected = false;
     let rejectReason: string | undefined;
 
-    if (di > 0.15) {
-      grade = "D"; rejected = true; rejectReason = `DI too high (${(di * 100).toFixed(0)}%)`;
-    } else if (entropy > 0.9 && hit < 0.60) {
-      grade = "D"; rejected = true; rejectReason = `Entropy too high (${entropy.toFixed(2)})`;
+    if (entropy > 0.9 && hit < 0.60) {
+      rejected = true;
+      rejectReason = `Entropy too high (${entropy.toFixed(2)})`;
     } else if (this.match.dataCompletenessScore < 45) {
-      grade = "D"; rejected = true; rejectReason = "Insufficient data (< 5 matches)";
-    } else if (di < 0.05 && ciWidth < 0.05 && mqs > 8.8) {
-      grade = "A";
-    } else if (di < 0.10 && ciWidth < 0.09 && mqs > 7.2) {
-      grade = "B";
-    } else if (di < 0.15 && ciWidth < 0.13 && mqs > 4.8) {
-      grade = "C";
-    } else {
-      grade = "D"; rejected = true; rejectReason = `Below Grade C thresholds (MQS ${mqs.toFixed(1)})`;
+      rejected = true;
+      rejectReason = "Insufficient data (< 5 matches)";
     }
 
     const explanation: PickExplanation = customExplanation ?? {
-      whyQualified:        `Passed 5-step gate with MQS ${mqs.toFixed(1)}/10, DI ${(di * 100).toFixed(1)}% (< 8%), 90% Wilson CI [${(lower * 100).toFixed(1)}%–${(upper * 100).toFixed(1)}%].`,
+      whyQualified: rejected
+        ? `Not published as an actionable pick: ${rejectReason}. No empirical confidence interval is available.`
+        : `Model-estimated probability is ${(hit * 100).toFixed(1)}%. This forecast has no empirically calibrated confidence interval.`,
       whySelectedForMatch: `${this.match.homeTeam} vs ${this.match.awayTeam} (${this.match.tournamentStage}): expected intensity rate aligns with line ${selection}.`,
-      whyOutcomePossible:  `Mathematical distribution yields ${(hit * 100).toFixed(1)}% probability based on historical base rates & team form.`,
+      whyOutcomePossible:  `The model distribution assigns ${(hit * 100).toFixed(1)}% probability to this outcome; this is a point estimate, not a guarantee.`,
     };
 
     const market: Market = {
       id, name, family, selection,
       hitRate:           round(hit),
-      ciLower:           round(lower),
-      ciUpper:           round(upper),
-      ciWidth:           round(ciWidth),
-      fairOddsBest:      round(1 / upper, 2),
-      fairOddsWorst:     round(1 / lower, 2),
-      mqs:               round(mqs, 1),
-      grade,
+      ciLower:           null,
+      ciUpper:           null,
+      ciWidth:           null,
+      uncertaintyStatus: "not_empirically_calibrated",
+      fairOdds:          round(1 / hit, 2),
+      fairOddsBest:      null,
+      fairOddsWorst:     null,
+      mqs:               null,
+      grade:             "UNRATED",
       confidence:        hit >= 0.75 ? "HIGH" : hit >= 0.60 ? "MEDIUM" : "LOW",
-      disagreementIndex: round(di),
+      disagreementIndex: null,
       rejected, rejectReason,
       niche:             false,
       reason:            explanation.whySelectedForMatch,
@@ -434,7 +406,7 @@ export class MarketEngine {
     const sel       = isOver ? `Over ${line.toFixed(1)}` : `Under ${line.toFixed(1)}`;
     this.add(idPrefix, `${label} O/U ${line.toFixed(1)}`, family,
       `Over ${line.toFixed(1)}`, `Under ${line.toFixed(1)}`, overProb, false, {
-      whyQualified:        `Passed Poisson/NegBinom validation with low disagreement (${(overProb >= 0.5 ? overProb : 1 - overProb) > 0.85 ? "Grade A" : "Grade B"}), tight Wilson CI, MQS > 8.0.`,
+      whyQualified:        "Poisson/negative-binomial model estimate. No empirical confidence interval or market-specific grade is available.",
       whySelectedForMatch: `Expected match intensity for ${label} is λ=${lamVal.toFixed(2)}, sitting ${direction} the ${line.toFixed(1)} line for ${this.match.homeTeam} vs ${this.match.awayTeam}.`,
       whyOutcomePossible:  `Probability density function calculates a ${(Math.max(overProb, 1 - overProb) * 100).toFixed(1)}% mathematical likelihood for ${sel}.`,
     });
@@ -503,7 +475,7 @@ export class MarketEngine {
     // Double Chance: 3
     this.add(pfx, "Double Chance 1X", family,
       `${this.match.homeTeam} or Draw (1X)`, `${this.match.awayTeam} Win`, pHome + pDraw, true, {
-        whyQualified:        "High-stability market covering 2 of 3 match outcomes with Grade A consensus.",
+        whyQualified:        "The model combines two of the three 1X2 outcome probabilities. This is a point estimate, not an empirical confidence interval.",
         whySelectedForMatch: `${this.match.homeTeam} expected goals λ=${lamH.toFixed(2)} vs ${this.match.awayTeam} λ=${lamA.toFixed(2)} at ${this.match.venue}.`,
         whyOutcomePossible:  `Combined Home Win (${(pHome * 100).toFixed(0)}%) + Draw (${(pDraw * 100).toFixed(0)}%) yields ${((pHome + pDraw) * 100).toFixed(1)}% total hit rate.`,
       });
@@ -511,7 +483,7 @@ export class MarketEngine {
       `${this.match.homeTeam} or ${this.match.awayTeam} (12)`, "Draw", pHome + pAway, true);
     this.add(pfx, "Double Chance X2", family,
       `Draw or ${this.match.awayTeam} (X2)`, `${this.match.homeTeam} Win`, pDraw + pAway, true, {
-        whyQualified:        "High-stability market covering 2 of 3 match outcomes with Grade A consensus.",
+        whyQualified:        "The model combines two of the three 1X2 outcome probabilities. This is a point estimate, not an empirical confidence interval.",
         whySelectedForMatch: `${this.match.awayTeam} expected goals λ=${lamA.toFixed(2)} vs ${this.match.homeTeam} λ=${lamH.toFixed(2)}.`,
         whyOutcomePossible:  `Combined Away Win (${(pAway * 100).toFixed(0)}%) + Draw (${(pDraw * 100).toFixed(0)}%) yields ${((pDraw + pAway) * 100).toFixed(1)}% total hit rate.`,
       });
