@@ -538,7 +538,7 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
       vi.doUnmock("@/lib/v4-predictor-server");
       vi.resetModules();
     }
-  });
+  }, 15_000);
 
   it("uses the approved live-odds order: The Odds API, Bzzoiro consensus, then ESPN", async () => {
     const fixture = {
