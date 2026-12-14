@@ -54,6 +54,70 @@ describe("league financial metrics", () => {
     expect(metrics.roi).toBeNull();
   });
 
+  it("reports only named-book value bets and excludes unaudited cashflows from P&L", () => {
+    const date = new Date().toISOString().slice(0, 10);
+    const base = {
+      eventId: "evt-1",
+      leagueSlug: "eng.1",
+      competitionName: "Premier League",
+      match: "Arsenal vs Chelsea",
+      matchDate: date,
+      marketName: "Total Goals O/U 2.5",
+      selection: "Over 2.5",
+      oracleProb: 0.6,
+      bookOdds: 2,
+      bookProvider: "Trusted Book",
+      valueEdge: 0.1,
+      stake: 10,
+      outcome: "won",
+      actualReturn: 20,
+      pnl: 10,
+      isPreMatch: true,
+      rankingMode: "D",
+    };
+    const rawRows = [
+      // The unsupported B row must not hide the reportable D quote.
+      { ...base, rankingMode: "B", bookProvider: null },
+      { ...base, id: 2 },
+      // A settled label with contradictory returns remains visible as an
+      // outcome but must not contribute realized cashflow metrics.
+      {
+        ...base,
+        id: 3,
+        eventId: "evt-2",
+        marketName: "Total Goals O/U 3.5",
+        selection: "Over 3.5",
+        actualReturn: 0,
+        pnl: 0,
+      },
+      { ...base, id: 4, eventId: "evt-3", bookProvider: "Bzzoiro Consensus" },
+      { ...base, id: 5, eventId: "evt-4", marketName: "Double Chance 1X" },
+      { ...base, id: 6, eventId: "evt-5", isPreMatch: false },
+    ];
+
+    const groups = groupRecords(
+      [],
+      rawRows as unknown as Parameters<typeof groupRecords>[1],
+      [],
+    );
+    const league = groups.get("eng.1")!;
+    const metrics = buildMetrics(league, 30);
+    const valueBetRows = buildBets(league).filter((row) => row.source === "valueBet");
+
+    expect(valueBetRows).toHaveLength(2);
+    expect(valueBetRows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ market: "Total Goals O/U 2.5", pnl: 10 }),
+      expect.objectContaining({ market: "Total Goals O/U 3.5", pnl: null }),
+    ]));
+    expect(metrics).toMatchObject({
+      totalWins: 2,
+      totalStake: 20,
+      totalPnl: 10,
+      roi: 100,
+      sourceBreakdown: { valueBets: { total: 2, wins: 2, losses: 0 } },
+    });
+  });
+
   it("uses audited accumulator payouts and excludes refunded void stake from ROI and hit-rate samples", () => {
     const createdAt = new Date();
     const rows = [

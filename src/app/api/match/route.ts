@@ -17,8 +17,8 @@ import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import { fetchTheOddsApiBookPrices } from "@/lib/theOddsApiMarket";
 import type { MarketBookPrice } from "@/lib/market-odds";
-import { fetchOddsForEvent, isBzzoiroConfigured, resolveBzzoiroEvent } from "@/lib/va/oddsFetcher";
-import { extractDirectDoubleChanceOdds, type DirectDoubleChanceOdds } from "@/lib/va/marketMap";
+import { withoutUnsupportedDoubleChance } from "@/lib/engine/unsupportedMarkets";
+import { commonBookmakerName } from "@/lib/engine/accumulatorPricing";
 import { withMonitoring } from "@/lib/monitoring";
 import { simulateMatch } from "@/lib/data/monteCarlo";
 import { getRhoForLeague } from "@/lib/data/dixonColes";
@@ -292,6 +292,7 @@ async function persistAndEvaluate(
           selection:       vb.market.selection,
           oracleProb:      vb.oracleProbability,
           bookOdds:        vb.bookDecimalOdds,
+          bookProvider:    vb.provider,
           valueEdge:       vb.valueEdge,
           kellyStake:      vb.kellyStake,
           potentialReturn: parseFloat((stake * vb.bookDecimalOdds).toFixed(2)),
@@ -335,28 +336,10 @@ async function persistAndEvaluate(
   return { boxscore, forecastSnapshotId };
 }
 
-/** Fetch Bzzoiro's direct free-consensus Double Chance rows for a pre-match fixture. */
-async function fetchDirectDoubleChanceOdds(fixture: FixtureLite): Promise<DirectDoubleChanceOdds | null> {
-  if (fixture.state !== "pre" || !isBzzoiroConfigured()) return null;
-  try {
-    const resolution = await resolveBzzoiroEvent({
-      date: fixture.date,
-      home: { name: fixture.home.name },
-      away: { name: fixture.away.name },
-    });
-    if (!resolution.eventId) return null;
-    const rows = await fetchOddsForEvent(resolution.eventId);
-    return extractDirectDoubleChanceOdds(rows);
-  } catch {
-    // Optional quote enrichment never blocks or fails the match prediction.
-    return null;
-  }
-}
-
 /**
- * ESPN summary/pickcenter and The Odds API 1X2 prices, plus Bzzoiro's direct
- * consensus Double Chance rows. Shared across ranking modes for the fixture;
- * every market remains attributed to the provider that supplied its quote.
+ * ESPN summary/pickcenter and The Odds API 1X2 prices. Bzzoiro's free
+ * Double Chance feed is aggregate consensus rather than a named bookmaker, so
+ * that market is withheld instead of being presented as an executable quote.
  */
 async function enrichBookmakerOdds(
   fixture: FixtureLite,
@@ -367,14 +350,16 @@ async function enrichBookmakerOdds(
 }> {
   // ── Bookmaker odds — layer 1: ESPN summary ───────────────────────────────────
   let bookOdds: BookmakerOdds | null = null;
-  if (summary?.odds) {
+  if (summary?.odds && commonBookmakerName([summary.odds.provider]) !== null) {
     const o = summary.odds;
     bookOdds = {
-      provider:  o.provider ?? "ESPN",
+      provider:  o.provider!.trim(),
       homeML:    o.homeML    ?? undefined,
       drawML:    o.drawML    ?? undefined,
       awayML:    o.awayML    ?? undefined,
       overUnder: o.overUnder ?? undefined,
+      overOdds:  o.overOdds  ?? undefined,
+      underOdds: o.underOdds ?? undefined,
     };
   }
 
@@ -387,13 +372,17 @@ async function enrichBookmakerOdds(
     if (summaryRes.ok) {
       const raw = await summaryRes.json() as EspnSummaryWithPickcenter;
       const pc  = raw.pickcenter?.[0];
-      if (pc) {
+      const provider = pc?.provider?.name?.trim() ?? "";
+      if (pc && commonBookmakerName([provider]) !== null) {
+        const sameBook = commonBookmakerName([bookOdds?.provider, provider]) !== null;
         bookOdds = {
-          provider:       pc.provider?.name ?? bookOdds?.provider ?? "ESPN",
-          homeML:         pc.moneyline?.home?.close?.odds  ?? bookOdds?.homeML,
-          drawML:         pc.moneyline?.draw?.close?.odds  ?? bookOdds?.drawML,
-          awayML:         pc.moneyline?.away?.close?.odds  ?? bookOdds?.awayML,
-          overUnder:      pc.overUnder                     ?? bookOdds?.overUnder,
+          provider,
+          // Only fill missing pickcenter fields from the summary when both
+          // payloads identify the same bookmaker; never splice books.
+          homeML:         pc.moneyline?.home?.close?.odds  ?? (sameBook ? bookOdds?.homeML : undefined),
+          drawML:         pc.moneyline?.draw?.close?.odds  ?? (sameBook ? bookOdds?.drawML : undefined),
+          awayML:         pc.moneyline?.away?.close?.odds  ?? (sameBook ? bookOdds?.awayML : undefined),
+          overUnder:      pc.overUnder                     ?? (sameBook ? bookOdds?.overUnder : undefined),
           overOdds:       pc.total?.over?.close?.odds,
           underOdds:      pc.total?.under?.close?.odds,
           openHomeML:     pc.moneyline?.home?.open?.odds,
@@ -408,20 +397,17 @@ async function enrichBookmakerOdds(
       }
     }
   } catch {
-    // keep whatever odds we already have
+    // keep whatever named bookmaker odds we already have
   }
 
-  const [oddsApiPrices, directDoubleChance] = await Promise.all([
-    fixture.state === "pre"
-      ? fetchTheOddsApiBookPrices(
-          fixture.leagueSlug,
-          fixture.home.name,
-          fixture.away.name,
-          fixture.date,
-        )
-      : Promise.resolve([] as MarketBookPrice[]),
-    fetchDirectDoubleChanceOdds(fixture),
-  ]);
+  const oddsApiPrices = fixture.state === "pre"
+    ? await fetchTheOddsApiBookPrices(
+        fixture.leagueSlug,
+        fixture.home.name,
+        fixture.away.name,
+        fixture.date,
+      )
+    : [];
   const multiBookOdds = oddsApiPrices.map((price) => ({
     bookmaker: price.bookmaker,
     homeOdds: price.home,
@@ -429,28 +415,18 @@ async function enrichBookmakerOdds(
     awayOdds: price.away,
   }));
 
-  // Use one complete The Odds API bookmaker line only when ESPN supplied no
-  // odds at all. Never splice outcomes from different books into one quote.
+  // If ESPN supplied only an unattributed feed/aggregate line, prefer one
+  // complete named book line from The Odds API. Never mix outcomes across books.
   if (!bookOdds) {
     const best = bestBookPrice(oddsApiPrices);
-    if (best) {
+    if (best && commonBookmakerName([best.bookmaker]) !== null) {
       bookOdds = {
-        provider: `The Odds API · ${best.bookmaker}`,
+        provider: best.bookmaker,
         homeML: decimalToAmericanOdds(best.home),
         drawML: decimalToAmericanOdds(best.draw),
         awayML: decimalToAmericanOdds(best.away),
       };
     }
-  }
-
-  // Attach only Bzzoiro's direct market-specific prices. Do not derive Double
-  // Chance odds from the ESPN or The Odds API 1X2 prices above.
-  if (directDoubleChance) {
-    bookOdds = {
-      ...(bookOdds ?? { provider: directDoubleChance.provider }),
-      doubleChance: directDoubleChance.doubleChance,
-      doubleChanceProvider: directDoubleChance.provider,
-    };
   }
 
   return { bookOdds, multiBookOdds };
@@ -1072,7 +1048,7 @@ async function handlePost(req: Request): Promise<Response> {
   const predictions = new Map<RankingMode, EngineResult>();
   for (const mode of modes) {
     const prediction = await runEngineForMode(fixture, summary, liveStats, mode, engineInputs);
-    predictions.set(mode, withholdModelOnlyPicks(prediction));
+    predictions.set(mode, withoutUnsupportedDoubleChance(withholdModelOnlyPicks(prediction)));
   }
 
   // The Deep Statistics dashboard renders `prediction.deepStats` directly.

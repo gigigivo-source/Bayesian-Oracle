@@ -2,6 +2,7 @@ import { fetchScoreboard, fetchSummary, type FixtureLite } from "@/lib/espn";
 import { runEngineFromRealWithProfiles } from "@/lib/engine";
 import { bookmakerQuoteForMarket, findValueBets, type BookmakerOdds } from "@/lib/engine/value";
 import { accumulatorPrices } from "@/lib/engine/accumulatorPricing";
+import { withoutUnsupportedDoubleChance } from "@/lib/engine/unsupportedMarkets";
 import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 import { db } from "@/db";
 import { savedSlips } from "@/db/schema";
@@ -197,7 +198,9 @@ export async function GET(req: Request) {
         Date.now() < analyseDeadline
           ? await fetchSummary(fx.leagueSlug, fx.id)
           : null;
-      const prediction = await runEngineFromRealWithProfiles(fx, summary, null, rankingMode);
+      const prediction = withoutUnsupportedDoubleChance(
+        await runEngineFromRealWithProfiles(fx, summary, null, rankingMode),
+      );
       // Accumulator legs are advertised as betting picks; rank-only evidence
       // is intentionally insufficient for a leg.
       if (!prediction.deepStats?.provenance?.advancedEvidence.qualified) {

@@ -303,6 +303,8 @@ export const valueBetLog = pgTable("value_bet_log", {
   selection:       text("selection").notNull(),
   oracleProb:      real("oracle_prob").notNull(),
   bookOdds:        real("book_odds").notNull(),
+  /** Named bookmaker that supplied the direct quote; null on legacy rows. */
+  bookProvider:    text("book_provider"),
   valueEdge:       real("value_edge").notNull(),
   kellyStake:      real("kelly_stake").notNull().default(0),
   stake:           real("stake").notNull().default(10),

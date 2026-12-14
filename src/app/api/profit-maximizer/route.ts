@@ -54,6 +54,8 @@ import type { Market } from "@/lib/engine";
 import { runOracleAllModesWithStandings, type OracleResult } from "@/lib/engine/oracle";
 import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 import { findValueBets, type BookmakerOdds } from "@/lib/engine/value";
+import { commonBookmakerName } from "@/lib/engine/accumulatorPricing";
+import { isDoubleChanceMarket } from "@/lib/engine/unsupportedMarkets";
 import { LEAGUE_TIER, leagueTier } from "@/lib/leaguePriority";
 
 export const dynamic = "force-dynamic";
@@ -331,7 +333,9 @@ function evaluateMarket(candidate: CandidateMarket): ProfitMaximizerMarket | nul
 
   const fairOdds = fairOddsFromHitRate(hitRate);
   const quoted = candidate.bookmakerOdds;
-  const hasBookmakerPrice = typeof quoted === "number" && Number.isFinite(quoted) && quoted > 1;
+  const hasBookmakerPrice =
+    typeof quoted === "number" && Number.isFinite(quoted) && quoted > 1 &&
+    commonBookmakerName([candidate.oddsProvider]) !== null;
 
   const odds = hasBookmakerPrice ? (quoted as number) : fairOdds;
   if (odds === null) return null; // neither a bookmaker price nor fair odds → skip
@@ -356,7 +360,7 @@ function evaluateMarket(candidate: CandidateMarket): ProfitMaximizerMarket | nul
     hitRate: round(hitRate),
     bookmakerOdds: hasBookmakerPrice ? round(odds) : null,
     oddsSource,
-    oddsProvider: hasBookmakerPrice ? (candidate.oddsProvider ?? "Bookmaker") : "Fair Odds",
+    oddsProvider: hasBookmakerPrice ? candidate.oddsProvider!.trim() : "Fair Odds",
     fairOdds: fairOdds ?? round(odds),
     ev,
     evPercent: `${round(ev * 100, 1)}%`,
@@ -456,7 +460,7 @@ function bookmakerOddsFor(fixture: FixtureLite): BookmakerOdds | null {
     return null;
   }
   return {
-    provider: o.provider ?? "ESPN",
+    provider: o.provider ?? "",
     homeML: o.homeML ?? undefined,
     drawML: o.drawML ?? undefined,
     awayML: o.awayML ?? undefined,
@@ -484,9 +488,10 @@ function realPriceLookup(
     for (const bet of findValueBets(result.markets, odds, fixture.home.name, fixture.away.name)) {
       if (bet.provider === SYNTHETIC_PRICE_PROVIDER) continue;
       if (!Number.isFinite(bet.bookDecimalOdds) || bet.bookDecimalOdds <= 1) continue;
+      if (commonBookmakerName([bet.provider]) === null) continue;
       out.set(marketKey(fixture.id, bet.market.name, bet.market.selection), {
         odds: bet.bookDecimalOdds,
-        provider: bet.provider || "Bookmaker",
+        provider: bet.provider,
       });
     }
   } catch {
@@ -502,7 +507,7 @@ function rankedMarkets(result: OracleResult): Market[] {
   const seen = new Set<string>();
   const picks: OracleResult["markets"] = [];
   for (const market of [...result.top1, ...result.top3, ...result.top10]) {
-    if (!market || market.rejected) continue;
+    if (!market || market.rejected || isDoubleChanceMarket(market.name)) continue;
     const id = `${market.id}|${market.name}|${market.selection}`;
     if (seen.has(id)) continue;
     seen.add(id);
@@ -560,9 +565,9 @@ async function scanRankingModes(
           const prices = realPriceLookup(fx, result, odds);
           for (const market of rankedMarkets(result)) {
             const priced = prices.get(marketKey(fx.id, market.name, market.selection));
-            // The engine's own `marketOdds` field wins when a run carries a real
-            // bookmaker price; otherwise fall back to the fixture's odds feed.
-            const quoted = market.marketOdds ?? priced?.odds ?? null;
+            // `marketOdds` has no provider lineage and may be a model/aggregate
+            // value. Only the separately matched named-book quote is executable.
+            const quoted = priced?.odds ?? null;
             candidates.push({
               eventId: fx.id,
               leagueSlug: fx.leagueSlug,
@@ -576,7 +581,7 @@ async function scanRankingModes(
               family: market.family || "Other",
               hitRate: market.hitRate,
               bookmakerOdds: quoted ?? null,
-              oddsProvider: quoted != null ? (priced?.provider ?? "Bookmaker") : null,
+              oddsProvider: quoted != null ? priced?.provider ?? null : null,
               confidenceScore: quality.confidenceScore,
               dataQuality: quality.dataQuality,
               dataSourceDetail: quality.dataSourceDetail,
@@ -724,6 +729,10 @@ function buildScan(candidates: CandidateMarket[]): {
   let skippedMarkets = 0;
 
   for (const candidate of candidates) {
+    if (isDoubleChanceMarket(candidate.marketName)) {
+      skippedMarkets++;
+      continue;
+    }
     if (!(candidate.hitRate > MIN_HIT_RATE)) {
       skippedMarkets++;
       continue;

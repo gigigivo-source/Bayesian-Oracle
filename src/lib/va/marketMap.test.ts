@@ -41,7 +41,7 @@ const doubleChanceMarket: Market = {
 };
 
 describe("direct Double Chance odds mapping", () => {
-  it("passes through direct consensus quotes and prices the engine market from that quote", () => {
+  it("keeps the aggregate reference quote but refuses to make it an executable value bet", () => {
     const direct = extractDirectDoubleChanceOdds([
       oddsRow("double_chance", "1X", 1.8),
       oddsRow("double chance", "12", 1.7),
@@ -65,17 +65,12 @@ describe("direct Double Chance odds mapping", () => {
       doubleChance: direct!.doubleChance,
       doubleChanceProvider: direct!.provider,
     };
-    const [valueBet] = findValueBets(
+    expect(findValueBets(
       [doubleChanceMarket],
       bookmakerOdds,
       "Arsenal",
       "Chelsea",
-    );
-
-    expect(valueBet).toMatchObject({
-      bookDecimalOdds: 1.8,
-      provider: "Bzzoiro Consensus",
-    });
+    )).toEqual([]);
   });
 
   it("rejects invalid quotes and omits conflicting duplicate selections", () => {

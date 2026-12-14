@@ -531,7 +531,7 @@ describe("row normalisers", () => {
     })).toBe(false);
   });
 
-  it("derives P&L for value bets", () => {
+  it("uses only pre-match named-book value bets and audited settlement cashflows", () => {
     const base: ValueBetLogLike = {
       id: 7,
       eventId: "evt-7",
@@ -543,11 +543,12 @@ describe("row normalisers", () => {
       selection: "Over 4.5",
       oracleProb: 0.62,
       bookOdds: 2,
+      bookProvider: "Trusted Book",
       valueEdge: 0.24,
       stake: 25,
       potentialReturn: 50,
-      actualReturn: null,
-      pnl: null,
+      actualReturn: 50,
+      pnl: 25,
       outcome: "won",
       lowConfidence: false,
       rankingMode: "D",
@@ -557,6 +558,18 @@ describe("row normalisers", () => {
     expect(won).not.toBeNull();
     expect(betFromValueBetRow({ ...base, rankingMode: "S" })).toBeNull();
     expect(betFromValueBetRow({ ...base, isPreMatch: false })).toBeNull();
+    expect(betFromValueBetRow({ ...base, bookProvider: "Bzzoiro Consensus" })).toBeNull();
+    expect(betFromValueBetRow({ ...base, marketName: "Double Chance 1X" })).toBeNull();
+    expect(betFromValueBetRow({ ...base, actualReturn: null, pnl: null })).toMatchObject({
+      result: "WIN",
+      pnl: null,
+      returnAmount: null,
+    });
+    expect(betFromValueBetRow({ ...base, outcome: "lost", actualReturn: 0, pnl: 0 })).toMatchObject({
+      result: "LOSS",
+      pnl: null,
+      returnAmount: null,
+    });
     expect(won).toMatchObject({
       mode: "D",
       source: "valueBet",
@@ -760,16 +773,33 @@ describe("canonical-row dedup (mode-agnostic pages)", () => {
     expect(dedupeMatchRows(rows)).toEqual([]);
   });
 
-  it("keeps one row per (eventId, market, selection) for value bets", () => {
+  it("keeps one reportable row per (eventId, market, selection), preferring B", () => {
+    const row = (
+      eventId: string,
+      marketName: string,
+      selection: string,
+      rankingMode: string | null,
+      isPreMatch = true,
+    ) => ({
+      eventId,
+      marketName,
+      selection,
+      rankingMode,
+      isPreMatch,
+      bookProvider: "Trusted Book",
+      bookOdds: 2,
+      oracleProb: 0.6,
+      outcome: "pending",
+    });
     const rows = [
-      { eventId: "e1", marketName: "Over/Under 2.5", selection: "Over 2.5", rankingMode: "A", isPreMatch: true },
-      { eventId: "e1", marketName: "Over/Under 2.5", selection: "Over 2.5", rankingMode: "B", isPreMatch: true },
-      { eventId: "e1", marketName: "Over/Under 2.5", selection: "Over 2.5", rankingMode: "C", isPreMatch: true },
-      { eventId: "e1", marketName: "BTTS", selection: "Yes", rankingMode: "A", isPreMatch: true },
-      { eventId: "e1", marketName: "BTTS", selection: "Yes", rankingMode: "D", isPreMatch: true },
-      { eventId: "e2", marketName: "Unknown", selection: "Yes", rankingMode: "S", isPreMatch: true },
-      { eventId: "e3", marketName: "Missing mode", selection: "Yes", rankingMode: null, isPreMatch: true },
-      { eventId: "e4", marketName: "Unverified", selection: "Yes", rankingMode: "B", isPreMatch: false },
+      row("e1", "Over/Under 2.5", "Over 2.5", "A"),
+      row("e1", "Over/Under 2.5", "Over 2.5", "B"),
+      row("e1", "Over/Under 2.5", "Over 2.5", "C"),
+      row("e1", "BTTS", "Yes", "A"),
+      row("e1", "BTTS", "Yes", "D"),
+      row("e2", "Unknown", "Yes", "S"),
+      row("e3", "Missing mode", "Yes", null),
+      row("e4", "Unverified", "Yes", "B", false),
     ];
     const out = dedupeValueBetRows(rows);
     expect(out).toHaveLength(2);
@@ -779,6 +809,27 @@ describe("canonical-row dedup (mode-agnostic pages)", () => {
     expect(bt.rankingMode).toBe("A"); // no B row → first seen
   });
 
+  it("filters missing-book and unsupported rows before mode dedupe", () => {
+    const base = {
+      eventId: "e1",
+      marketName: "Total Goals O/U 2.5",
+      selection: "Over 2.5",
+      isPreMatch: true,
+      bookOdds: 2,
+      oracleProb: 0.6,
+      outcome: "pending",
+    };
+    const out = dedupeValueBetRows([
+      { ...base, rankingMode: "B", bookProvider: null },
+      { ...base, rankingMode: "D", bookProvider: "Trusted Book" },
+      { ...base, eventId: "e2", rankingMode: "B", bookProvider: "Bzzoiro Consensus" },
+      { ...base, eventId: "e3", marketName: "Double Chance 1X", rankingMode: "B", bookProvider: "Bet365" },
+    ]);
+
+    expect(out).toHaveLength(1);
+    expect(out[0].rankingMode).toBe("D");
+  });
+
   it("leaves single-mode trusted data untouched", () => {
     const rows = [
       { eventId: "e1", rankingMode: "B", isPreMatch: true, feature: null },
@@ -786,7 +837,17 @@ describe("canonical-row dedup (mode-agnostic pages)", () => {
     ];
     expect(dedupeMatchRows(rows)).toHaveLength(2);
     const vb = [
-      { eventId: "e1", marketName: "M", selection: "S", rankingMode: "B", isPreMatch: true },
+      {
+        eventId: "e1",
+        marketName: "M",
+        selection: "S",
+        rankingMode: "B",
+        isPreMatch: true,
+        bookProvider: "Trusted Book",
+        bookOdds: 2,
+        oracleProb: 0.6,
+        outcome: "pending",
+      },
     ];
     expect(dedupeValueBetRows(vb)).toHaveLength(1);
   });

@@ -77,7 +77,11 @@ describe("accumulatorPrices", () => {
     expect(commonBookmakerName(["Test Book", "Other Book"])).toBeNull();
     expect(commonBookmakerName(["Unknown", "Unknown"])).toBeNull();
     expect(commonBookmakerName(["ESPN", "ESPN"])).toBeNull();
+    expect(commonBookmakerName(["ESPN Pickcenter", "ESPN Pickcenter"])).toBeNull();
     expect(commonBookmakerName(["Bzzoiro Consensus", "Bzzoiro Consensus"])).toBeNull();
+    expect(commonBookmakerName(["The Odds API · Bet365"])).toBeNull();
+    expect(commonBookmakerName(["Fair Market Model"])).toBeNull();
+    expect(commonBookmakerName(["Bet365"])).toBe("bet365");
     expect(accumulatorPrices([
       { fairOdds: 1.5, bookOdds: 1.8, bookProvider: "Bzzoiro Consensus" },
       { fairOdds: 2, bookOdds: 2.1, bookProvider: "Bzzoiro Consensus" },

@@ -22,9 +22,10 @@ export interface DirectDoubleChanceOdds {
 }
 
 /**
- * Extract executable Double Chance prices only from Bzzoiro's direct consensus
- * rows. 1X2 rows, named-book rows, invalid prices, and conflicting duplicate
- * selections are omitted rather than reconstructed or guessed.
+ * Extract direct aggregate-consensus Double Chance reference prices only from
+ * Bzzoiro rows. These are not named-book quotes and must not enter cash tracking.
+ * 1X2 rows, named-book rows, invalid prices, and conflicting duplicates are
+ * omitted rather than reconstructed or guessed.
  */
 export function extractDirectDoubleChanceOdds(
   bookmakerMarkets: readonly VaBookmakerOdds[],

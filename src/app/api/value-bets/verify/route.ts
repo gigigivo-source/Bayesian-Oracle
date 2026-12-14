@@ -8,6 +8,7 @@ import { fetchScoreboard } from "@/lib/espn";
 import type { FixtureLite } from "@/lib/espn";
 import { requireSchedulerAuth } from "@/lib/apiAuth";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
+import { getPendingReportableValueBets } from "@/db/queries/settlement";
 
 export const dynamic = "force-dynamic";
 
@@ -110,8 +111,10 @@ export async function POST(request: Request) {
   const denied = requireSchedulerAuth(request);
   if (denied) return denied;
   try {
-    const pending = await db.select().from(valueBetLog).where(eq(valueBetLog.outcome, "pending")).limit(100);
-    if (pending.length === 0) return Response.json({ message: "No pending value bets", settled: 0 });
+    // Legacy/unattributed rows remain untouched. The shared queue filters them
+    // in SQL before the batch limit, then applies the report's fail-closed rule.
+    const pending = await getPendingReportableValueBets(100);
+    if (pending.length === 0) return Response.json({ message: "No pending reportable value bets", settled: 0 });
 
     const resultsMap = await buildResultsMap(pending);
     let settled = 0; let won = 0; let lost = 0; let voidBets = 0;
@@ -130,9 +133,10 @@ export async function POST(request: Request) {
 
       if (outcome === "pending") continue;
 
-      const actualReturn = outcome === "won" ? bet.stake * bet.bookOdds : 0;
-      const pnl = outcome === "won" ? actualReturn - bet.stake :
-                  outcome === "lost" ? -bet.stake : 0;
+      const actualReturn = outcome === "won"
+        ? bet.stake * bet.bookOdds
+        : outcome === "void" ? bet.stake : 0;
+      const pnl = actualReturn - bet.stake;
 
       const updated = await db
         .update(valueBetLog)

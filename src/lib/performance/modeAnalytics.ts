@@ -11,7 +11,9 @@
 //   · percentages are PERCENT NUMBERS (62.5 === 62.5%), fractions (EV, model
 //     probability) stay fractions and are formatted in the UI.
 
-import { hasCommonBookmakerQuoteProvenance } from "@/lib/engine/accumulatorPricing";
+import { commonBookmakerName, hasCommonBookmakerQuoteProvenance } from "@/lib/engine/accumulatorPricing";
+import { isDoubleChanceMarket } from "@/lib/engine/unsupportedMarkets";
+import { hasAuditedValueBetCashflow, isReportableValueBet } from "./valueBetReporting";
 
 // ─── Core types ───────────────────────────────────────────────────────────────
 
@@ -71,7 +73,12 @@ export interface ModeBet {
   market: string;
   marketFamily: string;
   selection: string;
+  /** Executable bookmaker price; null for model-only prediction rows. */
   odds: number | null;
+  /** Model fair price, kept separate from any bookmaker quote. */
+  fairOdds?: number | null;
+  /** Provider of the executable quote when odds is populated. */
+  bookProvider?: string | null;
   result: BetResult;
   stake: number | null;
   pnl: number | null;
@@ -1774,6 +1781,10 @@ export interface StoredPick {
   family?: string | null;
   hitRate?: number | null;
   odds?: number | null;
+  bookOdds?: number | null;
+  fairOdds?: number | null;
+  oddsSource?: string | null;
+  bookProvider?: string | null;
   ev?: number | null;
   factors?: Record<string, number> | null;
 }
@@ -1806,6 +1817,7 @@ export interface ValueBetLogLike {
   selection: string;
   oracleProb: number;
   bookOdds: number;
+  bookProvider?: string | null;
   valueEdge: number;
   stake: number;
   potentialReturn: number;
@@ -1849,14 +1861,20 @@ export function betsFromPerformanceRow(row: PerformanceLogLike): ModeBet[] {
   const mode = toMode(row.rankingMode);
   if (!mode) return [];
   const picks = Array.isArray(row.top10Detail) ? (row.top10Detail as StoredPick[]) : [];
-  return picks.map((pick, index) => {
-    const { factors, derived } = factorsForPick(pick);
+  return picks.flatMap((pick, index) => {
     const market = pick.name ?? "Ranked pick";
+    if (isDoubleChanceMarket(market)) return [];
+    const { factors, derived } = factorsForPick(pick);
     const selection = pick.selection ?? pick.name ?? "—";
     const modelProb = typeof pick.hitRate === "number" ? pick.hitRate : null;
     const isLowConf = Boolean(row.lowConfidence);
+    const hasBookQuote = pick.oddsSource === "book" &&
+      commonBookmakerName([pick.bookProvider]) !== null &&
+      typeof (pick.bookOdds ?? pick.odds) === "number" &&
+      Number.isFinite(pick.bookOdds ?? pick.odds) &&
+      (pick.bookOdds ?? pick.odds)! > 1;
 
-    return {
+    return [{
       id: `perf-${row.id}-${index}`,
       date: row.matchDate,
       match: row.matchLabel,
@@ -1865,12 +1883,14 @@ export function betsFromPerformanceRow(row: PerformanceLogLike): ModeBet[] {
       market,
       marketFamily: deriveMarketFamily(market, pick.family),
       selection,
-      odds: typeof pick.odds === "number" ? pick.odds : null,
+      odds: hasBookQuote ? (pick.bookOdds ?? pick.odds ?? null) : null,
+      fairOdds: typeof pick.fairOdds === "number" && Number.isFinite(pick.fairOdds) ? pick.fairOdds : null,
+      bookProvider: hasBookQuote ? pick.bookProvider ?? null : null,
       result: toResult(pick.outcome),
       stake: null,
       pnl: null,
       returnAmount: null,
-      ev: typeof pick.ev === "number" ? pick.ev : null,
+      ev: hasBookQuote && typeof pick.ev === "number" ? pick.ev : null,
       modelProb,
       mode,
       source: "pick",
@@ -1883,16 +1903,17 @@ export function betsFromPerformanceRow(row: PerformanceLogLike): ModeBet[] {
       timeOfDay: deriveTimeOfDay(row.matchDate),
       orientation: deriveOrientation(row.matchLabel, selection),
       isLive: deriveIsLive(market, row.matchLabel),
-    };
+    }];
   });
 }
 
 /** Value bets carry real stake / P&L, so they drive the money metrics. */
 export function betFromValueBetRow(row: ValueBetLogLike): ModeBet | null {
-  if (row.isPreMatch !== true) return null;
+  if (!isReportableValueBet(row)) return null;
   const mode = toMode(row.rankingMode);
   if (!mode) return null;
   const result = toResult(row.outcome);
+  const cashflowAudited = hasAuditedValueBetCashflow(row);
   const { factors, derived } = factorsForPick({ name: row.marketName });
   const isLowConf = Boolean(row.lowConfidence);
 
@@ -1906,18 +1927,13 @@ export function betFromValueBetRow(row: ValueBetLogLike): ModeBet | null {
     marketFamily: deriveMarketFamily(row.marketName),
     selection: row.selection,
     odds: row.bookOdds,
+    bookProvider: row.bookProvider,
     result,
     stake: row.stake,
-    pnl:
-      row.pnl ??
-      (result === "WIN"
-        ? round(row.stake * (row.bookOdds - 1), 2)
-        : result === "LOSS"
-          ? -row.stake
-          : result === "PUSH" || result === "VOID"
-            ? 0
-            : null),
-    returnAmount: row.actualReturn ?? (result === "WIN" ? round(row.stake * row.bookOdds, 2) : null),
+    // Missing settlement audit values stay missing; do not reconstruct cash
+    // flows from the quoted price in a reporting adapter.
+    pnl: cashflowAudited ? row.pnl : null,
+    returnAmount: cashflowAudited ? row.actualReturn : null,
     ev: round(row.oracleProb * row.bookOdds - 1, 4),
     modelProb: row.oracleProb,
     mode,
@@ -1988,7 +2004,8 @@ export function betFromSlipRow(row: SavedSlipLike): ModeBet | null {
 export function perfectMatch(row: PerformanceLogLike): boolean {
   if (row.isPreMatch !== true || row.feature != null || !toMode(row.rankingMode)) return false;
   const picks = Array.isArray(row.top10Detail) ? (row.top10Detail as StoredPick[]) : [];
-  return picks.length === 10 && picks.every((p) => toResult(p.outcome) === "WIN");
+  const supportedPicks = picks.filter((pick) => !isDoubleChanceMarket(pick.name ?? ""));
+  return supportedPicks.length === 10 && supportedPicks.every((p) => toResult(p.outcome) === "WIN");
 }
 
 // ─── Filtering ────────────────────────────────────────────────────────────────
@@ -2119,13 +2136,21 @@ interface DedupeValueBetRowLike {
   selection: string;
   rankingMode?: string | null;
   isPreMatch?: boolean | null;
+  bookProvider?: string | null;
+  bookOdds: number;
+  oracleProb: number;
+  outcome: string;
 }
 
-/** Keep one row per (eventId, marketName, selection): prefer the 'B' mode row. */
+/**
+ * Keep one reportable row per (eventId, marketName, selection), preferring B.
+ * Filter provenance first so an unattributed canonical row cannot displace a
+ * named-book row from another ranking mode.
+ */
 export function dedupeValueBetRows<T extends DedupeValueBetRowLike>(rows: T[]): T[] {
   const best = new Map<string, T>();
   for (const r of rows) {
-    if (r.isPreMatch !== true || !toMode(r.rankingMode)) continue;
+    if (!isReportableValueBet(r) || !toMode(r.rankingMode)) continue;
     const key = `${r.eventId}|${r.marketName}|${r.selection}`;
     const cur = best.get(key);
     if (!cur) {

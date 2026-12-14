@@ -4,6 +4,7 @@ import type { FixtureLite } from "@/lib/espn";
 import { canCapturePreMatchForecast } from "./provenance";
 import type { RankingMode } from "@/lib/engine/selector";
 import type { EngineResult, Market } from "@/lib/engine/types";
+import { isDoubleChanceMarket, withoutUnsupportedDoubleChance } from "@/lib/engine/unsupportedMarkets";
 
 export const FORECAST_MODEL_VERSION = (process.env.ORACLE_MODEL_VERSION ?? "").trim() || "bayesian-oracle-v1";
 
@@ -119,21 +120,48 @@ export function normalizeInputProvenance(prediction: EngineResult): Record<strin
   };
 }
 
+function freezeModelOnlyPrediction(prediction: EngineResult): EngineResult {
+  const supported = withoutUnsupportedDoubleChance(prediction);
+  const modelOnly = (markets: Market[]) => markets.map((market) => ({
+    ...market,
+    // Market has no quote-provider lineage. Keep only the model's probability
+    // and fair-price fields in an immutable forecast snapshot.
+    marketOdds: undefined,
+    valueEdge: undefined,
+    kelly: undefined,
+  }));
+  return {
+    ...supported,
+    markets: modelOnly(supported.markets),
+    top1: modelOnly(supported.top1),
+    top3: modelOnly(supported.top3),
+    top5: modelOnly(supported.top5),
+    top10: modelOnly(supported.top10),
+    safeMode: modelOnly(supported.safeMode),
+    ultraSafe: modelOnly(supported.ultraSafe),
+    rejected: modelOnly(supported.rejected),
+  };
+}
+
 function top10ForecastDetail(markets: Market[]): Array<Record<string, unknown>> {
-  return markets.slice(0, 10).map((market) => {
-    const odds = market.marketOdds ?? market.fairOdds ?? null;
-    return {
-      name: market.name,
-      selection: market.selection,
-      hitRate: market.hitRate,
-      outcome: "PENDING",
-      family: market.family,
-      reason: market.reason ?? null,
-      odds,
-      ev: odds !== null ? Math.round((market.hitRate * odds - 1) * 1000) / 1000 : null,
-      factors: market.factors ?? null,
-    };
-  });
+  return markets.filter((market) => !isDoubleChanceMarket(market)).slice(0, 10).map((market) => ({
+    name: market.name,
+    selection: market.selection,
+    hitRate: market.hitRate,
+    outcome: "PENDING",
+    family: market.family,
+    reason: market.reason ?? null,
+    // These ranked rows contain model forecasts, not executable quotes. Keep
+    // the fair-price estimate in its own field; never reuse it as book odds or
+    // calculate bookmaker EV from the model's own fair price.
+    odds: null,
+    fairOdds: market.fairOdds ?? null,
+    bookOdds: null,
+    bookProvider: null,
+    oddsSource: null,
+    ev: null,
+    factors: market.factors ?? null,
+  }));
 }
 
 function plainJson<T>(value: T): T {
@@ -150,7 +178,11 @@ export function buildForecastSnapshotCandidate(
   const capturedAt = new Date(now.getTime());
   if (!(capturedAt.getTime() < kickoffAt.getTime())) return null;
 
-  const top10Detail = top10ForecastDetail(input.prediction.top10);
+  // Match-route callers already filter these markets, but snapshot capture is
+  // also a tracking boundary: sanitize the frozen payload itself so another
+  // caller cannot persist unsupported Double Chance rows in its nested forecast.
+  const prediction = freezeModelOnlyPrediction(input.prediction);
+  const top10Detail = top10ForecastDetail(prediction.top10);
   if (top10Detail.length === 0) return null;
 
   const forecastPayload = plainJson({
@@ -167,10 +199,10 @@ export function buildForecastSnapshotCandidate(
     },
     rankingMode: input.rankingMode,
     lowConfidence: input.prediction.lowConfidence ?? false,
-    totalMarkets: input.prediction.totalMarkets,
-    qualifiedMarkets: input.prediction.qualifiedMarkets,
+    totalMarkets: prediction.totalMarkets,
+    qualifiedMarkets: prediction.qualifiedMarkets,
     top10Detail,
-    prediction: input.prediction,
+    prediction,
   });
   const inputProvenance = plainJson(normalizeInputProvenance(input.prediction));
   const modelVersion = input.modelVersion ?? FORECAST_MODEL_VERSION;
