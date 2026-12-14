@@ -1,9 +1,10 @@
 "use client";
 
-// ĞIGI GIVØ — Multi-Match Arbitrage.
+// ĞIGI GIVØ — Same-Match 1X2 Arbitrage.
 //
-// Guaranteed profit across 2–3 different matches: one 1X2 selection per
-// match, dutched so every outcome returns more than the total staked.
+// Compares the three 1X2 outcomes of one match using current bookmaker prices.
+// Stakes are dutched to equalize the calculated payout across those outcomes;
+// prices can move or become unavailable before all legs are placed.
 // Data comes from /api/arbitrage (1-hour cache, force-refresh via the
 // Refresh pill, MIN PROFIT floor via the pill dropdown).
 //
@@ -167,13 +168,13 @@ export default function ArbitragePage() {
                 <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75 motion-safe:animate-ping" />
                 <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
               </span>
-              2–3 matches · 7-day window
+              Same match · 7-day window
             </div>
             <h1 className="text-3xl font-extrabold tracking-tight text-emerald-50 sm:text-4xl">
-              Multi-Match Arbitrage
+              Same-Match 1X2 Arbitrage
             </h1>
             <p className="mt-2 max-w-3xl text-sm text-slate-400 sm:text-base">
-              Guaranteed profit across 2–3 matches
+              Calculated payout across all three outcomes of one match, based on current bookmaker prices
             </p>
           </div>
 
@@ -307,8 +308,9 @@ export default function ArbitragePage() {
             <div className="font-mono uppercase tracking-wider text-emerald-300">How it works</div>
             <p className="mt-1 text-slate-400">
               All three 1X2 outcomes of <em>one</em> match. When their implied
-              probabilities sum below 100%, dutching the stakes returns the same
-              amount whichever outcome wins.
+              probabilities sum below 100%, the stake split targets an equal
+              payout whichever outcome wins, assuming all quoted prices remain
+              available and every bet is accepted.
             </p>
           </div>
           <div>
@@ -331,7 +333,7 @@ export default function ArbitragePage() {
         {/* ── Error ── */}
         {error && (
           <div className="rounded-2xl border border-rose-400/30 bg-rose-400/10 p-5 text-sm text-rose-200">
-            <div className="font-bold">Multi-Match Arbitrage is temporarily unavailable</div>
+            <div className="font-bold">Same-Match 1X2 Arbitrage is temporarily unavailable</div>
             <p className="mt-1 text-rose-200/70">{error}</p>
             <button
               type="button"
@@ -350,7 +352,7 @@ export default function ArbitragePage() {
             {/* ── Summary cards ── */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <SummaryCard
-                label="Total Combinations Scanned"
+                label="Matches Evaluated"
                 value={data.totalCombinationsScanned.toLocaleString("en-GB")}
                 accent="text-slate-100"
                 hint={`${data.matchesScanned.toLocaleString("en-GB")} matches priced`}
@@ -378,8 +380,8 @@ export default function ArbitragePage() {
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
               <span>
                 {arbs.length} arbitrage{arbs.length === 1 ? "" : "s"} ·{" "}
-                {data.totalCombinationsScanned.toLocaleString("en-GB")} combination
-                {data.totalCombinationsScanned === 1 ? "" : "s"} scanned
+                {data.totalCombinationsScanned.toLocaleString("en-GB")} match
+                {data.totalCombinationsScanned === 1 ? "" : "es"} evaluated
                 {data.partial && (
                   <span className="ml-2 rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 font-mono text-[10px] text-amber-300">
                     ⚠ 30s scan budget hit — partial result
@@ -395,7 +397,7 @@ export default function ArbitragePage() {
             {refreshing && (
               <div className="flex items-center gap-2 rounded-xl border border-emerald-400/20 bg-emerald-400/10 px-3 py-2 text-xs text-emerald-200">
                 <span className="h-3 w-3 animate-spin rounded-full border-2 border-emerald-400/30 border-t-emerald-300" />
-                Re-pricing every fixture and re-scanning all combinations…
+                Re-pricing fixtures and re-checking same-match 1X2 markets…
               </div>
             )}
 
@@ -409,7 +411,7 @@ export default function ArbitragePage() {
             ) : (
               !error && (
                 <EmptyState
-                  combinationsScanned={data.totalCombinationsScanned}
+                  matchesEvaluated={data.totalCombinationsScanned}
                   message={data.message}
                 />
               )
@@ -418,9 +420,10 @@ export default function ArbitragePage() {
         ) : null}
 
         <p className="border-t border-emerald-400/10 pt-4 text-center text-[11px] leading-relaxed text-slate-500">
-          Arbitrage pricing is derived from live bookmaker odds and, when those
-          are unavailable, from model fair prices. Odds move — always confirm the
-          quoted prices before placing the legs, and never assume a result.
+          Pricing uses live bookmaker odds only. Indicative returns assume all
+          listed prices remain available and all three bets are accepted; odds
+          can move and bookmakers may limit or reject a stake. Confirm each quote
+          before placing the legs.
         </p>
       </div>
     </main>
@@ -452,6 +455,8 @@ function SummaryCard({
 // ─── Arbitrage listing card ───────────────────────────────────────────────────
 
 function ArbitrageCard({ arbitrage }: { arbitrage: ArbitrageOpportunity }) {
+  const firstLeg = arbitrage.matches[0];
+
   return (
     <article className="overflow-hidden rounded-2xl border border-white/[0.08] border-t-2 border-t-emerald-400/60 bg-white/[0.04] backdrop-blur-xl shadow-lg shadow-black/40 transition-all duration-200 hover:-translate-y-1 hover:shadow-emerald-500/10">
       {/* Header row */}
@@ -459,7 +464,7 @@ function ArbitrageCard({ arbitrage }: { arbitrage: ArbitrageOpportunity }) {
         <div className="flex flex-wrap items-center gap-2">
           <QualityBadge quality={arbitrage.dataQuality} />
           <span className="rounded-full border border-white/[0.08] bg-white/[0.05] px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-slate-300">
-            {arbitrage.legs}-match arbitrage
+            Same-match 1X2 · {arbitrage.legs} outcomes
           </span>
         </div>
         <div className="flex items-center gap-4">
@@ -482,42 +487,36 @@ function ArbitrageCard({ arbitrage }: { arbitrage: ArbitrageOpportunity }) {
         </div>
       </div>
 
-      {/* Matches + selections */}
-      <div
-        className={`grid gap-3 px-4 py-4 sm:px-5 ${
-          arbitrage.matches.length === 2
-            ? "sm:grid-cols-2"
-            : "sm:grid-cols-2 lg:grid-cols-3"
-        }`}
-      >
-        {arbitrage.matches.map((match) => (
-          <div
-            key={`${arbitrage.id}-${match.fixtureId}`}
-            className="space-y-2 rounded-xl border border-white/[0.07] bg-black/20 p-3"
-          >
-            {/* Match header badge */}
-            <div>
-              <div className="truncate text-sm font-bold text-white">
-                {match.homeTeam} <span className="text-slate-500">vs</span>{" "}
-                {match.awayTeam}
-              </div>
-              <div className="mt-0.5 truncate text-[10px] text-slate-400">{match.leagueName}</div>
-              <div className="text-[10px] font-mono text-slate-500">{formatDate(match.matchDate)}</div>
+      {/* One match with its three 1X2 outcomes */}
+      <div className="space-y-3 px-4 py-4 sm:px-5">
+        {firstLeg && (
+          <div>
+            <div className="truncate text-sm font-bold text-white">
+              {firstLeg.homeTeam} <span className="text-slate-500">vs</span>{" "}
+              {firstLeg.awayTeam}
             </div>
-
-            {/* Selection details */}
-            <div className="flex flex-wrap items-center gap-2 pt-2">
-              <span className="rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
-                {match.selectedOutcome}
-              </span>
-              <span className="font-mono text-xs font-bold text-white">@{match.odds.toFixed(2)}</span>
-              <span className="ml-auto font-mono text-[11px] text-slate-300">
-                {pound(match.stake)}
-                <span className="text-slate-500"> ({match.stakePercent.toFixed(1)}%)</span>
-              </span>
+            <div className="mt-0.5 truncate text-[10px] text-slate-400">
+              {firstLeg.leagueName} · {formatDate(firstLeg.matchDate)}
             </div>
           </div>
-        ))}
+        )}
+        <div className="grid gap-3 sm:grid-cols-3">
+          {arbitrage.matches.map((leg) => (
+            <div
+              key={`${arbitrage.id}-${leg.fixtureId}-${leg.selectedOutcome}`}
+              className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] bg-black/20 p-3"
+            >
+              <span className="rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                {leg.selectedOutcome}
+              </span>
+              <span className="font-mono text-xs font-bold text-white">@{leg.odds.toFixed(2)}</span>
+              <span className="ml-auto font-mono text-[11px] text-slate-300">
+                {pound(leg.stake)}
+                <span className="text-slate-500"> ({leg.stakePercent.toFixed(1)}%)</span>
+              </span>
+            </div>
+          ))}
+        </div>
       </div>
 
       {/* Summary row */}
@@ -532,7 +531,7 @@ function ArbitrageCard({ arbitrage }: { arbitrage: ArbitrageOpportunity }) {
         </div>
         <div className="text-xs">
           <span className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
-            Guaranteed Return
+            Indicative Return
           </span>
           <div className="font-mono text-sm font-bold text-emerald-300">
             {pound(arbitrage.guaranteedReturn)}
@@ -585,10 +584,10 @@ function QualityBadge({ quality }: { quality: DataQuality }) {
 // ─── Empty state ──────────────────────────────────────────────────────────────
 
 function EmptyState({
-  combinationsScanned,
+  matchesEvaluated,
   message,
 }: {
-  combinationsScanned: number;
+  matchesEvaluated: number;
   /** The server's own reason. Preferred over a generic sentence, because
    *  "could not price anything" and "found nothing" are not the same thing. */
   message?: string;
@@ -614,8 +613,8 @@ function EmptyState({
         {message ?? "No arbitrage opportunities found with the current MIN PROFIT filter."}
       </div>
       <p className="mt-3 font-mono text-[11px] text-slate-500">
-        {combinationsScanned.toLocaleString("en-GB")} match
-        {combinationsScanned === 1 ? "" : "es"} priced · results cached for 1 hour
+        {matchesEvaluated.toLocaleString("en-GB")} match
+        {matchesEvaluated === 1 ? "" : "es"} evaluated · results cached for 1 hour
       </p>
     </div>
   );
@@ -629,7 +628,7 @@ function LoadingSkeleton() {
       <div className="flex items-center gap-2 text-xs text-slate-500">
         <span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-700 border-t-emerald-400" />
         <span className="font-mono text-emerald-200">
-          Pricing 1X2 markets and scanning match combinations…
+          Pricing 1X2 markets and checking matches…
         </span>
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">

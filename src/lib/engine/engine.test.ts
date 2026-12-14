@@ -16,11 +16,10 @@
 //
 // The raw pipeline is reconstructed by re-running the same deterministic
 // building blocks runEngineFromReal() uses internally (buildRealLambdas is
-// pure, and MarketEngine seeds its RNG from homeTeam|awayTeam|date), then
-// pairing markets by id. This mirrors the LockedMatchObject that
-// runEngineFromReal() builds for a null summary — only homeTeam/awayTeam/
-// date (RNG seed), dataCompletenessScore (Wilson effN + rejection gate)
-// and fallbackMode (agent jitter) affect the market values.
+// pure), then pairing markets by id. This mirrors the LockedMatchObject that
+// runEngineFromReal() builds for a null summary. MarketEngine publishes point
+// estimates directly from the lambda set without RNG jitter; the completeness
+// score affects only the low-data rejection gate.
 //
 // engine.ts statically imports @/db (via ./dataMesh); mock it so the test
 // runs without a DATABASE_URL — same convention as scannerCoverage.test.ts.

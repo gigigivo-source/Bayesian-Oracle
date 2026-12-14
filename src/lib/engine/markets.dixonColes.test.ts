@@ -106,25 +106,32 @@ describe("Dixon–Coles corrected score grid", () => {
 });
 
 describe("MarketEngine 1X2 + Correct Score markets", () => {
-  it("publishes a corrected, renormalised 1X2 split that sums to 1", () => {
-    const engine = new MarketEngine(lockedMatch(), lambdas(1.7, 1.1));
-    const markets = engine.buildAll();
+  it("publishes the corrected 1X2 point estimates without jitter", () => {
+    const markets = new MarketEngine(lockedMatch(), lambdas(1.7, 1.1)).buildAll();
     const result = markets.filter((m) => m.name.startsWith("Match Result"));
     expect(result).toHaveLength(3);
     const home = result.find((m) => m.name.includes("Arsenal Win"))!;
     const draw = result.find((m) => m.name.includes("Draw"))!;
     const away = result.find((m) => m.name.includes("Chelsea Win"))!;
-    // The 8-agent ensemble jitter moves each cell by a few thousandths, so the
-    // published split sums to 1 within that band (and no longer drifts to the
-    // 1.02+ that a uniform τ would leave behind).
-    const total = home.hitRate + draw.hitRate + away.hitRate;
-    expect(total).toBeGreaterThan(0.98);
-    expect(total).toBeLessThan(1.02);
+    const expected = buildCorrectScoreGrid(1.7, 1.1, DIXON_COLES_RHO).outcome;
+    const published = (probability: number) => Math.round(probability * 10_000) / 10_000;
+
+    expect(home.hitRate).toBe(published(expected.home));
+    expect(draw.hitRate).toBe(published(expected.draw));
+    expect(away.hitRate).toBe(published(expected.away));
+    expect(home.hitRate + draw.hitRate + away.hitRate).toBeCloseTo(1, 3);
 
     // The published draw must sit above the independent-Poisson draw, which is
     // what motivates the correction in the first place.
     const poissonDraw = buildCorrectScoreGrid(1.7, 1.1, 0).outcome.draw;
     expect(draw.hitRate).toBeGreaterThan(poissonDraw);
+  });
+
+  it("leaves confidence intervals unset until empirically calibrated", () => {
+    const markets = new MarketEngine(lockedMatch(), lambdas(1.7, 1.1)).buildAll();
+    expect(markets.length).toBeGreaterThan(0);
+    expect(markets.every((market) => market.uncertaintyStatus === "not_empirically_calibrated")).toBe(true);
+    expect(markets.every((market) => market.ciLower === null && market.ciUpper === null && market.ciWidth === null)).toBe(true);
   });
 
   it("prices all 81 Correct Score markets (0-0 … 8-8) off the corrected grid", () => {
@@ -142,10 +149,10 @@ describe("MarketEngine 1X2 + Correct Score markets", () => {
       const label = market.name.replace("Correct Score ", "");
       const [h, a] = label.split("-").map(Number);
       const cell = grid.cells.find((c) => c.homeGoals === h && c.awayGoals === a)!;
-      // Ensemble jitter is ±0.025 per market; the published value tracks the
-      // corrected grid cell, never the raw Poisson product.
-      expect(Math.abs(market.hitRate - cell.probability)).toBeLessThan(0.05);
-      expect(Math.abs(market.hitRate - cell.poissonProbability)).toBeLessThan(0.05);
+      // The registry clamps to [0.001, 0.999] and rounds the corrected grid
+      // point estimate to four decimals; it does not add random jitter.
+      const clamped = Math.max(0.001, Math.min(0.999, cell.probability));
+      expect(market.hitRate).toBe(Math.round(clamped * 10_000) / 10_000);
     }
     // The corrected 1-1 cell must out-price the pure-Poisson 1-1 cell.
     const oneOne = grid.cells.find((c) => c.homeGoals === 1 && c.awayGoals === 1)!;
