@@ -2,6 +2,7 @@ import { fetchScoreboard, fetchSummary } from "@/lib/espn";
 import { runEngineFromRealWithProfiles } from "@/lib/engine";
 import { findValueBets, type BookmakerOdds } from "@/lib/engine/value";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
+import { withoutUnsupportedDoubleChance } from "@/lib/engine/unsupportedMarkets";
 import { db } from "@/db";
 import { dailyPicks } from "@/db/schema";
 import { and, eq } from "drizzle-orm";
@@ -58,7 +59,7 @@ export async function GET() {
   for (const fx of upcoming.slice(0, 10)) {
     try {
       const sum  = await fetchSummary(fx.leagueSlug, fx.id);
-      const pred = await runEngineFromRealWithProfiles(fx, sum);
+      const pred = withoutUnsupportedDoubleChance(await runEngineFromRealWithProfiles(fx, sum));
       // Daily Picks are a betting feed, not a rank-only preview. Require
       // field-attributed xG/xGA/shots evidence for both teams.
       if (!pred.deepStats?.provenance?.advancedEvidence.qualified) {

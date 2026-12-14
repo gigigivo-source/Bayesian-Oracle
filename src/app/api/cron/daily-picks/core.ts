@@ -31,6 +31,7 @@ import { type RankingMode } from "@/lib/engine/selector";
 import { requireCronAuth } from "@/lib/apiAuth";
 import { commonBookmakerName } from "@/lib/engine/accumulatorPricing";
 import { findValueBets, type BookmakerOdds } from "@/lib/engine/value";
+import { isDoubleChanceMarket } from "@/lib/engine/unsupportedMarkets";
 import { evaluateLeg, type MatchResult } from "@/lib/settlement/evaluate";
 import { LEAGUES, LEAGUE_MAP } from "@/lib/leagues";
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
@@ -633,8 +634,7 @@ export async function lookupMultiSourceResult(params: {
 // ─── Persistence helpers (shared with settle + backfill) ──────────────────────
 
 export function buildTop10Detail(pred: OracleResult) {
-  return pred.top10.slice(0, 10).map((m) => {
-    const odds = m.marketOdds ?? m.fairOdds ?? null;
+  return pred.top10.filter((market) => !isDoubleChanceMarket(market)).slice(0, 10).map((m) => {
     return {
       name:      m.name,
       selection: m.selection,
@@ -642,8 +642,12 @@ export function buildTop10Detail(pred: OracleResult) {
       outcome:   m.outcome ?? "PENDING",
       family:    m.family,
       reason:    m.reason,
-      odds,
-      ev:        odds !== null ? Math.round((m.hitRate * odds - 1) * 1000) / 1000 : null,
+      odds:      null,
+      fairOdds:  m.fairOdds ?? null,
+      bookOdds:  null,
+      oddsSource: null,
+      bookProvider: null,
+      ev:        null,
       // Per-pick ranking-factor breakdown (factor label → 0..1 contribution)
       // so the performance dashboard's factor analysis uses REAL weights
       // instead of derived market-family buckets. Absent when the engine
@@ -701,7 +705,7 @@ export async function saveValueBets(
 ): Promise<number> {
   if (!canCapturePreMatchForecast(fx.state, fx.date) || !bettingEvidenceQualified || !odds) return 0;
   const valueBets = findValueBets(pred.markets, odds, fx.home.name, fx.away.name)
-    .filter((v) => v.valueEdge > 0.02 && v.bookDecimalOdds > 1.01);
+    .filter((v) => !isDoubleChanceMarket(v.market) && v.valueEdge > 0.02 && v.bookDecimalOdds > 1.01);
   const result = resultFromFixture(fx);
   let saved = 0;
 
@@ -736,6 +740,7 @@ export async function saveValueBets(
       selection:       vb.market.selection,
       oracleProb:      vb.oracleProbability,
       bookOdds:        vb.bookDecimalOdds,
+      bookProvider:    vb.provider,
       valueEdge:       vb.valueEdge,
       kellyStake:      vb.kellyStake,
       stake,
@@ -768,7 +773,7 @@ export async function saveDailyPickRow(
     .limit(1);
   if (existing[0]) return false;
 
-  const picks = pred.top10.slice(0, 10).map((m) => ({
+  const picks = pred.top10.filter((market) => !isDoubleChanceMarket(market)).slice(0, 10).map((m) => ({
     name:      m.name,
     selection: m.selection,
     hitRate:   m.hitRate,
@@ -1038,7 +1043,7 @@ export async function processCompetition(
       // High-confidence pre-match value legs feed the competition's auto slip.
       if (canCapturePreMatchForecast(fx.state, fx.date) && bettingEvidence.qualified && !lowConfidence && odds) {
         const vbs = findValueBets(canonical.markets, odds, fx.home.name, fx.away.name)
-          .filter((v) => v.valueEdge > 0.02 && v.bookDecimalOdds > 1.01);
+          .filter((v) => !isDoubleChanceMarket(v.market) && v.valueEdge > 0.02 && v.bookDecimalOdds > 1.01);
         for (const vb of vbs.slice(0, 2)) {
           slipLegs.push({
             fixtureId:   fx.id,

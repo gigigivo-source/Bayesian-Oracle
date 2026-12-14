@@ -4,6 +4,8 @@ import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { leagueTier } from "@/lib/leaguePriority";
 import { runEngineFromRealWithProfiles } from "@/lib/engine";
 import * as engineApi from "@/lib/engine";
+import { isDoubleChanceMarket } from "@/lib/engine/unsupportedMarkets";
+import type { Market } from "@/lib/engine/types";
 import {
   fetchOddsForEvent,
   resolveBzzoiroEvent,
@@ -732,7 +734,10 @@ async function runScan(
       console.log(`[VA] Skipping ${fx.home.name} vs ${fx.away.name}: betting evidence gate not met (${missing})`);
       continue;
     }
-    const markets = engineResult.markets ?? [];
+    // Double Chance is withheld in VA: the only direct source in this path is
+    // aggregate Consensus, and the optional Odds API does not price DC.
+    const markets = ((engineResult.markets ?? []) as Market[])
+      .filter((market) => !isDoubleChanceMarket(market.name));
     marketsEvaluated += markets.length;
 
     // d. Fetch odds for that event (consensus preferred, fail soft to [])
@@ -1322,7 +1327,10 @@ export async function runBacktestScan(
       console.log(`[VA] Skipping ${fx.home.name} vs ${fx.away.name}: betting evidence gate not met (${missing})`);
       continue;
     }
-    const markets = engineResult.markets ?? [];
+    // Use the same unsupported-Double-Chance policy in historical scanner
+    // qualification as in the live VA path.
+    const markets = ((engineResult.markets ?? []) as Market[])
+      .filter((market) => !isDoubleChanceMarket(market.name));
     marketsEvaluated += markets.length;
 
     let bookmakerOdds: VaBookmakerOdds[] = [];

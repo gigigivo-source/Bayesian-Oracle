@@ -4,6 +4,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 import { asNumber, asRecord, roundTo } from "@/lib/data/sources/shared";
 import { requireAppAuth } from "@/lib/apiAuth";
+import { isDoubleChanceMarket } from "@/lib/engine/unsupportedMarkets";
 
 export const dynamic = "force-dynamic";
 
@@ -14,7 +15,8 @@ type TopPick = {
   outcome: "HIT" | "MISS" | "PENDING";
   family: string;
   reason: string | null;
-  odds: number | null;
+  /** Model-derived fair price only; never a bookmaker payout quote. */
+  fairOdds: number | null;
   factors: Record<string, number> | null;
 };
 
@@ -116,13 +118,13 @@ function parsePayload(body: unknown): ParseResult {
     if (!name || !selection || !family || hitRate === null || hitRate < 0 || hitRate > 1) {
       return { ok: false, error: "Invalid top10 pick" };
     }
-
-    const oddsRaw = pick.marketOdds ?? pick.fairOdds ?? null;
-    const odds = oddsRaw === null ? null : asNumber(oddsRaw);
-    if (odds !== null && odds <= 0) {
-      return { ok: false, error: "Invalid pick odds" };
+    if (isDoubleChanceMarket(name)) {
+      // Do not let a compatibility payload reintroduce an unsupported market
+      // that the live recommendation routes intentionally withhold.
+      continue;
     }
 
+    const fairOdds = hitRate > 0 ? roundTo(1 / hitRate, 2) : null;
     const outcomeRaw = optionalString(pick.outcome);
     const outcome: TopPick["outcome"] =
       outcomeRaw === "HIT" || outcomeRaw === "MISS" ? outcomeRaw : "PENDING";
@@ -134,10 +136,12 @@ function parsePayload(body: unknown): ParseResult {
       outcome,
       family,
       reason: optionalString(pick.reason),
-      odds,
+      fairOdds,
       factors: sanitizeFactors(pick.factors),
     });
   }
+
+  if (picks.length === 0) return { ok: false, error: "No supported forecast picks to save" };
 
   const rankingMode = toMode(root.rankingMode);
   if (!rankingMode) return { ok: false, error: "Invalid or missing ranking mode; expected A, B, C, or D" };
@@ -199,10 +203,15 @@ export async function POST(req: Request) {
       outcome:   p.outcome,
       family:    p.family,
       reason:    p.reason,
-      odds:      p.odds,
-      // Edge vs market (hitRate × odds − 1); null when no market price.
-      ev:        p.odds !== null ? roundTo(p.hitRate * p.odds - 1, 3) : null,
-      factors:   p.factors,
+      // This legacy compatibility writer has no trusted quote source. Keep the
+      // probability-derived price as a fair estimate, not `odds` or EV.
+      odds:        null,
+      bookOdds:    null,
+      fairOdds:    p.fairOdds,
+      oddsSource:  null,
+      bookProvider: null,
+      ev:          null,
+      factors:     p.factors,
     }));
 
     const hits    = top10picks.filter((p) => p.outcome === "HIT").length;

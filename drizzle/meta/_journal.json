@@ -85,6 +85,13 @@
       "when": 1797250734000,
       "tag": "0011_immutable_ranking_forecast_snapshots",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797276459115,
+      "tag": "0012_value_bet_book_provider",
+      "breakpoints": true
     }
   ]
 }

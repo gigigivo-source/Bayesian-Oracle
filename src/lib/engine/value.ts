@@ -1,5 +1,6 @@
 // ĞIGI GIVØ — Value Detection Engine & Kelly Criterion Staking
 import type { Market } from "./types";
+import { commonBookmakerName } from "./accumulatorPricing";
 
 // ─── Odds utilities ───────────────────────────────────────────────────────────
 
@@ -60,13 +61,13 @@ export interface ValueBet {
 
 export interface BookmakerQuote {
   decimalOdds: number;
-  /** Null when the provider did not identify its bookmaker/source. */
-  provider: string | null;
+  /** Only returned when a named bookmaker source is known. */
+  provider: string;
 }
 
 function quoteProvider(value: string | undefined): string | null {
   const provider = value?.trim();
-  if (!provider || ["unknown", "n/a", "na", "none"].includes(provider.toLowerCase())) return null;
+  if (!provider || commonBookmakerName([provider]) === null) return null;
   return provider;
 }
 
@@ -96,8 +97,9 @@ export function bookmakerQuoteForMarket(
       : market.name.includes("X2") ? "X2"
         : market.name.includes("12") ? "12" : null;
     const decimalOdds = key ? odds.doubleChance?.[key] : undefined;
-    return typeof decimalOdds === "number" && Number.isFinite(decimalOdds) && decimalOdds > 1
-      ? { decimalOdds, provider: quoteProvider(odds.doubleChanceProvider) }
+    const provider = quoteProvider(odds.doubleChanceProvider);
+    return typeof decimalOdds === "number" && Number.isFinite(decimalOdds) && decimalOdds > 1 && provider
+      ? { decimalOdds, provider }
       : null;
   }
 
@@ -113,9 +115,10 @@ export function bookmakerQuoteForMarket(
           ? odds.awayML
           : undefined;
     const decimalOdds = validAmericanQuote(americanOdds);
-    return decimalOdds === null
+    const provider = quoteProvider(odds.provider);
+    return decimalOdds === null || !provider
       ? null
-      : { decimalOdds, provider: quoteProvider(odds.provider) };
+      : { decimalOdds, provider };
   }
 
   if (market.name.includes("Total Goals O/U") && typeof odds.overUnder === "number") {
@@ -126,9 +129,10 @@ export function bookmakerQuoteForMarket(
       ? odds.overOdds
       : selection.startsWith("under") ? odds.underOdds : undefined;
     const decimalOdds = validAmericanQuote(americanOdds);
-    return decimalOdds === null
+    const provider = quoteProvider(odds.provider);
+    return decimalOdds === null || !provider
       ? null
-      : { decimalOdds, provider: quoteProvider(odds.provider) };
+      : { decimalOdds, provider };
   }
 
   return null;
@@ -188,29 +192,28 @@ export function findValueBets(
     // used to reconstruct its executable quote: DC margin allocation and
     // market-specific pricing are not determined by the three 1X2 prices.
     if (m.name.includes("Double Chance")) {
-      const dcKey = m.name.includes("1X") ? "1X" : m.name.includes("X2") ? "X2" : m.name.includes("12") ? "12" : null;
-      const dcDecimal = dcKey ? odds.doubleChance?.[dcKey] : undefined;
-      if (typeof dcDecimal === "number" && Number.isFinite(dcDecimal) && dcDecimal > 1) {
-        const implied = 1 / dcDecimal;
+      const quote = bookmakerQuoteForMarket(m, odds, homeName, awayName);
+      if (quote) {
+        const implied = 1 / quote.decimalOdds;
         const edge = m.hitRate - implied;
         if (edge > 0) {
-          const b = dcDecimal - 1;
+          const b = quote.decimalOdds - 1;
           const kelly = Math.max(0, Math.min(b > 0 ? (b * m.hitRate - (1 - m.hitRate)) / b : 0, 0.25));
           valueBets.push({
             market: m,
             oracleProbability: m.hitRate,
             bookImpliedProbability: implied,
             valueEdge: edge,
-            bookDecimalOdds: dcDecimal,
+            bookDecimalOdds: quote.decimalOdds,
             kellyStake: kelly,
-            expectedROI: m.hitRate * (dcDecimal - 1) - (1 - m.hitRate),
+            expectedROI: m.hitRate * (quote.decimalOdds - 1) - (1 - m.hitRate),
             clvDirection: null,
-            provider: quoteProvider(odds.doubleChanceProvider) ?? "Unknown",
+            provider: quote.provider,
           });
         }
       }
-      // Without a direct market-specific quote, omit it; never fall through to
-      // a Home/Draw/Away price or a de-vigged synthetic DC price.
+      // Without a named direct bookmaker quote, omit it; never fall through to
+      // a consensus aggregate, Home/Draw/Away price, or synthesized DC price.
       continue;
     }
 
@@ -249,7 +252,8 @@ export function findValueBets(
     if (bookOddsML === null) continue;
 
     const bookDecimal = validAmericanQuote(bookOddsML);
-    if (bookDecimal === null) continue;
+    const provider = quoteProvider(odds.provider);
+    if (bookDecimal === null || !provider) continue;
     bookImplied = 1 / bookDecimal; // raw implied (includes vig)
 
     const oracleProb = m.hitRate;
@@ -272,7 +276,7 @@ export function findValueBets(
       kellyStake:             kelly,
       expectedROI:            expROI,
       clvDirection:           clv,
-      provider:               quoteProvider(odds.provider) ?? "Unknown",
+      provider,
     });
   }
 

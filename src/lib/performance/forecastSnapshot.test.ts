@@ -13,6 +13,19 @@ const NOW = new Date("2026-12-12T12:00:00.000Z");
 function forecastInput(rankingMode: ForecastSnapshotInput["rankingMode"] = "A"): ForecastSnapshotInput {
   const prediction = {
     match: { homeTeam: "Arsenal", awayTeam: "Chelsea", date: "2026-12-12", dataCompletenessScore: 84 },
+    input: {},
+    lambdas: {},
+    agents: [],
+    markets: [],
+    top1: [],
+    top3: [],
+    top5: [],
+    safeMode: [],
+    ultraSafe: [],
+    rejected: [],
+    familyCounts: { Goals: 1 },
+    calibrationNotes: [],
+    generatedAt: "2026-12-12T12:00:00.000Z",
     top10: [{
       name: "Total Goals O/U 2.5",
       selection: "Over 2.5",
@@ -80,6 +93,36 @@ describe("immutable ranking forecast candidate", () => {
     const replay = buildForecastSnapshotCandidate(forecastInput("A"), new Date(NOW.getTime() + 1_000));
     expect(replay?.snapshotHash).toBe(candidates[0]?.snapshotHash);
     expect(replay?.capturedAt).not.toEqual(candidates[0]?.capturedAt);
+  });
+
+  it("strips unsupported Double Chance from the frozen prediction and display rows", () => {
+    const input = forecastInput();
+    const supported = input.prediction.top10[0];
+    const dc = { ...supported, name: "Double Chance 1X", selection: "1X" };
+    input.prediction.markets = [dc];
+    input.prediction.top1 = [dc];
+    input.prediction.top3 = [dc, supported];
+    input.prediction.top5 = [dc, supported];
+    input.prediction.top10 = [dc, supported];
+    input.prediction.safeMode = [dc];
+    input.prediction.ultraSafe = [dc];
+    input.prediction.rejected = [];
+    input.prediction.familyCounts = { Result: 1, Goals: 1 };
+    input.prediction.totalMarkets = 2;
+    input.prediction.qualifiedMarkets = 2;
+    input.prediction.calibrationNotes = [];
+
+    const candidate = buildForecastSnapshotCandidate(input, NOW)!;
+    const payload = candidate.forecastPayload as {
+      prediction: EngineResult;
+      top10Detail: Array<{ name: string }>;
+    };
+
+    expect(payload.prediction.markets.every((market) => !/double\s+chance/i.test(market.name))).toBe(true);
+    expect(payload.prediction.top10.every((market) => !/double\s+chance/i.test(market.name))).toBe(true);
+    expect(payload.top10Detail.map((market) => market.name)).toEqual(["Total Goals O/U 2.5"]);
+    expect(payload.prediction.top10[0]?.marketOdds).toBeUndefined();
+    expect(payload.prediction.top10[0]?.valueEdge).toBeUndefined();
   });
 
   it("canonicalizes object-key order and refuses captures at or after kickoff", () => {

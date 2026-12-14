@@ -1659,6 +1659,29 @@ describe("Value Accumulator — real bookmaker odds in the scan", () => {
     expect(logs).toContain("[VA][odds] Arsenal vs Chelsea | Total Goals O/U 2.5 / Over 2.5 → 1.500 (Bet365)");
   });
 
+  it("withholds Double Chance instead of qualifying its aggregate Consensus quote", async () => {
+    const { scanValueLegs } = await import("./scanner");
+    const odds = await import("./oddsFetcher");
+    vi.mocked(odds.fetchOddsForEvent).mockResolvedValue([
+      ...consensusOdds,
+      { bookmaker: "Consensus", marketLabel: "Double Chance", line: null, selection: "1X", outcome: "1X", odds: 1.4 },
+    ]);
+    runEngineFromRealWithProfiles.mockReturnValue({
+      match: { dataCompletenessScore: 80 },
+      deepStats: { provenance: { advancedEvidence: { qualified: true } } },
+      markets: [
+        ...stackMarket,
+        { name: "Double Chance 1X", selection: "1X", family: "match result", hitRate: 0.95 },
+      ],
+    });
+
+    const result = await scanValueLegs("scan_no_consensus_dc", 7, "stack");
+
+    expect(result.marketsEvaluated).toBe(6);
+    expect(result.legs).toHaveLength(6);
+    expect(result.legs.every((leg) => !/double\s+chance/i.test(leg.market))).toBe(true);
+  });
+
   it("15. realOddsCount counts only the legs priced at real bookmaker odds", async () => {
     const { scanValueLegs } = await import("./scanner");
 

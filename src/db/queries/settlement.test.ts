@@ -9,13 +9,22 @@ const mocks = vi.hoisted(() => ({
   updateReturning: vi.fn(),
   insertValues: vi.fn(),
   insertConflict: vi.fn(),
+  select: vi.fn(),
+  selectFrom: vi.fn(),
+  selectWhere: vi.fn(),
+  selectLimit: vi.fn(),
 }));
 
 vi.mock("@/db", () => ({
-  db: { transaction: mocks.transaction },
+  db: { transaction: mocks.transaction, select: mocks.select },
 }));
 
-import { settleAccumulator, type PendingAccumulator } from "./settlement";
+import {
+  getPendingReportableValueBets,
+  settleAccumulator,
+  type PendingAccumulator,
+  type PendingValueBet,
+} from "./settlement";
 
 function pendingSlip(): PendingAccumulator {
   return {
@@ -30,9 +39,15 @@ function pendingSlip(): PendingAccumulator {
   } as unknown as PendingAccumulator;
 }
 
-describe("settleAccumulator persistence", () => {
+describe("settlement persistence and reportable value-bet queue", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    const selectRoot = { from: mocks.selectFrom };
+    const selectFromChain = { where: mocks.selectWhere };
+    const selectWhereChain = { limit: mocks.selectLimit };
+    mocks.select.mockReturnValue(selectRoot);
+    mocks.selectFrom.mockReturnValue(selectFromChain);
+    mocks.selectWhere.mockReturnValue(selectWhereChain);
     const updateChain = {
       set: mocks.updateSet.mockReturnThis(),
       where: mocks.updateWhere.mockReturnThis(),
@@ -47,6 +62,48 @@ describe("settleAccumulator persistence", () => {
     mocks.transaction.mockImplementation(async (callback: (tx: unknown) => unknown) =>
       await callback({ update: mocks.txUpdate, insert: mocks.txInsert }),
     );
+  });
+
+  it("queues only reportable prematch named-book value bets", async () => {
+    const pending = (overrides: Partial<PendingValueBet> = {}) => ({
+      id: 1,
+      eventId: "evt-1",
+      leagueSlug: "eng.1",
+      competitionName: "Premier League",
+      match: "Arsenal vs Chelsea",
+      matchDate: "2026-12-12",
+      marketName: "Total Goals O/U 2.5",
+      selection: "Over 2.5",
+      oracleProb: 0.6,
+      bookOdds: 2,
+      bookProvider: "Bet365",
+      valueEdge: 0.1,
+      kellyStake: 0.1,
+      stake: 10,
+      potentialReturn: 20,
+      outcome: "pending",
+      actualReturn: null,
+      pnl: null,
+      lowConfidence: false,
+      rankingMode: "B",
+      isPreMatch: true,
+      createdAt: new Date("2026-12-12T10:00:00Z"),
+      ...overrides,
+    }) as PendingValueBet;
+    const valid = pending();
+    mocks.selectLimit.mockResolvedValueOnce([
+      valid,
+      pending({ id: 2, bookProvider: null }),
+      pending({ id: 3, bookProvider: "The Odds API · Bet365" }),
+      pending({ id: 4, marketName: "Double Chance 1X" }),
+      pending({ id: 5, isPreMatch: false }),
+    ]);
+
+    const rows = await getPendingReportableValueBets(25);
+
+    expect(rows).toEqual([valid]);
+    expect(mocks.selectWhere).toHaveBeenCalledTimes(1);
+    expect(mocks.selectLimit).toHaveBeenCalledWith(25);
   });
 
   it("persists effective odds and the actual refund-adjusted payout", async () => {

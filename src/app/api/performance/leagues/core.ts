@@ -20,6 +20,7 @@ import { LEAGUE_MAP } from "@/lib/leagues";
 import { dedupeMatchRows, dedupeValueBetRows, RANKING_MODES, toMode } from "@/lib/performance/modeAnalytics";
 import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
 import { hasCommonBookmakerQuoteProvenance } from "@/lib/engine/accumulatorPricing";
+import { hasAuditedValueBetCashflow, isReportableValueBet } from "@/lib/performance/valueBetReporting";
 import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
@@ -188,7 +189,9 @@ async function loadWindow(since: Date) {
   // match / per (match, market, selection) — canonical mode B first, else the
   // most recent — so a match's 10 picks (and a bet's stake) count exactly once.
   const perfRows = dedupeMatchRows(rawPerf);
-  const vbRows = dedupeValueBetRows(rawVb);
+  // Filter provenance before mode dedupe so an unattributed canonical row
+  // cannot displace a reportable named-book row for the same physical bet.
+  const vbRows = dedupeValueBetRows(rawVb.filter(isReportableValueBet));
   return { perfRows, vbRows, slipRows: auditedSlipRows };
 }
 
@@ -254,6 +257,7 @@ export function groupRecords(perfRows: Awaited<ReturnType<typeof loadWindow>>["p
   }
 
   for (const row of vbRows) {
+    if (!isReportableValueBet(row)) continue;
     const slug = row.leagueSlug ?? "unknown";
     const a = get(slug, nameFor(row.leagueSlug, row.competitionName, "Unknown Competition"));
     a.valueBets.push({
@@ -261,7 +265,8 @@ export function groupRecords(perfRows: Awaited<ReturnType<typeof loadWindow>>["p
       stake: row.stake,
       odds: row.bookOdds,
       prob: row.oracleProb,
-      pnl: row.pnl,
+      // Keep inconsistent or absent settlement cashflows out of league P&L.
+      pnl: hasAuditedValueBetCashflow(row) ? row.pnl : null,
       outcome: row.outcome,
       match: row.match,
       market: row.marketName,

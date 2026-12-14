@@ -3,8 +3,9 @@ import {
   accumulatorPerformance, dailyPickPerformance, dailyPicks, savedSlips,
   valueBetLog, valueBetPerformance,
 } from "@/db/schema";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, gte, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import type { AccumulatorSlipStatus } from "@/lib/settlement/accumulator";
+import { isReportableValueBet } from "@/lib/performance/valueBetReporting";
 
 export type PendingAccumulator = typeof savedSlips.$inferSelect;
 export type PendingDailyPick = typeof dailyPicks.$inferSelect;
@@ -29,12 +30,45 @@ export interface ValueBetSettlement {
   outcome: "won" | "lost" | "void"; actualReturn: number; pnl: number;
 }
 
+/**
+ * Read only value bets whose quote lineage is eligible for cash settlement.
+ * SQL exclusions run before the batch limit so legacy/unsupported rows cannot
+ * occupy every slot and starve later reportable bets; the shared JS validator
+ * remains the final fail-closed check.
+ */
+export async function getPendingReportableValueBets(limit = 100): Promise<PendingValueBet[]> {
+  const rows = await db.select().from(valueBetLog).where(and(
+    eq(valueBetLog.outcome, "pending"),
+    eq(valueBetLog.isPreMatch, true),
+    isNotNull(valueBetLog.bookProvider),
+    gt(valueBetLog.bookOdds, 1),
+    gte(valueBetLog.oracleProb, 0),
+    lte(valueBetLog.oracleProb, 1),
+    sql`btrim(${valueBetLog.bookProvider}) <> ''`,
+    sql`lower(btrim(${valueBetLog.bookProvider})) NOT IN (
+      'unknown', 'n/a', 'na', 'none', 'espn', 'espn pickcenter', 'espn pick center',
+      'consensus', 'bzzoiro', 'bzzoiro consensus', 'the odds api',
+      'fair odds', 'fair market model', 'model derived'
+    )`,
+    sql`lower(btrim(${valueBetLog.bookProvider})) NOT LIKE 'espn%'`,
+    sql`lower(btrim(${valueBetLog.bookProvider})) NOT LIKE 'bzzoiro%'`,
+    sql`lower(btrim(${valueBetLog.bookProvider})) NOT LIKE 'the odds api%'`,
+    sql`lower(btrim(${valueBetLog.bookProvider})) NOT LIKE '%consensus%'`,
+    sql`lower(btrim(${valueBetLog.bookProvider})) NOT LIKE '%aggregate%'`,
+    sql`lower(btrim(${valueBetLog.bookProvider})) NOT LIKE '%model-derived%'`,
+    sql`lower(btrim(${valueBetLog.bookProvider})) NOT LIKE '%model derived%'`,
+    sql`lower(btrim(${valueBetLog.bookProvider})) NOT LIKE '%fair odds%'`,
+    sql`${valueBetLog.marketName} !~* 'double[[:space:]]+chance'`,
+  )).limit(limit);
+  return rows.filter(isReportableValueBet);
+}
+
 /** Read all queues once so result requests can be batched. */
 export async function getPendingSettlementItems(limits = { accumulators: 50, dailyPicks: 100, valueBets: 100 }) {
   const [accumulators, picks, valueBets] = await Promise.all([
     db.select().from(savedSlips).where(eq(savedSlips.status, "pending")).limit(limits.accumulators),
     db.select().from(dailyPicks).where(eq(dailyPicks.status, "pending")).limit(limits.dailyPicks),
-    db.select().from(valueBetLog).where(eq(valueBetLog.outcome, "pending")).limit(limits.valueBets),
+    getPendingReportableValueBets(limits.valueBets),
   ]);
   return { accumulators, dailyPicks: picks, valueBets };
 }

@@ -33,6 +33,7 @@ interface ValueBet {
   selection: string;
   oracleProb: number;
   bookOdds: number;
+  bookProvider: string;
   valueEdge: number;
   kellyStake: number;
   stake: number;
@@ -40,20 +41,25 @@ interface ValueBet {
   outcome: string; // pending | won | lost | void
   actualReturn: number | null;
   pnl: number | null;
+  cashflowAudited: boolean;
   createdAt: string;
 }
 
 interface VbStats {
   total: number;
+  withheld: number;
+  unauditedSettlements: number;
   won: number;
   lost: number;
+  void: number;
   pending: number;
   settled: number;
+  auditedSettled: number;
   winRate: number;
-  roi: number;
+  roi: number | null;
   totalStaked: number;
   totalReturns: number;
-  totalPnl: number;
+  totalPnl: number | null;
   avgEdge: number; // already *100 in the API
 }
 
@@ -139,7 +145,7 @@ export default function ValueBetsPerformancePage() {
         <AuthRequiredNotice onRetry={retry} />
       ) : error ? (
         <ErrorState message={error} onRetry={retry} />
-      ) : !data || data.bets.length === 0 ? (
+      ) : !data || (data.bets.length === 0 && data.stats.withheld === 0) ? (
         <EmptyState
           icon="💰"
           title="No value bets tracked yet"
@@ -212,9 +218,14 @@ function ValueBetsContent({ bets, stats }: { bets: ValueBet[]; stats: VbStats })
     return { count, type };
   }, [settled]);
 
-  // Cumulative P&L trend over settled bets (chronological)
+  // Cumulative P&L trend uses only audited cash outcomes. Missing settlement
+  // audit values remain gaps, not fabricated zero-return observations.
   const trendPoints: TrendPoint[] = useMemo(() => {
-    const ordered = [...settled].sort((a, b) => dateKey(a).localeCompare(dateKey(b)));
+    const audited = visibleBets.filter((b) =>
+      (b.outcome === "won" || b.outcome === "lost" || b.outcome === "void") &&
+      b.cashflowAudited,
+    );
+    const ordered = [...audited].sort((a, b) => dateKey(a).localeCompare(dateKey(b)));
     const byDate: Record<string, number> = {};
     ordered.forEach((b) => {
       const k = dateKey(b);
@@ -227,7 +238,7 @@ function ValueBetsContent({ bets, stats }: { bets: ValueBet[]; stats: VbStats })
         acc.push({ label: k.slice(5), value: prev + delta, delta });
         return acc;
       }, [] as TrendPoint[]);
-  }, [settled]);
+  }, [visibleBets]);
 
   // Accuracy breakdown by market family
   const factors: FactorStat[] = useMemo(() => {
@@ -247,7 +258,12 @@ function ValueBetsContent({ bets, stats }: { bets: ValueBet[]; stats: VbStats })
       let cmp = 0;
       if (sortKey === "date") cmp = dateKey(a).localeCompare(dateKey(b));
       else if (sortKey === "odds") cmp = a.bookOdds - b.bookOdds;
-      else if (sortKey === "pnl") cmp = (a.pnl ?? -Infinity) - (b.pnl ?? -Infinity);
+      else if (sortKey === "pnl") {
+        const aPnl = a.cashflowAudited ? a.pnl : null;
+        const bPnl = b.cashflowAudited ? b.pnl : null;
+        cmp = aPnl === null ? (bPnl === null ? 0 : -1)
+          : bPnl === null ? 1 : aPnl - bPnl;
+      }
       else cmp = evPerUnit(a) - evPerUnit(b);
       return sortDir === "asc" ? cmp : -cmp;
     });
@@ -281,14 +297,16 @@ function ValueBetsContent({ bets, stats }: { bets: ValueBet[]; stats: VbStats })
         <StatCard
           label="Total P&L"
           value={signedCurrency(stats.totalPnl)}
-          sub={`of ${signedCurrency(stats.totalStaked)} staked`}
-          tone={stats.totalPnl >= 0 ? "positive" : "negative"}
+          sub={stats.auditedSettled > 0
+            ? `of ${signedCurrency(stats.totalStaked)} staked · audited cashflows`
+            : "No audited settlement cashflows yet"}
+          tone={stats.totalPnl === null ? "neutral" : stats.totalPnl >= 0 ? "positive" : "negative"}
         />
         <StatCard
           label="ROI"
-          value={`${stats.roi >= 0 ? "+" : ""}${stats.roi.toFixed(1)}%`}
-          sub={`${signedCurrency(stats.totalReturns)} returned`}
-          tone={stats.roi >= 0 ? "positive" : "negative"}
+          value={stats.roi === null ? "—" : `${stats.roi >= 0 ? "+" : ""}${stats.roi.toFixed(1)}%`}
+          sub={stats.auditedSettled > 0 ? `${signedCurrency(stats.totalReturns)} returned` : "No audited returns yet"}
+          tone={stats.roi === null ? "neutral" : stats.roi >= 0 ? "positive" : "negative"}
         />
       </div>
 
@@ -325,13 +343,24 @@ function ValueBetsContent({ bets, stats }: { bets: ValueBet[]; stats: VbStats })
         </div>
       </div>
 
+      {(stats.withheld > 0 || stats.unauditedSettlements > 0 || voidCount > 0) && (
+        <p className="text-xs text-slate-500">
+          {stats.withheld > 0 ? `${stats.withheld} rows withheld for unsupported or missing named-book provenance. ` : ""}
+          {stats.unauditedSettlements > 0 ? `${stats.unauditedSettlements} settled rows have no audited cashflow and are excluded from P&L/ROI. ` : ""}
+          {voidCount > 0 ? `${voidCount} void outcomes refund stake and are excluded from ROI stake.` : ""}
+        </p>
+      )}
+
       {/* ── Trends ───────────────────────────────────────────────────────── */}
-      <Section title="Profit / Loss Trend" subtitle="cumulative P&L across settled value bets">
+      <Section title="Profit / Loss Trend" subtitle="audited cash P&L across settled value bets">
         <div className="rounded-xl border border-slate-700 bg-slate-900 p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-3">
               <span className="font-mono text-xs text-slate-400">Final P&amp;L</span>
-              <span className={cn("font-mono text-lg font-extrabold", stats.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300")}>
+              <span className={cn(
+                "font-mono text-lg font-extrabold",
+                stats.totalPnl === null ? "text-slate-400" : stats.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300",
+              )}>
                 {signedCurrency(stats.totalPnl)}
               </span>
             </div>
@@ -414,7 +443,10 @@ function ValueBetsContent({ bets, stats }: { bets: ValueBet[]; stats: VbStats })
                         {b.selection}
                       </span>
                     </td>
-                    <td className="px-3 py-2 text-right font-mono text-slate-100">{b.bookOdds.toFixed(2)}</td>
+                    <td className="px-3 py-2 text-right">
+                      <div className="font-mono text-slate-100">{b.bookOdds.toFixed(2)}</div>
+                      <div className="text-[10px] text-slate-500">{b.bookProvider}</div>
+                    </td>
                     <td className="px-3 py-2 text-right">
                       <span className={cn("font-mono text-xs font-bold", ev >= 0 ? "text-emerald-300" : "text-rose-300")}>
                         {signed(ev * 100, 1)}%
@@ -424,7 +456,7 @@ function ValueBetsContent({ bets, stats }: { bets: ValueBet[]; stats: VbStats })
                       <ResultBadge result={result} label={label} />
                     </td>
                     <td className="px-3 py-2 text-right font-mono font-bold">
-                      {b.pnl !== null && b.pnl !== undefined ? (
+                      {b.cashflowAudited && b.pnl !== null && b.pnl !== undefined ? (
                         <span className={b.pnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{signedCurrency(b.pnl)}</span>
                       ) : (
                         <span className="text-slate-500">—</span>

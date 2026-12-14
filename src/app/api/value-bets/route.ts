@@ -6,12 +6,23 @@ import { valueBetLog } from "@/db/schema";
 import { desc } from "drizzle-orm";
 import { asNumber, asRecord, roundTo } from "@/lib/data/sources/shared";
 import { requireAppAuth } from "@/lib/apiAuth";
-import { fetchScoreboard } from "@/lib/espn";
+import { fetchScoreboard, fetchSummary, type FixtureLite, type OddsInfo } from "@/lib/espn";
+import { runEngineFromRealWithProfiles } from "@/lib/engine";
+import { bookmakerQuoteForMarket, type BookmakerOdds } from "@/lib/engine/value";
+import { commonBookmakerName } from "@/lib/engine/accumulatorPricing";
+import { bestPriceFor, fetchLeagueRealOdds } from "@/lib/va/realOddsFetcher";
+import { isDoubleChanceMarket, withoutUnsupportedDoubleChance } from "@/lib/engine/unsupportedMarkets";
+import {
+  hasAuditedValueBetCashflow,
+  isReportableValueBet,
+  summarizeValueBetRows,
+} from "@/lib/performance/valueBetReporting";
 import { canCapturePreMatchForecast } from "@/lib/performance/provenance";
+import { LEAGUE_MAP } from "@/lib/leagues";
 import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 function badRequest(error: string): Response {
   return Response.json({ error }, { status: 400 });
@@ -91,6 +102,55 @@ function safeNumber(value: unknown, fallback = 0): number {
   return asNumber(value) ?? fallback;
 }
 
+function bookmakerOddsFromInfo(odds: OddsInfo | null | undefined): BookmakerOdds | null {
+  if (!odds) return null;
+  return {
+    provider: odds.provider ?? "",
+    homeML: odds.homeML ?? undefined,
+    drawML: odds.drawML ?? undefined,
+    awayML: odds.awayML ?? undefined,
+    overUnder: odds.overUnder ?? undefined,
+    overOdds: odds.overOdds ?? undefined,
+    underOdds: odds.underOdds ?? undefined,
+    doubleChance: odds.doubleChance,
+    doubleChanceProvider: odds.doubleChanceProvider,
+  };
+}
+
+/**
+ * Resolve an executable quote from server-owned, market-specific feeds only.
+ * ESPN summary prices are accepted only when the provider identifies a named
+ * book; The Odds API rows retain the exact bookmaker supplied for that line.
+ */
+async function trustedQuoteForMarket(
+  fixture: FixtureLite,
+  summary: Awaited<ReturnType<typeof fetchSummary>>,
+  market: { name: string; selection: string },
+): Promise<{ decimalOdds: number; provider: string } | null> {
+  const candidates: Array<{ decimalOdds: number; provider: string }> = [];
+  for (const info of [summary?.odds, fixture.odds]) {
+    const quote = bookmakerQuoteForMarket(
+      market,
+      bookmakerOddsFromInfo(info),
+      fixture.home.name,
+      fixture.away.name,
+    );
+    if (quote && commonBookmakerName([quote.provider]) !== null) candidates.push(quote);
+  }
+
+  try {
+    const rows = await fetchLeagueRealOdds(fixture.leagueSlug, new Date(fixture.date));
+    const quote = bestPriceFor(rows, fixture.home.name, fixture.away.name, market.name, market.selection);
+    if (quote && commonBookmakerName([quote.bookmaker]) !== null) {
+      candidates.push({ decimalOdds: quote.odds, provider: quote.bookmaker });
+    }
+  } catch {
+    // Optional Odds API enrichment; absent prices stay absent, never model-derived.
+  }
+
+  return candidates.sort((a, b) => b.decimalOdds - a.decimalOdds)[0] ?? null;
+}
+
 // ─── GET: fetch all value bets with performance stats ─────────────────────────
 export async function GET(req: Request) {
   const denied = requireAppAuth(req);
@@ -98,56 +158,40 @@ export async function GET(req: Request) {
   try {
     const bets = await db.select().from(valueBetLog).orderBy(desc(valueBetLog.createdAt)).limit(200);
 
-    const settled  = bets.filter((b) => b.outcome === "won" || b.outcome === "lost");
-    const won      = bets.filter((b) => b.outcome === "won");
-    const lost     = bets.filter((b) => b.outcome === "lost");
-    const pending  = bets.filter((b) => b.outcome === "pending");
-
-    const totalStaked = settled.reduce((s, b) => s + safeNumber(b.stake, 10), 0);
-    const totalReturns = won.reduce((s, b) => {
-      if (b.actualReturn !== null && b.actualReturn !== undefined) {
-        return s + safeNumber(b.actualReturn, 0);
-      }
-      return s + safeNumber(b.stake, 10) * safeNumber(b.bookOdds, 1);
-    }, 0);
-    const totalPnl = totalReturns - totalStaked;
-    const roi = totalStaked > 0 ? (totalPnl / totalStaked) * 100 : 0;
-    const winRate = settled.length > 0 ? (won.length / settled.length) * 100 : 0;
-    const avgEdge = bets.length > 0
-      ? bets.reduce((s, b) => s + safeNumber(b.valueEdge, 0), 0) / bets.length
-      : 0;
+    const reportable = bets.filter(isReportableValueBet);
+    const summary = summarizeValueBetRows(bets);
 
     return Response.json({
-      bets: bets.map((b) => ({
-        id:             b.id,
-        match:          b.match,
-        league:         b.leagueSlug,
-        matchDate:      b.matchDate,
-        marketName:     b.marketName,
-        selection:      b.selection,
-        oracleProb:     safeNumber(b.oracleProb),
-        bookOdds:       safeNumber(b.bookOdds, 1),
-        valueEdge:      safeNumber(b.valueEdge),
-        kellyStake:     safeNumber(b.kellyStake),
-        stake:          safeNumber(b.stake, 10),
+      // Legacy rows without a trusted named-book source and withheld DC rows
+      // are not serialized as odds, value, or cash performance.
+      bets: reportable.map((b) => ({
+        id:              b.id,
+        match:           b.match,
+        league:          b.leagueSlug,
+        matchDate:       b.matchDate,
+        marketName:      b.marketName,
+        selection:       b.selection,
+        oracleProb:      safeNumber(b.oracleProb),
+        bookOdds:        safeNumber(b.bookOdds),
+        bookProvider:    b.bookProvider,
+        valueEdge:       roundTo(b.oracleProb - 1 / b.bookOdds, 4),
+        kellyStake:      safeNumber(b.kellyStake),
+        stake:           safeNumber(b.stake, 10),
         potentialReturn: safeNumber(b.potentialReturn),
-        outcome:        b.outcome,
-        actualReturn:   b.actualReturn === null ? null : safeNumber(b.actualReturn, 0),
-        pnl:            b.pnl === null ? null : safeNumber(b.pnl, 0),
-        createdAt:      b.createdAt,
+        outcome:         b.outcome,
+        actualReturn:    b.actualReturn === null ? null : safeNumber(b.actualReturn),
+        pnl:             b.pnl === null ? null : safeNumber(b.pnl),
+        cashflowAudited: hasAuditedValueBetCashflow(b),
+        createdAt:       b.createdAt,
       })),
       stats: {
-        total:       bets.length,
-        won:         won.length,
-        lost:        lost.length,
-        pending:     pending.length,
-        settled:     settled.length,
-        winRate:     roundTo(winRate, 1),
-        roi:         roundTo(roi, 1),
-        totalStaked: roundTo(totalStaked, 2),
-        totalReturns: roundTo(totalReturns, 2),
-        totalPnl:    roundTo(totalPnl, 2),
-        avgEdge:     roundTo(avgEdge * 100, 1),
+        ...summary,
+        winRate:      roundTo(summary.winRate, 1),
+        roi:          summary.roi === null ? null : roundTo(summary.roi, 1),
+        totalStaked:  roundTo(summary.totalStaked, 2),
+        totalReturns: roundTo(summary.totalReturns, 2),
+        totalPnl:     summary.totalPnl === null ? null : roundTo(summary.totalPnl, 2),
+        avgEdge:      roundTo(summary.avgEdge, 1),
       },
     });
   } catch (err) {
@@ -171,20 +215,20 @@ export async function POST(req: Request) {
 
   const eventId = requiredString(data.eventId);
   const leagueSlug = requiredString(data.leagueSlug);
-  const match = requiredString(data.match);
   const matchDate = requiredString(data.matchDate);
   const marketName = requiredString(data.marketName);
   const selection = requiredString(data.selection);
-  const oracleProb = asNumber(data.oracleProb);
-  const bookOdds = asNumber(data.bookOdds);
-  const valueEdge = asNumber(data.valueEdge);
-  const kellyStake = data.kellyStake === undefined ? 0 : asNumber(data.kellyStake);
+  // Legacy clients may still submit odds, provider, edge, or probability.
+  // Those values are deliberately ignored and rebuilt from server-owned feeds.
   const stake = data.stake === undefined ? 10 : asNumber(data.stake);
   const rawMode = typeof data.rankingMode === "string" ? data.rankingMode.trim().toUpperCase() : "";
   const rankingMode = (ALL_RANKING_MODES as string[]).includes(rawMode) ? rawMode as RankingMode : null;
 
-  if (!eventId || !leagueSlug || !match || !matchDate || !marketName || !selection) {
+  if (!eventId || !leagueSlug || !matchDate || !marketName || !selection) {
     return badRequest("Missing required fields");
+  }
+  if (leagueSlug !== "all" && !Object.hasOwn(LEAGUE_MAP, leagueSlug)) {
+    return badRequest("Unknown leagueSlug");
   }
   if (!rankingMode) return badRequest("Invalid or missing rankingMode; expected A, B, C, or D");
   const matchDay = matchDate.slice(0, 10);
@@ -196,32 +240,19 @@ export async function POST(req: Request) {
   ) {
     return badRequest("Invalid matchDate");
   }
-  if (oracleProb === null || oracleProb < 0 || oracleProb > 1) {
-    return badRequest("Invalid oracleProb");
-  }
-  if (bookOdds === null || bookOdds <= 1) {
-    return badRequest("Invalid bookOdds");
-  }
-  if (valueEdge === null) {
-    return badRequest("Invalid valueEdge");
-  }
-  if (kellyStake === null || kellyStake < 0) {
-    return badRequest("Invalid kellyStake");
-  }
   if (stake === null || stake < 0) {
     return badRequest("Invalid stake");
   }
-
-  const potentialReturn = roundTo(stake * bookOdds, 2);
-  if (!Number.isFinite(potentialReturn)) {
-    return badRequest("Invalid potentialReturn");
+  if (isDoubleChanceMarket(marketName)) {
+    return Response.json(
+      { error: "Double Chance is currently withheld because available prices are aggregate consensus, not named-book quotes." },
+      { status: 409 },
+    );
   }
 
   try {
-    // This authenticated writer accepts client data, so a client-supplied
-    // kickoff state would not prove prediction-time provenance. Confirm the
-    // exact event against the trusted scoreboard and reject closed/missing
-    // fixtures rather than logging a post-match value bet.
+    // The request identifies a candidate only. Confirm the exact fixture and
+    // all price/model fields from current server-side sources before writing.
     const fixtures = await fetchScoreboard(leagueSlug, matchDay.replaceAll("-", ""));
     const fixture = fixtures.find((candidate) => candidate.id === eventId);
     if (
@@ -235,25 +266,76 @@ export async function POST(req: Request) {
       );
     }
 
+    const summary = await fetchSummary(fixture.leagueSlug, fixture.id);
+    const prediction = withoutUnsupportedDoubleChance(
+      await runEngineFromRealWithProfiles(fixture, summary, null, rankingMode),
+    );
+    if (!prediction.deepStats?.provenance?.advancedEvidence.qualified) {
+      return Response.json(
+        { error: "The fixture does not have the required source-attributed prediction evidence." },
+        { status: 409 },
+      );
+    }
+
+    const market = prediction.markets.find((candidate) =>
+      candidate.name === marketName && candidate.selection === selection && !candidate.rejected,
+    );
+    if (!market || !Number.isFinite(market.hitRate) || market.hitRate < 0 || market.hitRate > 1) {
+      return Response.json(
+        { error: "The selected market is not present in the current server-generated forecast." },
+        { status: 409 },
+      );
+    }
+
+    const quote = await trustedQuoteForMarket(fixture, summary, market);
+    if (!quote || quote.decimalOdds <= 1 || commonBookmakerName([quote.provider]) === null) {
+      return Response.json(
+        { error: "No current direct quote from a named bookmaker is available for this market." },
+        { status: 409 },
+      );
+    }
+
+    const oracleProb = market.hitRate;
+    const valueEdge = oracleProb - 1 / quote.decimalOdds;
+    if (!(valueEdge > 0)) {
+      return Response.json(
+        { error: "The current named-book quote does not have positive model value." },
+        { status: 409 },
+      );
+    }
+    const payout = quote.decimalOdds - 1;
+    const kellyStake = Math.max(0, Math.min((payout * oracleProb - (1 - oracleProb)) / payout, 0.25));
+    const potentialReturn = roundTo(stake * quote.decimalOdds, 2);
+    if (!Number.isFinite(potentialReturn)) return badRequest("Invalid potential return");
+
     await db.insert(valueBetLog).values({
       eventId: fixture.id,
       leagueSlug: fixture.leagueSlug,
       competitionName: fixture.leagueName,
       match: `${fixture.home.name} vs ${fixture.away.name}`,
       matchDate: fixture.date.slice(0, 10),
-      marketName,
-      selection,
+      marketName: market.name,
+      selection: market.selection,
       oracleProb,
-      bookOdds,
-      valueEdge,
+      bookOdds: quote.decimalOdds,
+      bookProvider: quote.provider,
+      valueEdge: roundTo(valueEdge, 4),
       kellyStake,
       stake,
       potentialReturn,
       outcome: "pending",
+      actualReturn: null,
+      pnl: null,
       rankingMode,
       isPreMatch: true,
     }).onConflictDoNothing();
-    return Response.json({ ok: true });
+    return Response.json({
+      ok: true,
+      bookProvider: quote.provider,
+      bookOdds: quote.decimalOdds,
+      oracleProb,
+      valueEdge: roundTo(valueEdge, 4),
+    });
   } catch (err) {
     return serverError("Value bet POST error:", err);
   }

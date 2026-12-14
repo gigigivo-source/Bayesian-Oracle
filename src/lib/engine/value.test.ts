@@ -55,13 +55,15 @@ describe("bookmakerQuoteForMarket", () => {
     )).toEqual({ decimalOdds: 1.42, provider: "Direct DC" });
   });
 
-  it("does not accept a placeholder bookmaker label as provider identity", () => {
-    expect(bookmakerQuoteForMarket(
-      market("Match Result (1X2)", "Arsenal Win"),
-      { ...ONE_X_TWO_ONLY, provider: "Unknown", homeML: -120 },
-      "Arsenal",
-      "Chelsea",
-    )).toEqual({ decimalOdds: 1 + 100 / 120, provider: null });
+  it("does not accept a placeholder or aggregate label as provider identity", () => {
+    for (const provider of ["Unknown", "ESPN Pickcenter", "The Odds API · Bet365", "Bzzoiro Consensus"]) {
+      expect(bookmakerQuoteForMarket(
+        market("Match Result (1X2)", "Arsenal Win"),
+        { ...ONE_X_TWO_ONLY, provider, homeML: -120 },
+        "Arsenal",
+        "Chelsea",
+      )).toBeNull();
+    }
   });
 
   it("does not borrow the 1X2 provider identity for a separate Double Chance feed", () => {
@@ -70,7 +72,7 @@ describe("bookmakerQuoteForMarket", () => {
       { ...ONE_X_TWO_ONLY, doubleChance: { "1X": 1.42 } },
       "Arsenal",
       "Chelsea",
-    )).toEqual({ decimalOdds: 1.42, provider: null });
+    )).toBeNull();
   });
 
   it("maps only the direct over/under side at the quoted total line", () => {

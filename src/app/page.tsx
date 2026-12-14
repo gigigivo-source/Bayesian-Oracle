@@ -1865,12 +1865,15 @@ function ResultsPage({ onSelect }: { onSelect: (fx: FixtureLite) => void }) {
 interface ValueBet {
   id: number; match: string; league: string; matchDate: string;
   marketName: string; selection: string; oracleProb: number;
-  bookOdds: number; valueEdge: number; stake: number;
+  bookOdds: number; bookProvider: string; valueEdge: number; stake: number;
   potentialReturn: number; outcome: string; actualReturn: number | null; pnl: number | null;
+  cashflowAudited: boolean;
 }
 interface ValueBetStats {
-  total: number; won: number; lost: number; pending: number; settled: number;
-  winRate: number; roi: number; totalStaked: number; totalReturns: number; totalPnl: number; avgEdge: number;
+  total: number; withheld: number; unauditedSettlements: number; auditedSettled: number;
+  won: number; lost: number; void: number; pending: number; settled: number;
+  winRate: number; roi: number | null; totalStaked: number; totalReturns: number;
+  totalPnl: number | null; avgEdge: number;
 }
 
 function ValueBetsPage() {
@@ -1952,7 +1955,7 @@ function ValueBetsPage() {
             { label: "Lost",        val: String(stats.lost),           color: "text-rose-300" },
             { label: "Pending",     val: String(stats.pending),        color: "text-amber-300" },
             { label: "Win Rate",    val: `${stats.winRate.toFixed(0)}%`, color: stats.winRate >= 55 ? "text-emerald-300" : "text-amber-300" },
-            { label: "ROI",         val: `${stats.roi >= 0 ? "+" : ""}${stats.roi.toFixed(1)}%`, color: stats.roi >= 0 ? "text-emerald-300" : "text-rose-300" },
+            { label: "ROI",         val: stats.roi === null ? "—" : `${stats.roi >= 0 ? "+" : ""}${stats.roi.toFixed(1)}%`, color: stats.roi === null ? "text-slate-400" : stats.roi >= 0 ? "text-emerald-300" : "text-rose-300" },
             { label: "Avg Edge",    val: `+${stats.avgEdge.toFixed(1)}%`, color: "text-cyan-300" },
           ].map((c) => (
             <div key={c.label} className="bg-slate-900 rounded-lg p-3 text-center border border-slate-700">
@@ -1963,13 +1966,24 @@ function ValueBetsPage() {
         </div>
       )}
 
+      {stats && (stats.withheld > 0 || stats.unauditedSettlements > 0 || stats.void > 0) && (
+        <p className="text-xs text-slate-500">
+          {stats.withheld > 0 ? `${stats.withheld} rows withheld for missing or unsupported named-book provenance. ` : ""}
+          {stats.unauditedSettlements > 0 ? `${stats.unauditedSettlements} settled rows lack audited cashflows and are excluded from P&L/ROI. ` : ""}
+          {stats.void > 0 ? `${stats.void} voids refund stake and carry zero P&L.` : ""}
+        </p>
+      )}
+
       {bets.length === 0 ? (
         <div className="bg-slate-900 rounded-lg p-10 text-center">
           <div className="text-2xl mb-3">💰</div>
-          <div className="text-base font-bold text-slate-300 mb-2">No value bets tracked yet</div>
+          <div className="text-base font-bold text-slate-300 mb-2">
+            {(stats?.withheld ?? 0) > 0 ? "No reportable value bets to show" : "No value bets tracked yet"}
+          </div>
           <p className="text-xs text-slate-400 font-mono max-w-sm mx-auto">
-            Value bets are automatically logged when you view a match in the Oracle and value bets are found.
-            They&apos;re verified automatically after each match finishes.
+            {(stats?.withheld ?? 0) > 0
+              ? "Stored rows without trusted named-book provenance or with unsupported markets are withheld from this report."
+              : "Value bets are automatically logged when you view a match in the Oracle and value bets are found. They’re verified automatically after each match finishes."}
           </p>
         </div>
       ) : (
@@ -1977,9 +1991,9 @@ function ValueBetsPage() {
           <div className="flex justify-between items-center">
             <h3 className="text-sm font-bold text-white">{bets.length} tracked bets</h3>
             <div className="flex gap-3 text-xs font-mono">
-              <span className="text-slate-400">Staked: <strong className="text-white">${(stats?.totalStaked ?? 0).toFixed(0)}</strong></span>
-              <span className="text-slate-400">Returns: <strong className="text-emerald-300">${(stats?.totalReturns ?? 0).toFixed(0)}</strong></span>
-              <span className="text-slate-400">P&L: <strong className={(stats?.totalPnl ?? 0) >= 0 ? "text-emerald-300" : "text-rose-300"}>{(stats?.totalPnl ?? 0) >= 0 ? "+" : ""}${(stats?.totalPnl ?? 0).toFixed(2)}</strong></span>
+              <span className="text-slate-400">Staked: <strong className="text-white">{(stats?.auditedSettled ?? 0) > 0 ? `$${stats!.totalStaked.toFixed(0)}` : "—"}</strong></span>
+              <span className="text-slate-400">Returns: <strong className="text-emerald-300">{(stats?.auditedSettled ?? 0) > 0 ? `$${stats!.totalReturns.toFixed(0)}` : "—"}</strong></span>
+              <span className="text-slate-400">P&amp;L: <strong className={stats?.totalPnl == null ? "text-slate-400" : stats.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{stats?.totalPnl == null ? "—" : `${stats.totalPnl >= 0 ? "+" : ""}$${stats.totalPnl.toFixed(2)}`}</strong></span>
             </div>
           </div>
           <div className="bg-slate-900 rounded-lg overflow-x-auto">
@@ -1989,7 +2003,7 @@ function ValueBetsPage() {
                   <th className="px-3 py-2 text-left">Match</th>
                   <th className="px-3 py-2 text-left">Market</th>
                   <th className="px-3 py-2 text-center">Edge</th>
-                  <th className="px-3 py-2 text-center">Odds</th>
+                  <th className="px-3 py-2 text-center">Odds / Book</th>
                   <th className="px-3 py-2 text-center">Stake</th>
                   <th className="px-3 py-2 text-center">Outcome</th>
                   <th className="px-3 py-2 text-right">P&L</th>
@@ -2007,7 +2021,10 @@ function ValueBetsPage() {
                       <div className="text-[10px] text-amber-300 font-mono">{b.selection}</div>
                     </td>
                     <td className="px-3 py-2 text-center font-mono text-emerald-300 font-bold">+{(b.valueEdge*100).toFixed(1)}%</td>
-                    <td className="px-3 py-2 text-center font-mono text-white">{b.bookOdds.toFixed(2)}</td>
+                    <td className="px-3 py-2 text-center">
+                      <div className="font-mono text-white">{b.bookOdds.toFixed(2)}</div>
+                      <div className="text-[10px] text-slate-500">{b.bookProvider}</div>
+                    </td>
                     <td className="px-3 py-2 text-center font-mono text-slate-300">${b.stake}</td>
                     <td className="px-3 py-2 text-center">
                       <span className={`rounded px-2 py-0.5 text-[10px] font-bold font-mono ${
@@ -2018,12 +2035,15 @@ function ValueBetsPage() {
                       }`}>{b.outcome.toUpperCase()}</span>
                     </td>
                     <td className="px-3 py-2 text-right font-mono font-bold">
-                      {b.pnl !== null ? (
+                      {b.cashflowAudited && b.pnl !== null ? (
                         <span className={b.pnl >= 0 ? "text-emerald-300" : "text-rose-300"}>
                           {b.pnl >= 0 ? "+" : ""}${b.pnl.toFixed(2)}
                         </span>
                       ) : (
-                        <span className="text-slate-500">—</span>
+                        <span
+                          className="text-slate-500"
+                          title={b.outcome === "pending" ? "Unsettled" : "Settlement cashflow not audited"}
+                        >—</span>
                       )}
                     </td>
                   </tr>
