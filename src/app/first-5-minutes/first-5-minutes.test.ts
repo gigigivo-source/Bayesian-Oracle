@@ -194,6 +194,9 @@ function settledRow(overrides: Record<string, unknown> = {}): Record<string, unk
     matchDate: dayOffset(1),
     homeScore: 2,
     awayScore: 1,
+    actualResultStatus: "verified",
+    actualResultSource: "test-provider",
+    actualResultVerifiedAt: new Date("2026-12-13T18:00:00.000Z"),
     market: "Goal in First 5 Minutes",
     selection: "Yes",
     hitRate: 0.87,
@@ -217,6 +220,10 @@ async function getResults(query = "") {
       matchDate: string;
       homeScore: number | null;
       awayScore: number | null;
+      actualResultStatus: string;
+      actualResultSource: string | null;
+      actualResultVerifiedAt: string | null;
+      actualResultReason: string | null;
       markets: Array<{
         market: string;
         selection: string;
@@ -446,6 +453,24 @@ describe("GET /api/first-5-minutes/results", () => {
     // 2 WIN, 1 LOSS, 1 PUSH across the two matches — each market keeps its own outcome.
     expect(older).toMatchObject({ eventId: "evt-older", homeScore: 1, awayScore: 1 });
     expect(older.markets.map((market) => market.outcome)).toEqual(["WIN", "PUSH"]);
+  });
+
+  it("suppresses numeric legacy scores unless the result state is verified", async () => {
+    dbState.rows = [settledRow({
+      eventId: "evt-unverified",
+      homeScore: 0,
+      awayScore: 0,
+      actualResultStatus: "unverified",
+      actualResultSource: null,
+      actualResultVerifiedAt: null,
+    })];
+
+    const { body } = await getResults();
+    expect(body.matches[0]).toMatchObject({
+      actualResultStatus: "unverified",
+      homeScore: null,
+      awayScore: null,
+    });
   });
 
   it("excludes rows older than the days window", async () => {

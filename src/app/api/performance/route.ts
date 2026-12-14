@@ -1,7 +1,9 @@
 import { db } from "@/db";
-import { performanceLog, savedSlips, dailyPicks } from "@/db/schema";
+import { performanceLog, rankingForecastSnapshots, savedSlips, dailyPicks } from "@/db/schema";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { dedupeMatchRows, RANKING_MODES } from "@/lib/performance/modeAnalytics";
+import { verifiedActualScore } from "@/lib/performance/resultState";
+import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
 
 export const dynamic = "force-dynamic";
 
@@ -10,9 +12,10 @@ export async function GET() {
     // Only verified pre-kickoff, feature-less A/B/C/D snapshots feed the
     // ranking accuracy dashboard. Fetch enough rows to recover 100 distinct
     // matches, then keep one canonical mode per physical event.
-    const rawRecords = await db
-      .select()
+    const joinedRecords = await db
+      .select({ performance: performanceLog, snapshot: rankingForecastSnapshots })
       .from(performanceLog)
+      .leftJoin(rankingForecastSnapshots, eq(performanceLog.forecastSnapshotId, rankingForecastSnapshots.id))
       .where(and(
         eq(performanceLog.isPreMatch, true),
         isNull(performanceLog.feature),
@@ -20,6 +23,7 @@ export async function GET() {
       ))
       .orderBy(desc(performanceLog.createdAt))
       .limit(400);
+    const rawRecords = mergePerformanceSnapshotRows(joinedRecords);
     const records = dedupeMatchRows(rawRecords).slice(0, 100);
 
     let totalHits    = 0;
@@ -64,6 +68,7 @@ export async function GET() {
       (best, r) => (r.accuracy > (best?.accuracy ?? 0) ? r : best),
       null,
     );
+    const bestMatchScore = bestMatch ? verifiedActualScore(bestMatch) : null;
 
     // ── Per-league breakdown ─────────────────────────────────────────────────────
     const leagueBreakdown = Object.entries(byLeague)
@@ -142,7 +147,8 @@ export async function GET() {
       bestMatch: bestMatch
         ? {
             matchLabel: bestMatch.matchLabel,
-            score:      `${bestMatch.homeScore}-${bestMatch.awayScore}`,
+            score:      bestMatchScore ? `${bestMatchScore.homeScore}-${bestMatchScore.awayScore}` : null,
+            actualResultStatus: bestMatch.actualResultStatus,
             accuracy:   bestMatch.accuracy,
             hits:       bestMatch.hits,
             total:      bestMatch.totalPicks,
@@ -156,8 +162,12 @@ export async function GET() {
         matchLabel:  r.matchLabel,
         league:      r.league,
         matchDate:   r.matchDate,
-        homeScore:   r.homeScore,
-        awayScore:   r.awayScore,
+        homeScore:   verifiedActualScore(r)?.homeScore ?? null,
+        awayScore:   verifiedActualScore(r)?.awayScore ?? null,
+        actualResultStatus: r.actualResultStatus,
+        actualResultSource: r.actualResultSource,
+        actualResultVerifiedAt: r.actualResultVerifiedAt,
+        actualResultReason: r.actualResultReason,
         hits:        r.hits,
         misses:      r.misses,
         pending:     r.pending,

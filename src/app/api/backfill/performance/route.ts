@@ -12,6 +12,7 @@
 
 import { requireBackfillAuth } from "@/lib/apiAuth";
 import { LEAGUES } from "@/lib/leagues";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import {
   fetchApiFootballFixtures,
   fetchEspnFixtures,
@@ -148,7 +149,11 @@ async function runBackfill(body: {
 
       for (const { fixture: fx } of comp.fixtures) {
         if (Date.now() > deadline) break;
-        if (fx.state !== "post" || fx.home.score === null || fx.away.score === null) continue;
+        if (
+          fx.state !== "post" ||
+          parseNonNegativeIntegerScore(fx.home.score) === null ||
+          parseNonNegativeIntegerScore(fx.away.score) === null
+        ) continue;
         summary.totalProcessed++;
         summary.retrospectivePredictionsSkipped++;
         console.info(

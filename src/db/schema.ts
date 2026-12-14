@@ -12,6 +12,7 @@ import {
   index,
   date,
   numeric,
+  check,
 } from "drizzle-orm/pg-core";
 
 // Suppress unused-import warning
@@ -77,6 +78,29 @@ export const teamProfiles = pgTable("team_profiles", {
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
 
+// ─── Immutable ranking forecast snapshots ────────────────────────────────────
+// Frozen A/B/C/D forecast payloads. Settlement outcomes and actual results live
+// only in performance_log; a database trigger rejects UPDATE and DELETE here.
+export const rankingForecastSnapshots = pgTable("ranking_forecast_snapshots", {
+  id:               serial("id").primaryKey(),
+  eventId:          text("event_id").notNull(),
+  rankingMode:      text("ranking_mode").notNull(),
+  kickoffAt:        timestamp("kickoff_at", { withTimezone: true }).notNull(),
+  capturedAt:       timestamp("captured_at", { withTimezone: true }).defaultNow().notNull(),
+  modelVersion:     text("model_version").notNull(),
+  forecastPayload:  jsonb("forecast_payload").notNull(),
+  inputProvenance:  jsonb("input_provenance").notNull(),
+  snapshotHash:     text("snapshot_hash").notNull(),
+}, (table) => [
+  uniqueIndex("ranking_forecast_snapshots_event_mode_uidx").on(table.eventId, table.rankingMode),
+  index("ranking_forecast_snapshots_kickoff_idx").on(table.kickoffAt),
+  check("ranking_forecast_snapshots_mode_check", sql`${table.rankingMode} IN ('A', 'B', 'C', 'D')`),
+  check("ranking_forecast_snapshots_capture_before_kickoff_check", sql`${table.capturedAt} < ${table.kickoffAt}`),
+]);
+
+export type RankingForecastSnapshot = typeof rankingForecastSnapshots.$inferSelect;
+export type NewRankingForecastSnapshot = typeof rankingForecastSnapshots.$inferInsert;
+
 // ─── Predictions ──────────────────────────────────────────────────────────────
 // Stored ĞIGI GIVØ prediction runs (learning log).
 export const predictions = pgTable("predictions", {
@@ -88,6 +112,9 @@ export const predictions = pgTable("predictions", {
   matchDate:        text("match_date").notNull(),
   leagueSlug:       text("league_slug"),
   eventId:          text("event_id"),
+  /** Nullable for legacy prediction runs whose ranking mode was never stored. */
+  rankingMode:      text("ranking_mode"),
+  forecastSnapshotId: integer("forecast_snapshot_id").references(() => rankingForecastSnapshots.id),
   tournamentStage:  text("tournament_stage").notNull(),
   topPick:          text("top_pick").notNull(),
   topHitRate:       real("top_hit_rate").notNull(),
@@ -96,7 +123,13 @@ export const predictions = pgTable("predictions", {
   dataCompleteness: integer("data_completeness").notNull(),
   result:           jsonb("result").notNull(),
   createdAt:        timestamp("created_at").defaultNow().notNull(),
-});
+}, (table) => [
+  index("predictions_forecast_snapshot_idx").on(table.forecastSnapshotId),
+  check(
+    "predictions_ranking_mode_check",
+    sql`${table.rankingMode} IS NULL OR ${table.rankingMode} IN ('A', 'B', 'C', 'D')`,
+  ),
+]);
 
 export type PredictionRow = typeof predictions.$inferSelect;
 export type NewPrediction  = typeof predictions.$inferInsert;
@@ -115,8 +148,13 @@ export const performanceLog = pgTable("performance_log", {
   leagueSlug:      text("league_slug"),
   competitionName: text("competition_name"),         // human-readable, e.g. "Premier League"
   matchDate:       text("match_date").notNull(),
-  homeScore:       integer("home_score").notNull(),
-  awayScore:       integer("away_score").notNull(),
+  homeScore:       integer("home_score"),
+  awayScore:       integer("away_score"),
+  /** Only verified provider results may be used as final scores. */
+  actualResultStatus: text("actual_result_status").notNull().default("unverified"),
+  actualResultSource: text("actual_result_source"),
+  actualResultVerifiedAt: timestamp("actual_result_verified_at", { withTimezone: true }),
+  actualResultReason: text("actual_result_reason"),
   totalPicks:      integer("total_picks").notNull(),
   hits:            integer("hits").notNull(),
   misses:          integer("misses").notNull(),
@@ -129,6 +167,8 @@ export const performanceLog = pgTable("performance_log", {
   // Existing/retrospective rows default false and are excluded from mode
   // performance comparisons because their prediction-time inputs are unknown.
   isPreMatch:      boolean("is_pre_match").notNull().default(false),
+  /** Links mutable settlement projection to its frozen A/B/C/D forecast. */
+  forecastSnapshotId: integer("forecast_snapshot_id").references(() => rankingForecastSnapshots.id),
   // ── Dedicated feature tracking (independent of the ranking modes) ─────────
   // Discriminator for the standalone feature dashboards, kept fully separate
   // from the A/B/C/D ranking-mode rows:
@@ -206,6 +246,21 @@ export const performanceLog = pgTable("performance_log", {
   // The (league_slug, competition_name) pair drives the competition-name
   // backfill sweep in /api/cron/settle, which runs on every settlement pass.
   index("performance_log_league_slug_idx").on(table.leagueSlug),
+  uniqueIndex("performance_log_forecast_snapshot_uidx")
+    .on(table.forecastSnapshotId)
+    .where(sql`forecast_snapshot_id IS NOT NULL`),
+  check(
+    "performance_log_actual_result_status_check",
+    sql`${table.actualResultStatus} IN ('pending', 'verified', 'unavailable', 'unverified')`,
+  ),
+  check(
+    "performance_log_verified_score_check",
+    sql`${table.actualResultStatus} <> 'verified' OR (${table.homeScore} IS NOT NULL AND ${table.awayScore} IS NOT NULL AND ${table.homeScore} >= 0 AND ${table.awayScore} >= 0 AND ${table.actualResultSource} IS NOT NULL AND ${table.actualResultVerifiedAt} IS NOT NULL)`,
+  ),
+  check(
+    "performance_log_pending_score_check",
+    sql`${table.actualResultStatus} <> 'pending' OR (${table.homeScore} IS NULL AND ${table.awayScore} IS NULL)`,
+  ),
 ]);
 
 export type PerformanceRow = typeof performanceLog.$inferSelect;

@@ -55,11 +55,13 @@ vi.mock("@/lib/data/oracleStatsService", () => ({
 vi.mock("@/lib/httpClient", () => ({ resilientJson: mocks.json }));
 
 const {
+  ResultsProvider,
   clearSettlementBoxscoreCache,
   fetchSettlementResults,
   getSettlementBoxscore,
   espnSlugCandidates,
 } = await import("@/lib/settlement/results");
+import type { FixtureLite } from "@/lib/espn";
 import type { SettlementQueues } from "@/lib/settlement/results";
 import type { MatchResult } from "./evaluate";
 
@@ -135,7 +137,7 @@ function summary(options: {
 }
 
 /** A finished scoreboard fixture for the same match. */
-function scoreboardFixture(homeScore = "3", awayScore = "1"): unknown {
+function scoreboardFixture(homeScore: string | null = "3", awayScore: string | null = "1"): unknown {
   return {
     id: EVENT_ID,
     leagueSlug: "uefa.champions",
@@ -190,6 +192,25 @@ describe("fetchSettlementResults — ESPN summary first", () => {
       `[Settle] Fetching result for Bayern Munich vs Bodo/Glimt (event ${EVENT_ID}, league uefa.champions)`,
     );
     expect(logs).toContain("[Settle] ESPN summary returned: home 3, away 1");
+  });
+
+  it("accepts a provider-confirmed genuine 0-0 final score", async () => {
+    mocks.json.mockImplementation(async (url?: string) =>
+      (url?.includes(`/uefa.champions/summary?event=${EVENT_ID}`) ? summary({ homeScore: "0", awayScore: "0" }) : null));
+
+    const provider = await fetchSettlementResults(queues({ dailyPicks: [dailyPickRow()] }));
+    expect(provider.find(EVENT_ID)).toMatchObject({ homeScore: 0, awayScore: 0, resultSource: "espn-summary" });
+  });
+
+  it("rejects missing, fractional, and malformed scoreboard scores", () => {
+    const provider = new ResultsProvider();
+    provider.add(scoreboardFixture("0", "0") as FixtureLite);
+    provider.add(scoreboardFixture("2.5", "1") as FixtureLite);
+    provider.add(scoreboardFixture("3x", "1") as FixtureLite);
+    provider.add(scoreboardFixture("2", null) as FixtureLite);
+
+    expect(provider.all()).toHaveLength(1);
+    expect(provider.all()[0]).toMatchObject({ homeScore: 0, awayScore: 0 });
   });
 
   it("derives the league slug from the competition name when the row's slug is unusable", async () => {
@@ -253,6 +274,17 @@ describe("fetchSettlementResults — ESPN summary first", () => {
     expect(provider.find(EVENT_ID)).toBeUndefined();
     expect(provider.all()).toEqual([]);
     expect(logs.some((line) => line.includes("is not finished yet"))).toBe(true);
+  });
+
+  it("never invents a 0-0 when a final summary has no readable scores", async () => {
+    mocks.json.mockImplementation(async (url?: string) =>
+      (url?.includes("/uefa.champions/summary") ? summary({ homeScore: null, awayScore: null }) : null));
+    mocks.fetchScoreboard.mockResolvedValue([]);
+
+    const provider = await fetchSettlementResults(queues({ dailyPicks: [dailyPickRow()] }));
+
+    expect(provider.find(EVENT_ID)).toBeUndefined();
+    expect(provider.all()).toEqual([]);
   });
 
   it("probes every event once, even when several rows share a match", async () => {

@@ -19,6 +19,7 @@
 // per-metric deltas.
 
 import { fetchScoreboard, type FixtureLite, type TeamLite } from "@/lib/espn";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { getAnchors } from "@/lib/engine/statisticalAnchors";
 import {
   ATTACK_DEFENCE_HALF_LIFE_DAYS,
@@ -523,9 +524,9 @@ async function fetchHistoricalFixtures(
     const known = new Set(collected.map((match) => match.id));
     for (const fixture of board) {
       if (fixture.leagueSlug !== PREMIER_LEAGUE_SLUG || fixture.state !== "post") continue;
-      const homeGoals = Number(fixture.home.score);
-      const awayGoals = Number(fixture.away.score);
-      if (!Number.isFinite(homeGoals) || !Number.isFinite(awayGoals) || homeGoals < 0 || awayGoals < 0) continue;
+      const homeGoals = parseNonNegativeIntegerScore(fixture.home.score);
+      const awayGoals = parseNonNegativeIntegerScore(fixture.away.score);
+      if (homeGoals === null || awayGoals === null) continue;
       const matchDate = new Date(fixture.date);
       if (Number.isNaN(matchDate.getTime())) continue;
       const iso = matchDate.toISOString();

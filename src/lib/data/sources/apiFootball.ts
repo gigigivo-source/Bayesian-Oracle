@@ -67,6 +67,7 @@ import {
   asArray, asNumber, asRecord, asString, fetchErrorBody, getPath,
   normalizeName, pct, roundTo, teamNamesMatch,
 } from "./shared";
+import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import { fetchWithTimeout } from "../http";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField, StatKey } from "../types";
 
@@ -335,8 +336,8 @@ async function resolveFixture(
         homeName: h,
         awayName: a,
         goals: {
-          home: asNumber(getPath(rec, "goals.home")),
-          away: asNumber(getPath(rec, "goals.away")),
+          home: parseNonNegativeIntegerScore(getPath(rec, "goals.home")),
+          away: parseNonNegativeIntegerScore(getPath(rec, "goals.away")),
         },
       };
       break;
@@ -683,8 +684,8 @@ async function fetchLast10Form(
   for (const item of asArray(getPath(res.data, "response"))) {
     const rec = asRecord(item);
     if (!rec) continue;
-    const homeGoals = asNumber(getPath(rec, "goals.home"));
-    const awayGoals = asNumber(getPath(rec, "goals.away"));
+    const homeGoals = parseNonNegativeIntegerScore(getPath(rec, "goals.home"));
+    const awayGoals = parseNonNegativeIntegerScore(getPath(rec, "goals.away"));
     if (homeGoals === null || awayGoals === null) continue; // not finished
 
     const homeId = asNumber(getPath(rec, "teams.home.id"));

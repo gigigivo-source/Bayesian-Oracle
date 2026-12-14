@@ -21,11 +21,10 @@
 import { db } from "@/db";
 import {
   dailyPicks,
-  performanceLog,
   savedSlips,
   valueBetLog,
 } from "@/db/schema";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
 import { runOracleAllModesWithStandings, type OracleResult } from "@/lib/engine/oracle";
 import { type RankingMode } from "@/lib/engine/selector";
@@ -38,6 +37,8 @@ import { resilientJson } from "@/lib/httpClient";
 import { fetchOracleStats } from "@/lib/data/oracleStatsService";
 import { canonicalStatsAdvancedEvidence } from "@/lib/engine/advancedEvidence";
 import { canCapturePreMatchForecast } from "@/lib/performance/provenance";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
+import { captureRankingForecast } from "@/lib/performance/forecastCapture";
 import type { CanonicalMatchStats, TeamStats } from "@/lib/data/types";
 import { GET as fixturesGET } from "@/app/api/fixtures/core";
 
@@ -221,8 +222,8 @@ export async function fetchTheSportsDbFixtures(dates: string[]): Promise<Aggrega
           statusDetail: ev.strStatus ?? "",
           homeName,
           awayName,
-          homeScore: state === "post" ? (ev.intHomeScore ?? "0") : null,
-          awayScore: state === "post" ? (ev.intAwayScore ?? "0") : null,
+          homeScore: state === "post" ? ev.intHomeScore ?? null : null,
+          awayScore: state === "post" ? ev.intAwayScore ?? null : null,
         }),
         source: "TheSportsDB",
       });
@@ -279,8 +280,8 @@ export async function fetchOpenLigaDbFixtures(from: Date, to: Date): Promise<Agg
           statusDetail: finished ? "Match Finished" : "Not Started",
           homeName,
           awayName,
-          homeScore: finished ? String(finalResult?.pointsTeam1 ?? 0) : null,
-          awayScore: finished ? String(finalResult?.pointsTeam2 ?? 0) : null,
+          homeScore: finished && typeof finalResult?.pointsTeam1 === "number" ? String(finalResult.pointsTeam1) : null,
+          awayScore: finished && typeof finalResult?.pointsTeam2 === "number" ? String(finalResult.pointsTeam2) : null,
         }),
         source: "OpenLigaDB",
       });
@@ -328,8 +329,8 @@ export async function fetchSportScoreFixtures(): Promise<AggregatedFixture[]> {
               statusDetail: str(rec.status) ?? "",
               homeName: home,
               awayName: away,
-              homeScore: finished ? String(hs ?? 0) : null,
-              awayScore: finished ? String(as ?? 0) : null,
+              homeScore: finished && hs !== null && hs !== undefined && hs !== "" ? String(hs) : null,
+              awayScore: finished && as !== null && as !== undefined && as !== "" ? String(as) : null,
             }),
             source: "SportScore",
           });
@@ -411,8 +412,8 @@ export async function fetchApiFootballFixtures(dates: string[]): Promise<Aggrega
           statusDetail: f.fixture?.status?.long ?? short,
           homeName,
           awayName,
-          homeScore: state === "post" ? String(f.goals?.home ?? 0) : null,
-          awayScore: state === "post" ? String(f.goals?.away ?? 0) : null,
+          homeScore: state === "post" && f.goals?.home != null ? String(f.goals.home) : null,
+          awayScore: state === "post" && f.goals?.away != null ? String(f.goals.away) : null,
         }),
         source: "ApiFootball",
       });
@@ -535,11 +536,15 @@ export async function fetchEspnBoxscore(slug: string, eventId: string): Promise<
 // ─── Result resolution helpers (shared with settle + backfill) ────────────────
 
 /** MatchResult from a finished FixtureLite (any source). */
+function parseFinishedScore(value: string | number | null | undefined): number | null {
+  return parseNonNegativeIntegerScore(value);
+}
+
 export function resultFromFixture(fx: FixtureLite): MatchResult | null {
-  if (fx.state !== "post" || fx.home.score === null || fx.away.score === null) return null;
-  const hs = Number(fx.home.score);
-  const as = Number(fx.away.score);
-  if (!Number.isFinite(hs) || !Number.isFinite(as)) return null;
+  if (fx.state !== "post") return null;
+  const hs = parseFinishedScore(fx.home.score);
+  const as = parseFinishedScore(fx.away.score);
+  if (hs === null || as === null) return null;
   return {
     eventId:    fx.id,
     leagueSlug: fx.leagueSlug,
@@ -548,6 +553,7 @@ export function resultFromFixture(fx: FixtureLite): MatchResult | null {
     awayName:   fx.away.name,
     homeScore:  hs,
     awayScore:  as,
+    resultSource: "fixture-feed",
   };
 }
 
@@ -577,14 +583,18 @@ export async function lookupMultiSourceResult(params: {
       const competitors = comp.competitors ?? [];
       const h = competitors.find((c) => c.homeAway === "home");
       const a = competitors.find((c) => c.homeAway === "away");
+      const homeScore = parseFinishedScore(h?.score);
+      const awayScore = parseFinishedScore(a?.score);
+      if (homeScore === null || awayScore === null) return null;
       return {
         eventId:    params.eventId,
         leagueSlug: params.leagueSlug,
         date:       day,
         homeName:   home,
         awayName:   away,
-        homeScore:  Number(h?.score) || 0,
-        awayScore:  Number(a?.score) || 0,
+        homeScore,
+        awayScore,
+        resultSource: "espn-summary",
       };
     }
   }
@@ -596,10 +606,14 @@ export async function lookupMultiSourceResult(params: {
       fetchOpenLigaDbFixtures(new Date(day), new Date(day)),
       fetchApiFootballFixtures([day]),
     ]);
-    const targets = [...tsdb, ...oligadb, ...apif].map((x) => x.fixture);
-    const match = targets.find((f) => {
-      const hn = norm(f.home.name);
-      const an = norm(f.away.name);
+    const targets = [
+      ...tsdb.map((entry) => ({ fixture: entry.fixture, source: "thesportsdb" })),
+      ...oligadb.map((entry) => ({ fixture: entry.fixture, source: "openligadb" })),
+      ...apif.map((entry) => ({ fixture: entry.fixture, source: "api-football" })),
+    ];
+    const match = targets.find(({ fixture }) => {
+      const hn = norm(fixture.home.name);
+      const an = norm(fixture.away.name);
       const th = norm(home);
       const ta = norm(away);
       return (
@@ -607,7 +621,10 @@ export async function lookupMultiSourceResult(params: {
         (an.includes(ta) || ta.includes(an) || an === ta)
       );
     });
-    if (match) return resultFromFixture(match);
+    if (match) {
+      const result = resultFromFixture(match.fixture);
+      return result ? { ...result, resultSource: match.source } : null;
+    }
   }
   return null;
 }
@@ -649,51 +666,23 @@ export async function savePerformanceLog(
 ): Promise<boolean> {
   if (!canCapturePreMatchForecast(fx.state, fx.date)) return false;
 
-  const existing = await db
-    .select({ id: performanceLog.id })
-    .from(performanceLog)
-    .where(and(
-      eq(performanceLog.eventId, fx.id),
-      eq(performanceLog.rankingMode, rankingMode),
-      eq(performanceLog.isPreMatch, true),
-      isNull(performanceLog.feature),
-    ))
-    .limit(1);
-  if (existing[0]) return false;
-
-  // Preserve the pre-match ranking exactly; only the settlement job may fill
-  // outcomes after the final result becomes available.
-  const detail = buildTop10Detail(pred).map((pick) => ({ ...pick, outcome: "PENDING" as const }));
-  if (detail.length === 0) return false;
-
-  // The partial unique index `performance_log_event_mode_idx`
-  // (event_id, ranking_mode) WHERE feature IS NULL AND is_pre_match = true is
-  // the idempotency guard — the select above is only a fast path.
-  const inserted = await db.insert(performanceLog).values({
-    eventId:         fx.id,
-    matchLabel:      `${fx.home.name} vs ${fx.away.name}`,
-    homeTeam:        fx.home.name,
-    awayTeam:        fx.away.name,
-    league:          competitionName,
-    leagueSlug:      fx.leagueSlug,
-    competitionName,
-    matchDate:       fx.date.slice(0, 10),
-    // This table predates pre-match snapshots and requires integer scores.
-    // 0 is a storage placeholder only; the settlement pass must resolve the
-    // actual final score from a result provider before evaluating this row.
-    homeScore:       0,
-    awayScore:       0,
-    totalPicks:      detail.length,
-    hits:            0,
-    misses:          0,
-    pending:         detail.length,
-    accuracy:        0,
-    top10Detail:     detail,
-    lowConfidence:   pred.lowConfidence ?? false,
+  const capture = await captureRankingForecast({
+    fixture: {
+      state: fx.state,
+      eventId: fx.id,
+      kickoffAt: fx.date,
+      matchLabel: `${fx.home.name} vs ${fx.away.name}`,
+      homeTeam: fx.home.name,
+      awayTeam: fx.away.name,
+      league: competitionName,
+      leagueSlug: fx.leagueSlug,
+      competitionName,
+      matchDate: fx.date.slice(0, 10),
+    },
     rankingMode,
-    isPreMatch:      true,
-  }).onConflictDoNothing().returning({ id: performanceLog.id });
-  return inserted.length > 0;
+    prediction: pred,
+  });
+  return capture.captured;
 }
 
 /**
@@ -970,7 +959,9 @@ export async function processCompetition(
       const lowConfidence = canonical.lowConfidence ?? false;
       if (lowConfidence) out.lowConfidence++;
 
-      const finished = fx.state === "post" && fx.home.score !== null && fx.away.score !== null;
+      const finished = fx.state === "post" &&
+        parseNonNegativeIntegerScore(fx.home.score) !== null &&
+        parseNonNegativeIntegerScore(fx.away.score) !== null;
 
       // Part 5 — warm the shared stats cache before persisting anything, so the
       // settlement engine can resolve stat markets instantly once the match ends.

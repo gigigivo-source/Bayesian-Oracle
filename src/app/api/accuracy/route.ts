@@ -4,9 +4,10 @@
 // tab to show trend charts and current accuracy.
 
 import { db } from "@/db";
-import { performanceLog } from "@/db/schema";
+import { performanceLog, rankingForecastSnapshots } from "@/db/schema";
 import { and, desc, eq, gte, inArray, isNull } from "drizzle-orm";
 import { dedupeMatchRows, RANKING_MODES } from "@/lib/performance/modeAnalytics";
+import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
 
 export const dynamic = "force-dynamic";
 
@@ -18,9 +19,10 @@ export async function GET(req: Request) {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - days);
 
-    const rawRecords = await db
-      .select()
+    const joinedRecords = await db
+      .select({ performance: performanceLog, snapshot: rankingForecastSnapshots })
       .from(performanceLog)
+      .leftJoin(rankingForecastSnapshots, eq(performanceLog.forecastSnapshotId, rankingForecastSnapshots.id))
       .where(and(
         gte(performanceLog.createdAt, cutoff),
         eq(performanceLog.isPreMatch, true),
@@ -29,6 +31,7 @@ export async function GET(req: Request) {
       ))
       .orderBy(desc(performanceLog.createdAt))
       .limit(2_000);
+    const rawRecords = mergePerformanceSnapshotRows(joinedRecords);
     // A/B/C/D rows describe the same physical result. Keep one canonical
     // pre-match snapshot per match, preferring the stable default B mode.
     const records = dedupeMatchRows(rawRecords).slice(0, 500);

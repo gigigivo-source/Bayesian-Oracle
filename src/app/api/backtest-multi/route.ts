@@ -1,6 +1,7 @@
 import { fetchScoreboard, fetchSummary, type FixtureLite } from "@/lib/espn";
 import { runEngineFromReal, evaluateFinishedMatch } from "@/lib/engine";
 import { LEAGUE_MAP } from "@/lib/leagues";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -153,7 +154,11 @@ export async function GET(req: Request) {
         try {
           const fixtures = await fetchScoreboard(slug, dateRange);
           const finished = (fixtures as FixtureLite[])
-            .filter((f) => f.state === "post" && f.home.score !== null)
+            .filter((f) =>
+              f.state === "post" &&
+              parseNonNegativeIntegerScore(f.home.score) !== null &&
+              parseNonNegativeIntegerScore(f.away.score) !== null,
+            )
             .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
             .slice(0, perComp);
 

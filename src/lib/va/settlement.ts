@@ -9,6 +9,7 @@ import {
 } from "@/lib/settlement/evaluate";
 import { getSettlementBoxscore } from "@/lib/settlement/results";
 import { fetchScoreboard } from "@/lib/espn";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 interface VaTicketLeg {
   match: string;
@@ -43,10 +44,10 @@ async function lookupResultForLeg(leg: VaTicketLeg): Promise<MatchResult | null>
   try {
     const fixtures = await fetchScoreboard("all", dateKey);
     const found = fixtures.find((f) => f.id === leg.eventId);
-    if (found && found.state === "post" && found.home.score !== null && found.away.score !== null) {
-      const hs = Number(found.home.score);
-      const as = Number(found.away.score);
-      if (Number.isFinite(hs) && Number.isFinite(as)) {
+    if (found && found.state === "post") {
+      const homeScore = parseNonNegativeIntegerScore(found.home.score);
+      const awayScore = parseNonNegativeIntegerScore(found.away.score);
+      if (homeScore !== null && awayScore !== null) {
         return {
           eventId: found.id,
           leagueSlug: found.leagueSlug,
@@ -54,8 +55,8 @@ async function lookupResultForLeg(leg: VaTicketLeg): Promise<MatchResult | null>
           kickoffAt: found.date,
           homeName: found.home.name,
           awayName: found.away.name,
-          homeScore: hs,
-          awayScore: as,
+          homeScore,
+          awayScore,
         };
       }
     }
@@ -64,10 +65,10 @@ async function lookupResultForLeg(leg: VaTicketLeg): Promise<MatchResult | null>
       const label = `${f.home.name} vs ${f.away.name}`.toLowerCase();
       return label === leg.match.toLowerCase() && f.state === "post";
     });
-    if (byLabel && byLabel.home.score !== null && byLabel.away.score !== null) {
-      const hs = Number(byLabel.home.score);
-      const as = Number(byLabel.away.score);
-      if (Number.isFinite(hs) && Number.isFinite(as)) {
+    if (byLabel) {
+      const homeScore = parseNonNegativeIntegerScore(byLabel.home.score);
+      const awayScore = parseNonNegativeIntegerScore(byLabel.away.score);
+      if (homeScore !== null && awayScore !== null) {
         return {
           eventId: byLabel.id,
           leagueSlug: byLabel.leagueSlug,
@@ -75,8 +76,8 @@ async function lookupResultForLeg(leg: VaTicketLeg): Promise<MatchResult | null>
           kickoffAt: byLabel.date,
           homeName: byLabel.home.name,
           awayName: byLabel.away.name,
-          homeScore: hs,
-          awayScore: as,
+          homeScore,
+          awayScore,
         };
       }
     }
@@ -119,17 +120,8 @@ export async function settleVaTickets(): Promise<{ settled: number; win: number;
 
         if (!result) {
           // No result yet
-          const mockForGrace: MatchResult = {
-            eventId: leg.eventId,
-            leagueSlug: "",
-            date: leg.kickoff.slice(0, 10),
-            kickoffAt: leg.kickoff,
-            homeName: leg.homeTeam,
-            awayName: leg.awayTeam,
-            homeScore: 0,
-            awayScore: 0,
-          };
-          if (statsGraceElapsed(mockForGrace)) {
+          const kickoffForGrace = { date: leg.kickoff.slice(0, 10), kickoffAt: leg.kickoff };
+          if (statsGraceElapsed(kickoffForGrace)) {
             legOutcomes.push("void");
             hasVoid = true;
           } else {

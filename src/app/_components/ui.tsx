@@ -14,6 +14,7 @@ import {
 } from "./design";
 import { leagueTier, tierLabel, LOWEST_TIER } from "@/lib/leaguePriority";
 import { formatStat } from "@/lib/utils";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 // Tailwind classes per tier so the badge colour reflects competition size.
 const TIER_BADGE_CLASS: Record<number, string> = {
@@ -517,10 +518,9 @@ export function FixtureCard({
     : fx.state === "pre"
     ? formatUtcKickoff(fx.date)
     : "FT";
-  const showScore =
-    (isLive || isFinished) &&
-    fx.home.score !== null &&
-    fx.away.score !== null;
+  const homeScore = parseNonNegativeIntegerScore(fx.home.score);
+  const awayScore = parseNonNegativeIntegerScore(fx.away.score);
+  const showScore = (isLive || isFinished) && homeScore !== null && awayScore !== null;
 
   // Small league-importance badge (T1 = biggest competitions … T6 = smallest).
   const tier = leagueTier({ leagueSlug: fx.leagueSlug, leagueName: fx.leagueName });
@@ -568,7 +568,7 @@ export function FixtureCard({
                 isLive ? "text-amber-300" : "text-slate-300"
               }`}
             >
-              {fx.home.score}
+              {homeScore}
             </span>
           )}
         </div>
@@ -587,7 +587,7 @@ export function FixtureCard({
                 isLive ? "text-amber-300" : "text-slate-300"
               }`}
             >
-              {fx.away.score}
+              {awayScore}
             </span>
           )}
         </div>

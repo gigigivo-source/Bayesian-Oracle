@@ -11,6 +11,7 @@
 
 import type { SourceHandler, SourceContext } from "./context";
 import { asNumberLoose, asRecord, asString, namesMatch, roundTo } from "./shared";
+import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField } from "../types";
 
 export const GITHUB_CAPABILITIES: StatField[] = [
@@ -239,8 +240,8 @@ export function normaliseFootballCsv(csvText: string, match: MatchStatsQuery): S
     if (date && date.slice(0, 10) !== match.date.slice(0, 10)) continue;
     matchRow = {
       row,
-      homeGoals: asNumberLoose(cell(row, idx.homeGoals)),
-      awayGoals: asNumberLoose(cell(row, idx.awayGoals)),
+      homeGoals: parseNonNegativeIntegerScore(cell(row, idx.homeGoals)),
+      awayGoals: parseNonNegativeIntegerScore(cell(row, idx.awayGoals)),
       homeShots: asNumberLoose(cell(row, idx.homeShots)),
       awayShots: asNumberLoose(cell(row, idx.awayShots)),
       homeCorners: asNumberLoose(cell(row, idx.homeCorners)),
@@ -385,8 +386,8 @@ export function normaliseGithubFootballEvents(
   );
   if (!target) return { home: {}, away: {} };
 
-  const homeGoals = asNumberLoose(target.GH);
-  const awayGoals = asNumberLoose(target.GA);
+  const homeGoals = parseNonNegativeIntegerScore(target.GH);
+  const awayGoals = parseNonNegativeIntegerScore(target.GA);
   const home: PartialTeamStats = {};
   const away: PartialTeamStats = {};
   if (homeGoals !== null && awayGoals !== null) {

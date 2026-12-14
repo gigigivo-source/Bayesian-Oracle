@@ -27,6 +27,7 @@ import type {
   PredictInput,
 } from "./types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
+import { parseNonNegativeIntegerScore } from "../performance/resultState";
 
 const AGENTS: AgentSignal[] = [
   { name: "Statistical Agent",    weight: 0.16, description: "Poisson/NegBin/Beta on split λ from real form." },
@@ -567,8 +568,8 @@ function applyLiveLock(fx: FixtureLite, res: EngineResult, bs: Record<string, nu
       : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
   };
-  const hScore = observedNumber(fx.home.score);
-  const aScore = observedNumber(fx.away.score);
+  const hScore = parseNonNegativeIntegerScore(fx.home.score);
+  const aScore = parseNonNegativeIntegerScore(fx.away.score);
   const totalGoals = hScore !== null && aScore !== null ? hScore + aScore : null;
   const stat = (key: string) => observedNumber(bs[key]);
   const totalStat = (homeKey: string, awayKey: string): number | null => {

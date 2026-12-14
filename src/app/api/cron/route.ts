@@ -3,6 +3,7 @@ import { savedSlips, dailyPicks } from "@/db/schema";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { requireCronAuth } from "@/lib/apiAuth";
 import type { FixtureLite } from "@/lib/espn";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -80,18 +81,13 @@ async function fetchMatchById(slug: string, eventId: string): Promise<MatchResul
       return { finished: false, homeScore: null, awayScore: null, box: null };
     }
 
-    const parseScore = (value: string | number | undefined): number | null => {
-      if (value === undefined || String(value).trim() === "") return null;
-      const parsed = Number(value);
-      return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-    };
     const teams = data.boxscore?.teams;
     const box = teams && teams.length >= 2 ? parseBoxTeams(teams) : null;
 
     return {
       finished: true,
-      homeScore: parseScore(home?.score),
-      awayScore: parseScore(away?.score),
+      homeScore: parseNonNegativeIntegerScore(home?.score),
+      awayScore: parseNonNegativeIntegerScore(away?.score),
       box,
     };
   } catch {
@@ -285,13 +281,8 @@ function settlePick(
 ): "HIT" | "MISS" | "PENDING" {
   const hn = fx.home.name;
   const an = fx.away.name;
-  const parseScore = (value: string | null): number | null => {
-    if (value === null || value.trim() === "") return null;
-    const parsed = Number(value);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-  };
-  const hScore = parseScore(fx.home.score);
-  const aScore = parseScore(fx.away.score);
+  const hScore = parseNonNegativeIntegerScore(fx.home.score);
+  const aScore = parseNonNegativeIntegerScore(fx.away.score);
 
   const lineM = name.match(/O\/U\s+([\d.]+)/);
   const line = lineM ? Number(lineM[1]) : NaN;

@@ -15,6 +15,7 @@
 import type { HttpResult } from "../http";
 import type { SourceContext, SourceHandler } from "./context";
 import { asArray, asNumber, asRecord, asString, teamNamesMatch } from "./shared";
+import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField } from "../types";
 
 const BASE = "https://api.football-data.org/v4";
@@ -159,8 +160,8 @@ function parseFinishedResult(payload: unknown, match: MatchStatsQuery): SourcePa
   if (asString(row.status) !== "FINISHED") return null;
   const score = asRecord(row.score);
   const fullTime = asRecord(score?.fullTime);
-  const homeGoals = asNumber(fullTime?.home);
-  const awayGoals = asNumber(fullTime?.away);
+  const homeGoals = parseNonNegativeIntegerScore(fullTime?.home);
+  const awayGoals = parseNonNegativeIntegerScore(fullTime?.away);
   if (homeGoals === null || awayGoals === null) return null;
 
   const home: PartialTeamStats = {

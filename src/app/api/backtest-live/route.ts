@@ -6,6 +6,7 @@
 import { fetchScoreboard, fetchSummary } from "@/lib/espn";
 import { runEngineFromReal, evaluateFinishedMatch } from "@/lib/engine";
 import type { FixtureLite } from "@/lib/espn";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -120,7 +121,11 @@ export async function GET(req: Request) {
   for (const r of allBoards) {
     if (r.status !== "fulfilled") continue;
     for (const fx of r.value.fixtures) {
-      if (fx.state === "post" && fx.home.score !== null && fx.away.score !== null) {
+      if (
+        fx.state === "post" &&
+        parseNonNegativeIntegerScore(fx.home.score) !== null &&
+        parseNonNegativeIntegerScore(fx.away.score) !== null
+      ) {
         finished.push({ slug: r.value.slug, name: r.value.name, fx });
       }
     }
@@ -143,8 +148,8 @@ export async function GET(req: Request) {
       const result = runEngineFromReal(fx, summary);
       evaluateFinishedMatch(fx, result, boxscore);
 
-      const hScore = Number(fx.home.score) || 0;
-      const aScore = Number(fx.away.score) || 0;
+      const hScore = parseNonNegativeIntegerScore(fx.home.score)!;
+      const aScore = parseNonNegativeIntegerScore(fx.away.score)!;
 
       // Top-1
       const t1 = result.top1[0];

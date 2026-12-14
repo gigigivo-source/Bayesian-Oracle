@@ -53,6 +53,18 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+async function renderOverlay(overrides: Partial<SureCornerMatch> = {}): Promise<string> {
+  await act(async () => {
+    root?.render(createElement(MatchOverlay, {
+      match: { ...match, ...overrides },
+      now: Date.parse("2026-08-20T12:00:00.000Z"),
+      onClose: vi.fn(),
+    }));
+    await Promise.resolve();
+  });
+  return container?.textContent ?? "";
+}
+
 describe("Sure Corners MatchOverlay source lifecycle", () => {
   it("renders sourced stats, conflict, exhausted, and deferred states from its mocked payload", async () => {
     await act(async () => {
@@ -77,5 +89,31 @@ describe("Sure Corners MatchOverlay source lifecycle", () => {
     expect(text).not.toContain("undefined");
     expect(text).not.toContain("NaN");
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["pending", "Result pending"],
+    ["unverified", "Score unverified"],
+  ])("hides a numeric 0-0 placeholder when the result is %s", async (actualResultStatus, label) => {
+    const text = await renderOverlay({
+      homeScore: 0,
+      awayScore: 0,
+      actualResultStatus,
+    });
+
+    expect(text).not.toContain("0 – 0");
+    expect(text).toContain(label);
+  });
+
+  it("shows a provider-verified genuine 0-0 score", async () => {
+    const text = await renderOverlay({
+      homeScore: 0,
+      awayScore: 0,
+      actualResultStatus: "verified",
+      actualResultSource: "espn-summary",
+    });
+
+    expect(text).toContain("0 – 0");
+    expect(text).not.toContain("Score unverified");
   });
 });

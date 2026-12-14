@@ -53,6 +53,7 @@ import {
 import { resilientJson } from "@/lib/httpClient";
 import type { MatchResult } from "./evaluate";
 import { captureError } from "@/lib/monitoring";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 interface ResultRequest { leagueSlug: string; date: string }
 interface AccumulatorLeg {
@@ -191,16 +192,18 @@ export class ResultsProvider {
   private readonly resultSources = new Map<string, ResultSource>();
 
   add(fixture: FixtureLite): void {
-    if (fixture.state !== "post" || fixture.home.score === null || fixture.away.score === null) return;
+    if (fixture.state !== "post") return;
+    const homeScore = parseNonNegativeIntegerScore(fixture.home.score);
+    const awayScore = parseNonNegativeIntegerScore(fixture.away.score);
+    if (homeScore === null || awayScore === null) return;
     const result: MatchResult = {
       eventId: fixture.id, leagueSlug: fixture.leagueSlug, date: fixture.date.slice(0, 10),
       // Keep the exact kickoff so the 24h stats-void grace measures from the
       // real final whistle instead of an end-of-day estimate.
       kickoffAt: fixture.date,
       homeName: fixture.home.name, awayName: fixture.away.name,
-      homeScore: Number(fixture.home.score), awayScore: Number(fixture.away.score),
+      homeScore, awayScore,
     };
-    if (!Number.isFinite(result.homeScore) || !Number.isFinite(result.awayScore)) return;
     this.addResult(result, "scoreboard");
   }
 
@@ -216,20 +219,24 @@ export class ResultsProvider {
    */
   addResult(result: MatchResult, source: ResultSource = "scoreboard", labelAliases: string[] = []): void {
     if (!result.eventId) return;
-    if (!Number.isFinite(result.homeScore) || !Number.isFinite(result.awayScore)) return;
+    if (
+      !Number.isInteger(result.homeScore) || result.homeScore < 0 ||
+      !Number.isInteger(result.awayScore) || result.awayScore < 0
+    ) return;
     // One entry per match (overlapping scoreboard windows and the summary pass
     // return the same fixture repeatedly) — prefetch (and its fetch budget)
     // never double-counts a fixture.
     if (this.byKey.has(result.eventId)) return;
-    this.fixtures.push(result);
-    this.byKey.set(result.eventId, result);
-    this.byKey.set(resultKey(`${result.homeName} vs ${result.awayName}`), result);
-    this.byKey.set(resultKey(`${result.awayName} vs ${result.homeName}`), {
-      ...result, homeName: result.awayName, awayName: result.homeName,
-      homeScore: result.awayScore, awayScore: result.homeScore,
+    const sourcedResult = { ...result, resultSource: result.resultSource ?? source };
+    this.fixtures.push(sourcedResult);
+    this.byKey.set(result.eventId, sourcedResult);
+    this.byKey.set(resultKey(`${sourcedResult.homeName} vs ${sourcedResult.awayName}`), sourcedResult);
+    this.byKey.set(resultKey(`${sourcedResult.awayName} vs ${sourcedResult.homeName}`), {
+      ...sourcedResult, homeName: sourcedResult.awayName, awayName: sourcedResult.homeName,
+      homeScore: sourcedResult.awayScore, awayScore: sourcedResult.homeScore,
     });
-    for (const alias of labelAliases) this.registerLabelAlias(result, alias);
-    this.resultSources.set(result.eventId, source);
+    for (const alias of labelAliases) this.registerLabelAlias(sourcedResult, alias);
+    this.resultSources.set(sourcedResult.eventId, source);
   }
 
   private registerLabelAlias(result: MatchResult, label: string): void {
@@ -639,12 +646,6 @@ interface EspnSummaryRead {
   result: EspnSummaryResult | null;
 }
 
-function espnSummaryScore(value: string | number | null | undefined): number | null {
-  if (value === null || value === undefined || value === "") return null;
-  const score = typeof value === "number" ? value : Number.parseFloat(value);
-  return Number.isFinite(score) && score >= 0 ? score : null;
-}
-
 function pickBySide<T extends { homeAway?: string }>(entries: T[], side: "home" | "away", index: number): T | undefined {
   return entries.find((entry) => entry.homeAway === side) ?? entries[index];
 }
@@ -676,11 +677,11 @@ export function readEspnSummary(data: EspnSummaryLite | null | undefined): EspnS
   const awayBox = pickBySide(boxTeams, "away", 1);
 
   // 1) header.competitions[0].competitors → score fields …
-  let homeScore = espnSummaryScore(homeCompetitor?.score);
-  let awayScore = espnSummaryScore(awayCompetitor?.score);
+  let homeScore = parseNonNegativeIntegerScore(homeCompetitor?.score);
+  let awayScore = parseNonNegativeIntegerScore(awayCompetitor?.score);
   // 2) … with boxscore.teams[].score as the fallback for either side.
-  if (homeScore === null) homeScore = espnSummaryScore(homeBox?.score);
-  if (awayScore === null) awayScore = espnSummaryScore(awayBox?.score);
+  if (homeScore === null) homeScore = parseNonNegativeIntegerScore(homeBox?.score);
+  if (awayScore === null) awayScore = parseNonNegativeIntegerScore(awayBox?.score);
 
   const kickoffAt = competition?.date && !Number.isNaN(Date.parse(competition.date))
     ? competition.date

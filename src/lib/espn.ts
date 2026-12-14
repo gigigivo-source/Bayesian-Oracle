@@ -3,6 +3,7 @@ import type { InjuryContext, WeatherContext } from "./engine/selector";
 import { LEAGUE_MAP } from "./leagues";
 import { resilientJson } from "./httpClient";
 import { deriveWeek } from "./matchweek";
+import { parseNonNegativeIntegerScore } from "./performance/resultState";
 import {
   OPENFOOTBALL_CODES,
   fullTimeScore,
@@ -872,9 +873,10 @@ function buildForm(entry: EspnFormEntry): TeamForm | null {
   let gf = 0, ga = 0, pts = 0;
 
   for (const ev of entry.events ?? []) {
-    const isHome     = ev.homeTeamId === teamId;
-    const scoreFor   = Number(isHome ? ev.homeTeamScore : ev.awayTeamScore) || 0;
-    const scoreAgainst = Number(isHome ? ev.awayTeamScore : ev.homeTeamScore) || 0;
+    const isHome = ev.homeTeamId === teamId;
+    const scoreFor = parseNonNegativeIntegerScore(isHome ? ev.homeTeamScore : ev.awayTeamScore);
+    const scoreAgainst = parseNonNegativeIntegerScore(isHome ? ev.awayTeamScore : ev.homeTeamScore);
+    if (scoreFor === null || scoreAgainst === null) continue;
     gf += scoreFor; ga += scoreAgainst;
     const result = ev.gameResult ?? (scoreFor > scoreAgainst ? "W" : scoreFor < scoreAgainst ? "L" : "D");
     if (result === "W") pts += 3; else if (result === "D") pts += 1;

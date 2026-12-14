@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FixtureLite } from "@/lib/espn";
 import type { LeagueDef } from "@/lib/leagues";
+import { actualResultLabel, parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import {
   compareFixturesByPriority,
   compareLeaguePriority,
@@ -1560,7 +1561,10 @@ function ManualOracle() {
 
       {searchResults.length > 0 && !selectedFx && (
         <div className="bg-slate-800 border border-slate-700 rounded-2xl overflow-hidden p-1.5 space-y-0.5">
-          {searchResults.map((fx) => (
+          {searchResults.map((fx) => {
+            const homeScore = parseNonNegativeIntegerScore(fx.home.score);
+            const awayScore = parseNonNegativeIntegerScore(fx.away.score);
+            return (
             <button
               key={`${fx.leagueSlug}-${fx.id}`}
               onClick={() => setSelectedFx(fx)}
@@ -1571,14 +1575,15 @@ function ManualOracle() {
                 <div className="text-sm text-white font-medium truncate">{fx.home.name} vs {fx.away.name}</div>
                 <div className="text-[10px] text-slate-400 font-mono">{fx.leagueName} | {formatUtcDate(fx.date)}</div>
               </div>
-              {fx.state === "post" && fx.home.score !== null && (
-                <span className="text-sm font-mono font-bold text-amber-300">{fx.home.score}-{fx.away.score}</span>
+              {fx.state === "post" && homeScore !== null && awayScore !== null && (
+                <span className="text-sm font-mono font-bold text-amber-300">{homeScore}-{awayScore}</span>
               )}
               <span className={`text-[10px] font-mono ${fx.state === "in" ? "text-rose-300" : fx.state === "pre" ? "text-emerald-300" : "text-slate-400"}`}>
                 {fx.state === "in" ? "LIVE" : fx.state === "pre" ? "Upcoming" : "FT"}
               </span>
             </button>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -1661,6 +1666,11 @@ function VerifiedPage() {
       {matches.map((vm) => {
         const pct = vm.evaluatedCount > 0 ? ((vm.hitCount / vm.evaluatedCount) * 100).toFixed(0) : "—";
         const perfect = vm.hitCount === vm.evaluatedCount && vm.evaluatedCount > 0;
+        const homeScore = parseNonNegativeIntegerScore(vm.fixture.home.score);
+        const awayScore = parseNonNegativeIntegerScore(vm.fixture.away.score);
+        const scoreLabel = vm.fixture.state === "post" && homeScore !== null && awayScore !== null
+          ? `${homeScore} - ${awayScore}`
+          : "Score unavailable";
         return (
           <div key={vm.fixture.id} className="bg-slate-900 rounded-lg p-4">
             <div className="flex flex-wrap items-center justify-between gap-3 mb-3 pb-3 border-b border-slate-700">
@@ -1670,7 +1680,7 @@ function VerifiedPage() {
                 )}
                 <span className="font-bold text-white min-w-0 truncate">{vm.fixture.home.name}</span>
                 <span className="font-mono text-xl font-extrabold text-amber-300">
-                  {vm.fixture.home.score} - {vm.fixture.away.score}
+                  {scoreLabel}
                 </span>
                 <span className="font-bold text-white min-w-0 truncate">{vm.fixture.away.name}</span>
                 {vm.fixture.away.logo && (
@@ -2307,7 +2317,7 @@ interface PerfData {
   top3: { hits: number; total: number; accuracy: number };
   top10: { hits: number; total: number; accuracy: number };
   tierSweep?: { top1: number; top3: number; top5: number; top10: number; counts: { top1: number; top3: number; top5: number; top10: number } };
-  bestMatch: { matchLabel: string; score: string; accuracy: number; hits: number; total: number } | null;
+  bestMatch: { matchLabel: string; score: string | null; actualResultStatus: string; accuracy: number; hits: number; total: number } | null;
   leagueBreakdown: Array<{ league: string; hits: number; misses: number; matches: number; accuracy: number }>;
   // /api/performance returns per-type accumulator stats: { all, highHit, value }
   accumulatorPerformance: { all: AccaStats; highHit: AccaStats; value: AccaStats } | null;
@@ -2316,8 +2326,12 @@ interface PerfData {
     matchLabel: string;
     league: string;
     matchDate: string;
-    homeScore: number;
-    awayScore: number;
+    homeScore: number | null;
+    awayScore: number | null;
+    actualResultStatus: string;
+    actualResultSource: string | null;
+    actualResultVerifiedAt: string | null;
+    actualResultReason: string | null;
     hits: number;
     misses: number;
     pending: number;
@@ -2663,7 +2677,14 @@ function PerformanceDashboard() {
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                   <div>
                     <span className="text-sm font-bold text-white">{m.matchLabel}</span>
-                    <span className="ml-2 text-xs text-slate-400 font-mono">{m.homeScore}-{m.awayScore}</span>
+                    <span
+                      className="ml-2 text-xs text-slate-400 font-mono"
+                      title={m.actualResultStatus === "verified"
+                        ? `Verified by ${m.actualResultSource ?? "a trusted provider"}`
+                        : m.actualResultReason ?? undefined}
+                    >
+                      {actualResultLabel(m)}
+                    </span>
                     <span className="ml-2 text-xs text-slate-500">{m.league} | {m.matchDate}</span>
                   </div>
                   <div className="flex items-center gap-2">

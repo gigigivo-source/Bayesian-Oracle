@@ -8,6 +8,7 @@
 
 import type { SourceContext, SourceHandler } from "./context";
 import { asRecord } from "./shared";
+import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import type { PartialTeamStats, SourcePayload, StatField } from "../types";
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
@@ -152,8 +153,8 @@ export function normaliseEspnSummary(data: unknown): SourcePayload | null {
   const away: PartialTeamStats = statsForTeam(rows.away);
 
   const scoreRows = competitors(data);
-  const homeGoals = statNumber(scoreRows.home?.score);
-  const awayGoals = statNumber(scoreRows.away?.score);
+  const homeGoals = parseNonNegativeIntegerScore(scoreRows.home?.score);
+  const awayGoals = parseNonNegativeIntegerScore(scoreRows.away?.score);
   if (homeGoals !== null) home.goals = homeGoals;
   if (awayGoals !== null) away.goals = awayGoals;
   if (awayGoals !== null) home.goalsConceded = awayGoals;

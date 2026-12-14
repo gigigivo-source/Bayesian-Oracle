@@ -1801,10 +1801,11 @@ async function persistSureCornerPicks(matches: SureCornerMatch[]): Promise<void>
           leagueSlug: match.leagueSlug,
           competitionName: match.league,
           matchDate: match.date.slice(0, 10),
-          // Pre-match row: the verify route stamps the final score, outcome
-          // and settledAt once the match has finished.
-          homeScore: 0,
-          awayScore: 0,
+          // Pre-match rows have no actual score until a result provider
+          // confirms the finished fixture.
+          homeScore: null,
+          awayScore: null,
+          actualResultStatus: "pending",
           totalPicks: 1,
           hits: 0,
           misses: 0,
@@ -1822,6 +1823,7 @@ async function persistSureCornerPicks(matches: SureCornerMatch[]): Promise<void>
           }],
           lowConfidence: false,
           rankingMode: "S",
+          isPreMatch: true,
           // Dedicated feature discriminator — drives /performance/corners and
           // the settle cron's feature pass, independent of the ranking modes.
           feature: "corners",

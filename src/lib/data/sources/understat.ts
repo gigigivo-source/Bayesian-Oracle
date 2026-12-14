@@ -23,6 +23,7 @@ import type { SourceHandler } from "./context";
 import {
   asArray, asBoolean, asNumber, asRecord, asString, namesMatch, normalizeName, roundTo, teamNamesMatch,
 } from "./shared";
+import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatKey } from "../types";
 
 const BASE = "https://understat.com";
@@ -267,8 +268,8 @@ export function normaliseUnderstatPreMatchHistory(
 
     const goals = asRecord(row.goals);
     const xg = asRecord(row.xG);
-    const homeGoals = asNumber(goals?.h ?? row.h_goals);
-    const awayGoals = asNumber(goals?.a ?? row.a_goals);
+    const homeGoals = parseNonNegativeIntegerScore(goals?.h ?? row.h_goals);
+    const awayGoals = parseNonNegativeIntegerScore(goals?.a ?? row.a_goals);
     const homeXg = asNumber(xg?.h ?? row.h_xG);
     const awayXg = asNumber(xg?.a ?? row.a_xG);
     const hasCompletedScore = homeGoals !== null && awayGoals !== null;

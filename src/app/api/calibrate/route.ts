@@ -6,9 +6,10 @@
 // calibration.ts coefficients continuously.
 
 import { db } from "@/db";
-import { performanceLog } from "@/db/schema";
+import { performanceLog, rankingForecastSnapshots } from "@/db/schema";
 import { and, desc, eq, gte, inArray, isNull } from "drizzle-orm";
 import { dedupeMatchRows, RANKING_MODES } from "@/lib/performance/modeAnalytics";
+import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
 
 export const dynamic = "force-dynamic";
 
@@ -24,9 +25,10 @@ export async function GET() {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - 90);
 
-    const rawRecords = await db
-      .select()
+    const joinedRecords = await db
+      .select({ performance: performanceLog, snapshot: rankingForecastSnapshots })
       .from(performanceLog)
+      .leftJoin(rankingForecastSnapshots, eq(performanceLog.forecastSnapshotId, rankingForecastSnapshots.id))
       .where(and(
         gte(performanceLog.createdAt, cutoff),
         eq(performanceLog.isPreMatch, true),
@@ -37,6 +39,7 @@ export async function GET() {
       // The same physical match can have four ranking-mode rows. Read enough
       // to retain up to 500 canonical matches after deduplication.
       .limit(2_000);
+    const rawRecords = mergePerformanceSnapshotRows(joinedRecords);
     const records = dedupeMatchRows(rawRecords).slice(0, 500);
 
     if (records.length === 0) {
