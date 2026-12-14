@@ -1,19 +1,23 @@
 import { db } from "@/db";
 import { performanceLog, savedSlips, dailyPicks } from "@/db/schema";
-import { desc } from "drizzle-orm";
-import { dedupeMatchRows } from "@/lib/performance/modeAnalytics";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { dedupeMatchRows, RANKING_MODES } from "@/lib/performance/modeAnalytics";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    // Every finished match can carry up to one row PER RANKING MODE (A/B/C/D).
-    // Fetch enough rows to recover 100 distinct matches, then keep one row per
-    // match (canonical mode B first, else most recent) so match-level metrics
-    // count each physical match exactly once.
+    // Only verified pre-kickoff, feature-less A/B/C/D snapshots feed the
+    // ranking accuracy dashboard. Fetch enough rows to recover 100 distinct
+    // matches, then keep one canonical mode per physical event.
     const rawRecords = await db
       .select()
       .from(performanceLog)
+      .where(and(
+        eq(performanceLog.isPreMatch, true),
+        isNull(performanceLog.feature),
+        inArray(performanceLog.rankingMode, [...RANKING_MODES]),
+      ))
       .orderBy(desc(performanceLog.createdAt))
       .limit(400);
     const records = dedupeMatchRows(rawRecords).slice(0, 100);

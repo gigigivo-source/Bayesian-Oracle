@@ -3,7 +3,7 @@ import {
   accumulatorPerformance, dailyPickPerformance, dailyPicks, savedSlips,
   valueBetLog, valueBetPerformance,
 } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 
 export type PendingAccumulator = typeof savedSlips.$inferSelect;
 export type PendingDailyPick = typeof dailyPicks.$inferSelect;
@@ -32,8 +32,22 @@ export async function getPendingSettlementItems(limits = { accumulators: 50, dai
 
 export async function settleAccumulator(slip: PendingAccumulator, value: AccumulatorSettlement): Promise<boolean> {
   return db.transaction(async (tx) => {
+    // Verification may take several provider calls. Compare every source field
+    // used to decide or record the settlement, not just `status`: a pending
+    // slip's stake can still be edited while the verifier is in flight.
+    const stakeSnapshot = slip.stake === null
+      ? isNull(savedSlips.stake)
+      : eq(savedSlips.stake, slip.stake);
     const changed = await tx.update(savedSlips).set({ status: value.status })
-      .where(and(eq(savedSlips.id, slip.id), eq(savedSlips.status, "pending")))
+      .where(and(
+        eq(savedSlips.id, slip.id),
+        eq(savedSlips.status, "pending"),
+        eq(savedSlips.name, slip.name),
+        eq(savedSlips.slipType, slip.slipType),
+        eq(savedSlips.combinedOdds, slip.combinedOdds),
+        stakeSnapshot,
+        sql`${savedSlips.picks} = ${JSON.stringify(slip.picks)}::jsonb`,
+      ))
       .returning({ id: savedSlips.id });
     if (!changed[0]) return false;
     await tx.insert(accumulatorPerformance).values({
@@ -49,9 +63,30 @@ export async function settleAccumulator(slip: PendingAccumulator, value: Accumul
 
 export async function settleDailyPick(row: PendingDailyPick, value: DailyPickSettlement): Promise<boolean> {
   return db.transaction(async (tx) => {
+    // The simpler cron verifier can persist a partial result while leaving the
+    // row pending. Compare its complete source snapshot so this slower
+    // multi-provider pass cannot overwrite that newer progress.
+    const eventSnapshot = row.eventId === null
+      ? isNull(dailyPicks.eventId)
+      : eq(dailyPicks.eventId, row.eventId);
+    const leagueSnapshot = row.leagueSlug === null
+      ? isNull(dailyPicks.leagueSlug)
+      : eq(dailyPicks.leagueSlug, row.leagueSlug);
     const changed = await tx.update(dailyPicks).set({
       picks: value.pickResults, hits: value.hits, misses: value.misses, pending: 0, status: "settled",
-    }).where(and(eq(dailyPicks.id, row.id), eq(dailyPicks.status, "pending")))
+    }).where(and(
+      eq(dailyPicks.id, row.id),
+      eq(dailyPicks.status, "pending"),
+      eq(dailyPicks.pickDate, row.pickDate),
+      eq(dailyPicks.match, row.match),
+      eq(dailyPicks.league, row.league),
+      eventSnapshot,
+      leagueSnapshot,
+      eq(dailyPicks.hits, row.hits),
+      eq(dailyPicks.misses, row.misses),
+      eq(dailyPicks.pending, row.pending),
+      sql`${dailyPicks.picks} = ${JSON.stringify(row.picks)}::jsonb`,
+    ))
       .returning({ id: dailyPicks.id });
     if (!changed[0]) return false;
     const decided = value.hits + value.misses;
@@ -69,7 +104,18 @@ export async function settleDailyPick(row: PendingDailyPick, value: DailyPickSet
 export async function settleValueBet(row: PendingValueBet, value: ValueBetSettlement): Promise<boolean> {
   return db.transaction(async (tx) => {
     const changed = await tx.update(valueBetLog).set(value)
-      .where(and(eq(valueBetLog.id, row.id), eq(valueBetLog.outcome, "pending")))
+      .where(and(
+        eq(valueBetLog.id, row.id),
+        eq(valueBetLog.outcome, "pending"),
+        eq(valueBetLog.eventId, row.eventId),
+        eq(valueBetLog.leagueSlug, row.leagueSlug),
+        eq(valueBetLog.match, row.match),
+        eq(valueBetLog.matchDate, row.matchDate),
+        eq(valueBetLog.marketName, row.marketName),
+        eq(valueBetLog.selection, row.selection),
+        eq(valueBetLog.bookOdds, row.bookOdds),
+        eq(valueBetLog.stake, row.stake),
+      ))
       .returning({ id: valueBetLog.id });
     if (!changed[0]) return false;
     await tx.insert(valueBetPerformance).values({

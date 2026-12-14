@@ -4,9 +4,8 @@
 // TheSportsDB / API-Football — never a hardcoded league list) so a single
 // cron tick produces picks for every competition that has a fixture in the
 // window. Every fixture is processed through the prediction engine
-// (multi-source aggregator + confidence gate), and predictions / settled
-// results are persisted to the performance tables with leagueSlug +
-// competitionName populated.
+// (multi-source aggregator + confidence gate). A/B/C/D snapshots are written
+// only before kickoff; the settlement cron later updates those stored picks.
 //
 // Behaviour:
 //   • fail-soft per league — one broken league never stops the sweep
@@ -26,11 +25,10 @@ import {
   savedSlips,
   valueBetLog,
 } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
-import { evaluateFinishedMatch } from "@/lib/engine";
 import { runOracleAllModesWithStandings, type OracleResult } from "@/lib/engine/oracle";
-import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
+import { type RankingMode } from "@/lib/engine/selector";
 import { requireCronAuth } from "@/lib/apiAuth";
 import { findValueBets, type BookmakerOdds } from "@/lib/engine/value";
 import { evaluateLeg, type MatchResult } from "@/lib/settlement/evaluate";
@@ -39,6 +37,7 @@ import { canonicalLeagueSlug } from "@/lib/leaguePriority";
 import { resilientJson } from "@/lib/httpClient";
 import { fetchOracleStats } from "@/lib/data/oracleStatsService";
 import { canonicalStatsAdvancedEvidence } from "@/lib/engine/advancedEvidence";
+import { canCapturePreMatchForecast } from "@/lib/performance/provenance";
 import type { CanonicalMatchStats, TeamStats } from "@/lib/data/types";
 import { GET as fixturesGET } from "@/app/api/fixtures/core";
 
@@ -64,7 +63,7 @@ const LEAGUE_ALLOWLIST = () =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-/** When true (default), finished matches are verified + written to performance_log. */
+/** When true (default), pre-kickoff A/B/C/D snapshots are written for later settlement. */
 const VERIFY_FINISHED = () => env("CRON_DAILY_PICKS_VERIFY_FINISHED").toLowerCase() !== "false";
 
 // ─── Shared types & lookups (reused by /api/cron/settle and /api/backfill/performance) ──
@@ -637,37 +636,39 @@ export function buildTop10Detail(pred: OracleResult) {
 }
 
 /**
- * Idempotently persist a finished match's verification into performance_log.
- * One row per (eventId, rankingMode) — the idempotency check is scoped to the
- * mode, so the four ranking modes each get their own verified row.
+ * Persist one immutable pre-kickoff ranking snapshot per (eventId, mode).
+ * Finished fixtures are deliberately rejected: current match observations
+ * cannot reconstruct the inputs that were available before kickoff. The
+ * settlement cron later fills outcomes on this original Top-10 snapshot.
  */
 export async function savePerformanceLog(
   fx: FixtureLite,
   competitionName: string,
   pred: OracleResult,
-  boxscore: Record<string, number> | null,
   rankingMode: RankingMode = "B",
 ): Promise<boolean> {
+  if (!canCapturePreMatchForecast(fx.state, fx.date)) return false;
+
   const existing = await db
     .select({ id: performanceLog.id })
     .from(performanceLog)
     .where(and(
       eq(performanceLog.eventId, fx.id),
       eq(performanceLog.rankingMode, rankingMode),
+      eq(performanceLog.isPreMatch, true),
+      isNull(performanceLog.feature),
     ))
     .limit(1);
   if (existing[0]) return false;
 
-  evaluateFinishedMatch(fx, pred, boxscore);
-  const detail = buildTop10Detail(pred);
-  const hits    = detail.filter((p) => p.outcome === "HIT").length;
-  const misses  = detail.filter((p) => p.outcome === "MISS").length;
-  const pending = detail.filter((p) => p.outcome === "PENDING" || !p.outcome).length;
-  const decided = hits + misses;
+  // Preserve the pre-match ranking exactly; only the settlement job may fill
+  // outcomes after the final result becomes available.
+  const detail = buildTop10Detail(pred).map((pick) => ({ ...pick, outcome: "PENDING" as const }));
+  if (detail.length === 0) return false;
 
   // The partial unique index `performance_log_event_mode_idx`
-  // (event_id, ranking_mode) WHERE feature IS NULL is the real idempotency
-  // guard — the select above is only a fast path.
+  // (event_id, ranking_mode) WHERE feature IS NULL AND is_pre_match = true is
+  // the idempotency guard — the select above is only a fast path.
   const inserted = await db.insert(performanceLog).values({
     eventId:         fx.id,
     matchLabel:      `${fx.home.name} vs ${fx.away.name}`,
@@ -677,25 +678,28 @@ export async function savePerformanceLog(
     leagueSlug:      fx.leagueSlug,
     competitionName,
     matchDate:       fx.date.slice(0, 10),
-    homeScore:       Number(fx.home.score) || 0,
-    awayScore:       Number(fx.away.score) || 0,
+    // This table predates pre-match snapshots and requires integer scores.
+    // 0 is a storage placeholder only; the settlement pass must resolve the
+    // actual final score from a result provider before evaluating this row.
+    homeScore:       0,
+    awayScore:       0,
     totalPicks:      detail.length,
-    hits,
-    misses,
-    pending,
-    accuracy:        decided > 0 ? hits / decided : 0,
+    hits:            0,
+    misses:          0,
+    pending:         detail.length,
+    accuracy:        0,
     top10Detail:     detail,
     lowConfidence:   pred.lowConfidence ?? false,
     rankingMode,
+    isPreMatch:      true,
   }).onConflictDoNothing().returning({ id: performanceLog.id });
   return inserted.length > 0;
 }
 
 /**
- * Log value bets for a match (settled immediately when the fixture is
- * finished). One row per (eventId, market, selection, rankingMode) — the
- * existence check is scoped to the mode so each ranking mode keeps its own
- * tracked value bets.
+ * Log value bets only from a pre-kickoff prediction. Outcomes are left pending
+ * until the settlement pass; completed fixtures cannot create retrospective
+ * bets. One row per (eventId, market, selection, rankingMode).
  */
 export async function saveValueBets(
   fx: FixtureLite,
@@ -705,7 +709,7 @@ export async function saveValueBets(
   rankingMode: RankingMode = "B",
   bettingEvidenceQualified = false,
 ): Promise<number> {
-  if (!bettingEvidenceQualified || !odds) return 0;
+  if (!canCapturePreMatchForecast(fx.state, fx.date) || !bettingEvidenceQualified || !odds) return 0;
   const valueBets = findValueBets(pred.markets, odds, fx.home.name, fx.away.name)
     .filter((v) => v.valueEdge > 0.02 && v.bookDecimalOdds > 1.01);
   const result = resultFromFixture(fx);
@@ -720,6 +724,7 @@ export async function saveValueBets(
         eq(valueBetLog.marketName, vb.market.name),
         eq(valueBetLog.selection, vb.market.selection),
         eq(valueBetLog.rankingMode, rankingMode),
+        eq(valueBetLog.isPreMatch, true),
       ))
       .limit(1);
     if (exists[0]) continue;
@@ -731,7 +736,7 @@ export async function saveValueBets(
     const actualReturn =
       outcome === "won" ? stake * vb.bookDecimalOdds : outcome === "void" ? stake : null;
 
-    await db.insert(valueBetLog).values({
+    const inserted = await db.insert(valueBetLog).values({
       eventId:         fx.id,
       leagueSlug:      fx.leagueSlug,
       competitionName,
@@ -750,8 +755,12 @@ export async function saveValueBets(
       pnl:             actualReturn !== null ? actualReturn - stake : null,
       lowConfidence:   pred.lowConfidence ?? false,
       rankingMode,
-    });
-    saved++;
+      isPreMatch:      true,
+    }).onConflictDoNothing().returning({ id: valueBetLog.id });
+    // The verified partial unique index is the atomic idempotency guard.
+    // A concurrent writer may win after the read above.
+    // Count only rows PostgreSQL confirms were inserted.
+    if (inserted[0]) saved += 1;
   }
   return saved;
 }
@@ -825,16 +834,13 @@ export async function saveAutoSlip(
   rankingMode: RankingMode = "B",
 ): Promise<boolean> {
   if (legs.length < 3) return false;
-  const name = `Auto ${new Date().toISOString().slice(0, 10)} · ${competitionName}`;
-  const existing = await db
-    .select({ id: savedSlips.id })
-    .from(savedSlips)
-    .where(eq(savedSlips.name, name))
-    .limit(1);
-  if (existing[0]) return false;
-
-  await db.insert(savedSlips).values({
+  const today = new Date().toISOString().slice(0, 10);
+  const name = `Auto ${today} · ${competitionName}`;
+  const trackingKey = `daily-value:${today}:${leagueSlug}:${rankingMode}`;
+  const inserted = await db.insert(savedSlips).values({
     name,
+    trackingKey,
+    isPreMatch: true,
     slipType:        "value",
     leagueSlug,
     competitionName,
@@ -852,8 +858,8 @@ export async function saveAutoSlip(
     stake:           10,
     status:          "pending",
     rankingMode,
-  });
-  return true;
+  }).onConflictDoNothing().returning({ id: savedSlips.id });
+  return Boolean(inserted[0]);
 }
 
 // ─── Canonical stats pre-fetch (Part 5) ───────────────────────────────────────
@@ -915,7 +921,7 @@ export function statsToBoxscore(stats: CanonicalMatchStats | null): Record<strin
 
 interface ProcessOutcome {
   matches: number;
-  verified: number;
+  performanceSnapshots: number;
   tracked: number;
   valueBets: number;
   skipped: number;
@@ -932,7 +938,7 @@ export async function processCompetition(
 ): Promise<ProcessOutcome> {
   const out: ProcessOutcome = {
     matches: 0,
-    verified: 0,
+    performanceSnapshots: 0,
     tracked: 0,
     valueBets: 0,
     skipped: 0,
@@ -952,8 +958,9 @@ export async function processCompetition(
     if (Date.now() > deadline) break;
     out.matches++;
     try {
-      // One external-data fetch, one ranking pass per mode — every write path
-      // persists one row per ranking mode so A/B/C/D all get populated.
+      // One external-data fetch and one ranking pass per mode. Only pre-match
+      // fixtures may create performance snapshots; post-match runs are not
+      // retroactively presented as forecasts.
       const preds = await runOracleAllModesWithStandings(fx);
       if (preds.size === 0) { out.skipped++; continue; } // unplayable — integrity over volume
 
@@ -980,27 +987,26 @@ export async function processCompetition(
         );
       }
 
-      if (finished) {
-        // Verify + write the settled result into performance_log (one row per mode).
-        if (verifyFinished) {
-          // ESPN boxscore first; fall back to the canonical aggregator's stats
-          // so non-ESPN matches can still settle corners/cards/shots honestly.
-          const boxscore = (await fetchEspnBoxscore(fx.leagueSlug, fx.id))
-            ?? statsToBoxscore(canonicalStats);
-          for (const [mode, pred] of preds) {
-            if (await savePerformanceLog(fx, comp.competitionName, pred, boxscore, mode)) out.verified++;
+      // Record the ranking before kickoff, not after the match has supplied
+      // outcome-only or in-play observations. The settlement cron later updates
+      // these immutable Top-10 picks with results.
+      if (verifyFinished && canCapturePreMatchForecast(fx.state, fx.date)) {
+        for (const [mode, pred] of preds) {
+          if (await savePerformanceLog(fx, comp.competitionName, pred, mode)) {
+            out.performanceSnapshots++;
           }
         }
-      } else if (bettingEvidence.qualified) {
-        // Upcoming/live match — only betting-qualified picks enter the daily
-        // tracking ledger; rank-only predictions stay out of the bet feed.
+      }
+
+      if (!finished && fx.state !== "post" && bettingEvidence.qualified) {
+        // Upcoming/live match — daily picks remain a separate tracked product.
         if (await saveDailyPickRow(fx, comp.competitionName, canonical)) out.tracked++;
       }
 
-      // Value bets — recorded per mode (and, when finished, settled) only when
-      // exact provider-attributed advanced evidence met the shared threshold.
+      // Value bets are captured only from a pre-kickoff prediction; the
+      // settlement worker records the result after the fixture finishes.
       const odds = oddsFromFixture(fx);
-      if (bettingEvidence.qualified) {
+      if (canCapturePreMatchForecast(fx.state, fx.date) && bettingEvidence.qualified) {
         for (const [mode, pred] of preds) {
           out.valueBets += await saveValueBets(
             fx,
@@ -1013,8 +1019,8 @@ export async function processCompetition(
         }
       }
 
-      // High-confidence value legs feed the competition's auto slip.
-      if (bettingEvidence.qualified && !lowConfidence && odds) {
+      // High-confidence pre-match value legs feed the competition's auto slip.
+      if (canCapturePreMatchForecast(fx.state, fx.date) && bettingEvidence.qualified && !lowConfidence && odds) {
         const vbs = findValueBets(canonical.markets, odds, fx.home.name, fx.away.name)
           .filter((v) => v.valueEdge > 0.02 && v.bookDecimalOdds > 1.01);
         for (const vb of vbs.slice(0, 2)) {
@@ -1053,6 +1059,8 @@ export interface DailyPicksSweepSummary {
   leaguesProcessed: number;
   leaguesFailed: number;
   matchesProcessed: number;
+  performanceSnapshotsLogged: number;
+  /** @deprecated use performanceSnapshotsLogged; retained for older cron consumers. */
   verifiedLogged: number;
   matchesTracked: number;
   valueBetsLogged: number;
@@ -1082,6 +1090,7 @@ export async function runDailyPicksSweep(): Promise<DailyPicksSweepSummary> {
     leaguesProcessed: 0,
     leaguesFailed: 0,
     matchesProcessed: 0,
+    performanceSnapshotsLogged: 0,
     verifiedLogged: 0,
     matchesTracked: 0,
     valueBetsLogged: 0,
@@ -1102,7 +1111,8 @@ export async function runDailyPicksSweep(): Promise<DailyPicksSweepSummary> {
       const outcome = await processCompetition(comp, deadline);
       summary.leaguesProcessed++;
       summary.matchesProcessed += outcome.matches;
-      summary.verifiedLogged += outcome.verified;
+      summary.performanceSnapshotsLogged += outcome.performanceSnapshots;
+      summary.verifiedLogged += outcome.performanceSnapshots; // compatibility alias
       summary.matchesTracked += outcome.tracked;
       summary.valueBetsLogged += outcome.valueBets;
       summary.lowConfidence += outcome.lowConfidence;
@@ -1128,7 +1138,7 @@ export async function runDailyPicksSweep(): Promise<DailyPicksSweepSummary> {
 
   console.log(
     `[Cron] Sweep finished: ${summary.leaguesProcessed} competitions, ${summary.matchesProcessed} matches, ` +
-    `${summary.verifiedLogged} verified, ${summary.matchesTracked} tracked, ${summary.valueBetsLogged} value bets, ` +
+    `${summary.performanceSnapshotsLogged} pre-match ranking snapshots, ${summary.matchesTracked} tracked, ${summary.valueBetsLogged} value bets, ` +
     `${summary.evidenceRejectedMatches} betting-evidence gated, ${summary.lowConfidence} low-confidence flagged, ` +
     `${summary.leaguesFailed} failed`,
   );

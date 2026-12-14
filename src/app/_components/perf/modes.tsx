@@ -166,8 +166,9 @@ export function RankingLeaderboard({
   onSelect: (mode: RankingModeKey) => void;
 }) {
   const ranked = useMemo(() => {
-    return [...comparison].sort((a, b) => b.overallScore - a.overallScore || b.hitRate - a.hitRate);
+    return [...comparison].sort((a, b) => a.rank - b.rank);
   }, [comparison]);
+  const hasFinancialScore = comparison.some((row) => row.overallScore !== null);
 
   const MEDAL_STYLES = [
     {
@@ -238,7 +239,13 @@ export function RankingLeaderboard({
                   </h3>
                   <p className="line-clamp-1 text-[11px] text-slate-400">{MODE_META[row.mode].description}</p>
                 </div>
-                <ScoreGauge score={row.overallScore} size={64} />
+                {row.overallScore !== null ? (
+                  <ScoreGauge score={row.overallScore} size={64} />
+                ) : (
+                  <div className="grid h-16 w-16 shrink-0 place-items-center rounded-full border border-slate-700 font-mono text-sm font-bold text-slate-500" aria-label="Financial score unavailable for un-staked picks">
+                    —
+                  </div>
+                )}
               </div>
 
               <div className="mt-4 grid grid-cols-2 gap-2 rounded-xl border border-white/5 bg-black/20 p-2.5 font-mono text-xs">
@@ -254,13 +261,13 @@ export function RankingLeaderboard({
                 </div>
                 <div>
                   <div className="text-[10px] uppercase text-slate-500">Total P&L</div>
-                  <div className={cn("text-sm font-black", row.totalPnl > 0 ? "text-emerald-300" : row.totalPnl < 0 ? "text-rose-300" : "text-slate-300")}>
-                    {money(row.totalPnl)}
+                  <div className={cn("text-sm font-black", row.roi === null ? "text-slate-500" : row.totalPnl > 0 ? "text-emerald-300" : row.totalPnl < 0 ? "text-rose-300" : "text-slate-300")}>
+                    {row.roi !== null ? money(row.totalPnl) : "—"}
                   </div>
                 </div>
                 <div>
                   <div className="text-[10px] uppercase text-slate-500">Consistency</div>
-                  <div className="text-sm font-black text-amber-300">{row.consistencyScore.toFixed(1)}/100</div>
+                  <div className="text-sm font-black text-amber-300">{row.consistencyScore === null ? "—" : `${row.consistencyScore.toFixed(1)}/100`}</div>
                 </div>
               </div>
 
@@ -276,11 +283,19 @@ export function RankingLeaderboard({
       </div>
 
       <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 font-mono text-[11px] text-slate-400">
-        <strong className="text-slate-200">Methodology · Overall Performance Score (0–100)</strong> is computed from:{" "}
-        <span className="text-amber-300">30% Hit Rate</span> (scaled to benchmark) +{" "}
-        <span className="text-emerald-300">30% Realized ROI</span> +{" "}
-        <span className="text-sky-300">20% Net P&L Stability</span> +{" "}
-        <span className="text-purple-300">20% Consistency Score</span> (win days %, drawdown factor, and low volatility).
+        {hasFinancialScore ? (
+          <>
+            <strong className="text-slate-200">Methodology · Overall Performance Score (0–100)</strong> is computed from{" "}
+            <span className="text-amber-300">30% Hit Rate</span> (scaled to benchmark) +{" "}
+            <span className="text-emerald-300">30% Realized ROI</span> +{" "}
+            <span className="text-sky-300">20% Net P&L Stability</span> +{" "}
+            <span className="text-purple-300">20% Consistency Score</span> (win days %, drawdown factor, and low volatility).
+          </>
+        ) : (
+          <>
+            <strong className="text-slate-200">Strict forecast comparison</strong> ranks verified pre-kickoff picks by settled hit rate, then sample size. Ranked picks have no stake, so ROI, P&L, and financial consistency scores are unavailable rather than imputed.
+          </>
+        )}
       </div>
     </div>
   );
@@ -404,11 +419,15 @@ export function SummaryCards({
         />
         <StatCard
           label="Total Profit or Loss"
-          value={money(summary.totalPnl)}
-          tone={tone(summary.totalPnl)}
-          sub={`stake ${currency(summary.totalStake)} · return ${currency(summary.totalReturn)}`}
+          value={summary.roi !== null ? money(summary.totalPnl) : "—"}
+          tone={summary.roi !== null ? tone(summary.totalPnl) : "neutral"}
+          sub={summary.roi !== null
+            ? `stake ${currency(summary.totalStake)} · return ${currency(summary.totalReturn)}`
+            : summary.totalStake > 0
+              ? `stake ${currency(summary.totalStake)} · awaiting settled outcomes`
+              : "ranked picks are un-staked; no realized P&L"}
           icon={
-            pnlSparklineValues.length > 1 ? (
+            summary.roi !== null && pnlSparklineValues.length > 1 ? (
               <div className="w-16">
                 <Sparkline values={pnlSparklineValues} height={20} />
               </div>
@@ -419,7 +438,9 @@ export function SummaryCards({
           label="ROI"
           value={pctNum(summary.roi)}
           tone={tone(summary.roi)}
-          sub={summary.roi === null ? "no stake data in range" : "P&L ÷ total stake"}
+          sub={summary.roi === null
+            ? summary.totalStake > 0 ? "awaiting settled staked outcomes" : "no settled stake data in range"
+            : "P&L ÷ total stake"}
         />
         <StatCard
           label="Average Odds"
@@ -458,14 +479,16 @@ export function SummaryCards({
         />
         <StatCard
           label="Winning vs Losing Days"
-          value={
+          value={summary.roi !== null ? (
             <span className="tabular-nums text-base">
               <span className="text-emerald-300">{summary.profitableDays}W</span>
               <span className="text-slate-500"> / </span>
               <span className="text-rose-300">{summary.losingDays}L</span>
             </span>
-          }
-          sub={`${pctNum(summary.winningDaysPct)} winning days (${summary.activeDays} active)`}
+          ) : "—"}
+          sub={summary.roi !== null
+            ? `${pctNum(summary.winningDaysPct)} winning days (${summary.activeDays} active)`
+            : "requires settled staked outcomes"}
         />
         <StatCard
           label="High-Confidence Bets"
@@ -474,7 +497,9 @@ export function SummaryCards({
               {summary.highConfidenceHitRate !== null ? pctNum(summary.highConfidenceHitRate) : "—"}
             </span>
           }
-          sub={`${summary.highConfidenceBets} bets · P&L ${money(summary.highConfidencePnl)}`}
+          sub={summary.roi !== null
+            ? `${summary.highConfidenceBets} bets · P&L ${money(summary.highConfidencePnl)}`
+            : `${summary.highConfidenceBets} picks · no settled stake data`}
           tone={summary.highConfidenceHitRate && summary.highConfidenceHitRate >= 75 ? "positive" : "neutral"}
         />
         <StatCard
@@ -484,7 +509,9 @@ export function SummaryCards({
               {summary.lowConfidenceHitRate !== null ? pctNum(summary.lowConfidenceHitRate) : "—"}
             </span>
           }
-          sub={`${summary.lowConfidenceBets} bets · P&L ${money(summary.lowConfidencePnl)}`}
+          sub={summary.roi !== null
+            ? `${summary.lowConfidenceBets} bets · P&L ${money(summary.lowConfidencePnl)}`
+            : `${summary.lowConfidenceBets} picks · no settled stake data`}
           tone={summary.lowConfidenceHitRate && summary.lowConfidenceHitRate >= 60 ? "positive" : "neutral"}
         />
         <StatCard
@@ -498,12 +525,14 @@ export function SummaryCards({
         />
         <StatCard
           label="Total Return vs Stake"
-          value={
+          value={summary.roi !== null ? (
             <span className="tabular-nums text-sm">
               {currency(summary.totalReturn)} / {currency(summary.totalStake)}
             </span>
-          }
-          sub={`avg stake ${currency(summary.averageStake)}`}
+          ) : "—"}
+          sub={summary.roi !== null
+            ? `avg stake ${currency(summary.averageStake)}`
+            : summary.totalStake > 0 ? "awaiting settled staked outcomes" : "no staked products in this view"}
         />
         <StatCard
           label="10/10 Hits"
@@ -553,14 +582,20 @@ export function SummaryCards({
         />
         <StatCard
           label="Consistency Score"
-          value={<span className="text-amber-300">{summary.consistencyScore.toFixed(1)}/100</span>}
-          sub={`volatility: ${summary.volatilityRating} (±$${summary.dailyPnlStdDev.toFixed(1)})`}
+          value={summary.consistencyScore === null
+            ? "—"
+            : <span className="text-amber-300">{summary.consistencyScore.toFixed(1)}/100</span>}
+          sub={summary.consistencyScore === null
+            ? "requires staked product outcomes"
+            : `volatility: ${summary.volatilityRating} (±$${summary.dailyPnlStdDev.toFixed(1)})`}
         />
         <StatCard
           label="Max Drawdown"
-          value={currency(summary.maxDrawdown)}
-          tone={summary.maxDrawdown > 0 ? "negative" : "neutral"}
-          sub={`${pctNum(summary.cumulativeStabilityPct)} of days in cumulative profit`}
+          value={summary.roi !== null ? currency(summary.maxDrawdown) : "—"}
+          tone={summary.roi !== null && summary.maxDrawdown > 0 ? "negative" : "neutral"}
+          sub={summary.roi !== null
+            ? `${pctNum(summary.cumulativeStabilityPct)} of days in cumulative profit`
+            : "requires settled staked outcomes"}
         />
       </div>
     </div>
@@ -590,19 +625,19 @@ export function ComprehensiveModeComparison({
     label: string;
     render: (r: ComparisonRow) => ReactNode;
   }> = [
-    { key: "overallScore", label: "Overall Score", render: (r) => `${r.overallScore.toFixed(1)}/100` },
-    { key: "consistencyScore", label: "Consistency Score", render: (r) => `${r.consistencyScore.toFixed(1)}/100` },
+    { key: "overallScore", label: "Overall Score", render: (r) => r.overallScore === null ? "—" : `${r.overallScore.toFixed(1)}/100` },
+    { key: "consistencyScore", label: "Consistency Score", render: (r) => r.consistencyScore === null ? "—" : `${r.consistencyScore.toFixed(1)}/100` },
     { key: "hitRate", label: "Hit Rate", render: (r) => pctNum(r.hitRate) },
     { key: "roi", label: "ROI", render: (r) => pctNum(r.roi) },
-    { key: "totalPnl", label: "Total P&L", render: (r) => money(r.totalPnl) },
+    { key: "totalPnl", label: "Total P&L", render: (r) => r.roi !== null ? money(r.totalPnl) : "—" },
     { key: "totalBets", label: "Total Bets", render: (r) => `${r.totalBets} (${r.settledBets} settled)` },
     { key: "averageOdds", label: "Avg Odds", render: (r) => num(r.averageOdds) },
     { key: "averageEv", label: "Avg Expected Value", render: (r) => r.averageEv !== null ? pctNum(r.averageEv * 100) : "—" },
     { key: "sharpeRatio", label: "Sharpe Ratio", render: (r) => num(r.sharpeRatio) },
     { key: "profitFactor", label: "Profit Factor", render: (r) => num(r.profitFactor) },
     { key: "recoveryFactor", label: "Recovery Factor", render: (r) => num(r.recoveryFactor) },
-    { key: "maxDrawdown", label: "Max Drawdown", render: (r) => currency(r.maxDrawdown) },
-    { key: "winningDaysPct", label: "Winning Days %", render: (r) => pctNum(r.winningDaysPct) },
+    { key: "maxDrawdown", label: "Max Drawdown", render: (r) => r.roi !== null ? currency(r.maxDrawdown) : "—" },
+    { key: "winningDaysPct", label: "Winning Days %", render: (r) => r.roi !== null ? pctNum(r.winningDaysPct) : "—" },
     { key: "tenOfTenHits", label: "10/10 Matches", render: (r) => String(r.tenOfTenHits) },
     { key: "top1HitRate", label: "Top 1 Hit Rate", render: (r) => pctNum(r.top1HitRate) },
     { key: "top3HitRate", label: "Top 3 Hit Rate", render: (r) => pctNum(r.top3HitRate) },
@@ -750,6 +785,14 @@ export function ConsistencyAnalysisPanel({
 }) {
   const pnlSparkline = dailySeries.map((d) => d.pnl);
 
+  if (summary.roi === null) {
+    return (
+      <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-sm text-slate-400">
+        Financial consistency, volatility, drawdown, and winning-day metrics require settled staked products. They are unavailable for un-staked ranked-pick snapshots or pending-only stake.
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -757,11 +800,11 @@ export function ConsistencyAnalysisPanel({
           <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Consistency Score</div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="font-mono text-3xl font-black text-amber-300">
-              {summary.consistencyScore.toFixed(1)}
+              {summary.consistencyScore?.toFixed(1) ?? "—"}
             </span>
             <span className="text-xs text-slate-400">/ 100</span>
           </div>
-          <ProgressBar value={summary.consistencyScore / 100} tone="accent" className="mt-2" />
+          <ProgressBar value={(summary.consistencyScore ?? 0) / 100} tone="accent" className="mt-2" />
         </Card>
 
         <Card>
@@ -877,7 +920,9 @@ export function TierBreakdownPanel({
               </div>
               <div>
                 <span className="text-[10px] text-slate-500 block">Consistency</span>
-                <span className="text-amber-300">{t.consistencyScore.toFixed(0)}/100</span>
+                <span className="text-amber-300">
+                  {t.consistencyScore === null ? "—" : `${t.consistencyScore.toFixed(0)}/100`}
+                </span>
               </div>
             </div>
 
@@ -1360,7 +1405,9 @@ export function ExpandedFactorAccuracyPanel({
 
               <div className="mt-2 grid grid-cols-2 gap-2 font-mono text-[10px] text-slate-400 sm:grid-cols-4">
                 <div>
-                  P&L Driver: <strong className={f.pnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{money(f.pnl)}</strong>
+                  P&L Driver: {f.pnl === null
+                    ? <strong className="text-slate-500">—</strong>
+                    : <strong className={f.pnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{money(f.pnl)}</strong>}
                 </div>
                 <div>
                   Win Contribution: <strong className="text-white">{f.contributionPct}%</strong>
@@ -1399,8 +1446,23 @@ export function ExpandedTrendPanels({
   allModesSeries?: MultiModePoint[];
   summary: ModeSummary;
 }) {
+  type TrendTabKey = "cumulative" | "multi" | "daily" | "rolling" | "distribution" | "calibration" | "recovery";
   const [activeWindow, setActiveWindow] = useState<WindowSummary["key"]>("30d");
-  const [tab, setTab] = useState<"cumulative" | "multi" | "daily" | "rolling" | "distribution" | "calibration" | "recovery">("cumulative");
+  const [tab, setTab] = useState<TrendTabKey>("cumulative");
+  const hasFinancialData = summary.roi !== null;
+  const activeTab: TrendTabKey = !hasFinancialData && tab !== "distribution" && tab !== "calibration"
+    ? "distribution"
+    : tab;
+  const allTabs: Array<{ key: TrendTabKey; label: string }> = [
+    { key: "cumulative", label: "Cumulative P&L" },
+    { key: "multi", label: "All 4 Modes Comparison" },
+    { key: "daily", label: "Daily Hit Rate & P&L" },
+    { key: "rolling", label: "Rolling 7-Day Momentum" },
+    { key: "distribution", label: "W/L Distribution" },
+    { key: "calibration", label: "Model Calibration" },
+    { key: "recovery", label: "Drawdown Timeline" },
+  ];
+  const tabs = allTabs.filter(({ key }) => hasFinancialData || key === "distribution" || key === "calibration");
 
   const currentWin = windows.find((w) => w.key === activeWindow) ?? windows[windows.length - 1];
 
@@ -1409,21 +1471,13 @@ export function ExpandedTrendPanels({
       {/* Trend Navigation Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
         <div className="flex flex-wrap gap-1 font-mono text-xs">
-          {[
-            { key: "cumulative", label: "Cumulative P&L" },
-            { key: "multi", label: "All 4 Modes Comparison" },
-            { key: "daily", label: "Daily Hit Rate & P&L" },
-            { key: "rolling", label: "Rolling 7-Day Momentum" },
-            { key: "distribution", label: "W/L Distribution" },
-            { key: "calibration", label: "Model Calibration" },
-            { key: "recovery", label: "Drawdown Timeline" },
-          ].map((t) => (
+          {tabs.map((t) => (
             <button
               key={t.key}
-              onClick={() => setTab(t.key as typeof tab)}
+              onClick={() => setTab(t.key)}
               className={cn(
                 "cursor-pointer rounded-lg px-3 py-1.5 font-bold transition",
-                tab === t.key
+                activeTab === t.key
                   ? "bg-amber-400 text-slate-950"
                   : "bg-slate-800 text-slate-400 hover:text-white",
               )}
@@ -1433,7 +1487,7 @@ export function ExpandedTrendPanels({
           ))}
         </div>
 
-        {tab === "cumulative" ? (
+        {activeTab === "cumulative" ? (
           <div className="flex gap-1 rounded-full border border-slate-700 bg-slate-800 p-1 font-mono text-[11px]">
             {windows.map((w) => (
               <button
@@ -1452,24 +1506,26 @@ export function ExpandedTrendPanels({
       </div>
 
       {/* Tab Panels */}
-      {tab === "cumulative" && currentWin ? (
+      {activeTab === "cumulative" && currentWin ? (
         <Card>
           <div className="mb-2 flex items-center justify-between">
             <span className="font-mono text-xs font-bold text-white">
               CUMULATIVE P&L — {currentWin.label.toUpperCase()}
             </span>
             <span className="font-mono text-xs text-amber-300">
-              Total: {signedCurrency(currentWin.pnl)} ({pctNum(currentWin.roi)} ROI)
+              Total: {currentWin.pnl === null
+                ? "— (no settled staked outcomes)"
+                : `${signedCurrency(currentWin.pnl)} (${pctNum(currentWin.roi)} ROI)`}
             </span>
           </div>
           <PnLTrendChart
-            points={currentWin.series.map((p) => ({ label: p.date, value: p.cumulativePnl, delta: p.pnl }))}
-            emptyLabel="No settled bets in this window."
+            points={currentWin.financialSeries.map((p) => ({ label: p.date, value: p.cumulativePnl, delta: p.pnl }))}
+            emptyLabel="No settled staked outcomes in this window."
           />
         </Card>
       ) : null}
 
-      {tab === "multi" ? (
+      {activeTab === "multi" ? (
         <Card>
           <div className="mb-1 font-mono text-xs font-bold text-white">
             MULTI-MODE CUMULATIVE P&L COMPARISON (ALL 4 MODES)
@@ -1481,7 +1537,7 @@ export function ExpandedTrendPanels({
         </Card>
       ) : null}
 
-      {tab === "daily" && currentWin ? (
+      {activeTab === "daily" && currentWin ? (
         <div className="space-y-4">
           <AccuracyBars
             daily={currentWin.series
@@ -1491,18 +1547,18 @@ export function ExpandedTrendPanels({
           />
           <Card>
             <div className="mb-2 font-mono text-xs font-bold text-white">DAILY PROFIT & LOSS</div>
-            <DailyPnlBars series={currentWin.series} />
+            <DailyPnlBars series={currentWin.financialSeries} />
           </Card>
         </div>
       ) : null}
 
-      {tab === "rolling" ? (
+      {activeTab === "rolling" ? (
         <Card>
           <RollingTrendChart rolling={rolling} height={200} />
         </Card>
       ) : null}
 
-      {tab === "distribution" ? (
+      {activeTab === "distribution" ? (
         <Card>
           <div className="mb-3 font-mono text-xs font-bold text-white">BET OUTCOME DISTRIBUTION</div>
           <OutcomeDistributionDonut
@@ -1515,7 +1571,7 @@ export function ExpandedTrendPanels({
         </Card>
       ) : null}
 
-      {tab === "calibration" ? (
+      {activeTab === "calibration" ? (
         <Card>
           <div className="mb-1 font-mono text-xs font-bold text-white">
             PROBABILITY CALIBRATION CURVE
@@ -1527,7 +1583,7 @@ export function ExpandedTrendPanels({
         </Card>
       ) : null}
 
-      {tab === "recovery" ? (
+      {activeTab === "recovery" ? (
         <Card>
           <div className="mb-1 font-mono text-xs font-bold text-white">DRAWDOWN & RECOVERY TIMELINE</div>
           <p className="mb-3 text-xs text-slate-400">

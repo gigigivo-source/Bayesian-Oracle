@@ -1,10 +1,12 @@
 // ĞIGI GIVØ — Rolling accuracy tracker.
-// Returns the app's real hit rates over time from performance_log.
-// Used by the Performance tab to show trend charts and current accuracy.
+// Returns match-level hit rates over time from one canonical trusted
+// pre-match performance_log row per physical match. Used by the Performance
+// tab to show trend charts and current accuracy.
 
 import { db } from "@/db";
 import { performanceLog } from "@/db/schema";
-import { desc, gte } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull } from "drizzle-orm";
+import { dedupeMatchRows, RANKING_MODES } from "@/lib/performance/modeAnalytics";
 
 export const dynamic = "force-dynamic";
 
@@ -16,12 +18,20 @@ export async function GET(req: Request) {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - days);
 
-    const records = await db
+    const rawRecords = await db
       .select()
       .from(performanceLog)
-      .where(gte(performanceLog.createdAt, cutoff))
+      .where(and(
+        gte(performanceLog.createdAt, cutoff),
+        eq(performanceLog.isPreMatch, true),
+        isNull(performanceLog.feature),
+        inArray(performanceLog.rankingMode, [...RANKING_MODES]),
+      ))
       .orderBy(desc(performanceLog.createdAt))
-      .limit(500);
+      .limit(2_000);
+    // A/B/C/D rows describe the same physical result. Keep one canonical
+    // pre-match snapshot per match, preferring the stable default B mode.
+    const records = dedupeMatchRows(rawRecords).slice(0, 500);
 
     if (records.length === 0) {
       return Response.json({ records: 0, days, daily: [], cumulative: null });

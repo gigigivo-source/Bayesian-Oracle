@@ -143,9 +143,9 @@ function LeaguePageInner() {
                 <div className="rounded-xl border border-slate-700 bg-slate-900 p-4">
                   <PnLTrendChart points={chartPoints} />
                   <div className="mt-2 flex flex-wrap gap-2 font-mono text-[11px] text-slate-400">
-                    <span>7d: <span className={detail.last7DaysPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{money(detail.last7DaysPnl)}</span></span>
-                    <span>30d: <span className={detail.last30DaysPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{money(detail.last30DaysPnl)}</span></span>
-                    <span>Total: <span className={detail.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{money(detail.totalPnl)}</span></span>
+                    <span>7d: <span className={detail.last7DaysPnl === null ? "text-slate-500" : detail.last7DaysPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{detail.last7DaysPnl === null ? "—" : money(detail.last7DaysPnl)}</span></span>
+                    <span>30d: <span className={detail.last30DaysPnl === null ? "text-slate-500" : detail.last30DaysPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{detail.last30DaysPnl === null ? "—" : money(detail.last30DaysPnl)}</span></span>
+                    <span>Total: <span className={detail.totalPnl === null ? "text-slate-500" : detail.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{detail.totalPnl === null ? "—" : money(detail.totalPnl)}</span></span>
                   </div>
                 </div>
               ) : (

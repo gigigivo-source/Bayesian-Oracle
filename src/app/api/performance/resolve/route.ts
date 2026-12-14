@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { performanceLog } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
@@ -48,35 +48,54 @@ export async function POST(req: Request) {
     }
 
     const record = rows[0];
-    const detail = record.top10Detail as Array<{
-      name: string;
-      selection: string;
-      hitRate: number;
-      outcome: string;
-      family: string;
-    }>;
+    const storedDetail = Array.isArray(record.top10Detail)
+      ? record.top10Detail as Array<{
+          name: string;
+          selection: string;
+          hitRate: number;
+          outcome: string;
+          family: string;
+        }>
+      : [];
+    const detail = storedDetail.map((pick) => ({ ...pick }));
 
     if (pickIndex < 0 || pickIndex >= detail.length) {
       return Response.json({ error: "Invalid pickIndex" }, { status: 400 });
     }
+    if (
+      record.pending <= 0 ||
+      !["PENDING", ""].includes((detail[pickIndex].outcome ?? "PENDING").toUpperCase())
+    ) {
+      return Response.json({ error: "Pick is no longer pending; reload the performance record." }, { status: 409 });
+    }
 
-    // Update the specific pick's outcome
+    // Recalculate against a copy, then compare-and-set the complete JSON
+    // snapshot. This prevents a concurrent settlement/verifier from being
+    // overwritten after the row was selected above.
     detail[pickIndex].outcome = outcome;
-
-    // Recalculate aggregates
     let hits = 0, misses = 0, pending = 0;
     for (const pick of detail) {
-      if      (pick.outcome === "HIT")  hits++;
-      else if (pick.outcome === "MISS") misses++;
+      const status = (pick.outcome ?? "PENDING").toUpperCase();
+      if      (status === "HIT")  hits++;
+      else if (status === "MISS") misses++;
       else                              pending++;
     }
     const verified = hits + misses;
     const accuracy = verified > 0 ? hits / verified : 0;
 
-    await db
+    const updated = await db
       .update(performanceLog)
       .set({ top10Detail: detail, hits, misses, pending, accuracy })
-      .where(eq(performanceLog.id, performanceId));
+      .where(and(
+        eq(performanceLog.id, performanceId),
+        gt(performanceLog.pending, 0),
+        sql`${performanceLog.top10Detail} = ${JSON.stringify(record.top10Detail)}::jsonb`,
+      ))
+      .returning({ id: performanceLog.id });
+
+    if (!updated[0]) {
+      return Response.json({ error: "Performance record changed during resolution; reload and retry." }, { status: 409 });
+    }
 
     return Response.json({ success: true, hits, misses, pending, accuracy });
   } catch (e) {

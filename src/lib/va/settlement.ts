@@ -1,7 +1,7 @@
 // Value Accumulator — Settlement (independent but uses existing settlement evaluator)
 import { db } from "@/db";
 import { vaTickets } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   evaluateLegDetailed,
   statsGraceElapsed,
@@ -182,27 +182,34 @@ export async function settleVaTickets(): Promise<{ settled: number; win: number;
 
     if (hasPending) continue;
 
-    let finalStatus: "win" | "loss" | "partial" | "void" = "pending" as any;
-    if (hasLoss) {
-      finalStatus = "loss";
-      loss++;
-    } else if (hasVoid) {
-      finalStatus = "partial";
-      partial++;
-    } else {
-      finalStatus = "win";
-      win++;
-    }
+    const finalStatus: "win" | "loss" | "partial" = hasLoss
+      ? "loss"
+      : hasVoid
+        ? "partial"
+        : "win";
 
     try {
-      await db
+      // A second cron may finish while these provider calls are in flight.
+      // Settle only the still-pending ticket whose evaluated leg snapshot is
+      // unchanged, and report a result only after PostgreSQL confirms the write.
+      const changed = await db
         .update(vaTickets)
         .set({
           status: finalStatus,
           settledAt: new Date(),
         })
-        .where(eq(vaTickets.id, ticket.id));
+        .where(and(
+          eq(vaTickets.id, ticket.id),
+          eq(vaTickets.status, "pending"),
+          sql`${vaTickets.legs} = ${JSON.stringify(ticket.legs)}::jsonb`,
+        ))
+        .returning({ id: vaTickets.id });
+      if (!changed[0]) continue;
+
       settled++;
+      if (finalStatus === "win") win++;
+      else if (finalStatus === "loss") loss++;
+      else partial++;
       console.log(`[VA][Settle] Ticket ${ticket.id} settled as ${finalStatus} (${legOutcomes.join(",")})`);
     } catch (err) {
       console.error(`[VA][Settle] Failed to settle ticket ${ticket.id}`, err);

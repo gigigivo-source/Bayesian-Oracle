@@ -24,7 +24,7 @@
 
 import { db } from "@/db";
 import { performanceLog } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { MatchResult } from "@/lib/settlement/evaluate";
 import {
   resolveSureCornerOutcome,
@@ -154,6 +154,15 @@ export async function runSureCornersVerify(): Promise<VerifySummary> {
           const previousDetail = Array.isArray(pick.top10Detail)
             ? (pick.top10Detail as Array<Record<string, unknown>>)
             : [];
+          const marketSnapshot = pick.market === null
+            ? isNull(performanceLog.market)
+            : eq(performanceLog.market, pick.market);
+          const selectionSnapshot = pick.selection === null
+            ? isNull(performanceLog.selection)
+            : eq(performanceLog.selection, pick.selection);
+          const featureSnapshot = pick.feature === null
+            ? isNull(performanceLog.feature)
+            : eq(performanceLog.feature, pick.feature);
           const changed = await db
             .update(performanceLog)
             .set({
@@ -171,7 +180,15 @@ export async function runSureCornersVerify(): Promise<VerifySummary> {
                   : entry,
               ),
             })
-            .where(and(eq(performanceLog.id, pick.id), eq(performanceLog.outcome, "pending")))
+            .where(and(
+              eq(performanceLog.id, pick.id),
+              eq(performanceLog.outcome, "pending"),
+              eq(performanceLog.pending, pick.pending),
+              marketSnapshot,
+              selectionSnapshot,
+              featureSnapshot,
+              sql`${performanceLog.top10Detail} = ${JSON.stringify(pick.top10Detail)}::jsonb`,
+            ))
             .returning({ id: performanceLog.id });
 
           if (!changed[0]) {

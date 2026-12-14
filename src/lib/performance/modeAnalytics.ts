@@ -93,6 +93,11 @@ export interface ModeBet {
   isLive: boolean;
 }
 
+/** Settled rows with real stake and a recorded P&L are the only money outcomes. */
+function isRealizedStakedBet(bet: ModeBet): boolean {
+  return bet.stake !== null && bet.stake > 0 && bet.pnl !== null && bet.result !== "PENDING";
+}
+
 // ─── Small math helpers ───────────────────────────────────────────────────────
 
 export function percent(part: number, whole: number): number {
@@ -306,8 +311,8 @@ export function calculateConsistencyScore(
   bets: ModeBet[],
   maxDrawdown: number,
   totalStake: number,
-): number {
-  if (daily.length === 0 || bets.length === 0) return 0;
+): number | null {
+  if (totalStake <= 0 || daily.length === 0 || bets.length === 0) return null;
   const winDays = daily.filter((d) => d.pnl > 0).length;
   const lossDays = daily.filter((d) => d.pnl < 0).length;
   const totalActiveDays = winDays + lossDays;
@@ -342,17 +347,19 @@ export function calculateOverallPerformanceScore(
   totalStake: number,
   consistencyScore: number,
   totalBets: number,
-): number {
-  if (totalBets === 0) return 0;
+): number | null {
+  if (totalBets === 0 || totalStake <= 0) return null;
+  // A missing ROI can only be derived from actual recorded stake and P&L.
+  // Never manufacture an ROI proxy from the hit rate.
+  const effectiveRoi = roi ?? round(percent(totalPnl, totalStake), 2);
   // Hit rate score: 45% = 0, 85%+ = 100
   const hitRateScore = Math.max(0, Math.min(100, ((hitRate - 45) / 40) * 100));
 
   // ROI score: -25% = 0, 0% = 50, +25%+ = 100
-  const effectiveRoi = roi ?? (hitRate >= 70 ? hitRate - 60 : hitRate - 65);
   const roiScore = Math.max(0, Math.min(100, 50 + effectiveRoi * 2));
 
-  // P&L score
-  const pnlNorm = totalStake > 0 ? (totalPnl / totalStake) * 100 : totalPnl;
+  // P&L score, normalised by the stake actually recorded.
+  const pnlNorm = (totalPnl / totalStake) * 100;
   const pnlScore = Math.max(0, Math.min(100, 50 + pnlNorm * 1.5));
 
   const score = 0.30 * hitRateScore + 0.30 * roiScore + 0.20 * pnlScore + 0.20 * consistencyScore;
@@ -376,7 +383,7 @@ export interface TierSummary {
   pushes: number;
   voids: number;
   hitRate: number;
-  pnl: number;
+  pnl: number | null;
   roi: number | null;
   averageOdds: number | null;
   averageEv: number | null;
@@ -387,7 +394,7 @@ export interface TierSummary {
     medium: { count: number; hitRate: number };
     low: { count: number; hitRate: number };
   };
-  consistencyScore: number;
+  consistencyScore: number | null;
   sharpeRatio: number | null;
   profitFactor: number | null;
 }
@@ -411,7 +418,7 @@ export interface ModeSummary {
   totalPnl: number;
   totalStake: number;
   totalReturn: number;
-  /** P&L ÷ stake (percent), null when nothing was staked. */
+  /** Realized P&L ÷ recorded stake (percent), null without settled staked outcomes. */
   roi: number | null;
   /** P&L per settled bet (money), null without settled bets. */
   profitPerBet: number | null;
@@ -445,8 +452,10 @@ export interface ModeSummary {
   sharpeRatio: number | null;
   profitFactor: number | null;
   recoveryFactor: number | null;
-  consistencyScore: number;
-  overallScore: number;
+  /** Null without settled staked outcomes; pick outcomes alone cannot produce financial consistency. */
+  consistencyScore: number | null;
+  /** Null when the report contains no settled staked outcomes. */
+  overallScore: number | null;
   volatilityRating: "Low" | "Medium" | "High";
   dailyPnlStdDev: number;
   bestWinDaysRun: number;
@@ -604,8 +613,9 @@ export function buildTierSummary(
   const total = scoped.length;
 
   const staked = scoped.filter((b) => b.stake !== null && b.stake > 0);
+  const realizedStaked = staked.filter(isRealizedStakedBet);
   const totalStake = sum(staked.map((b) => b.stake ?? 0));
-  const totalPnl = sum(scoped.map((b) => b.pnl ?? 0));
+  const totalPnl = sum(realizedStaked.map((b) => b.pnl ?? 0));
 
   const withOdds = scoped.filter((b) => b.odds !== null && b.odds > 0);
   const stakeWeighted = withOdds.filter((b) => b.stake !== null && b.stake > 0);
@@ -624,11 +634,14 @@ export function buildTierSummary(
   const medConf = scoped.filter((b) => b.confidenceLevel === "MEDIUM" && isSettled(b.result));
   const lowConf = scoped.filter((b) => b.confidenceLevel === "LOW" && isSettled(b.result));
 
-  const daily = buildDailySeries(scoped);
+  const daily = buildDailySeries(realizedStaked);
   const maxDd = drawdown(daily);
-  const consistencyScore = calculateConsistencyScore(daily, scoped, maxDd, totalStake);
-  const sharpeRatio = calculateSharpeRatio(daily.map((d) => d.pnl));
-  const profitFactor = calculateProfitFactor(scoped);
+  const hasSettledStakedProducts = realizedStaked.length > 0;
+  const consistencyScore = hasSettledStakedProducts
+    ? calculateConsistencyScore(daily, realizedStaked, maxDd, totalStake)
+    : null;
+  const sharpeRatio = hasSettledStakedProducts ? calculateSharpeRatio(daily.map((d) => d.pnl)) : null;
+  const profitFactor = hasSettledStakedProducts ? calculateProfitFactor(realizedStaked) : null;
 
   return {
     tier: tierLabel,
@@ -639,8 +652,8 @@ export function buildTierSummary(
     pushes,
     voids,
     hitRate: round(percent(wins, settled), 2),
-    pnl: round(totalPnl, 2),
-    roi: totalStake > 0 ? round(percent(totalPnl, totalStake), 2) : null,
+    pnl: hasSettledStakedProducts ? round(totalPnl, 2) : null,
+    roi: hasSettledStakedProducts && totalStake > 0 ? round(percent(totalPnl, totalStake), 2) : null,
     averageOdds,
     averageEv,
     pushRate: round(percent(pushes, total), 2),
@@ -678,11 +691,12 @@ export function summarise(
   const settled = wins + losses;
 
   const staked = bets.filter((b) => b.stake !== null && b.stake > 0);
+  const realizedStaked = staked.filter(isRealizedStakedBet);
   const totalStake = sum(staked.map((b) => b.stake ?? 0));
-  const totalPnl = sum(bets.map((b) => b.pnl ?? 0));
-  const totalReturn = sum(bets.map((b) => b.returnAmount ?? 0));
+  const totalPnl = sum(realizedStaked.map((b) => b.pnl ?? 0));
+  const totalReturn = sum(realizedStaked.map((b) => b.returnAmount ?? 0));
 
-  const winningBets = bets.filter((b) => b.result === "WIN" && b.pnl !== null);
+  const winningBets = realizedStaked.filter((b) => b.result === "WIN");
   const profitPerWinningBet =
     winningBets.length > 0 ? round(sum(winningBets.map((b) => b.pnl ?? 0)) / winningBets.length, 3) : null;
 
@@ -703,7 +717,9 @@ export function summarise(
   const hitRate = round(percent(wins, settled), 2);
   const averageModelProb = probs.length ? round(sum(probs) / probs.length, 4) : null;
 
-  const daily = buildDailySeries(bets);
+  // Money metrics use only settled rows with an explicit stake and realized P&L.
+  // Ranked-pick dates have no money outcome and must not become zero-P&L days.
+  const daily = buildDailySeries(realizedStaked);
   const withPnlDays = daily.filter((d) => d.pnl !== 0);
   const bestDay = withPnlDays.length
     ? withPnlDays.reduce((a, b) => (b.pnl > a.pnl ? b : a))
@@ -714,11 +730,15 @@ export function summarise(
 
   const lowConf = bets.filter((b) => b.lowConfidence || b.confidenceLevel === "LOW");
   const lowConfSettled = lowConf.filter((b) => isSettled(b.result));
-  const lowConfPnl = sum(lowConf.map((b) => b.pnl ?? 0));
+  const lowConfPnl = sum(realizedStaked
+    .filter((b) => b.lowConfidence || b.confidenceLevel === "LOW")
+    .map((b) => b.pnl ?? 0));
 
   const highConf = bets.filter((b) => b.confidenceLevel === "HIGH");
   const highConfSettled = highConf.filter((b) => isSettled(b.result));
-  const highConfPnl = sum(highConf.map((b) => b.pnl ?? 0));
+  const highConfPnl = sum(realizedStaked
+    .filter((b) => b.confidenceLevel === "HIGH")
+    .map((b) => b.pnl ?? 0));
 
   const { current, longestWin, longestLoss, longestNonWin } = streaks(bets);
   const dates = bets.map((b) => b.date).sort();
@@ -756,19 +776,32 @@ export function summarise(
   const volatilityRating: "Low" | "Medium" | "High" =
     dailyPnlStdDev > 40 ? "High" : dailyPnlStdDev > 15 ? "Medium" : "Low";
 
-  const roi = totalStake > 0 ? round(percent(totalPnl, totalStake), 2) : null;
-  const sharpeRatio = calculateSharpeRatio(daily.map((d) => d.pnl));
-  const profitFactor = calculateProfitFactor(bets);
-  const recoveryFactor = calculateRecoveryFactor(totalPnl, maxDrawdownVal);
-  const consistencyScore = calculateConsistencyScore(daily, bets, maxDrawdownVal, totalStake);
-  const overallScore = calculateOverallPerformanceScore(
-    hitRate,
-    roi,
-    totalPnl,
-    totalStake,
-    consistencyScore,
-    total,
-  );
+  const financialWins = realizedStaked.filter((b) => b.result === "WIN").length;
+  const financialLosses = realizedStaked.filter((b) => b.result === "LOSS").length;
+  const financialHitRate = round(percent(financialWins, financialWins + financialLosses), 2);
+  const hasSettledStakedProducts = realizedStaked.length > 0;
+  const roi = hasSettledStakedProducts && totalStake > 0
+    ? round(percent(totalPnl, totalStake), 2)
+    : null;
+  const sharpeRatio = hasSettledStakedProducts ? calculateSharpeRatio(daily.map((d) => d.pnl)) : null;
+  const profitFactor = hasSettledStakedProducts ? calculateProfitFactor(realizedStaked) : null;
+  const recoveryFactor = hasSettledStakedProducts ? calculateRecoveryFactor(totalPnl, maxDrawdownVal) : null;
+  const consistencyScore = hasSettledStakedProducts
+    ? calculateConsistencyScore(daily, realizedStaked, maxDrawdownVal, totalStake)
+    : null;
+  // Financial composites use settled staked outcomes only. Un-staked ranking
+  // picks still contribute to the report's forecast hit rate, but never to
+  // money-based consistency, volatility, or ROI scoring.
+  const overallScore = hasSettledStakedProducts && consistencyScore !== null
+    ? calculateOverallPerformanceScore(
+        financialHitRate,
+        roi,
+        totalPnl,
+        totalStake,
+        consistencyScore,
+        realizedStaked.length,
+      )
+    : null;
 
   return {
     totalBets: total,
@@ -788,7 +821,9 @@ export function summarise(
     totalStake: round(totalStake, 2),
     totalReturn: round(totalReturn, 2),
     roi,
-    profitPerBet: settled > 0 && totalStake > 0 ? round(totalPnl / settled, 3) : null,
+    profitPerBet: realizedStaked.length > 0 && totalStake > 0
+      ? round(totalPnl / realizedStaked.length, 3)
+      : null,
     profitPerWinningBet,
     averageStake: staked.length > 0 ? round(totalStake / staked.length, 2) : null,
     averageOdds,
@@ -921,7 +956,8 @@ export interface FactorAccuracyRow {
   hitRate: number;
   /** Mean persisted contribution weight (0..1), null for derived buckets. */
   averageContribution: number | null;
-  pnl: number;
+  /** Recorded P&L from staked products; null when this factor has no stake data. */
+  pnl: number | null;
   weightInRanking: number;
   contributionPct: number;
   correlation: number;
@@ -938,6 +974,7 @@ export function factorAccuracy(bets: ModeBet[]): FactorAccuracyRow[] {
       misses: number;
       weights: number[];
       pnl: number;
+      hasStakedPnl: boolean;
       correlationPairs: Array<{ x: number; y: number }>;
       derived: boolean;
     }
@@ -952,6 +989,7 @@ export function factorAccuracy(bets: ModeBet[]): FactorAccuracyRow[] {
         misses: 0,
         weights: [],
         pnl: 0,
+        hasStakedPnl: false,
         correlationPairs: [],
         derived: bet.factorsDerived,
       };
@@ -960,7 +998,10 @@ export function factorAccuracy(bets: ModeBet[]): FactorAccuracyRow[] {
       const weightVal = f.contribution !== null ? f.contribution : 0.5;
       if (f.contribution !== null) entry.weights.push(f.contribution);
       entry.correlationPairs.push({ x: weightVal, y: isWin });
-      entry.pnl += bet.pnl ?? 0;
+      if (bet.stake !== null && bet.stake > 0 && bet.pnl !== null) {
+        entry.pnl += bet.pnl;
+        entry.hasStakedPnl = true;
+      }
       entry.derived = entry.derived && bet.factorsDerived;
       map.set(f.factor, entry);
     }
@@ -989,7 +1030,7 @@ export function factorAccuracy(bets: ModeBet[]): FactorAccuracyRow[] {
         totalBets,
         hitRate,
         averageContribution: avgContrib,
-        pnl: round(e.pnl, 2),
+        pnl: e.hasStakedPnl ? round(e.pnl, 2) : null,
         weightInRanking,
         contributionPct,
         correlation: corr,
@@ -1190,7 +1231,7 @@ export function buildMultiModeSeries(reports: ModeReport[]): MultiModePoint[] {
 
   for (const r of reports) {
     const dateMap = new Map<string, number>();
-    for (const d of r.daily) {
+    for (const d of r.financialDaily) {
       allDates.add(d.date);
       dateMap.set(d.date, d.cumulativePnl);
     }
@@ -1224,9 +1265,12 @@ export interface WindowSummary {
   wins: number;
   losses: number;
   hitRate: number;
-  pnl: number;
+  pnl: number | null;
   roi: number | null;
+  /** All outcomes for accuracy charts. */
   series: DailyPoint[];
+  /** Settled staked outcomes only for financial charts. */
+  financialSeries: DailyPoint[];
 }
 
 /** ISO day string N days before `reference` (inclusive window boundary). */
@@ -1247,8 +1291,10 @@ export function buildWindows(bets: ModeBet[], now: Date): WindowSummary[] {
     const scoped = since ? bets.filter((b) => b.date >= since) : bets;
     const wins = scoped.filter((b) => b.result === "WIN").length;
     const losses = scoped.filter((b) => b.result === "LOSS").length;
-    const pnl = sum(scoped.map((b) => b.pnl ?? 0));
-    const stake = sum(scoped.map((b) => b.stake ?? 0));
+    const staked = scoped.filter((b) => b.stake !== null && b.stake > 0);
+    const realizedStaked = staked.filter(isRealizedStakedBet);
+    const pnl = sum(realizedStaked.map((b) => b.pnl ?? 0));
+    const stake = sum(staked.map((b) => b.stake ?? 0));
     return {
       key: spec.key,
       label: spec.label,
@@ -1256,9 +1302,10 @@ export function buildWindows(bets: ModeBet[], now: Date): WindowSummary[] {
       wins,
       losses,
       hitRate: round(percent(wins, wins + losses), 2),
-      pnl: round(pnl, 2),
-      roi: stake > 0 ? round(percent(pnl, stake), 2) : null,
+      pnl: realizedStaked.length > 0 ? round(pnl, 2) : null,
+      roi: realizedStaked.length > 0 && stake > 0 ? round(percent(pnl, stake), 2) : null,
       series: buildDailySeries(scoped),
+      financialSeries: buildDailySeries(realizedStaked),
     };
   });
 }
@@ -1272,7 +1319,10 @@ export interface ModeReport {
   description: string;
   summary: ModeSummary;
   windows: WindowSummary[];
+  /** All outcomes support the accuracy and hit-rate charts. */
   daily: DailyPoint[];
+  /** Only settled, staked outcomes support P&L and risk charts. */
+  financialDaily: DailyPoint[];
   rolling: RollingPoint[];
   calibrationCurve: CalibrationBucket[];
   drawdowns: DrawdownEpisode[];
@@ -1300,6 +1350,8 @@ export function buildModeReport(
   const meta = MODE_META[mode];
   const summary = summarise(ordered, extras);
   const daily = buildDailySeries(ordered);
+  const realizedStaked = ordered.filter(isRealizedStakedBet);
+  const financialDaily = buildDailySeries(realizedStaked);
 
   return {
     mode,
@@ -1309,9 +1361,12 @@ export function buildModeReport(
     summary,
     windows: buildWindows(ordered, now),
     daily,
-    rolling: buildRollingSeries(daily),
+    financialDaily,
+    // Rolling P&L/Sharpe and drawdown episodes are money metrics, so exclude
+    // un-staked picks and open stake from those series.
+    rolling: buildRollingSeries(financialDaily),
     calibrationCurve: buildCalibrationCurve(ordered),
-    drawdowns: buildDrawdownEpisodes(daily),
+    drawdowns: buildDrawdownEpisodes(financialDaily),
     factorAccuracy: factorAccuracy(ordered),
     markets: breakdownBy(ordered, (bet) => ({ key: bet.market, label: bet.market })),
     marketFamilies: breakdownBy(ordered, (bet) => ({
@@ -1374,8 +1429,8 @@ export interface ComparisonRow {
   label: string;
   short: string;
   rank: number;
-  overallScore: number;
-  consistencyScore: number;
+  overallScore: number | null;
+  consistencyScore: number | null;
   totalBets: number;
   settledBets: number;
   wins: number;
@@ -1428,6 +1483,17 @@ const COMPARISON_METRICS: ComparisonMetricKey[] = [
 ];
 
 const LOWER_IS_BETTER: Set<ComparisonMetricKey> = new Set(["brierScore", "maxDrawdown"]);
+const FINANCIAL_COMPARISON_METRICS: Set<ComparisonMetricKey> = new Set([
+  "overallScore",
+  "roi",
+  "totalPnl",
+  "consistencyScore",
+  "sharpeRatio",
+  "profitFactor",
+  "recoveryFactor",
+  "maxDrawdown",
+  "winningDaysPct",
+]);
 
 export function buildComparison(reports: ModeReport[]): ComparisonRow[] {
   const rows: ComparisonRow[] = reports.map((r) => ({
@@ -1466,15 +1532,29 @@ export function buildComparison(reports: ModeReport[]): ComparisonRow[] {
     bestIn: [],
   }));
 
-  // Rank rows by overall score descending
-  const sorted = [...rows].sort((a, b) => b.overallScore - a.overallScore || b.hitRate - a.hitRate);
+  // Financial composite scores are unavailable for un-staked ranked picks.
+  // In that strict forecast view, rank by observed hit rate and sample size;
+  // never synthesize an ROI-based score from prediction accuracy.
+  const sorted = [...rows].sort((a, b) => {
+    if (a.overallScore !== null || b.overallScore !== null) {
+      if (a.overallScore === null) return 1;
+      if (b.overallScore === null) return -1;
+      if (a.overallScore !== b.overallScore) return b.overallScore - a.overallScore;
+    }
+    return b.hitRate - a.hitRate || b.settledBets - a.settledBets;
+  });
   sorted.forEach((row, i) => {
     row.rank = i + 1;
   });
 
   for (const metric of COMPARISON_METRICS) {
     const isLower = LOWER_IS_BETTER.has(metric);
-    const candidates = rows.filter((r) => r.totalBets > 0 && r[metric] !== null && typeof r[metric] === "number");
+    const candidates = rows.filter((r) =>
+      r.totalBets > 0 &&
+      (!FINANCIAL_COMPARISON_METRICS.has(metric) || r.roi !== null) &&
+      r[metric] !== null &&
+      typeof r[metric] === "number",
+    );
     if (candidates.length === 0) continue;
 
     const values = candidates.map((r) => r[metric] as number);
@@ -1540,12 +1620,17 @@ export function generateInsights(reports: ModeReport[]): AutomatedInsights {
   const activeReports = reports.filter((r) => r.summary.totalBets > 0);
 
   // 1. Recommended mode
-  const bestModeRow = comparison.reduce((a, b) => (b.overallScore > a.overallScore ? b : a), comparison[0]);
+  const bestModeRow = [...comparison].sort((a, b) => a.rank - b.rank)[0];
   const recommendedMode = bestModeRow?.mode ?? "A";
   const recReport = reports.find((r) => r.mode === recommendedMode);
-  const recReason = recReport
-    ? `${recReport.label} leads with an Overall Performance Score of ${bestModeRow.overallScore}/100 (${bestModeRow.hitRate}% hit rate, ${bestModeRow.roi !== null ? `${bestModeRow.roi > 0 ? "+" : ""}${bestModeRow.roi}% ROI` : "strong consistency"}).`
-    : "Sufficient data required for full recommendation.";
+  const hasSettledSamples = activeReports.some((r) => r.summary.settledBets > 0);
+  const recReason = !hasSettledSamples
+    ? "Sufficient settled data required for a mode recommendation."
+    : bestModeRow && bestModeRow.overallScore !== null
+      ? `${bestModeRow.label} leads with an Overall Performance Score of ${bestModeRow.overallScore}/100 (${bestModeRow.hitRate}% hit rate, ${bestModeRow.roi !== null ? `${bestModeRow.roi > 0 ? "+" : ""}${bestModeRow.roi}% ROI` : "no ROI available"}).`
+      : recReport
+        ? `${recReport.label} leads the ranked-pick comparison at ${bestModeRow?.hitRate ?? 0}% hit rate; no staked records are available for a financial score.`
+        : "Sufficient data required for full recommendation.";
 
   // 2. Best mode per league
   const leagueMap = new Map<string, Array<{ mode: RankingModeKey; hitRate: number; roi: number | null; bets: number }>>();
@@ -1693,6 +1778,10 @@ export interface PerformanceLogLike {
   matchDate: string;
   rankingMode: string;
   lowConfidence?: boolean | null;
+  /** True only for an immutable ranking snapshot captured before kickoff. */
+  isPreMatch?: boolean | null;
+  /** Non-null identifies a separate feature product, never an A/B/C/D row. */
+  feature?: string | null;
   top10Detail: unknown;
 }
 
@@ -1715,6 +1804,8 @@ export interface ValueBetLogLike {
   outcome: string;
   lowConfidence?: boolean | null;
   rankingMode: string;
+  /** True only for a server-confirmed pre-kickoff value-bet row. */
+  isPreMatch?: boolean | null;
 }
 
 export interface SavedSlipLike {
@@ -1728,13 +1819,19 @@ export interface SavedSlipLike {
   stake: number | null;
   status: string;
   createdAt: Date;
-  /** Present once the column exists on the table; also read from the picks JSON. */
+  /** Explicit mode and provenance; legacy/manual rows are never inferred. */
   rankingMode?: string | null;
+  isPreMatch?: boolean | null;
 }
 
 /** Ranked picks stored on a settled match row. */
 export function betsFromPerformanceRow(row: PerformanceLogLike): ModeBet[] {
-  const mode = toMode(row.rankingMode) ?? "B";
+  // Fail closed even if a caller forgets the SQL predicates: legacy rows have
+  // unknown prediction-time inputs, feature rows are separate products, and
+  // an unknown mode must never be silently relabelled as 12-Factor B.
+  if (row.isPreMatch !== true || row.feature != null) return [];
+  const mode = toMode(row.rankingMode);
+  if (!mode) return [];
   const picks = Array.isArray(row.top10Detail) ? (row.top10Detail as StoredPick[]) : [];
   return picks.map((pick, index) => {
     const { factors, derived } = factorsForPick(pick);
@@ -1775,7 +1872,10 @@ export function betsFromPerformanceRow(row: PerformanceLogLike): ModeBet[] {
 }
 
 /** Value bets carry real stake / P&L, so they drive the money metrics. */
-export function betFromValueBetRow(row: ValueBetLogLike): ModeBet {
+export function betFromValueBetRow(row: ValueBetLogLike): ModeBet | null {
+  if (row.isPreMatch !== true) return null;
+  const mode = toMode(row.rankingMode);
+  if (!mode) return null;
   const result = toResult(row.outcome);
   const { factors, derived } = factorsForPick({ name: row.marketName });
   const isLowConf = Boolean(row.lowConfidence);
@@ -1804,7 +1904,7 @@ export function betFromValueBetRow(row: ValueBetLogLike): ModeBet {
     returnAmount: row.actualReturn ?? (result === "WIN" ? round(row.stake * row.bookOdds, 2) : null),
     ev: round(row.oracleProb * row.bookOdds - 1, 4),
     modelProb: row.oracleProb,
-    mode: toMode(row.rankingMode) ?? "B",
+    mode,
     source: "valueBet",
     rank: null,
     lowConfidence: isLowConf,
@@ -1819,12 +1919,14 @@ export function betFromValueBetRow(row: ValueBetLogLike): ModeBet {
 }
 
 /**
- * Accumulator slips.
+ * Accumulator slips. Legacy and manual rows are excluded unless the writer
+ * persisted both a trusted pre-kickoff marker and an explicit known mode.
  */
 export function betFromSlipRow(row: SavedSlipLike): ModeBet | null {
-  const picks = Array.isArray(row.picks) ? (row.picks as Array<{ rankingMode?: string }>) : [];
-  const mode = toMode(row.rankingMode) ?? toMode(picks[0]?.rankingMode);
+  if (row.isPreMatch !== true) return null;
+  const mode = toMode(row.rankingMode);
   if (!mode) return null;
+  const picks = Array.isArray(row.picks) ? row.picks : [];
   const result = toResult(row.status);
   const stake = row.stake ?? null;
   const pnl =
@@ -1871,6 +1973,7 @@ export function betFromSlipRow(row: SavedSlipLike): ModeBet | null {
 
 /** Matches where every one of the 10 ranked picks won. */
 export function perfectMatch(row: PerformanceLogLike): boolean {
+  if (row.isPreMatch !== true || row.feature != null || !toMode(row.rankingMode)) return false;
   const picks = Array.isArray(row.top10Detail) ? (row.top10Detail as StoredPick[]) : [];
   return picks.length === 10 && picks.every((p) => toResult(p.outcome) === "WIN");
 }
@@ -1951,17 +2054,19 @@ export function applyFilters(bets: ModeBet[], filters: BetFilters): ModeBet[] {
 
 // ─── Canonical-row dedup (mode-agnostic pages) ───────────────────────────────
 //
-// Once every write path persists one row per (eventId, rankingMode), the same
-// physical match appears up to four times in performance_log (and the same
-// value bet up to four times in value_bet_log). The modes dashboard wants the
-// full per-mode ledger, but the league / match-level pages describe what
-// happened on the pitch — they must count each match (and each physical bet)
-// once. These helpers keep one canonical row per key: the 'B' row when
-// present (the historical default mode), otherwise the most recent row.
+// Once every trusted writer persists one row per (eventId, rankingMode), the
+// same physical match appears up to four times in performance_log (and the
+// same value bet up to four times in value_bet_log). The modes dashboard wants
+// the full per-mode ledger, but league / match-level pages count each match
+// and physical bet once. Performance rows without pre-kickoff provenance,
+// feature rows, and unknown modes are rejected before deduplication. Remaining
+// rows prefer mode B, otherwise the most recent known A/B/C/D mode.
 
 interface DedupeMatchRowLike {
   eventId: string;
   rankingMode?: string | null;
+  isPreMatch?: boolean | null;
+  feature?: string | null;
   createdAt?: Date | string | null;
 }
 
@@ -1973,13 +2078,14 @@ function rowTime(r: { createdAt?: Date | string | null }): number {
 }
 
 function isCanonicalMode(mode: string | null | undefined): boolean {
-  return (mode ?? "B").toUpperCase() === "B";
+  return toMode(mode) === "B";
 }
 
-/** Keep one row per `eventId`: prefer the 'B' mode row, else the most recent. */
+/** Keep one trusted, feature-less row per `eventId`, preferring mode B. */
 export function dedupeMatchRows<T extends DedupeMatchRowLike>(rows: T[]): T[] {
   const best = new Map<string, T>();
   for (const r of rows) {
+    if (r.isPreMatch !== true || r.feature != null || !toMode(r.rankingMode)) continue;
     const cur = best.get(r.eventId);
     if (!cur) {
       best.set(r.eventId, r);
@@ -1999,12 +2105,14 @@ interface DedupeValueBetRowLike {
   marketName: string;
   selection: string;
   rankingMode?: string | null;
+  isPreMatch?: boolean | null;
 }
 
 /** Keep one row per (eventId, marketName, selection): prefer the 'B' mode row. */
 export function dedupeValueBetRows<T extends DedupeValueBetRowLike>(rows: T[]): T[] {
   const best = new Map<string, T>();
   for (const r of rows) {
+    if (r.isPreMatch !== true || !toMode(r.rankingMode)) continue;
     const key = `${r.eventId}|${r.marketName}|${r.selection}`;
     const cur = best.get(key);
     if (!cur) {

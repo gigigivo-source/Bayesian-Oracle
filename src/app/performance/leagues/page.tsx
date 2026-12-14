@@ -132,10 +132,12 @@ function LeaguePerformanceInner() {
         bets: acc.bets + l.totalBets,
         wins: acc.wins + l.totalWins,
         losses: acc.losses + l.totalLosses,
-        pnl: acc.pnl + l.totalPnl,
+        pnl: acc.pnl === null && l.totalPnl === null
+          ? null
+          : (acc.pnl ?? 0) + (l.totalPnl ?? 0),
         stake: acc.stake + l.totalStake,
       }),
-      { bets: 0, wins: 0, losses: 0, pnl: 0, stake: 0 },
+      { bets: 0, wins: 0, losses: 0, pnl: null as number | null, stake: 0 },
     );
   }, [data]);
 
@@ -178,9 +180,11 @@ function LeaguePerformanceInner() {
             />
             <GlobalStat
               label="Total P&L"
-              value={money(totals.pnl)}
-              sub={totals.stake > 0 ? `ROI ${((totals.pnl / totals.stake) * 100).toFixed(1)}%` : "no stake data"}
-              tone={totals.pnl >= 0 ? "positive" : "negative"}
+              value={totals.pnl === null ? "—" : money(totals.pnl)}
+              sub={totals.pnl === null
+                ? totals.stake > 0 ? "awaiting settled staked outcomes" : "no settled stake data"
+                : totals.stake > 0 ? `ROI ${((totals.pnl / totals.stake) * 100).toFixed(1)}%` : "no stake data"}
+              tone={totals.pnl === null ? "neutral" : totals.pnl >= 0 ? "positive" : "negative"}
             />
           </div>
 
@@ -355,13 +359,13 @@ function LeagueDetailSection({
                   <PnLTrendChart points={chartPoints} />
                   <div className="mt-2 flex flex-wrap gap-2 font-mono text-[11px] text-slate-400">
                     <span>
-                      7d: <span className={detail.last7DaysPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{money(detail.last7DaysPnl)}</span>
+                      7d: <span className={detail.last7DaysPnl === null ? "text-slate-500" : detail.last7DaysPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{detail.last7DaysPnl === null ? "—" : money(detail.last7DaysPnl)}</span>
                     </span>
                     <span>
-                      30d: <span className={detail.last30DaysPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{money(detail.last30DaysPnl)}</span>
+                      30d: <span className={detail.last30DaysPnl === null ? "text-slate-500" : detail.last30DaysPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{detail.last30DaysPnl === null ? "—" : money(detail.last30DaysPnl)}</span>
                     </span>
                     <span>
-                      All: <span className={detail.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{money(detail.totalPnl)}</span>
+                      All: <span className={detail.totalPnl === null ? "text-slate-500" : detail.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>{detail.totalPnl === null ? "—" : money(detail.totalPnl)}</span>
                     </span>
                   </div>
                 </div>

@@ -135,7 +135,18 @@ export async function POST(request: Request) {
       const updated = await db
         .update(valueBetLog)
         .set({ outcome, actualReturn, pnl })
-        .where(and(eq(valueBetLog.id, bet.id), eq(valueBetLog.outcome, "pending")))
+        .where(and(
+          eq(valueBetLog.id, bet.id),
+          eq(valueBetLog.outcome, "pending"),
+          eq(valueBetLog.eventId, bet.eventId),
+          eq(valueBetLog.leagueSlug, bet.leagueSlug),
+          eq(valueBetLog.match, bet.match),
+          eq(valueBetLog.matchDate, bet.matchDate),
+          eq(valueBetLog.marketName, bet.marketName),
+          eq(valueBetLog.selection, bet.selection),
+          eq(valueBetLog.bookOdds, bet.bookOdds),
+          eq(valueBetLog.stake, bet.stake),
+        ))
         .returning({ id: valueBetLog.id });
 
       // Only report a settlement after PostgreSQL confirms the row was updated.

@@ -1,10 +1,9 @@
 // ĞIGI GIVØ — Ranking-mode performance API.
 //
-// Returns a complete, per-mode performance report (Rank A Classic, Rank B
-// 12-Factor, Rank C Hybrid, Rank D Consensus) built from the three tracking
-// tables: performance_log (ranked Top-10 picks), value_bet_log (staked value
-// bets) and saved_slips (accumulators). Every table carries a ranking_mode so
-// the four modes can be compared like-for-like.
+// Returns a per-mode performance report (Rank A Classic, Rank B 12-Factor,
+// Rank C Hybrid, Rank D Consensus). The default comparison is the pre-kickoff
+// Top-10 snapshots in performance_log; value bets and slips can be included
+// explicitly with source=all.
 //
 // Query parameters
 //   days    7 | 30 | 90 | all | <n>     window on the bet date (default 30)
@@ -13,7 +12,7 @@
 //   mode    A | B | C | D | all         restrict the returned reports
 //   league  free text                   matches competition name or slug
 //   result  WIN|LOSS|PUSH|VOID|PENDING  result filter
-//   source  pick | valueBet | slip      product filter
+//   source  pick | valueBet | slip | all  product filter (default pick)
 //   search  free text                   match / market / selection search
 //   limit   max bet rows per mode (default 1500, max 5000)
 //   refresh true                        bypass cache and force fresh calculation
@@ -23,7 +22,7 @@
 
 import { db } from "@/db";
 import { performanceLog, savedSlips, valueBetLog } from "@/db/schema";
-import { gte, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lte } from "drizzle-orm";
 import {
   RANKING_MODES,
   applyFilters,
@@ -59,7 +58,7 @@ function getCacheKey(url: URL): string {
   const mode = (url.searchParams.get("mode") ?? "all").toUpperCase();
   const league = url.searchParams.get("league") ?? "";
   const result = url.searchParams.get("result") ?? "";
-  const source = url.searchParams.get("source") ?? "";
+  const source = url.searchParams.get("source") ?? "pick";
   const search = url.searchParams.get("search") ?? "";
   const limit = url.searchParams.get("limit") ?? "";
   // Key includes date range and all relevant filters
@@ -76,23 +75,6 @@ function parseWindow(url: URL): { from: string; to: string | null; days: string 
   if (daysRaw === "all") return { from: dayOffset(now, 3650), to: to ?? null, days: "all" };
   const days = Math.min(Math.max(Number(daysRaw) || 30, 1), 3650);
   return { from: dayOffset(now, days), to: to ?? null, days: String(days) };
-}
-
-/**
- * saved_slips gained `ranking_mode` after the Drizzle model was written; read it
- * with a guarded raw query so deployments without the column still work (the
- * mode then falls back to the value persisted inside the picks JSON).
- */
-async function loadSlipModes(since: Date): Promise<Map<number, string>> {
-  try {
-    const res = await db.execute<{ id: number; ranking_mode: string | null }>(
-      sql`select id, ranking_mode from saved_slips where created_at >= ${since}`,
-    );
-    const rows = (res as unknown as { rows?: Array<{ id: number; ranking_mode: string | null }> }).rows ?? [];
-    return new Map(rows.filter((r) => r.ranking_mode).map((r) => [Number(r.id), String(r.ranking_mode)]));
-  } catch {
-    return new Map();
-  }
 }
 
 export async function GET(req: Request) {
@@ -124,7 +106,11 @@ export async function GET(req: Request) {
 
     const window = parseWindow(url);
     const since = new Date(`${window.from}T00:00:00.000Z`);
-    const modeParam = (url.searchParams.get("mode") ?? "all").toUpperCase();
+    const through = window.to ? new Date(`${window.to}T23:59:59.999Z`) : null;
+    const modeParam = (url.searchParams.get("mode") ?? "all").trim().toUpperCase();
+    if (modeParam !== "ALL" && !RANKING_MODES.includes(modeParam as RankingModeKey)) {
+      return Response.json({ ok: false, error: "Unknown ranking mode." }, { status: 400 });
+    }
     const limit = Math.min(
       Math.max(Number(url.searchParams.get("limit")) || DEFAULT_LIMIT, 50),
       MAX_LIMIT,
@@ -134,35 +120,65 @@ export async function GET(req: Request) {
       to: window.to,
       league: url.searchParams.get("league"),
       result: url.searchParams.get("result"),
-      source: url.searchParams.get("source"),
+      // The endpoint compares A/B/C/D ranked forecasts by default. Other
+      // products are available explicitly with source=all/valueBet/slip.
+      source: url.searchParams.get("source") ?? "pick",
       search: url.searchParams.get("search"),
     };
 
-    const [perfRows, valueRows, slipRows, slipModes] = await Promise.all([
-      db.select().from(performanceLog).where(gte(performanceLog.matchDate, window.from)).limit(30000),
-      db.select().from(valueBetLog).where(gte(valueBetLog.matchDate, window.from)).limit(30000),
-      db.select().from(savedSlips).where(gte(savedSlips.createdAt, since)).limit(5000),
-      loadSlipModes(since),
+    const [perfRows, valueRows, slipRows] = await Promise.all([
+      db.select().from(performanceLog).where(and(
+        gte(performanceLog.matchDate, window.from),
+        ...(window.to ? [lte(performanceLog.matchDate, window.to)] : []),
+        isNull(performanceLog.feature),
+        eq(performanceLog.isPreMatch, true),
+        inArray(performanceLog.rankingMode, [...RANKING_MODES]),
+      )).limit(30000),
+      db.select().from(valueBetLog).where(and(
+        gte(valueBetLog.matchDate, window.from),
+        ...(window.to ? [lte(valueBetLog.matchDate, window.to)] : []),
+        eq(valueBetLog.isPreMatch, true),
+        inArray(valueBetLog.rankingMode, [...RANKING_MODES]),
+      )).limit(30000),
+      db.select().from(savedSlips).where(and(
+        gte(savedSlips.createdAt, since),
+        ...(through ? [lte(savedSlips.createdAt, through)] : []),
+        eq(savedSlips.isPreMatch, true),
+        inArray(savedSlips.rankingMode, [...RANKING_MODES]),
+      )).limit(5000),
     ]);
 
     // ── Normalise every product into a single bet stream ────────────────────
     const bets: ModeBet[] = [];
-    const perfect = new Map<RankingModeKey, number>();
+    const perfect = new Map<RankingModeKey, Set<string>>();
     const matches = new Map<RankingModeKey, Set<string>>();
 
     for (const row of perfRows) {
       const rowBets = betsFromPerformanceRow(row);
       if (rowBets.length === 0) continue;
       const mode = rowBets[0].mode;
-      bets.push(...rowBets);
-      if (perfectMatch(row)) perfect.set(mode, (perfect.get(mode) ?? 0) + 1);
-      const set = matches.get(mode) ?? new Set<string>();
-      set.add(`${row.eventId}`);
-      matches.set(mode, set);
+      const matchingPicks = applyFilters(rowBets, filters);
+      bets.push(...matchingPicks);
+      if (matchingPicks.length === 0) continue;
+
+      // Match-level extras follow the same report filters. Count distinct
+      // event IDs so an accidental duplicate row cannot inflate coverage.
+      const eventId = String(row.eventId);
+      const matchSet = matches.get(mode) ?? new Set<string>();
+      matchSet.add(eventId);
+      matches.set(mode, matchSet);
+      if (perfectMatch(row)) {
+        const perfectSet = perfect.get(mode) ?? new Set<string>();
+        perfectSet.add(eventId);
+        perfect.set(mode, perfectSet);
+      }
     }
-    for (const row of valueRows) bets.push(betFromValueBetRow(row));
+    for (const row of valueRows) {
+      const bet = betFromValueBetRow(row);
+      if (bet) bets.push(bet);
+    }
     for (const row of slipRows) {
-      const bet = betFromSlipRow({ ...row, rankingMode: slipModes.get(row.id) ?? null });
+      const bet = betFromSlipRow(row);
       if (bet) bets.push(bet);
     }
 
@@ -173,7 +189,7 @@ export async function GET(req: Request) {
         mode,
         filtered.filter((b) => b.mode === mode),
         {
-          tenOfTenHits: perfect.get(mode) ?? 0,
+          tenOfTenHits: perfect.get(mode)?.size ?? 0,
           matchesTracked: matches.get(mode)?.size ?? 0,
           now,
         },
@@ -181,9 +197,9 @@ export async function GET(req: Request) {
     );
 
     const comparison = buildComparison(reports);
-    const selected = RANKING_MODES.includes(modeParam as RankingModeKey)
-      ? reports.filter((r) => r.mode === modeParam)
-      : reports;
+    const selected = modeParam === "ALL"
+      ? reports
+      : reports.filter((r) => r.mode === modeParam);
 
     // Trim the raw bet log (charts/aggregates already used the full stream).
     const modes = selected.map((report) => ({

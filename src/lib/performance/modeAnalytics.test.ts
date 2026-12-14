@@ -88,6 +88,8 @@ const perfRow: PerformanceLogLike = {
   competitionName: "Premier League",
   matchDate: "2026-08-01",
   rankingMode: "C",
+  isPreMatch: true,
+  feature: null,
   lowConfidence: false,
   top10Detail: Array.from({ length: 10 }, (_, i) => ({
     name: i === 0 ? "Total Corners Over 6.5" : "Total Goals Under 4.5",
@@ -158,11 +160,15 @@ describe("primitives & math helpers", () => {
       bet({ id: "2", date: "2026-08-02", pnl: 10, result: "WIN" }),
     ]);
     const score = calculateConsistencyScore(daily, [bet({ id: "1", date: "2026-08-01" })], 0, 100);
-    expect(score).toBeGreaterThan(60);
+    expect(score).not.toBeNull();
+    expect(score!).toBeGreaterThan(60);
 
-    const overall = calculateOverallPerformanceScore(80, 15, 50, 200, score, 20);
-    expect(overall).toBeGreaterThan(50);
-    expect(calculateOverallPerformanceScore(80, 15, 50, 200, 80, 0)).toBe(0);
+    const overall = calculateOverallPerformanceScore(80, 15, 50, 200, score!, 20);
+    expect(overall).not.toBeNull();
+    expect(overall!).toBeGreaterThan(50);
+    expect(calculateConsistencyScore(daily, [bet({ id: "1", date: "2026-08-01" })], 0, 0)).toBeNull();
+    expect(calculateOverallPerformanceScore(80, null, 50, 0, 80, 20)).toBeNull();
+    expect(calculateOverallPerformanceScore(80, 15, 50, 200, 80, 0)).toBeNull();
   });
 
   it("derives market family, confidence level, and orientation", () => {
@@ -295,6 +301,71 @@ describe("summarise & tier breakdowns", () => {
     expect(s.overallScore).toBeDefined();
   });
 
+  it("does not fabricate a financial score for un-staked ranked picks", () => {
+    const picks = [
+      bet({ id: "pick-1", date: "2026-08-01", mode: "A", source: "pick", result: "WIN", stake: null, pnl: null, returnAmount: null }),
+      bet({ id: "pick-2", date: "2026-08-02", mode: "A", source: "pick", result: "LOSS", stake: null, pnl: null, returnAmount: null }),
+      bet({ id: "pick-3", date: "2026-08-01", mode: "B", source: "pick", result: "WIN", stake: null, pnl: null, returnAmount: null }),
+      bet({ id: "pick-4", date: "2026-08-02", mode: "B", source: "pick", result: "WIN", stake: null, pnl: null, returnAmount: null }),
+      bet({ id: "pick-5", date: "2026-08-03", mode: "B", source: "pick", result: "WIN", stake: null, pnl: null, returnAmount: null }),
+      bet({ id: "pick-6", date: "2026-08-04", mode: "B", source: "pick", result: "LOSS", stake: null, pnl: null, returnAmount: null }),
+    ];
+    const reportA = buildModeReport("A", picks.filter((pick) => pick.mode === "A"), { tenOfTenHits: 0, matchesTracked: 2 });
+    const reportB = buildModeReport("B", picks.filter((pick) => pick.mode === "B"), { tenOfTenHits: 0, matchesTracked: 4 });
+    const reportC = buildModeReport("C", [], { tenOfTenHits: 0, matchesTracked: 0 });
+    const reportD = buildModeReport("D", [], { tenOfTenHits: 0, matchesTracked: 0 });
+    const comparison = buildComparison([reportA, reportB, reportC, reportD]);
+    const summary = reportA.summary;
+
+    expect(summary.totalStake).toBe(0);
+    expect(summary.roi).toBeNull();
+    expect(summary.consistencyScore).toBeNull();
+    expect(summary.overallScore).toBeNull();
+    expect(summary.sharpeRatio).toBeNull();
+    expect(summary.profitFactor).toBeNull();
+    expect(summary.recoveryFactor).toBeNull();
+    expect(summary.top10Summary?.pnl).toBeNull();
+    expect(summary.top10Summary?.consistencyScore).toBeNull();
+    expect(summary.top10Summary?.sharpeRatio).toBeNull();
+    expect(reportA.factorAccuracy.every((row) => row.pnl === null)).toBe(true);
+    expect(comparison[0].mode).toBe("A"); // stable mode order; rank field identifies the leader
+    expect(comparison.find((row) => row.mode === "B")?.rank).toBe(1);
+    const financialAwards = [
+      "overallScore", "roi", "totalPnl", "consistencyScore", "sharpeRatio",
+      "profitFactor", "recoveryFactor", "maxDrawdown", "winningDaysPct",
+    ];
+    expect(comparison.flatMap((row) => row.bestIn).some((metric) => financialAwards.includes(metric))).toBe(false);
+    expect(generateInsights([reportA, reportB, reportC, reportD]).recommendationReason)
+      .toContain("no staked records");
+  });
+
+  it("keeps pending stake out of realized money metrics and financial series", () => {
+    const report = buildModeReport("A", [
+      bet({
+        id: "pending-stake",
+        date: "2026-08-20",
+        result: "PENDING",
+        stake: 10,
+        pnl: null,
+        returnAmount: null,
+      }),
+    ], {
+      tenOfTenHits: 0,
+      matchesTracked: 1,
+      now: new Date("2026-08-21T00:00:00Z"),
+    });
+
+    expect(report.summary.totalStake).toBe(10);
+    expect(report.summary.roi).toBeNull();
+    expect(report.summary.consistencyScore).toBeNull();
+    expect(report.financialDaily).toEqual([]);
+    expect(report.windows.find((window) => window.key === "all")).toMatchObject({
+      pnl: null,
+      roi: null,
+      financialSeries: [],
+    });
+  });
+
   it("weights average odds by stake", () => {
     expect(s.averageOdds).toBeCloseTo(1.783, 3);
     expect(s.averageOddsUnweighted).toBeCloseTo(1.84, 2);
@@ -406,6 +477,31 @@ describe("row normalisers", () => {
     expect(bets[9].result).toBe("LOSS");
   });
 
+  it("excludes legacy and feature rows even when they contain ranked-looking picks", () => {
+    const featureRow: PerformanceLogLike = {
+      ...perfRow,
+      rankingMode: "S",
+      feature: "corners",
+      isPreMatch: false,
+      top10Detail: Array.from({ length: 10 }, () => ({ outcome: "HIT" })),
+    };
+    const legacyRow: PerformanceLogLike = { ...perfRow, isPreMatch: false };
+
+    expect(betsFromPerformanceRow(featureRow)).toEqual([]);
+    expect(perfectMatch(featureRow)).toBe(false);
+    expect(betsFromPerformanceRow(legacyRow)).toEqual([]);
+    expect(perfectMatch(legacyRow)).toBe(false);
+  });
+
+  it("rejects unknown modes instead of silently attributing them to B", () => {
+    const unknownMode: PerformanceLogLike = { ...perfRow, rankingMode: "S" };
+    expect(betsFromPerformanceRow(unknownMode)).toEqual([]);
+    expect(perfectMatch({
+      ...unknownMode,
+      top10Detail: Array.from({ length: 10 }, () => ({ outcome: "HIT" })),
+    })).toBe(false);
+  });
+
   it("derives P&L for value bets", () => {
     const base: ValueBetLogLike = {
       id: 7,
@@ -426,8 +522,12 @@ describe("row normalisers", () => {
       outcome: "won",
       lowConfidence: false,
       rankingMode: "D",
+      isPreMatch: true,
     };
     const won = betFromValueBetRow(base);
+    expect(won).not.toBeNull();
+    expect(betFromValueBetRow({ ...base, rankingMode: "S" })).toBeNull();
+    expect(betFromValueBetRow({ ...base, isPreMatch: false })).toBeNull();
     expect(won).toMatchObject({
       mode: "D",
       source: "valueBet",
@@ -451,12 +551,25 @@ describe("row normalisers", () => {
       status: "won",
       createdAt: new Date("2026-08-12T18:30:00Z"),
       rankingMode: "C",
+      isPreMatch: true,
     };
     expect(betFromSlipRow(slip)).toMatchObject({
       mode: "C",
       pnl: 30,
       marketFamily: "Accumulators",
     });
+    expect(betFromSlipRow({ ...slip, rankingMode: "S" })).toBeNull();
+    expect(betFromSlipRow({
+      ...slip,
+      rankingMode: null,
+      picks: [{ rankingMode: "A" }, { rankingMode: "A" }],
+    })).toBeNull();
+    expect(betFromSlipRow({ ...slip, isPreMatch: false })).toBeNull();
+    expect(betFromSlipRow({
+      ...slip,
+      rankingMode: null,
+      picks: [{ rankingMode: "A" }, { rankingMode: "B" }],
+    })).toBeNull();
   });
 });
 
@@ -514,13 +627,16 @@ describe("filters, comparison, insights & exports", () => {
 });
 
 describe("canonical-row dedup (mode-agnostic pages)", () => {
-  it("keeps one row per eventId, preferring the B-mode row", () => {
+  it("keeps one trusted row per eventId, preferring the B-mode row", () => {
     const rows = [
-      { eventId: "e1", rankingMode: "A", createdAt: new Date("2026-08-02T00:00:00Z") },
-      { eventId: "e1", rankingMode: "B", createdAt: new Date("2026-08-02T00:00:00Z") },
-      { eventId: "e1", rankingMode: "C", createdAt: new Date("2026-08-03T00:00:00Z") },
-      { eventId: "e2", rankingMode: "D", createdAt: new Date("2026-08-01T00:00:00Z") },
-      { eventId: "e2", rankingMode: "A", createdAt: new Date("2026-08-05T00:00:00Z") },
+      { eventId: "e1", rankingMode: "A", isPreMatch: true, feature: null, createdAt: new Date("2026-08-02T00:00:00Z") },
+      { eventId: "e1", rankingMode: "B", isPreMatch: true, feature: null, createdAt: new Date("2026-08-02T00:00:00Z") },
+      { eventId: "e1", rankingMode: "C", isPreMatch: true, feature: null, createdAt: new Date("2026-08-03T00:00:00Z") },
+      { eventId: "e2", rankingMode: "D", isPreMatch: true, feature: null, createdAt: new Date("2026-08-01T00:00:00Z") },
+      { eventId: "e2", rankingMode: "A", isPreMatch: true, feature: null, createdAt: new Date("2026-08-05T00:00:00Z") },
+      { eventId: "e3", rankingMode: "A", isPreMatch: false, feature: null },
+      { eventId: "e4", rankingMode: "S", isPreMatch: true, feature: "corners" },
+      { eventId: "e5", rankingMode: "Z", isPreMatch: true, feature: null },
     ];
     const out = dedupeMatchRows(rows);
     expect(out).toHaveLength(2);
@@ -530,23 +646,25 @@ describe("canonical-row dedup (mode-agnostic pages)", () => {
     expect(e2.rankingMode).toBe("A"); // no B row → most recent
   });
 
-  it("treats missing rankingMode as B (pre-migration rows)", () => {
+  it("fails closed on missing ranking modes and unverified performance rows", () => {
     const rows = [
-      { eventId: "e1", rankingMode: null, createdAt: new Date("2026-08-01T00:00:00Z") },
-      { eventId: "e1", rankingMode: "A", createdAt: new Date("2026-08-02T00:00:00Z") },
+      { eventId: "e1", rankingMode: null, isPreMatch: true, feature: null },
+      { eventId: "e1", rankingMode: "A", isPreMatch: false, feature: null },
+      { eventId: "e2", rankingMode: "A", isPreMatch: true, feature: "corners" },
     ];
-    const out = dedupeMatchRows(rows);
-    expect(out).toHaveLength(1);
-    expect(out[0].rankingMode).toBeNull();
+    expect(dedupeMatchRows(rows)).toEqual([]);
   });
 
   it("keeps one row per (eventId, market, selection) for value bets", () => {
     const rows = [
-      { eventId: "e1", marketName: "Over/Under 2.5", selection: "Over 2.5", rankingMode: "A" },
-      { eventId: "e1", marketName: "Over/Under 2.5", selection: "Over 2.5", rankingMode: "B" },
-      { eventId: "e1", marketName: "Over/Under 2.5", selection: "Over 2.5", rankingMode: "C" },
-      { eventId: "e1", marketName: "BTTS", selection: "Yes", rankingMode: "A" },
-      { eventId: "e1", marketName: "BTTS", selection: "Yes", rankingMode: "D" },
+      { eventId: "e1", marketName: "Over/Under 2.5", selection: "Over 2.5", rankingMode: "A", isPreMatch: true },
+      { eventId: "e1", marketName: "Over/Under 2.5", selection: "Over 2.5", rankingMode: "B", isPreMatch: true },
+      { eventId: "e1", marketName: "Over/Under 2.5", selection: "Over 2.5", rankingMode: "C", isPreMatch: true },
+      { eventId: "e1", marketName: "BTTS", selection: "Yes", rankingMode: "A", isPreMatch: true },
+      { eventId: "e1", marketName: "BTTS", selection: "Yes", rankingMode: "D", isPreMatch: true },
+      { eventId: "e2", marketName: "Unknown", selection: "Yes", rankingMode: "S", isPreMatch: true },
+      { eventId: "e3", marketName: "Missing mode", selection: "Yes", rankingMode: null, isPreMatch: true },
+      { eventId: "e4", marketName: "Unverified", selection: "Yes", rankingMode: "B", isPreMatch: false },
     ];
     const out = dedupeValueBetRows(rows);
     expect(out).toHaveLength(2);
@@ -556,14 +674,14 @@ describe("canonical-row dedup (mode-agnostic pages)", () => {
     expect(bt.rankingMode).toBe("A"); // no B row → first seen
   });
 
-  it("leaves single-mode data untouched", () => {
+  it("leaves single-mode trusted data untouched", () => {
     const rows = [
-      { eventId: "e1", rankingMode: "B" },
-      { eventId: "e2", rankingMode: "B" },
+      { eventId: "e1", rankingMode: "B", isPreMatch: true, feature: null },
+      { eventId: "e2", rankingMode: "B", isPreMatch: true, feature: null },
     ];
     expect(dedupeMatchRows(rows)).toHaveLength(2);
     const vb = [
-      { eventId: "e1", marketName: "M", selection: "S", rankingMode: "B" },
+      { eventId: "e1", marketName: "M", selection: "S", rankingMode: "B", isPreMatch: true },
     ];
     expect(dedupeValueBetRows(vb)).toHaveLength(1);
   });

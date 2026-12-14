@@ -100,7 +100,7 @@ export function ModesDashboard() {
   const [to, setTo] = useState("");
   const [league, setLeague] = useState("");
   const [result, setResult] = useState("");
-  const [source, setSource] = useState("");
+  const [source, setSource] = useState("pick");
   const [search, setSearch] = useState("");
 
   // Granular filters
@@ -123,7 +123,7 @@ export function ModesDashboard() {
     }
     if (league.trim()) params.set("league", league.trim());
     if (result) params.set("result", result);
-    if (source) params.set("source", source);
+    params.set("source", source || "all");
     if (search.trim()) params.set("search", search.trim());
     return params.toString();
   }, [range, from, to, league, result, source, search]);
@@ -241,7 +241,7 @@ export function ModesDashboard() {
     setTo("");
     setLeague("");
     setResult("");
-    setSource("");
+    setSource("pick");
     setSearch("");
     setMarketFamily("");
     setConfidenceLevel("");
@@ -251,6 +251,7 @@ export function ModesDashboard() {
     setOrientation("");
     setIsLive("");
   }, []);
+  const hasFinancialScore = data?.comparison.some((row) => row.overallScore !== null) ?? false;
 
   return (
     <div className="space-y-8">
@@ -260,7 +261,12 @@ export function ModesDashboard() {
           <div className="mb-3 inline-block rounded-lg bg-slate-900 px-4 py-2">
             <h2 className="text-sm font-bold text-white uppercase tracking-wider">🏆 Ranking Leaderboard</h2>
             <p className="text-[11px] text-slate-300/80">
-              Modes ranked by Overall Performance Score (Hit Rate, ROI, Net P&L, and Consistency)
+              {hasFinancialScore
+                ? "Modes ranked by Overall Performance Score from settled hit rate and staked-product results."
+                : "Strict forecast view: modes rank by settled-pick hit rate, then sample size; un-staked picks have no financial score."}
+            </p>
+            <p className="text-[10px] text-slate-400/80">
+              Ranked-pick comparisons include only snapshots recorded before kickoff; legacy rows with unknown timing are excluded.
             </p>
           </div>
           <RankingLeaderboard comparison={data.comparison} selected={mode} onSelect={setMode} />
@@ -280,6 +286,12 @@ export function ModesDashboard() {
             League breakdown →
           </Link>
         </div>
+      ) : null}
+
+      {source !== "pick" ? (
+        <p className="text-[11px] text-amber-200/80">
+          Value bets and accumulators are separate ledgers; older rows lack verified prediction-time provenance, and slips are windowed by creation date rather than match date. Use “Ranked picks” for a strict A/B/C/D forecast comparison.
+        </p>
       ) : null}
 
       {/* 11-Dimensional Filter Bar */}
@@ -521,7 +533,9 @@ export function ModesDashboard() {
                     {active.label}
                   </h3>
                   <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-300">
-                    Overall Score: {active.summary.overallScore.toFixed(1)}/100
+                    {active.summary.overallScore === null
+                      ? `Hit Rate: ${active.summary.hitRate.toFixed(1)}%`
+                      : `Overall Score: ${active.summary.overallScore.toFixed(1)}/100`}
                   </span>
                 </div>
                 <p className="mt-1 max-w-2xl text-xs text-slate-300">{active.description}</p>
@@ -546,7 +560,7 @@ export function ModesDashboard() {
             title="Summary Metrics"
             subtitle={`Headline performance and risk metrics for ${active.label}`}
           >
-            <SummaryCards summary={active.summary} mode={active.mode} dailySeries={active.daily} />
+            <SummaryCards summary={active.summary} mode={active.mode} dailySeries={active.financialDaily} />
           </Section>
 
           {/* 3. Mode Comparison Table */}
@@ -562,7 +576,7 @@ export function ModesDashboard() {
             title="Consistency & Risk Analysis"
             subtitle="Stability, volatility, daily P&L standard deviation, and maximum drawdown metrics"
           >
-            <ConsistencyAnalysisPanel summary={active.summary} dailySeries={active.daily} />
+            <ConsistencyAnalysisPanel summary={active.summary} dailySeries={active.financialDaily} />
           </Section>
 
           {/* 5. Tier Breakdown: Top 1 vs Top 3 vs Top 10 */}
@@ -591,7 +605,11 @@ export function ModesDashboard() {
           {/* 7. Expanded Trends with Interactive Charts */}
           <Section
             title="Trends & Visualizations"
-            subtitle="Cumulative P&L, multi-mode trajectories, rolling 7-day momentum, outcome distribution, and calibration curve"
+            subtitle={active.summary.roi !== null
+              ? "Cumulative P&L, multi-mode trajectories, rolling 7-day momentum, outcome distribution, and calibration curve"
+              : active.summary.totalStake > 0
+                ? "Outcome distribution and model calibration; financial trends appear after staked products settle."
+                : "Ranked-pick outcome distribution and model calibration; P&L trends are hidden because picks are un-staked."}
           >
             <ExpandedTrendPanels
               windows={active.windows}
@@ -686,8 +704,12 @@ export function ModesDashboard() {
             right={
               <div className="flex flex-wrap gap-3 font-mono text-[11px] text-slate-400">
                 <span>Hit {pctNum(active.summary.hitRate)}</span>
-                <span className={active.summary.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>
-                  P&L {money(active.summary.totalPnl)}
+                <span className={active.summary.roi !== null
+                  ? active.summary.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"
+                  : "text-slate-500"}>
+                  P&L {active.summary.roi !== null
+                    ? money(active.summary.totalPnl)
+                    : active.summary.totalStake > 0 ? "— (awaiting settlement)" : "— (un-staked)"}
                 </span>
                 <span>Avg Odds {num(active.summary.averageOdds)}</span>
               </div>
@@ -709,7 +731,7 @@ export function ModesDashboard() {
           {/* Methodology Card */}
           <Card>
             <p className="font-mono text-[10px] leading-relaxed text-slate-500">
-              Methodology & Rigor · Hit rate = wins ÷ (wins + losses); pushes and voids are recorded in the counts but excluded from hit rate. ROI = P&L ÷ total stake (computed over staked products). Average odds are stake-weighted where stake data exists. 10/10 hits count matches where all ten ranked picks won. Model Calibration delta compares realized hit rate against published pre-match probabilities. Overall Score and Consistency Score are deterministic formulas combining hit rate, ROI, drawdown resistance, and daily volatility. Every aggregate is computed from actual underlying records.
+              Methodology & Rigor · Hit rate = wins ÷ (wins + losses); pushes and voids are counted but excluded from hit rate. Ranked-pick snapshots are un-staked, so ROI, P&L-based consistency, and the financial Overall Score are unavailable rather than inferred. Staked value-bet/slip views calculate financial metrics only from recorded stakes. Average odds are stake-weighted where stake data exists. 10/10 counts matches where all ten ranked picks won; calibration compares pre-match probabilities with settled outcomes. Every aggregate is computed from the underlying records.
             </p>
           </Card>
         </>

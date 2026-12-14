@@ -41,9 +41,9 @@ export interface LeagueMetrics {
   hitRate: number;          // percent number (62.5 = 62.5%)
   roi: number | null;       // percent number
   totalStake: number;
-  totalPnl: number;
-  last7DaysPnl: number;
-  last30DaysPnl: number;
+  totalPnl: number | null;
+  last7DaysPnl: number | null;
+  last30DaysPnl: number | null;
   last7DaysHitRate: number;
   last30DaysHitRate: number;
   averageOdds: number | null;
@@ -189,8 +189,11 @@ export function LeagueCard({
       <div className="mt-3 flex items-center justify-between border-t border-slate-700 pt-2">
         <div className="font-mono text-[11px] text-slate-400">
           P&amp;L{" "}
-          <span className={cn("font-bold", m.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300")}>
-            {money(m.totalPnl)}
+          <span className={cn(
+            "font-bold",
+            m.totalPnl === null ? "text-slate-500" : m.totalPnl >= 0 ? "text-emerald-300" : "text-rose-300",
+          )}>
+            {m.totalPnl === null ? "—" : money(m.totalPnl)}
           </span>
         </div>
         <div className="font-mono text-[10px] text-slate-500">
@@ -505,14 +508,18 @@ export function LeagueSummaryCards({ m }: { m: LeagueMetrics }) {
     },
     {
       label: "Total P&L",
-      value: money(m.totalPnl),
-      sub: `staked ${money(m.totalStake)}`,
-      tone: m.totalPnl >= 0 ? "pos" : "neg",
+      value: m.totalPnl === null ? "—" : money(m.totalPnl),
+      sub: m.totalPnl === null
+        ? m.totalStake > 0 ? `staked ${money(m.totalStake)} · awaiting settled outcomes` : "no settled stake data"
+        : `staked ${money(m.totalStake)}`,
+      tone: m.totalPnl === null ? "neu" : m.totalPnl >= 0 ? "pos" : "neg",
     },
     {
       label: "ROI (P&L / Stake)",
       value: m.roi === null ? "—" : `${m.roi >= 0 ? "+" : ""}${m.roi.toFixed(1)}%`,
-      sub: m.roi === null ? "no stake data yet" : "on staked products",
+      sub: m.roi === null
+        ? m.totalStake > 0 ? "awaiting settled staked outcomes" : "no settled stake data yet"
+        : "on settled staked products",
       tone: (m.roi ?? 0) >= 0 ? "pos" : "neg",
     },
     {
@@ -541,15 +548,15 @@ export function LeagueSummaryCards({ m }: { m: LeagueMetrics }) {
     },
     {
       label: "Last 7 Days P&L",
-      value: money(m.last7DaysPnl),
-      sub: `hit rate ${pctNum(m.last7DaysHitRate, 0)}`,
-      tone: m.last7DaysPnl >= 0 ? "pos" : "neg",
+      value: m.last7DaysPnl === null ? "—" : money(m.last7DaysPnl),
+      sub: m.last7DaysPnl === null ? "no settled staked outcomes in window" : `hit rate ${pctNum(m.last7DaysHitRate, 0)}`,
+      tone: m.last7DaysPnl === null ? "neu" : m.last7DaysPnl >= 0 ? "pos" : "neg",
     },
     {
       label: "Last 30 Days P&L",
-      value: money(m.last30DaysPnl),
-      sub: `hit rate ${pctNum(m.last30DaysHitRate, 0)}`,
-      tone: m.last30DaysPnl >= 0 ? "pos" : "neg",
+      value: m.last30DaysPnl === null ? "—" : money(m.last30DaysPnl),
+      sub: m.last30DaysPnl === null ? "no settled staked outcomes in window" : `hit rate ${pctNum(m.last30DaysHitRate, 0)}`,
+      tone: m.last30DaysPnl === null ? "neu" : m.last30DaysPnl >= 0 ? "pos" : "neg",
     },
   ];
 

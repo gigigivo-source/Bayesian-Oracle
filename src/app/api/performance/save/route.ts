@@ -41,10 +41,10 @@ function badRequest(error: string): Response {
   return Response.json({ error }, { status: 400 });
 }
 
-/** Coerce a client-supplied ranking mode to A/B/C/D (defaults to B). */
-function toMode(value: unknown): RankingMode {
-  const v = typeof value === "string" ? value.toUpperCase() : "";
-  return (ALL_RANKING_MODES as string[]).includes(v) ? (v as RankingMode) : "B";
+/** Accept only an explicit, known A/B/C/D mode; never relabel unknown input as B. */
+function toMode(value: unknown): RankingMode | null {
+  const v = typeof value === "string" ? value.trim().toUpperCase() : "";
+  return (ALL_RANKING_MODES as string[]).includes(v) ? (v as RankingMode) : null;
 }
 
 function requiredString(value: unknown): string | null {
@@ -139,6 +139,9 @@ function parsePayload(body: unknown): ParseResult {
     });
   }
 
+  const rankingMode = toMode(root.rankingMode);
+  if (!rankingMode) return { ok: false, error: "Invalid or missing ranking mode; expected A, B, C, or D" };
+
   return {
     ok: true,
     value: {
@@ -153,7 +156,7 @@ function parsePayload(body: unknown): ParseResult {
         awayScore: score(awayRaw.score),
       },
       picks,
-      rankingMode: toMode(root.rankingMode),
+      rankingMode,
     },
   };
 }
@@ -181,6 +184,7 @@ export async function POST(req: Request) {
       .where(and(
         eq(performanceLog.eventId, fixture.id),
         eq(performanceLog.rankingMode, rankingMode),
+        isNull(performanceLog.feature),
       ))
       .limit(1);
 
@@ -206,10 +210,9 @@ export async function POST(req: Request) {
     const pending = top10picks.filter((p) => p.outcome === "PENDING").length;
     const verified = hits + misses;
 
-    // The select above is a TOCTOU check. The partial unique index
-    // `performance_log_event_mode_idx` (event_id, ranking_mode) WHERE
-    // feature IS NULL is the real guard: a concurrent writer that wins the race
-    // turns this insert into a no-op instead of a duplicate accuracy row.
+    // This legacy payload has no trusted prediction-time state, so it is not
+    // covered by the verified pre-match unique index or the A/B/C/D report.
+    // The read above remains a best-effort duplicate check for compatibility.
     const [row] = await db
       .insert(performanceLog)
       .values({
@@ -230,6 +233,9 @@ export async function POST(req: Request) {
         accuracy:    verified > 0 ? hits / verified : 0,
         top10Detail: top10picks,
         rankingMode,
+        // The payload has no trusted prediction-time state, so keep it out of
+        // verified pre-match ranking comparisons.
+        isPreMatch: false,
       })
       .onConflictDoNothing()
       .returning();
@@ -243,6 +249,7 @@ export async function POST(req: Request) {
         .where(and(
           eq(performanceLog.eventId, fixture.id),
           eq(performanceLog.rankingMode, rankingMode),
+          eq(performanceLog.isPreMatch, false),
           isNull(performanceLog.feature),
         ))
         .limit(1);

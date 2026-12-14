@@ -624,6 +624,15 @@ const PERFORMANCE_LOG_SQL = `
      AND away_score IS NOT NULL
      AND home_score >= 0
      AND away_score >= 0
+     -- Only trusted A/B/C/D pre-kickoff snapshots may seed historical results.
+     -- Legacy/manual rows have unknown prediction-time provenance and stay out.
+     AND is_pre_match = true
+     AND feature IS NULL
+     AND ranking_mode IN ('A', 'B', 'C', 'D')
+     -- Pre-match snapshots store a required 0-0 placeholder until a real
+     -- result is confirmed. Never feed rows with unresolved picks into the
+     -- historical-results dataset.
+     AND pending = 0
      AND NULLIF(BTRIM(home_team), '') IS NOT NULL
      AND NULLIF(BTRIM(away_team), '') IS NOT NULL
      AND ($1::text IS NULL OR league_slug = $1)
