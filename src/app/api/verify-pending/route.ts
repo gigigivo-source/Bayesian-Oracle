@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { performanceLog } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
@@ -22,6 +22,9 @@ export async function POST(req: Request) {
   }
 
   const { performanceId } = body;
+  if (!Number.isInteger(performanceId) || performanceId <= 0) {
+    return Response.json({ error: "Invalid performanceId" }, { status: 400 });
+  }
 
   try {
     const rows = await db
@@ -34,13 +37,19 @@ export async function POST(req: Request) {
     }
 
     const record = rows[0];
-    const detail = record.top10Detail as Array<{
-      name:      string;
-      selection: string;
-      hitRate:   number;
-      outcome:   string;
-      family:    string;
-    }>;
+    const storedDetail = Array.isArray(record.top10Detail)
+      ? record.top10Detail as Array<{
+          name: string;
+          selection: string;
+          hitRate: number;
+          outcome: string;
+          family: string;
+        }>
+      : [];
+    const detail = storedDetail.map((pick) => ({ ...pick }));
+    if (record.pending <= 0 || detail.length === 0) {
+      return Response.json({ error: "No pending picks to verify" }, { status: 409 });
+    }
 
     const results: Array<{
       index:       number;
@@ -49,10 +58,11 @@ export async function POST(req: Request) {
       found:       string | null;
       outcome:     string;
     }> = [];
+    const verifiedOutcomes = new Map<number, "HIT" | "MISS">();
 
     for (let i = 0; i < detail.length; i++) {
       const pick = detail[i];
-      if (pick.outcome !== "PENDING") continue;
+      if ((pick.outcome ?? "PENDING").toUpperCase() !== "PENDING") continue;
 
       const statKeyword = extractStatKeyword(pick.name);
       if (!statKeyword) {
@@ -81,7 +91,7 @@ export async function POST(req: Request) {
 
             if (!isNaN(line)) {
               const outcome = (isOver ? actual > line : actual < line) ? "HIT" : "MISS";
-              detail[i].outcome = outcome;
+              verifiedOutcomes.set(i, outcome);
               results.push({ index: i, market: pick.name, searchQuery, found: String(actual), outcome });
             } else {
               results.push({ index: i, market: pick.name, searchQuery, found: String(actual), outcome: "PENDING" });
@@ -98,20 +108,46 @@ export async function POST(req: Request) {
       }
     }
 
-    // Recalculate aggregates and persist
+    if (verifiedOutcomes.size === 0) {
+      const hits = detail.filter((pick) => (pick.outcome ?? "PENDING").toUpperCase() === "HIT").length;
+      const misses = detail.filter((pick) => (pick.outcome ?? "PENDING").toUpperCase() === "MISS").length;
+      const pending = detail.length - hits - misses;
+      const accuracy = hits + misses > 0 ? hits / (hits + misses) : 0;
+      return Response.json({ results, hits, misses, pending, accuracy });
+    }
+
+    // Persist only after the slow external searches finish, with a pending and
+    // whole-snapshot compare-and-set. Concurrent settlement/manual updates are
+    // never overwritten by this stale copy.
+    for (const [index, outcome] of verifiedOutcomes) {
+      detail[index].outcome = outcome;
+    }
     let hits = 0, misses = 0, pending = 0;
     for (const pick of detail) {
-      if      (pick.outcome === "HIT")  hits++;
-      else if (pick.outcome === "MISS") misses++;
+      const status = (pick.outcome ?? "PENDING").toUpperCase();
+      if      (status === "HIT")  hits++;
+      else if (status === "MISS") misses++;
       else                              pending++;
     }
     const verified = hits + misses;
     const accuracy = verified > 0 ? hits / verified : 0;
 
-    await db
+    const updated = await db
       .update(performanceLog)
       .set({ top10Detail: detail, hits, misses, pending, accuracy })
-      .where(eq(performanceLog.id, performanceId));
+      .where(and(
+        eq(performanceLog.id, performanceId),
+        gt(performanceLog.pending, 0),
+        sql`${performanceLog.top10Detail} = ${JSON.stringify(record.top10Detail)}::jsonb`,
+      ))
+      .returning({ id: performanceLog.id });
+
+    if (!updated[0]) {
+      return Response.json({
+        error: "Performance record changed during verification; reload and retry.",
+        results,
+      }, { status: 409 });
+    }
 
     return Response.json({ results, hits, misses, pending, accuracy });
   } catch {

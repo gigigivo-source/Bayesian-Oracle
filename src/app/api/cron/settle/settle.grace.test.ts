@@ -249,6 +249,7 @@ describe("refreshPendingPerformanceRows — finishes what the boxscore can, void
     vi.clearAllMocks();
     logs = [];
     vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(" ")); });
+    vi.spyOn(console, "info").mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(" ")); });
     mocks.runOracle.mockResolvedValue({ top10: [] });
     mocks.evaluateFinished.mockImplementation(() => undefined);
   });
@@ -281,6 +282,28 @@ describe("refreshPendingPerformanceRows — finishes what the boxscore can, void
     };
   }
 
+  it("does not settle a pre-match score placeholder as a false 0-0 when no real result exists", async () => {
+    const preMatch = makePerfRow({
+      isPreMatch: true,
+      homeScore: 0,
+      awayScore: 0,
+      hits: 0,
+      misses: 0,
+      pending: 1,
+      top10Detail: [{ name: "Match Result (1X2)", selection: "Draw", outcome: "PENDING" }],
+    });
+    mocks.terminals = [[preMatch]];
+    mocks.updates = [];
+    mocks.lookupResult.mockResolvedValue(null);
+    mocks.espnJson.mockResolvedValue(null);
+
+    const result = await refreshPendingPerformanceRows(false);
+
+    expect(result.resolved).toBe(0);
+    expect(mocks.runOracle).not.toHaveBeenCalled();
+    expect(mocks.updates).toEqual([]);
+  });
+
   it("resolves stat families from canonical stats and VOIDs what no source has", async () => {
     const stale = makePerfRow({});
     const fresh = makePerfRow({
@@ -291,7 +314,7 @@ describe("refreshPendingPerformanceRows — finishes what the boxscore can, void
       top10Detail: [{ name: "Total Corners O/U 9.5", selection: "Over 9.5", outcome: "PENDING" }],
     });
     // One select (rows) + one update terminal per refreshed row.
-    mocks.terminals = [[stale, fresh], { rowCount: 1 }, { rowCount: 1 }];
+    mocks.terminals = [[stale, fresh], [{ id: stale.id }], [{ id: fresh.id }]];
     mocks.updates = [];
     mocks.peek.mockImplementation((query: { eventId?: string } | undefined) =>
       query?.eventId === "5601" ? cornerStats("5601") : null,
@@ -320,5 +343,22 @@ describe("refreshPendingPerformanceRows — finishes what the boxscore can, void
     expect(logs.some((l) =>
       l.includes("[Settle] Arsenal vs Chelsea — Total Corners O/U 9.5: WIN, Total Throw-ins O/U 30.5: VOID (no stats)"),
     )).toBe(true);
+  });
+
+  it("does not count or write a stale refresh when another worker changed the row", async () => {
+    const stale = makePerfRow({
+      pending: 1,
+      top10Detail: [{ name: "Total Corners O/U 9.5", selection: "Over 9.5", outcome: "PENDING" }],
+    });
+    mocks.terminals = [[stale], []]; // CAS update returns no row after a concurrent settlement
+    mocks.updates = [];
+    mocks.peek.mockReturnValue(cornerStats("5601"));
+    mocks.fetch.mockResolvedValue(null);
+
+    const result = await refreshPendingPerformanceRows(false);
+
+    expect(mocks.updates).toHaveLength(1);
+    expect(result).toMatchObject({ resolved: 0, voided: 0, win: 0, loss: 0, push: 0, matches: 0 });
+    expect(logs.some((line) => line.includes("row changed or settled during the provider lookup"))).toBe(true);
   });
 });

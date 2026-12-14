@@ -124,7 +124,7 @@ beforeEach(() => {
 
 describe("voidAbandonedPendingRows", () => {
   it("voids a row whose match finished well past the watchdog window", async () => {
-    mocks.terminals.push([abandonedRow()], undefined);
+    mocks.terminals.push([abandonedRow()], [{ id: 900 }]);
 
     const result = await voidAbandonedPendingRows();
 
@@ -148,7 +148,7 @@ describe("voidAbandonedPendingRows", () => {
   });
 
   it("records the previous state rather than destroying the row's payload", async () => {
-    mocks.terminals.push([abandonedRow()], undefined);
+    mocks.terminals.push([abandonedRow()], [{ id: 900 }]);
 
     await voidAbandonedPendingRows();
 

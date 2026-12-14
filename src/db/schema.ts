@@ -102,7 +102,9 @@ export type PredictionRow = typeof predictions.$inferSelect;
 export type NewPrediction  = typeof predictions.$inferInsert;
 
 // ─── Performance Log ──────────────────────────────────────────────────────────
-// Records every post-match Top-10 verification result.
+// Stores each ranking-mode Top-10 snapshot plus its eventual settlement. A/B/C/D
+// rows are eligible for comparison only when `is_pre_match` is true; legacy and
+// retrospective rows default false because their prediction-time inputs are unknown.
 export const performanceLog = pgTable("performance_log", {
   id:              serial("id").primaryKey(),
   eventId:         text("event_id").notNull(),
@@ -123,6 +125,10 @@ export const performanceLog = pgTable("performance_log", {
   top10Detail:     jsonb("top10_detail").notNull(),  // full top10 with outcomes
   lowConfidence:   boolean("low_confidence").notNull().default(false), // confidence gate flag
   rankingMode:     text("ranking_mode").notNull().default("B"),
+  // True only when this exact ranking snapshot was stored before kickoff.
+  // Existing/retrospective rows default false and are excluded from mode
+  // performance comparisons because their prediction-time inputs are unknown.
+  isPreMatch:      boolean("is_pre_match").notNull().default(false),
   // ── Dedicated feature tracking (independent of the ranking modes) ─────────
   // Discriminator for the standalone feature dashboards, kept fully separate
   // from the A/B/C/D ranking-mode rows:
@@ -149,21 +155,21 @@ export const performanceLog = pgTable("performance_log", {
 }, (table) => [
   // The real idempotency guard for ranking-mode rows.
   //
-  // Every ranking-mode writer (/api/cron, /api/cron/settle,
-  // /api/performance/save, /api/match) used to do a check-then-insert with no
-  // constraint behind it, so two overlapping runs of the two crons that share
-  // the `0 */2 * * *` schedule could both see "no row yet" and both insert —
-  // double-counting the match in every accuracy dashboard.
+  // Ranking-mode writers capture snapshots in more than one path. The unique
+  // index makes repeated requests and overlapping cron runs idempotent, so a
+  // match cannot be double-counted in the A/B/C/D comparison.
   //
-  // PARTIAL on purpose: `feature IS NULL` scopes the index to ranking-mode
-  // rows only. Feature rows ('corners' with rankingMode 'S', 'first5' with
-  // 'F') intentionally share an eventId with nothing in common here, and
-  // /api/sure-corners can legitimately write several corners picks for one
-  // fixture — they must not collide with (and be silently dropped by) this
-  // constraint.
+  // PARTIAL on purpose: only verified pre-match snapshots (feature IS NULL
+  // AND is_pre_match = true) participate. Feature rows and legacy/unverified
+  // records cannot block a trustworthy forecast from being captured later.
   uniqueIndex("performance_log_event_mode_idx")
     .on(table.eventId, table.rankingMode)
-    .where(sql`feature IS NULL`),
+    .where(sql`feature IS NULL AND is_pre_match = true`),
+  // Preserve idempotency for legacy/manual unverified saves without letting
+  // those rows block the separate verified pre-match snapshot for that event.
+  uniqueIndex("performance_log_unverified_event_mode_idx")
+    .on(table.eventId, table.rankingMode)
+    .where(sql`feature IS NULL AND is_pre_match = false`),
   // Every dashboard and every settlement sweep filters on these, and the table
   // had no non-unique indexes at all: /api/cron/settle scans
   // (feature, outcome) for the pending refresh while /api/cron/settle's
@@ -181,6 +187,10 @@ export const performanceLog = pgTable("performance_log", {
   // ISO day strings sort chronologically, so a plain btree on the text column
   // serves both the range filter and the ORDER BY.
   index("performance_log_match_date_idx").on(table.matchDate),
+  // The A/B/C/D comparison only trusts snapshots captured before kickoff.
+  index("performance_log_prematch_date_idx")
+    .on(table.matchDate)
+    .where(sql`feature IS NULL AND is_pre_match = true`),
 
   // `outcome` is compared to 'pending' by every settlement sweep and by the
   // two count() health checks in /api/cron/settle. The existing
@@ -188,11 +198,9 @@ export const performanceLog = pgTable("performance_log", {
   // because `feature` is not constrained in those queries.
   index("performance_log_outcome_idx").on(table.outcome),
 
-  // `event_id` is filtered on its own by several writers and by
-  // /api/backfill/performance (`eq(eventId, fx.id)`). The unique index
-  // performance_log_event_mode_idx leads with event_id but is PARTIAL
-  // (`WHERE feature IS NULL`), so it is not usable for feature rows and the
-  // planner may reject it entirely for unordered single-column probes.
+  // `event_id` is filtered on its own by settlement and save routes. Both
+  // unique event/mode indexes are partial to keep feature products separate,
+  // so this full event-id index remains useful for settlement lookups.
   index("performance_log_event_id_idx").on(table.eventId),
 
   // The (league_slug, competition_name) pair drives the competition-name
@@ -249,6 +257,9 @@ export const valueBetLog = pgTable("value_bet_log", {
   pnl:             real("pnl"),
   lowConfidence:   boolean("low_confidence").notNull().default(false), // confidence gate flag
   rankingMode:     text("ranking_mode").notNull().default("B"),
+  // Only true when the row was captured from an exact trusted fixture before kickoff.
+  // Historical and manually imported value bets remain excluded by default.
+  isPreMatch:      boolean("is_pre_match").notNull().default(false),
   createdAt:       timestamp("created_at").defaultNow().notNull(),
 }, (table) => [
   // Same date-windowed read pattern as performance_log: the leagues and modes
@@ -261,6 +272,13 @@ export const valueBetLog = pgTable("value_bet_log", {
   index("value_bet_log_league_slug_idx").on(table.leagueSlug),
   // The value-bet settlement sweep matches a specific event + market + selection.
   index("value_bet_log_event_id_idx").on(table.eventId),
+  // Parallel writers must not log the same verified event/market/mode twice.
+  uniqueIndex("value_bet_log_prematch_event_market_mode_uidx")
+    .on(table.eventId, table.marketName, table.selection, table.rankingMode)
+    .where(sql`is_pre_match = true`),
+  index("value_bet_log_prematch_date_idx")
+    .on(table.matchDate)
+    .where(sql`is_pre_match = true`),
 ]);
 
 export const savedSlips = pgTable("saved_slips", {
@@ -274,11 +292,22 @@ export const savedSlips = pgTable("saved_slips", {
   combinedProb:    real("combined_prob").notNull(),
   stake:           real("stake"),
   status:          text("status").notNull(),     // pending | won | lost
-  /** Ranking mode the slip was generated from. Nullable for slips saved before
-   *  the column existed — the modes API falls back to `picks[0].rankingMode`. */
+  /** Explicit ranking mode; nullable for legacy/manual slips and never guessed. */
   rankingMode:     text("ranking_mode"),
+  // Only server-generated or exact-fixture-verified slips may enter mode reports.
+  // Existing and arbitrary/manual legacy rows remain unverified by default.
+  isPreMatch:      boolean("is_pre_match").notNull().default(false),
+  // Atomic idempotency token for generated daily slips/accumulators.
+  trackingKey:     text("tracking_key"),
   createdAt:       timestamp("created_at").defaultNow().notNull(),
-});
+}, (table) => [
+  uniqueIndex("saved_slips_tracking_key_uidx")
+    .on(table.trackingKey)
+    .where(sql`tracking_key IS NOT NULL`),
+  index("saved_slips_prematch_mode_created_idx")
+    .on(table.rankingMode, table.createdAt)
+    .where(sql`is_pre_match = true`),
+]);
 
 // ─── Settlement performance ──────────────────────────────────────────────────
 // Immutable, idempotent audit records written when each tracked product settles.

@@ -57,6 +57,20 @@
       "when": 1796392198780,
       "tag": "0007_add_hot_path_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797202975224,
+      "tag": "0008_pre_match_performance_snapshots",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797203773694,
+      "tag": "0009_performance_product_provenance",
+      "breakpoints": true
     }
   ]
 }

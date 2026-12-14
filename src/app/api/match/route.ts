@@ -1,6 +1,7 @@
 import { db } from "@/db";
+import { and, eq } from "drizzle-orm";
 import { predictions, performanceLog, valueBetLog } from "@/db/schema";
-import { fetchSummary, type FixtureLite } from "@/lib/espn";
+import { fetchScoreboard, fetchSummary, type FixtureLite } from "@/lib/espn";
 import type { RankingMode } from "@/lib/engine/selector";
 import { resolveRankingMode } from "@/lib/engine/selector";
 import {
@@ -10,7 +11,7 @@ import {
   type RealEngineInputs,
 } from "@/lib/engine";
 import { findValueBets, type BookmakerOdds, type ValueBet } from "@/lib/engine/value";
-import { evaluateLeg } from "@/lib/settlement/evaluate";
+import { canCapturePreMatchForecast } from "@/lib/performance/provenance";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import { fetchTheOddsApiBookPrices } from "@/lib/theOddsApiMarket";
 import type { MarketBookPrice } from "@/lib/market-odds";
@@ -133,22 +134,24 @@ async function fetchBoxscore(
 /**
  * Parse the `?ranking=` query param. Accepts "A", "B", "C", "D", or the special
  * "all" sentinel that triggers a single-response payload containing all four
- * ranking modes (A Classic 11-factor, B 12-Factor, C Hybrid, D Consensus). Anything else
- * falls back to the env-var default (B).
+ * ranking modes (A Classic 11-factor, B 12-Factor, C Hybrid, D Consensus).
+ * An omitted parameter uses the configured default; an unknown explicit value
+ * is rejected instead of being silently relabelled as mode B.
  */
 type RankingRequest = RankingMode | "all";
 
-function parseRankingMode(req: Request): RankingRequest {
+function parseRankingMode(req: Request): RankingRequest | null {
   try {
     const url = new URL(req.url);
-    const q = url.searchParams.get('ranking');
-    if (q) {
-      const upper = q.toUpperCase();
-      if (upper === 'A' || upper === 'B' || upper === 'C' || upper === 'D') return upper as RankingMode;
-      if (upper === 'ALL') return 'all';
+    const q = url.searchParams.get("ranking");
+    if (q !== null) {
+      const upper = q.trim().toUpperCase();
+      if (upper === "A" || upper === "B" || upper === "C" || upper === "D") return upper as RankingMode;
+      if (upper === "ALL") return "all";
+      return null;
     }
   } catch {
-    /* fall through */
+    /* use configured default if the request URL cannot be parsed */
   }
   return resolveRankingMode(undefined);
 }
@@ -201,36 +204,31 @@ function withholdModelOnlyPicks(prediction: EngineResult): EngineResult {
 }
 
 /**
- * Persist one prediction + performance log row, and evaluate the post-match
- * top-10 against the real boxscore when applicable. Wraps the side effects the
- * single-mode route has always performed, so the engine output reaches the
- * DB unchanged. Failures here are logged and swallowed — they must never
- * fail the request.
+ * Persist the full prediction, capture an eligible pre-kickoff performance
+ * snapshot, and evaluate finished-match responses for display. Post-match runs
+ * never create retrospective A/B/C/D performance rows. Side-effect failures are
+ * logged and swallowed so they cannot fail the prediction request.
  */
 async function persistAndEvaluate(
   fixture: FixtureLite,
   prediction: EngineResult,
   rankingMode: RankingMode,
   valueBets: ValueBet[] = [],
+  allowPreMatchCapture = false,
 ): Promise<Record<string, number> | null> {
   // Never persist or settle a model-only ranking as if it were a sourced pick.
   if (!prediction.deepStats?.provenance?.hasUsableEvidence) return null;
-  // ── Post-match: fetch real boxscore, verify Top-10, log performance ──────────
+  // Finished requests still evaluate the displayed prediction, but must never
+  // create a historical ranking record from final-score or match-observation
+  // inputs. Only a pre-kickoff request can create the immutable report row.
   let boxscore: Record<string, number> | null = null;
   if (fixture.state === "post" && fixture.home.score !== null) {
     boxscore = await fetchBoxscore(fixture.leagueSlug, fixture.id);
     evaluateFinishedMatch(fixture, prediction, boxscore);
+  }
 
-    const h     = prediction.hitCount ?? 0;
-    const evalC = prediction.evaluatedCount ?? 0;
-    const miss  = prediction.top10.filter((m) => m.outcome === "MISS").length;
-    const pend  = prediction.top10.filter((m) => m.outcome === "PENDING" || !m.outcome).length;
-
+  if (allowPreMatchCapture && canCapturePreMatchForecast(fixture.state, fixture.date) && prediction.top10.length > 0) {
     try {
-      // The partial unique index `performance_log_event_mode_idx`
-      // (event_id, ranking_mode) WHERE feature IS NULL is the real idempotency
-      // guard — /api/cron and /api/cron/settle write the same rows. A no-op
-      // insert means the match is already logged for this mode.
       await db.insert(performanceLog).values({
         eventId:         fixture.id,
         matchLabel:      `${fixture.home.name} vs ${fixture.away.name}`,
@@ -240,60 +238,57 @@ async function persistAndEvaluate(
         leagueSlug:      fixture.leagueSlug,
         competitionName: fixture.leagueName,
         matchDate:       fixture.date.slice(0, 10),
-        homeScore:       Number(fixture.home.score) || 0,
-        awayScore:       Number(fixture.away.score) || 0,
+        // Required legacy score fields are placeholders until the settle pass
+        // obtains the real final result; 0-0 must never be used as fallback.
+        homeScore:       0,
+        awayScore:       0,
         totalPicks:      prediction.top10.length,
-        hits:            h,
-        misses:          miss,
-        pending:         pend,
-        accuracy:        evalC > 0 ? h / evalC : 0,
+        hits:            0,
+        misses:          0,
+        pending:         prediction.top10.length,
+        accuracy:        0,
         top10Detail:     prediction.top10.map((m) => {
           const odds = m.marketOdds ?? m.fairOdds ?? null;
           return {
             name:      m.name,
             selection: m.selection,
             hitRate:   m.hitRate,
-            outcome:   m.outcome,
+            outcome:   "PENDING",
             family:    m.family,
             reason:    m.reason,
             odds,
-            // Edge vs market (hitRate × odds − 1); null when no market price.
             ev:        odds !== null ? Math.round((m.hitRate * odds - 1) * 1000) / 1000 : null,
-            // Per-pick ranking-factor breakdown (factor label → 0..1
-            // contribution) so the dashboard's factor analysis uses the REAL
-            // weights the selector applied, not derived family buckets.
             factors:   m.factors ?? null,
           };
         }),
         rankingMode,
+        isPreMatch: true,
       }).onConflictDoNothing();
     } catch (e) {
-      console.error("performance log failed", e);
+      console.error("pre-match performance snapshot failed", e);
     }
   }
 
-  // ── Persist value bets for this ranking mode ─────────────────────────────────
-  if (valueBets.length > 0) {
-    const isPost = fixture.state === "post" && fixture.home.score !== null;
-    const result = isPost ? {
-      eventId: fixture.id,
-      leagueSlug: fixture.leagueSlug,
-      date: fixture.date,
-      homeName: fixture.home.name,
-      awayName: fixture.away.name,
-      homeScore: Number(fixture.home.score) || 0,
-      awayScore: Number(fixture.away.score) || 0,
-    } : null;
-
+  // Value bets are recorded only from a pre-kickoff forecast. Post-match
+  // market observations may help evaluate the displayed prediction, but may
+  // not create a tracked bet or retrospective P&L.
+  if (allowPreMatchCapture && canCapturePreMatchForecast(fixture.state, fixture.date) && valueBets.length > 0) {
     for (const vb of valueBets) {
       try {
-        const stake = 10;
-        const outcome = result
-          ? evaluateLeg({ marketName: vb.market.name, selection: vb.market.selection }, result)
-          : "pending";
-        const actualReturn =
-          outcome === "won" ? stake * vb.bookDecimalOdds : outcome === "void" ? stake : outcome === "lost" ? 0 : null;
+        const existing = await db
+          .select({ id: valueBetLog.id })
+          .from(valueBetLog)
+          .where(and(
+            eq(valueBetLog.eventId, fixture.id),
+            eq(valueBetLog.marketName, vb.market.name),
+            eq(valueBetLog.selection, vb.market.selection),
+            eq(valueBetLog.rankingMode, rankingMode),
+            eq(valueBetLog.isPreMatch, true),
+          ))
+          .limit(1);
+        if (existing[0]) continue;
 
+        const stake = 10;
         await db.insert(valueBetLog).values({
           eventId:         fixture.id,
           leagueSlug:      fixture.leagueSlug,
@@ -306,13 +301,14 @@ async function persistAndEvaluate(
           bookOdds:        vb.bookDecimalOdds,
           valueEdge:       vb.valueEdge,
           kellyStake:      vb.kellyStake,
-          stake,
           potentialReturn: parseFloat((stake * vb.bookDecimalOdds).toFixed(2)),
-          outcome,
-          actualReturn,
-          pnl:             actualReturn !== null ? actualReturn - stake : null,
+          stake,
+          outcome:         "pending",
+          actualReturn:    null,
+          pnl:             null,
           rankingMode,
-        });
+          isPreMatch:       true,
+        }).onConflictDoNothing();
       } catch (e) {
         console.error("value bet log failed", e);
       }
@@ -986,8 +982,11 @@ async function handlePost(req: Request): Promise<Response> {
   // Ranking mode: ?ranking=A|B|C|D|all — A = Classic 11-factor, B = 12-Factor,
   // C = Hybrid (A+B averaged), D = Consensus, "all" returns every mode in a single response.
   const rankingRequest = parseRankingMode(req);
-  const isAll = rankingRequest === 'all';
-  const rankingMode: RankingMode = isAll ? 'B' : rankingRequest;
+  if (!rankingRequest) {
+    return Response.json({ error: "Unknown ranking mode; expected A, B, C, D, or all." }, { status: 400 });
+  }
+  const isAll = rankingRequest === "all";
+  const rankingMode: RankingMode = isAll ? "B" : rankingRequest;
 
   let fixture: FixtureLite;
   try {
@@ -1005,6 +1004,20 @@ async function handlePost(req: Request): Promise<Response> {
   // accept it even though it is not a browsable league in our local catalog.
   if (fixture.leagueSlug !== "all" && !LEAGUE_MAP[fixture.leagueSlug]) {
     return Response.json({ error: "Unknown league." }, { status: 400 });
+  }
+
+  // The request fixture is client-supplied, so do not trust its `state` for
+  // performance provenance. A pre-match snapshot is eligible only when ESPN's
+  // own scoreboard confirms the same event is still upcoming.
+  let allowPreMatchCapture = false;
+  if (canCapturePreMatchForecast(fixture.state, fixture.date)) {
+    const day = fixture.date.slice(0, 10).replace(/-/g, "");
+    const scheduled = await fetchScoreboard(fixture.leagueSlug, day);
+    const canonicalFixture = scheduled.find((candidate) => candidate.id === fixture.id);
+    if (canonicalFixture) {
+      fixture = canonicalFixture;
+      allowPreMatchCapture = canCapturePreMatchForecast(fixture.state, fixture.date);
+    }
   }
 
   const summary = await fetchSummary(fixture.leagueSlug, fixture.id);
@@ -1061,7 +1074,7 @@ async function handlePost(req: Request): Promise<Response> {
     const pred = predictions.get(mode);
     if (!pred) continue;
     const vbs = valueBetsByMode.get(mode) ?? [];
-    boxscores.set(mode, await persistAndEvaluate(fixture, pred, mode, vbs));
+    boxscores.set(mode, await persistAndEvaluate(fixture, pred, mode, vbs, allowPreMatchCapture));
   }
 
   // ── Monte Carlo enrichment (additive, response-only) ────────────────────────

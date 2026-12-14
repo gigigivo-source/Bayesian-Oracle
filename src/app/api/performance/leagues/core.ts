@@ -15,9 +15,9 @@
 
 import { db } from "@/db";
 import { performanceLog, savedSlips, valueBetLog } from "@/db/schema";
-import { gte } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull } from "drizzle-orm";
 import { LEAGUE_MAP } from "@/lib/leagues";
-import { dedupeMatchRows, dedupeValueBetRows } from "@/lib/performance/modeAnalytics";
+import { dedupeMatchRows, dedupeValueBetRows, RANKING_MODES, toMode } from "@/lib/performance/modeAnalytics";
 
 export const dynamic = "force-dynamic";
 
@@ -68,12 +68,12 @@ export interface LeagueMetrics {
   settledBets: number;
   // Percent numbers.
   hitRate: number;        // wins / (wins + losses) * 100
-  roi: number | null;     // totalPnl / totalStake * 100 (null without stake data)
-  // Money metrics (staked products: value bets + slips).
-  totalStake: number;
-  totalPnl: number;
-  last7DaysPnl: number;
-  last30DaysPnl: number;
+  roi: number | null;     // realized P&L / total recorded stake * 100 (null without settled P&L)
+  // Money metrics (settled staked products: value bets + slips).
+  totalStake: number;     // all recorded stake, including pending products
+  totalPnl: number | null; // null when there is no settled, staked P&L
+  last7DaysPnl: number | null;
+  last30DaysPnl: number | null;
   last7DaysHitRate: number;
   last30DaysHitRate: number;
   // Odds & EV.
@@ -146,9 +146,22 @@ async function loadWindow(since: Date) {
   // match date, so they window on creation.
   const sinceDay = since.toISOString().slice(0, 10);
   const [rawPerf, rawVb, slipRows] = await Promise.all([
-    db.select().from(performanceLog).where(gte(performanceLog.matchDate, sinceDay)).limit(20000),
-    db.select().from(valueBetLog).where(gte(valueBetLog.matchDate, sinceDay)).limit(20000),
-    db.select().from(savedSlips).where(gte(savedSlips.createdAt, since)).limit(5000),
+    db.select().from(performanceLog).where(and(
+      gte(performanceLog.matchDate, sinceDay),
+      eq(performanceLog.isPreMatch, true),
+      isNull(performanceLog.feature),
+      inArray(performanceLog.rankingMode, [...RANKING_MODES]),
+    )).limit(20000),
+    db.select().from(valueBetLog).where(and(
+      gte(valueBetLog.matchDate, sinceDay),
+      eq(valueBetLog.isPreMatch, true),
+      inArray(valueBetLog.rankingMode, [...RANKING_MODES]),
+    )).limit(20000),
+    db.select().from(savedSlips).where(and(
+      gte(savedSlips.createdAt, since),
+      eq(savedSlips.isPreMatch, true),
+      inArray(savedSlips.rankingMode, [...RANKING_MODES]),
+    )).limit(5000),
   ]);
   // Each finished match carries up to one performance row PER ranking mode
   // (A/B/C/D), and each value bet is logged once per mode too. League-level
@@ -238,6 +251,7 @@ export function groupRecords(perfRows: Awaited<ReturnType<typeof loadWindow>>["p
   }
 
   for (const row of slipRows) {
+    if (row.isPreMatch !== true || !toMode(row.rankingMode)) continue;
     const slug = row.leagueSlug ?? "unknown";
     const a = get(slug, nameFor(row.leagueSlug, row.competitionName, row.name));
     const stake = row.stake ?? 0;
@@ -270,25 +284,23 @@ export function buildMetrics(a: Accumulator, days: number): LeagueMetrics {
   }
 
   // ── Value bets ──
-  let vbWins = 0, vbLosses = 0, vbVoids = 0, vbPending = 0, vbPnl = 0, vbStake = 0, vbStakeWeightedOdds = 0;
+  let vbWins = 0, vbLosses = 0, vbVoids = 0, vbPending = 0, vbStake = 0, vbStakeWeightedOdds = 0;
   for (const vb of a.valueBets) {
     if (vb.outcome === "won") vbWins++;
     else if (vb.outcome === "lost") vbLosses++;
     else if (vb.outcome === "void") vbVoids++;
     else vbPending++;
-    vbPnl += vb.pnl ?? 0;
     vbStake += vb.stake;
     vbStakeWeightedOdds += vb.stake * vb.odds;
     evs.push(vb.prob * vb.odds - 1);
   }
 
   // ── Slips ──
-  let slipWins = 0, slipLosses = 0, slipPending = 0, slipPnl = 0, slipStake = 0, slipStakeWeightedOdds = 0;
+  let slipWins = 0, slipLosses = 0, slipPending = 0, slipStake = 0, slipStakeWeightedOdds = 0;
   for (const s of a.slips) {
     if (s.status === "won") slipWins++;
     else if (s.status === "lost") slipLosses++;
     else slipPending++;
-    slipPnl += s.pnl ?? 0;
     slipStake += s.stake;
     slipStakeWeightedOdds += s.stake * s.odds;
   }
@@ -298,7 +310,19 @@ export function buildMetrics(a: Accumulator, days: number): LeagueMetrics {
   const totalBets = a.picks.length + a.valueBets.length + a.slips.length;
   const settledBets = totalWins + totalLosses;
   const totalStake = vbStake + slipStake;
-  const totalPnl = vbPnl + slipPnl;
+  const realizedValueBets = a.valueBets.filter((v) =>
+    v.stake > 0 && v.pnl !== null && ["won", "lost", "void"].includes(v.outcome.toLowerCase()),
+  );
+  const realizedSlips = a.slips.filter((s) =>
+    s.stake > 0 && s.pnl !== null && (s.status === "won" || s.status === "lost"),
+  );
+  const realizedRows = [
+    ...realizedValueBets.map((v) => ({ stake: v.stake, pnl: v.pnl! })),
+    ...realizedSlips.map((s) => ({ stake: s.stake, pnl: s.pnl! })),
+  ];
+  const totalPnl = realizedRows.length > 0
+    ? realizedRows.reduce((sum, row) => sum + row.pnl, 0)
+    : null;
 
   // ── Windows (relative to "now", within the requested N-day window) ──
   const now = Date.now();
@@ -311,10 +335,20 @@ export function buildMetrics(a: Accumulator, days: number): LeagueMetrics {
   const last7 = 7 * 24 * 3600_000;
   const last30 = 30 * 24 * 3600_000;
 
-  const vbPnl7 = a.valueBets.filter((v) => within(v.date, last7)).reduce((s, v) => s + (v.pnl ?? 0), 0);
-  const slipPnl7 = a.slips.filter((s) => within(s.date, last7)).reduce((s, x) => s + (x.pnl ?? 0), 0);
-  const vbPnl30 = a.valueBets.filter((v) => within(v.date, last30)).reduce((s, v) => s + (v.pnl ?? 0), 0);
-  const slipPnl30 = a.slips.filter((s) => within(s.date, last30)).reduce((s, x) => s + (x.pnl ?? 0), 0);
+  const last7PnlRows = [
+    ...realizedValueBets.filter((v) => within(v.date, last7)).map((v) => v.pnl!),
+    ...realizedSlips.filter((s) => within(s.date, last7)).map((s) => s.pnl!),
+  ];
+  const last30PnlRows = [
+    ...realizedValueBets.filter((v) => within(v.date, last30)).map((v) => v.pnl!),
+    ...realizedSlips.filter((s) => within(s.date, last30)).map((s) => s.pnl!),
+  ];
+  const last7DaysPnl = last7PnlRows.length > 0
+    ? last7PnlRows.reduce((sum, pnl) => sum + pnl, 0)
+    : null;
+  const last30DaysPnl = last30PnlRows.length > 0
+    ? last30PnlRows.reduce((sum, pnl) => sum + pnl, 0)
+    : null;
 
   const settledIn7 = (outcome: string, date: string) =>
     (outcome === "won" || outcome === "lost" || outcome === "HIT" || outcome === "MISS") && within(date, last7);
@@ -359,11 +393,11 @@ export function buildMetrics(a: Accumulator, days: number): LeagueMetrics {
     totalPending: pickPending + vbPending + slipPending,
     settledBets,
     hitRate: settledRate(totalWins, totalLosses),
-    roi: totalStake > 0 ? (totalPnl / totalStake) * 100 : null,
+    roi: totalPnl !== null && totalStake > 0 ? (totalPnl / totalStake) * 100 : null,
     totalStake,
-    totalPnl: Math.round(totalPnl * 100) / 100,
-    last7DaysPnl: Math.round((vbPnl7 + slipPnl7) * 100) / 100,
-    last30DaysPnl: Math.round((vbPnl30 + slipPnl30) * 100) / 100,
+    totalPnl: totalPnl === null ? null : Math.round(totalPnl * 100) / 100,
+    last7DaysPnl: last7DaysPnl === null ? null : Math.round(last7DaysPnl * 100) / 100,
+    last30DaysPnl: last30DaysPnl === null ? null : Math.round(last30DaysPnl * 100) / 100,
     last7DaysHitRate: last7HitRate,
     last30DaysHitRate: last30HitRate,
     averageOdds,
@@ -595,7 +629,7 @@ export async function GET(req: Request) {
       totalBets: (m) => m.totalBets,
       hitRate:   (m) => m.hitRate,
       roi:       (m) => m.roi ?? -Infinity,
-      totalPnl:  (m) => m.totalPnl,
+      totalPnl:  (m) => m.totalPnl ?? -Infinity,
     };
     const sorted = metrics.sort((x, y) => {
       const key = sortVal[sortBy] ?? sortVal.totalBets;
@@ -661,8 +695,12 @@ export async function GET(req: Request) {
 
         // ── P&L trend: daily buckets, cumulative within the window ──
         const money: Array<{ date: string; pnl: number }> = [
-          ...a.valueBets.map((v) => ({ date: v.date.slice(0, 10), pnl: v.pnl ?? 0 })),
-          ...a.slips.map((s) => ({ date: s.date.slice(0, 10), pnl: s.pnl ?? 0 })),
+          ...a.valueBets
+            .filter((v) => v.stake > 0 && v.pnl !== null && ["won", "lost", "void"].includes(v.outcome.toLowerCase()))
+            .map((v) => ({ date: v.date.slice(0, 10), pnl: v.pnl! })),
+          ...a.slips
+            .filter((s) => s.stake > 0 && s.pnl !== null && (s.status === "won" || s.status === "lost"))
+            .map((s) => ({ date: s.date.slice(0, 10), pnl: s.pnl! })),
         ];
         const byDay = new Map<string, number>();
         for (const m of money) byDay.set(m.date, (byDay.get(m.date) ?? 0) + m.pnl);

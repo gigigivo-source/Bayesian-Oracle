@@ -6,6 +6,9 @@ import { valueBetLog } from "@/db/schema";
 import { desc } from "drizzle-orm";
 import { asNumber, asRecord, roundTo } from "@/lib/data/sources/shared";
 import { requireAppAuth } from "@/lib/apiAuth";
+import { fetchScoreboard } from "@/lib/espn";
+import { canCapturePreMatchForecast } from "@/lib/performance/provenance";
+import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -175,11 +178,20 @@ export async function POST(req: Request) {
   const valueEdge = asNumber(data.valueEdge);
   const kellyStake = data.kellyStake === undefined ? 0 : asNumber(data.kellyStake);
   const stake = data.stake === undefined ? 10 : asNumber(data.stake);
+  const rawMode = typeof data.rankingMode === "string" ? data.rankingMode.trim().toUpperCase() : "";
+  const rankingMode = (ALL_RANKING_MODES as string[]).includes(rawMode) ? rawMode as RankingMode : null;
 
   if (!eventId || !leagueSlug || !match || !matchDate || !marketName || !selection) {
     return badRequest("Missing required fields");
   }
-  if (!/^\d{4}-\d{2}-\d{2}/.test(matchDate)) {
+  if (!rankingMode) return badRequest("Invalid or missing rankingMode; expected A, B, C, or D");
+  const matchDay = matchDate.slice(0, 10);
+  const parsedMatchDay = new Date(`${matchDay}T00:00:00.000Z`);
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(matchDay) ||
+    !Number.isFinite(parsedMatchDay.getTime()) ||
+    parsedMatchDay.toISOString().slice(0, 10) !== matchDay
+  ) {
     return badRequest("Invalid matchDate");
   }
   if (oracleProb === null || oracleProb < 0 || oracleProb > 1) {
@@ -204,11 +216,29 @@ export async function POST(req: Request) {
   }
 
   try {
+    // This authenticated writer accepts client data, so a client-supplied
+    // kickoff state would not prove prediction-time provenance. Confirm the
+    // exact event against the trusted scoreboard and reject closed/missing
+    // fixtures rather than logging a post-match value bet.
+    const fixtures = await fetchScoreboard(leagueSlug, matchDay.replaceAll("-", ""));
+    const fixture = fixtures.find((candidate) => candidate.id === eventId);
+    if (
+      !fixture ||
+      fixture.date.slice(0, 10) !== matchDay ||
+      !canCapturePreMatchForecast(fixture.state, fixture.date)
+    ) {
+      return Response.json(
+        { error: "Value bets can only be logged for an ESPN-confirmed fixture before kickoff." },
+        { status: 409 },
+      );
+    }
+
     await db.insert(valueBetLog).values({
-      eventId,
-      leagueSlug,
-      match,
-      matchDate,
+      eventId: fixture.id,
+      leagueSlug: fixture.leagueSlug,
+      competitionName: fixture.leagueName,
+      match: `${fixture.home.name} vs ${fixture.away.name}`,
+      matchDate: fixture.date.slice(0, 10),
       marketName,
       selection,
       oracleProb,
@@ -218,7 +248,9 @@ export async function POST(req: Request) {
       stake,
       potentialReturn,
       outcome: "pending",
-    });
+      rankingMode,
+      isPreMatch: true,
+    }).onConflictDoNothing();
     return Response.json({ ok: true });
   } catch (err) {
     return serverError("Value bet POST error:", err);

@@ -1,11 +1,8 @@
 import { db } from "@/db";
-import { performanceLog, savedSlips, dailyPicks } from "@/db/schema";
-import { and, eq, isNull } from "drizzle-orm";
+import { savedSlips, dailyPicks } from "@/db/schema";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { requireCronAuth } from "@/lib/apiAuth";
-import { fetchScoreboard, fetchSummary, type FixtureLite } from "@/lib/espn";
-import { runEngineFromReal, evaluateFinishedMatch } from "@/lib/engine";
-import { ALL_RANKING_MODES } from "@/lib/engine/selector";
-import { TOP_FEED_SLUGS } from "@/lib/leagues";
+import type { FixtureLite } from "@/lib/espn";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -52,21 +49,6 @@ function parseBoxTeams(teams: EspnTeamStats[]): Record<string, number> {
     if (typeof value === "number" && Number.isFinite(value) && value >= 0) boxscore[key] = value;
   }
   return boxscore;
-}
-
-async function fetchBoxscore(slug: string, eventId: string): Promise<Record<string, number> | null> {
-  try {
-    const res = await fetch(`${ESPN}/${slug}/summary?event=${eventId}`, {
-      next: { revalidate: 600 },
-    });
-    if (!res.ok) return null;
-    const data = await res.json() as EspnBoxscoreResponse;
-    const teams = data.boxscore?.teams;
-    if (!teams || teams.length < 2) return null;
-    return parseBoxTeams(teams);
-  } catch {
-    return null;
-  }
 }
 
 interface MatchResult {
@@ -118,107 +100,25 @@ async function fetchMatchById(slug: string, eventId: string): Promise<MatchResul
 }
 
 /**
- * Scheduled verification job — three tasks:
- *  1) Auto-log post-match Top-10 verification for recently finished matches
- *     (idempotent: skips matches already in performanceLog).
- *  2) Settle pending accumulator slips whose ALL legs have finished.
- *  3) Settle pending dailyPicks against their own finished matches.
+ * Scheduled settlement job:
+ *  1) Settle pending accumulator slips whose ALL legs have finished.
+ *  2) Settle pending dailyPicks against their own finished matches.
+ * Ranking-mode snapshots are captured before kickoff and settled by
+ * /api/cron/settle; this post-match-only route must not create new rankings.
  *
  * Trigger via GET/POST from an external cron (e.g. every 30–60 min).
  * Protect with the CRON_SECRET env var (bearer header). A production deploy
  * with no CRON_SECRET refuses every request; dev/test stays open.
  */
 async function runVerification() {
-  let matchesLogged = 0;
+  // Retained for response compatibility. This post-match-only route must not
+  // manufacture ranking forecasts after observing the result.
+  const matchesLogged = 0;
   let slipsSettled = 0;
   let dailyPicksSettled = 0;
 
-  // ── Task 1: post-match performance logging ──────────────────────────────────
-  const slugs = TOP_FEED_SLUGS.slice(0, 8);
-  const boards = await Promise.all(
-    slugs.map((s) => fetchScoreboard(s).catch(() => [] as FixtureLite[]))
-  );
-  const finished = boards
-    .flat()
-    .filter((f) => f.state === "post" && f.home.score !== null)
-    .slice(0, 20);
-
-  for (const fx of finished) {
-    try {
-      // Idempotency is per (eventId, rankingMode) — one verification row per
-      // ranking-mode match. Feature rows ('corners', 'first5') reuse eventId
-      // with their own rankingMode letter, so the read must be scoped to
-      // feature-less rows exactly like the unique index in src/db/schema.ts.
-      const existing = await db
-        .select({ rankingMode: performanceLog.rankingMode })
-        .from(performanceLog)
-        .where(and(
-          eq(performanceLog.eventId, fx.id),
-          isNull(performanceLog.feature),
-        ));
-      const haveModes = new Set(
-        existing.map((r) => (r.rankingMode ?? "B").toUpperCase() as string),
-      );
-      const missingModes = ALL_RANKING_MODES.filter((m) => !haveModes.has(m));
-      if (missingModes.length === 0) continue;
-
-      const summary  = await fetchSummary(fx.leagueSlug, fx.id);
-      const boxscore = await fetchBoxscore(fx.leagueSlug, fx.id);
-
-      for (const mode of missingModes) {
-        const prediction = runEngineFromReal(fx, summary, undefined, { rankingMode: mode });
-        evaluateFinishedMatch(fx, prediction, boxscore);
-
-        const hits    = prediction.hitCount ?? 0;
-        const misses  = prediction.top10.filter((m) => m.outcome === "MISS").length;
-        const pending = prediction.top10.filter((m) => m.outcome === "PENDING" || !m.outcome).length;
-        const evalC   = prediction.evaluatedCount ?? 0;
-
-        // The select above is a TOCTOU check: /api/cron, /api/cron/settle and
-        // /api/performance/save all write this table. The partial unique index
-        // `performance_log_event_mode_idx` (event_id, ranking_mode) WHERE
-        // feature IS NULL is the real guard — a concurrent writer that wins the
-        // race makes this insert a no-op instead of a duplicate row that would
-        // double-count the match in every accuracy dashboard.
-        const inserted = await db.insert(performanceLog).values({
-          eventId:    fx.id,
-          matchLabel: `${fx.home.name} vs ${fx.away.name}`,
-          homeTeam:   fx.home.name,
-          awayTeam:   fx.away.name,
-          league:     fx.leagueName,
-          leagueSlug: fx.leagueSlug,
-          competitionName: fx.leagueName,
-          matchDate:  fx.date.slice(0, 10),
-          homeScore:  Number(fx.home.score) || 0,
-          awayScore:  Number(fx.away.score) || 0,
-          totalPicks: prediction.top10.length,
-          hits,
-          misses,
-          pending,
-          accuracy: evalC > 0 ? hits / evalC : 0,
-          top10Detail: prediction.top10.map((m) => {
-            const odds = m.marketOdds ?? m.fairOdds ?? null;
-            return {
-              name:      m.name,
-              selection: m.selection,
-              hitRate:   m.hitRate,
-              outcome:   m.outcome,
-              family:    m.family,
-              reason:    m.reason,
-              odds,
-              ev:        odds !== null ? Math.round((m.hitRate * odds - 1) * 1000) / 1000 : null,
-              factors:   m.factors ?? null,
-            };
-          }),
-          rankingMode: mode,
-        }).onConflictDoNothing().returning({ id: performanceLog.id });
-        // A no-op insert means another writer already logged this mode.
-        if (inserted.length > 0) matchesLogged++;
-      }
-    } catch {
-      // skip individual failed match — keep the job running
-    }
-  }
+  // A/B/C/D rows are captured before kickoff and refreshed by
+  // /api/cron/settle from their stored pick details.
 
   // ── Task 2: settle pending accumulator slips ────────────────────────────────
   const matchCache = new Map<string, MatchResult | null>();
@@ -243,6 +143,7 @@ async function runVerification() {
         marketName?: string;
         selection?: string;
       };
+      if (!Array.isArray(slip.picks) || slip.picks.length === 0) continue;
       const picks = slip.picks as PickShape[];
       let allSettled = true;
       let allHit     = true;
@@ -272,11 +173,23 @@ async function runVerification() {
       }
 
       if (allSettled) {
-        await db
+        const stakeSnapshot = slip.stake === null
+          ? isNull(savedSlips.stake)
+          : eq(savedSlips.stake, slip.stake);
+        const updated = await db
           .update(savedSlips)
           .set({ status: allHit ? "won" : "lost" })
-          .where(eq(savedSlips.id, slip.id));
-        slipsSettled++;
+          .where(and(
+            eq(savedSlips.id, slip.id),
+            eq(savedSlips.status, "pending"),
+            eq(savedSlips.name, slip.name),
+            eq(savedSlips.slipType, slip.slipType),
+            eq(savedSlips.combinedOdds, slip.combinedOdds),
+            stakeSnapshot,
+            sql`${savedSlips.picks} = ${JSON.stringify(slip.picks)}::jsonb`,
+          ))
+          .returning({ id: savedSlips.id });
+        if (updated[0]) slipsSettled++;
       }
     }
   } catch {
@@ -305,7 +218,10 @@ async function runVerification() {
       } as unknown as FixtureLite;
 
       type DailyPickEntry = { name: string; selection: string; hitRate: number; outcome: string };
-      const picks = dp.picks as DailyPickEntry[];
+      const expectedPicks = JSON.stringify(dp.picks);
+      const picks = Array.isArray(dp.picks)
+        ? (dp.picks as DailyPickEntry[]).map((pick) => ({ ...pick }))
+        : [];
       let hits = 0, misses = 0, pending = 0;
 
       for (const p of picks) {
@@ -316,7 +232,13 @@ async function runVerification() {
         else pending++;
       }
 
-      await db
+      const eventSnapshot = dp.eventId === null
+        ? isNull(dailyPicks.eventId)
+        : eq(dailyPicks.eventId, dp.eventId);
+      const leagueSnapshot = dp.leagueSlug === null
+        ? isNull(dailyPicks.leagueSlug)
+        : eq(dailyPicks.leagueSlug, dp.leagueSlug);
+      const updated = await db
         .update(dailyPicks)
         .set({
           picks,
@@ -325,9 +247,22 @@ async function runVerification() {
           pending,
           status: pending === 0 ? "settled" : "pending",
         })
-        .where(eq(dailyPicks.id, dp.id));
+        .where(and(
+          eq(dailyPicks.id, dp.id),
+          eq(dailyPicks.status, "pending"),
+          eq(dailyPicks.pickDate, dp.pickDate),
+          eq(dailyPicks.match, dp.match),
+          eq(dailyPicks.league, dp.league),
+          eventSnapshot,
+          leagueSnapshot,
+          eq(dailyPicks.hits, dp.hits),
+          eq(dailyPicks.misses, dp.misses),
+          eq(dailyPicks.pending, dp.pending),
+          sql`${dailyPicks.picks} = ${expectedPicks}::jsonb`,
+        ))
+        .returning({ id: dailyPicks.id });
 
-      if (pending === 0) dailyPicksSettled++;
+      if (pending === 0 && updated[0]) dailyPicksSettled++;
     }
   } catch {
     // best-effort
@@ -337,7 +272,6 @@ async function runVerification() {
     matchesLogged,
     slipsSettled,
     dailyPicksSettled,
-    finishedScanned: finished.length,
   };
 }
 

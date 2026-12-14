@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { savedSlips } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
 import { requireSchedulerAuth } from "@/lib/apiAuth";
@@ -43,6 +43,7 @@ export async function POST(request: Request) {
     let verified = 0;
 
     for (const slip of pending) {
+      if (!Array.isArray(slip.picks) || slip.picks.length === 0) continue;
       const picks = slip.picks as Array<{
         matchLabel:  string;
         marketName?: string;
@@ -70,11 +71,23 @@ export async function POST(request: Request) {
       }
 
       if (allSettled) {
-        await db
+        const stakeSnapshot = slip.stake === null
+          ? isNull(savedSlips.stake)
+          : eq(savedSlips.stake, slip.stake);
+        const updated = await db
           .update(savedSlips)
           .set({ status: allHit ? "won" : "lost" })
-          .where(eq(savedSlips.id, slip.id));
-        verified++;
+          .where(and(
+            eq(savedSlips.id, slip.id),
+            eq(savedSlips.status, "pending"),
+            eq(savedSlips.name, slip.name),
+            eq(savedSlips.slipType, slip.slipType),
+            eq(savedSlips.combinedOdds, slip.combinedOdds),
+            stakeSnapshot,
+            sql`${savedSlips.picks} = ${JSON.stringify(slip.picks)}::jsonb`,
+          ))
+          .returning({ id: savedSlips.id });
+        if (updated[0]) verified++;
       }
     }
 

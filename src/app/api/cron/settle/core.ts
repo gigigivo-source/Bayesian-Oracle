@@ -28,7 +28,7 @@
 
 import { db } from "@/db";
 import { dailyPicks, performanceLog, savedSlips, valueBetLog, vaTickets } from "@/db/schema";
-import { and, count, eq, isNull, isNotNull, gt, lte } from "drizzle-orm";
+import { and, count, eq, isNull, isNotNull, gt, lte, sql } from "drizzle-orm";
 import { requireCronAuth } from "@/lib/apiAuth";
 import { settleVaTickets } from "@/lib/va/settlement";
 import { runSettlementEngine, settlementStatusLabel } from "@/lib/settlement/engine";
@@ -60,6 +60,7 @@ import {
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
 import { captureError } from "@/lib/monitoring";
 import { evaluateFinishedMatch } from "@/lib/engine";
+import { toMode } from "@/lib/performance/modeAnalytics";
 import { runOracleWithStandings } from "@/lib/engine/oracle";
 import type { RankingMode } from "@/lib/engine/selector";
 import { LEAGUE_MAP } from "@/lib/leagues";
@@ -276,7 +277,7 @@ export async function voidAbandonedPendingRows(
     );
     const detail = Array.isArray(row.top10Detail) ? (row.top10Detail as unknown[]) : [];
     try {
-      await db
+      const changed = await db
         .update(performanceLog)
         .set({
           outcome: "VOID",
@@ -296,9 +297,14 @@ export async function voidAbandonedPendingRows(
             },
           ],
         })
-        .where(
-          and(eq(performanceLog.id, row.id), eq(performanceLog.outcome, "pending")),
-        );
+        .where(and(
+          eq(performanceLog.id, row.id),
+          eq(performanceLog.outcome, "pending"),
+          eq(performanceLog.pending, row.pending),
+          sql`${performanceLog.top10Detail} = ${JSON.stringify(row.top10Detail)}::jsonb`,
+        ))
+        .returning({ id: performanceLog.id });
+      if (!changed[0]) continue;
       tallies.voided++;
       console.warn(
         `[Settle][watchdog] VOIDED ${row.matchLabel} — ${row.market ?? "unknown market"} ` +
@@ -351,10 +357,19 @@ export async function backfillStalePerformanceOutcomes(
     try {
       // Guarded write: only stamp rows still 'pending' so a concurrent run
       // can never settle the same row twice.
-      await db
+      const changed = await db
         .update(performanceLog)
         .set({ outcome })
-        .where(and(eq(performanceLog.id, row.id), eq(performanceLog.outcome, "pending")));
+        .where(and(
+          eq(performanceLog.id, row.id),
+          eq(performanceLog.outcome, "pending"),
+          eq(performanceLog.pending, 0),
+          eq(performanceLog.hits, row.hits),
+          eq(performanceLog.misses, row.misses),
+          sql`${performanceLog.top10Detail} = ${JSON.stringify(row.top10Detail)}::jsonb`,
+        ))
+        .returning({ id: performanceLog.id });
+      if (!changed[0]) continue;
       tallies.stamped++;
       tallies[outcome]++;
     } catch (err) {
@@ -452,9 +467,32 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
   }
 
   for (const row of rows) {
+    // Feature products use their dedicated resolver and are never ranked A/B/C/D;
+    // the refresh's generic evaluator uses B only to reconstruct market metadata.
+    // Regular ranking rows must carry an explicit known A/B/C/D mode.
+    const rankingMode = row.feature != null ? "B" : toMode(row.rankingMode);
+    if (!rankingMode) {
+      console.warn(
+        `[Settle][refresh] Skipped ${row.matchLabel} (event ${row.eventId}) — ` +
+        `unknown ranking mode ${JSON.stringify(row.rankingMode)}.`,
+      );
+      continue;
+    }
+
     try {
       console.log(`[Settle][refresh] Fetching result for ${row.matchLabel} (event ${row.eventId})`);
       const lookedUp = resultsProvider?.find(row.eventId, row.matchLabel);
+
+      // Pre-match snapshots store 0 only because the legacy schema requires an
+      // integer before kickoff. Never treat that placeholder as a final 0-0 if
+      // the result provider cannot supply the actual completed result.
+      if (row.isPreMatch && !lookedUp) {
+        console.log(
+          `[Settle][refresh] Waiting for a real result for ${row.matchLabel} (event ${row.eventId}); ` +
+          "pre-match score placeholders are not settlement evidence.",
+        );
+        continue;
+      }
 
       // Prefer the row's own fixture; fall back to one rebuilt from the
       // summary-first result when the row carries no usable leagueSlug. Either
@@ -468,7 +506,6 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
         );
         continue;
       }
-      const rankingMode = (row.rankingMode as RankingMode) || "B";
       const pred = await runOracleWithStandings(fx, { rankingMode });
       if (!pred) {
         console.log(
@@ -533,6 +570,7 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
       const graceElapsed = statsGraceElapsed(matchResult);
       const newlyResolved: string[] = [];
       let voidedHere = 0;
+      const rowTallies = { win: 0, loss: 0, push: 0 };
       const detail = (row.top10Detail as Array<{ name: string; selection: string; outcome?: string }>)
         .map((p) => {
           const previous = p.outcome ?? "PENDING";
@@ -551,9 +589,9 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
           }
           if (outcome !== previous) {
             newlyResolved.push(`${p.name}: ${performanceStatusLabel(outcome)}`);
-            if (outcome === "HIT") result.win++;
-            else if (outcome === "MISS") result.loss++;
-            else if (outcome === "PUSH") result.push++;
+            if (outcome === "HIT") rowTallies.win++;
+            else if (outcome === "MISS") rowTallies.loss++;
+            else if (outcome === "PUSH") rowTallies.push++;
           }
           return { ...p, outcome };
         });
@@ -570,15 +608,35 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
       const stampOutcome =
         rowOutcome && (row.outcome ?? "pending") === "pending" ? { outcome: rowOutcome } : {};
 
-      await db.update(performanceLog).set({
+      const updated = await db.update(performanceLog).set({
         top10Detail: detail,
         hits, misses, pending,
+        homeScore: matchResult.homeScore,
+        awayScore: matchResult.awayScore,
         accuracy: decided > 0 ? hits / decided : row.accuracy,
         ...stampOutcome,
-      }).where(eq(performanceLog.id, row.id));
+      }).where(and(
+        eq(performanceLog.id, row.id),
+        gt(performanceLog.pending, 0),
+        // The provider calls above may take minutes. Compare the complete JSON
+        // snapshot as well as pending>0 so a concurrent resolver's detail edits
+        // cannot be overwritten by this stale selection.
+        sql`${performanceLog.top10Detail} = ${JSON.stringify(row.top10Detail)}::jsonb`,
+      )).returning({ id: performanceLog.id });
+      if (!updated[0]) {
+        console.info(
+          `[Settle][refresh] Skipped write for ${row.matchLabel} (event ${row.eventId}); ` +
+          "the row changed or settled during the provider lookup.",
+        );
+        continue;
+      }
+
       const resolved = Math.max(0, row.pending - pending);
       result.resolved += resolved;
       result.voided += voidedHere;
+      result.win += rowTallies.win;
+      result.loss += rowTallies.loss;
+      result.push += rowTallies.push;
       if (newlyResolved.length > 0) {
         result.matches++;
         // Per-market settlement log (Part 4).
@@ -1264,6 +1322,12 @@ export async function settleFeaturePicks(force = false): Promise<FeatureSettlePa
           const previousDetail = Array.isArray(pick.top10Detail)
             ? (pick.top10Detail as Array<Record<string, unknown>>)
             : [];
+          const marketSnapshot = pick.market === null
+            ? isNull(performanceLog.market)
+            : eq(performanceLog.market, pick.market);
+          const selectionSnapshot = pick.selection === null
+            ? isNull(performanceLog.selection)
+            : eq(performanceLog.selection, pick.selection);
           const changed = await db
             .update(performanceLog)
             .set({
@@ -1281,7 +1345,15 @@ export async function settleFeaturePicks(force = false): Promise<FeatureSettlePa
                   : entry,
               ),
             })
-            .where(and(eq(performanceLog.id, pick.id), eq(performanceLog.outcome, "pending")))
+            .where(and(
+              eq(performanceLog.id, pick.id),
+              eq(performanceLog.outcome, "pending"),
+              eq(performanceLog.feature, pick.feature),
+              eq(performanceLog.pending, pick.pending),
+              marketSnapshot,
+              selectionSnapshot,
+              sql`${performanceLog.top10Detail} = ${JSON.stringify(pick.top10Detail)}::jsonb`,
+            ))
             .returning({ id: performanceLog.id });
 
           if (!changed[0]) {

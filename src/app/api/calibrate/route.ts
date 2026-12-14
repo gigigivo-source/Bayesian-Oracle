@@ -1,12 +1,14 @@
 // ĞIGI GIVØ — Self-tuning calibration endpoint.
-// Reads the last 90 days of performance_log records, computes real hit rates
-// per market family, and returns calibration coefficients.
+// Reads the last 90 days of trusted pre-match snapshots, one canonical ranking
+// row per physical match, computes hit rates per market family, and returns
+// calibration coefficients.
 // These are displayed in the Performance tab and can be used to update
 // calibration.ts coefficients continuously.
 
 import { db } from "@/db";
 import { performanceLog } from "@/db/schema";
-import { gte } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull } from "drizzle-orm";
+import { dedupeMatchRows, RANKING_MODES } from "@/lib/performance/modeAnalytics";
 
 export const dynamic = "force-dynamic";
 
@@ -22,17 +24,29 @@ export async function GET() {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - 90);
 
-    const records = await db
+    const rawRecords = await db
       .select()
       .from(performanceLog)
-      .where(gte(performanceLog.createdAt, cutoff))
-      .limit(500);
+      .where(and(
+        gte(performanceLog.createdAt, cutoff),
+        eq(performanceLog.isPreMatch, true),
+        isNull(performanceLog.feature),
+        inArray(performanceLog.rankingMode, [...RANKING_MODES]),
+      ))
+      .orderBy(desc(performanceLog.createdAt))
+      // The same physical match can have four ranking-mode rows. Read enough
+      // to retain up to 500 canonical matches after deduplication.
+      .limit(2_000);
+    const records = dedupeMatchRows(rawRecords).slice(0, 500);
 
     if (records.length === 0) {
       return Response.json({ message: "No data yet — run matches first", families: [], overall: null });
     }
 
-    // Aggregate hit/miss by market family and by market name prefix
+    // Calibration coefficients are shared across ranking modes, so count each
+    // physical match once (canonical B where available) rather than treating
+    // its A/B/C/D snapshots as independent outcomes.
+    // Aggregate hit/miss by market family and by market name prefix.
     const familyStats: Record<string, { hits: number; misses: number }> = {};
     const nameStats:   Record<string, { hits: number; misses: number }> = {};
 

@@ -4,10 +4,10 @@ import { findValueBets, type BookmakerOdds } from "@/lib/engine/value";
 import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 import { db } from "@/db";
 import { savedSlips } from "@/db/schema";
-import { eq } from "drizzle-orm";
 import { cacheKeyFromUrl, createTtlCache } from "@/lib/ttlCache";
 import { recordProviderFailure, recordProviderSuccess } from "@/lib/providerScore";
 import { captureError } from "@/lib/monitoring";
+import { canCapturePreMatchForecast } from "@/lib/performance/provenance";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -109,7 +109,7 @@ async function loadUpcomingFixtures(origin: string): Promise<FixtureLite[]> {
   );
   return results
     .flat()
-    .filter((f) => f.state === "pre")
+    .filter((f) => canCapturePreMatchForecast(f.state, f.date))
     .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
     .slice(0, 30);
 }
@@ -135,7 +135,7 @@ async function fetchOwnFixturesFeed(origin: string): Promise<FixtureLite[]> {
     });
     if (!res.ok) return [];
     const data = (await res.json()) as { upcoming?: FixtureLite[] };
-    const upcoming = (data.upcoming ?? []).filter((f) => f.state === "pre");
+    const upcoming = (data.upcoming ?? []).filter((f) => canCapturePreMatchForecast(f.state, f.date));
     if (upcoming.length > 0) {
       recordProviderSuccess("FixtureFeed", Date.now() - startedAt);
     }
@@ -169,10 +169,12 @@ export async function GET(req: Request) {
 
   // Ranking mode: ?ranking=A|B|C|D — the engine run AND the persisted slips
   // are stamped with this mode (defaults to B, the historical default).
-  const qMode = searchParams.get("ranking")?.toUpperCase() ?? "";
-  const rankingMode: RankingMode = (ALL_RANKING_MODES as string[]).includes(qMode)
-    ? (qMode as RankingMode)
-    : "B";
+  const qModeRaw = searchParams.get("ranking");
+  const qMode = qModeRaw?.trim().toUpperCase() ?? "";
+  if (qModeRaw !== null && !(ALL_RANKING_MODES as string[]).includes(qMode)) {
+    return Response.json({ error: "Unknown ranking mode; expected A, B, C, or D." }, { status: 400 });
+  }
+  const rankingMode: RankingMode = qModeRaw === null ? "B" : qMode as RankingMode;
 
   const upcoming = await loadUpcomingFixtures(new URL(req.url).origin);
 
@@ -329,14 +331,11 @@ export async function GET(req: Request) {
     for (const a of accumulators) {
       try {
         const stampedName = `${a.name} · ${today}`;
-        const existing = await db
-          .select({ id: savedSlips.id })
-          .from(savedSlips)
-          .where(eq(savedSlips.name, stampedName))
-          .limit(1);
-        if (existing[0]) continue; // already tracked today
+        const trackingKey = `accumulator:${today}:${rankingMode}:${a.type}:${a.name}`;
         await db.insert(savedSlips).values({
           name: stampedName,
+          trackingKey,
+          isPreMatch: true,
           slipType: a.type,
           picks: a.picks,
           combinedOdds: a.combinedOdds,
@@ -344,7 +343,7 @@ export async function GET(req: Request) {
           stake: 10,
           status: "pending",
           rankingMode,
-        });
+        }).onConflictDoNothing();
       } catch (err) {
         // This catch used to discard the failure entirely, which created a
         // divergence that is invisible from the API response: the slip was
