@@ -19,7 +19,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const espnJson = vi.hoisted(() =>
-  vi.fn(async (_url?: string): Promise<unknown> => null),
+  vi.fn(async (_url?: string, _options?: { forceRefresh?: boolean }): Promise<unknown> => null),
 );
 vi.mock("@/lib/httpClient", () => ({ resilientJson: espnJson }));
 
@@ -124,6 +124,18 @@ describe("buildTeamStatProfile — minimum-sample & look-back policy", () => {
     expect(profile!.samples).toBe(1);
     expect(profile!.corners).toEqual({ mean: 6, std: 0, n: 1 });
     expect(profile!.cards).toEqual({ mean: 3, std: 0, n: 1 }); // 2 yellow + 1 red
+  });
+
+  it("passes an explicit refresh through team lookup, schedules, and boxscores", async () => {
+    stubEspn({
+      "ev-1": boxscoreResponse([{ name: "wonCorners", displayValue: "6" }]),
+    });
+
+    const profile = await buildTeamStatProfile("Arsenal", "eng.1", undefined, true);
+
+    expect(profile).not.toBeNull();
+    expect(espnJson.mock.calls.length).toBeGreaterThan(0);
+    expect(espnJson.mock.calls.every(([, options]) => options?.forceRefresh === true)).toBe(true);
   });
 
   it("keeps omitted statistics missing instead of adding them as zero samples", async () => {

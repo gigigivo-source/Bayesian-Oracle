@@ -842,8 +842,11 @@ export async function fetchOracleStats(
     const cached = peekOracleStats(match, options);
     if (cached) return cached;
   }
+  // A forced request skips completed results above, but still joins active
+  // provider work for this fixture. That work is already a live source lookup;
+  // starting another copy would duplicate fan-out and quota usage.
   const existing = cacheEnabled ? inFlight.get(cacheKey) : undefined;
-  if (existing && !options.force) return cloneResult(await existing, false);
+  if (existing) return cloneResult(await existing, false);
 
   const pending = runOracleStatsAsk(match, cacheKey, options).finally(() => {
     if (inFlight.get(cacheKey) === pending) inFlight.delete(cacheKey);

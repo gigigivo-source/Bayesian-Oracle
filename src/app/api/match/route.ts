@@ -497,7 +497,7 @@ function finiteLambda(value: unknown, fallback: number): number {
   return fallback;
 }
 
-const TOP10_UNAVAILABLE_REASON = "No reliable prediction available — data quality insufficient.";
+const TOP10_UNAVAILABLE_REASON = "Provider-backed evidence is below the Top-10 threshold.";
 
 /**
  * Match OUTCOMES that cannot exist before kickoff. Including them in the
@@ -987,6 +987,7 @@ async function handlePost(req: Request): Promise<Response> {
   }
   const isAll = rankingRequest === "all";
   const rankingMode: RankingMode = isAll ? "B" : rankingRequest;
+  const forceSourceRefresh = new URL(req.url).searchParams.get("refresh") === "1";
 
   let fixture: FixtureLite;
   try {
@@ -1035,9 +1036,13 @@ async function handlePost(req: Request): Promise<Response> {
   // ── Run the engine for one (single mode) or four (all) ranking modes ────────
   const modes: RankingMode[] = isAll ? ['A', 'B', 'C', 'D'] : [rankingMode];
   // Share one bounded, field-aware source walk across all ranking variants.
-  // The profile cache and the canonical provider lifecycle are each consulted
-  // once per fixture request, not once per ranking mode.
-  const engineInputs = await loadRealEngineInputs(fixture);
+  // The profile cache and canonical provider lifecycle are each consulted once
+  // per fixture. Explicit Refresh All bypasses the canonical result cache,
+  // persistent mesh-profile cache, and shared HTTP response caches so a stale
+  // partial response does not hide newly available source fields.
+  const engineInputs = await loadRealEngineInputs(fixture, undefined, {
+    forceRefresh: forceSourceRefresh,
+  });
   const predictions = new Map<RankingMode, EngineResult>();
   for (const mode of modes) {
     const prediction = await runEngineForMode(fixture, summary, liveStats, mode, engineInputs);

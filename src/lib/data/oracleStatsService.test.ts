@@ -72,6 +72,7 @@ vi.mock("./sources", () => {
 import {
   canonicalIdentityForStatsQuery,
   fetchOracleStats,
+  ORACLE_TEAM_METRIC_FIELDS,
   oracleOrchestrator,
   oracleSourcePriority,
   oracleStatsCacheKey,
@@ -79,6 +80,7 @@ import {
   resetOracleStatsServiceForTests,
   type OracleStatsProviderAdapter,
 } from "./oracleStatsService";
+import type { OracleVersionedResult } from "./oracleOrchestrator";
 import type { MatchStatsQuery } from "./types";
 
 const QUERY: MatchStatsQuery = {
@@ -187,8 +189,47 @@ describe("oracleStatsService production compatibility path", () => {
     expect(await fetchOracleStats(QUERY, { priority: ["Understat"] })).toMatchObject({ from_cache: true });
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(requestsAfterFetch);
 
+    const refreshed = await fetchOracleStats(QUERY, {
+      priority: ["Understat"],
+      force: true,
+      global_deadline_ms: 500,
+    });
+    expect(refreshed.from_cache).toBe(false);
+    expect(refreshed.stats?.metadata.sources).toEqual(["Understat"]);
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(requestsAfterFetch + 2);
+
     if (cached?.stats) cached.stats.home.xg = 999;
     expect(peekOracleStats(QUERY, { priority: ["Understat"] })?.stats?.home.xg).toBe(1.8);
+  });
+
+  it("joins an active provider walk when a forced refresh arrives", async () => {
+    const askSpy = vi.spyOn(oracleOrchestrator, "ask");
+    let resolveCompletion!: (result: OracleVersionedResult) => void;
+    const completion = new Promise<OracleVersionedResult>((resolve) => {
+      resolveCompletion = resolve;
+    });
+    askSpy.mockReturnValue({ initial: completion, completion });
+
+    const first = fetchOracleStats(QUERY, { global_deadline_ms: 500 });
+    expect(askSpy).toHaveBeenCalledTimes(1);
+
+    const forced = fetchOracleStats(QUERY, { force: true, global_deadline_ms: 500 });
+    expect(askSpy).toHaveBeenCalledTimes(1);
+
+    resolveCompletion({
+      version: 2,
+      fixture: canonicalIdentityForStatsQuery(QUERY),
+      requested_fields: ORACLE_TEAM_METRIC_FIELDS,
+      fields: {},
+      initial_deadline_expired: false,
+      circuit_breakers: {},
+      produced_at_ms: Date.now(),
+    } as OracleVersionedResult);
+
+    const [firstResult, forcedResult] = await Promise.all([first, forced]);
+    expect(firstResult.from_cache).toBe(false);
+    expect(forcedResult.from_cache).toBe(false);
+    expect(askSpy).toHaveBeenCalledTimes(1);
   });
 
   it("falls back to database-backed Academy goals after live sources fail", async () => {

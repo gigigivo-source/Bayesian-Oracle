@@ -462,10 +462,24 @@ function Top10PredictionBanner({
           />
         ) : (
           <div className="m-3 rounded-lg border border-slate-700/70 bg-slate-950/35 p-4 text-center">
-            <div className="font-semibold text-slate-300">No reliable prediction available — data quality insufficient.</div>
-            <div className="mt-1 font-mono text-[10px] leading-relaxed text-slate-500">
+            <div className="font-semibold text-slate-300">
+              {criteria.dataQuality !== null && criteria.dataQuality !== "Real"
+                ? "Top-10 criteria withheld — source evidence is below the reliability threshold."
+                : "No Top-10 criteria prediction passed the selector gates."}
+            </div>
+            <div className="mt-1 font-mono text-[10px] leading-relaxed text-slate-400">
               {criteria.reason ?? "The Top 10 gates did not produce a reliable outcome."}
             </div>
+            {criteria.dataQuality !== null && criteria.dataQuality !== "Real" ? (
+              <div className="mt-2 text-[10px] leading-relaxed text-slate-500">
+                Expected-goals λ values in the stats panel are model forecasts, not provider-reported xG. Use Refresh All to retry the provider lookup; missing source data will not be inferred.
+              </div>
+            ) : null}
+            {monteCarlo ? (
+              <div className="mt-2 text-[10px] leading-relaxed text-cyan-200/80">
+                Monte Carlo below is a separate {monteCarlo.dataQuality.toLowerCase()} model estimate, not a source-qualified Top-10 recommendation.
+              </div>
+            ) : null}
           </div>
         )}
       </section>
@@ -645,8 +659,10 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
 
     setLoading(true);
     setError(null);
-    fetch(`/api/match?ranking=all`, {
+    const refreshQuery = forceRefresh ? "&refresh=1" : "";
+    fetch(`/api/match?ranking=all${refreshQuery}`, {
       method: "POST",
+      cache: "no-store",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fixture: fx }),
     })
@@ -762,7 +778,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           <button
             type="button"
             onClick={() => loadRankings(fixture, true)}
-            title="Force a fresh ?ranking=all request and update the cache"
+            title="Re-run provider stats; bypass the stats-result and team-profile caches"
             className={`${IX_BASE} w-full sm:w-auto sm:ml-auto inline-flex items-center justify-center gap-1 rounded-full border border-slate-600 bg-slate-800 px-3 py-2 text-[11px] font-bold uppercase tracking-wider text-slate-200 hover:bg-slate-700`}
           >
             🔄 Refresh All
@@ -899,7 +915,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               <Section
                 id="sec-deep-stats"
                 title="DEEP STATISTICAL VECTOR"
-                subtitle="Raw per-90 metrics & de-vigged bookmaker probabilities used to generate market hit-rates"
+                subtitle="Provider-attributed observations are distinguished from model forecasts and market-derived values"
               >
                 <DeepStatsDashboard
                   stats={result.deepStats}
@@ -1311,8 +1327,8 @@ function RankingDebugPanel({
   const cachedAt = cached ? formatUtcTime(cached.timestamp) : null;
   const sourceLabel =
     dataSource === "cache" && cachedAt
-      ? `Source: cache (cached at ${cachedAt})`
-      : "Source: API (fresh)";
+      ? `Ranking payload: browser cache (cached at ${cachedAt})`
+      : "Ranking payload: API response";
 
   const colClass: Record<RankingMode, string> = {
     A: "bg-amber-500/20 border-amber-400/40",
@@ -1560,6 +1576,13 @@ export function deepStatCellInfo(
 function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVector; homeName: string; awayName: string }) {
   const provenance = stats.provenance;
   const advanced = provenance?.advancedEvidence;
+  const lookup = provenance?.statsLookup;
+  const lookupFields = [
+    ["team_xG", "Team xG"],
+    ["team_xGA", "Team xGA"],
+    ["goals_scored", "Goals scored"],
+    ["goals_conceded", "Goals conceded"],
+  ] as const;
   const rankStatus = provenance?.status ?? "rank-only";
   const statusLabel = rankStatus === "qualified"
     ? "BETTING-QUALIFIED"
@@ -1609,10 +1632,35 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
                 : "Partial source evidence may be used for ranking display only. This match is not betting-qualified."}
         </p>
         {provenance?.reason ? <p className="mt-1 text-[10px] leading-relaxed opacity-75">{provenance.reason}</p> : null}
-        {provenance?.statsLookup?.status === "deferred" ? (
+        {lookup?.status === "deferred" ? (
           <p className="mt-1 text-[10px] leading-relaxed text-amber-200/90">
-            Provider status: pending — {provenance.statsLookup.reason ?? "eligible source attempts remain"}
+            Provider status: pending — {lookup.reason ?? "eligible source attempts remain"}
           </p>
+        ) : null}
+        {lookup ? (
+          <details className="mt-2 rounded-md border border-slate-700/80 bg-slate-950/25 px-2 py-1.5 text-[10px]">
+            <summary className="cursor-pointer font-semibold text-slate-300">
+              Provider lookup details: {lookup.status}{lookup.fromCache === true ? " · cached" : lookup.fromCache === false ? " · fresh lookup" : ""}
+            </summary>
+            <div className="mt-2 space-y-1 leading-relaxed text-slate-400">
+              <div>Attempted: {lookup.sourcesAttempted.length ? lookup.sourcesAttempted.join(", ") : "No completed provider attempts recorded."}</div>
+              <div>Contributed: {lookup.sourcesContributed.length ? lookup.sourcesContributed.join(", ") : "No canonical provider fields contributed."}</div>
+              <div className="grid gap-x-3 sm:grid-cols-2">
+                {lookupFields.map(([field, label]) => {
+                  const status = lookup.fieldStatuses[field] ?? "not returned";
+                  const pending = lookup.fieldPendingSources?.[field] ?? [];
+                  const reason = lookup.fieldReasons?.[field];
+                  return (
+                    <div key={field}>
+                      <span className="text-slate-300">{label}:</span> {status}
+                      {pending.length ? ` · pending ${pending.join(", ")}` : ""}
+                      {reason ? ` · ${reason}` : ""}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </details>
         ) : null}
       </div>
 

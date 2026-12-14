@@ -25,8 +25,17 @@ function fdKey(): string {
   return process.env.FOOTBALL_DATA_KEY ?? "";
 }
 
-async function j<T>(url: string, headers: Record<string, string> = {}): Promise<T | null> {
-  return resilientJson<T>(url, { headers, revalidate: 3600, cacheTtlMs: 3600 * 1000 });
+async function j<T>(
+  url: string,
+  headers: Record<string, string> = {},
+  forceRefresh = false,
+): Promise<T | null> {
+  return resilientJson<T>(url, {
+    headers,
+    revalidate: 3600,
+    cacheTtlMs: 3600 * 1000,
+    forceRefresh,
+  });
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -82,11 +91,14 @@ interface EspnCoreStats {
 async function espnCoreSeasonStats(
   leagueSlug: string,
   teamId: string,
+  forceRefresh = false,
 ): Promise<ProviderStat | null> {
   const yr = new Date().getFullYear();
   for (const season of [yr, yr - 1]) {
     const d = await j<EspnCoreStats>(
       `${ESPN_CORE}/leagues/${leagueSlug}/seasons/${season}/types/1/teams/${teamId}/statistics/0`,
+      {},
+      forceRefresh,
     );
     const cats = d?.splits?.categories;
     if (!cats) continue;
@@ -120,9 +132,12 @@ interface TsdbTeam {
 
 async function tsdbResolve(
   teamName: string,
+  forceRefresh = false,
 ): Promise<{ tsdbId?: string; espnId?: string } | null> {
   const d = await j<TsdbTeam>(
     `${TSDB}/searchteams.php?t=${encodeURIComponent(teamName)}`,
+    {},
+    forceRefresh,
   );
   const t = d?.teams?.[0];
   if (!t) return null;
@@ -156,20 +171,21 @@ export async function buildMeshProfile(
   teamName:   string,
   leagueSlug: string,
   beforeDate?: string,
+  forceRefresh = false,
 ): Promise<MeshProfile | null> {
   // Provider 1: ESPN per-match boxscore distributions (primary).
-  const base = await buildTeamStatProfile(teamName, leagueSlug, beforeDate).catch(() => null);
+  const base = await buildTeamStatProfile(teamName, leagueSlug, beforeDate, forceRefresh).catch(() => null);
 
   // TheSportsDB may resolve an ESPN team ID, but it does not supply numeric
   // profile statistics on this path and is not reported as a data contributor.
-  const ids = await tsdbResolve(teamName).catch(() => null);
+  const ids = await tsdbResolve(teamName, forceRefresh).catch(() => null);
 
   // Provider 2: ESPN Core season aggregates (second independent ESPN signal).
   const espnId = base?.teamId ?? ids?.espnId;
   let core: ProviderStat | null = null;
   // Current season aggregates cannot be reconstructed as of a past cutoff.
   if (espnId && beforeDate === undefined) {
-    core = await espnCoreSeasonStats(leagueSlug, espnId).catch(() => null);
+    core = await espnCoreSeasonStats(leagueSlug, espnId, forceRefresh).catch(() => null);
   }
 
   if (!base && !core) return null;
@@ -240,6 +256,7 @@ export async function getCachedMeshProfile(
   teamName:   string,
   leagueSlug: string,
   beforeDate?: string,
+  forceRefresh = false,
 ): Promise<MeshProfile | null> {
   // The persistent profile cache is optional. Without DATABASE_URL the old
   // module-level connection throw made this whole module fail to load; keep the
@@ -249,27 +266,29 @@ export async function getCachedMeshProfile(
 
   // Current cache entries are not point-in-time snapshots. Never read or
   // overwrite them for a cutoff request.
-  if (beforeDate !== undefined) return buildMeshProfile(teamName, leagueSlug, beforeDate);
+  if (beforeDate !== undefined) return buildMeshProfile(teamName, leagueSlug, beforeDate, forceRefresh);
   const key = `${leagueSlug}|${teamName}`.toLowerCase().trim();
 
-  // 1. Try cache.
-  try {
-    const rows = await db
-      .select()
-      .from(teamProfiles)
-      .where(eq(teamProfiles.teamKey, key))
-      .orderBy(desc(teamProfiles.updatedAt))
-      .limit(1);
-    const row = rows[0];
-    if (row && Date.now() - new Date(row.updatedAt).getTime() < PROFILE_TTL_MS) {
-      return row.profile as MeshProfile;
+  // 1. Try cache unless the caller explicitly requested fresh provider data.
+  if (!forceRefresh) {
+    try {
+      const rows = await db
+        .select()
+        .from(teamProfiles)
+        .where(eq(teamProfiles.teamKey, key))
+        .orderBy(desc(teamProfiles.updatedAt))
+        .limit(1);
+      const row = rows[0];
+      if (row && Date.now() - new Date(row.updatedAt).getTime() < PROFILE_TTL_MS) {
+        return row.profile as MeshProfile;
+      }
+    } catch {
+      // ignore cache read failure → fetch fresh
     }
-  } catch {
-    // ignore cache read failure → fetch fresh
   }
 
   // 2. Fetch fresh from the provider mesh.
-  const fresh = await buildMeshProfile(teamName, leagueSlug);
+  const fresh = await buildMeshProfile(teamName, leagueSlug, undefined, forceRefresh);
   if (!fresh) return null;
 
   // 3. Persist — best-effort upsert by team key.

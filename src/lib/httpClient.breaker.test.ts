@@ -272,6 +272,40 @@ describe("host circuit breaker", () => {
     expect(hostBreakerSnapshot().length).toBeGreaterThan(0);
   });
 
+  it("forceRefresh bypasses response caches and replaces the cached result", async () => {
+    const { resilientJson } = await loadClient();
+    let revision = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      revision++;
+      return new Response(JSON.stringify({ revision }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const url = "https://cache.example/stats";
+
+    expect(await resilientJson<{ revision: number }>(url, { retries: 0, cacheTtlMs: 60_000 }))
+      .toEqual({ revision: 1 });
+    expect(await resilientJson<{ revision: number }>(url, { retries: 0, cacheTtlMs: 60_000 }))
+      .toEqual({ revision: 1 });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    expect(await resilientJson<{ revision: number }>(url, {
+      retries: 0,
+      cacheTtlMs: 60_000,
+      forceRefresh: true,
+    })).toEqual({ revision: 2 });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const refreshRequest = fetchSpy.mock.calls[1][1] as (RequestInit & { next?: unknown }) | undefined;
+    expect(refreshRequest?.cache).toBe("no-store");
+    expect(refreshRequest?.next).toBeUndefined();
+
+    // The fresh response replaces the previous cached value for later reads.
+    expect(await resilientJson<{ revision: number }>(url, { retries: 0, cacheTtlMs: 60_000 }))
+      .toEqual({ revision: 2 });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
   it("resetHostBreakers clears state for tests and diagnostics", async () => {
     const { resilientJson, hostBreakerSnapshot, resetHostBreakers } = await loadClient();
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ENOTFOUND"));
