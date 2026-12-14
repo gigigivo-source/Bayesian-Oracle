@@ -74,6 +74,7 @@ function makeRecord(overrides: Partial<LegacySlipRecord> = {}): LegacySlipRecord
     status: "pending",
     rankingMode: "B",
     isPreMatch: true,
+    preMatchColumnPresent: true,
     trackingKey: LEGACY_KEY,
     createdAt: new Date(`${DAY}T12:00:00.000Z`),
     audit: null,
@@ -118,6 +119,22 @@ describe("assessLegacySlipForRecovery", () => {
       .toMatchObject({ eligible: false, reason: "not_a_supported_legacy_server_key" });
     expect(assessLegacySlipForRecovery(makeRecord({ trackingKey: "daily-value:2024-05-12:eng.1:B" })))
       .toMatchObject({ eligible: false, reason: "not_a_supported_legacy_server_key" });
+  });
+
+  it("supports legacy DBs without is_pre_match only when the server key and leg dates prove prematch", () => {
+    const withoutColumn = makeRecord({ isPreMatch: null, preMatchColumnPresent: false });
+    const result = assessLegacySlipForRecovery(withoutColumn);
+    expect(result).toMatchObject({
+      eligible: true,
+      proof: { preMatchEvidence: "server_key_and_fixture_dates" },
+    });
+
+    const backdatedLegs = [
+      makeLeg(),
+      makeLeg({ fixtureId: "fixture-2", date: "2024-05-11", hitRate: 0.75, bookOdds: 4 / 3, odds: 4 / 3 }),
+    ];
+    expect(assessLegacySlipForRecovery({ ...withoutColumn, picks: backdatedLegs }))
+      .toMatchObject({ eligible: false, reason: "leg_2_date_precedes_server_key_day" });
   });
 
   it("rejects client-claimed or missing direct quote lineage", () => {

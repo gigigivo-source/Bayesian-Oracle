@@ -45,7 +45,8 @@ interface RecoveryDbRow extends QueryResultRow {
   stake: number | null;
   status: string;
   ranking_mode: string | null;
-  is_pre_match: boolean;
+  is_pre_match: boolean | null;
+  has_pre_match_column: boolean;
   tracking_key: string | null;
   created_at: Date | string;
   audit_slip_id: number | null;
@@ -64,6 +65,12 @@ interface RecoveryDbRow extends QueryResultRow {
 interface LogRecord {
   event: string;
   [key: string]: unknown;
+}
+
+interface SavedSlipsScan {
+  rows: RecoveryDbRow[];
+  hasPreMatchColumn: boolean;
+  hasAuditTable: boolean;
 }
 
 function parseArgs(argv: string[]): CliOptions {
@@ -156,17 +163,33 @@ function toSlipRecord(row: RecoveryDbRow): LegacySlipRecord {
     status: row.status,
     rankingMode: row.ranking_mode,
     isPreMatch: row.is_pre_match,
+    preMatchColumnPresent: row.has_pre_match_column,
     trackingKey: row.tracking_key,
     createdAt: row.created_at,
     audit: toAudit(row),
   };
 }
 
-async function readSavedSlips(pool: Pool): Promise<RecoveryDbRow[]> {
-  const tableCheck = await pool.query<{ present: boolean }>(
-    "SELECT to_regclass('public.accumulator_performance') IS NOT NULL AS present",
-  );
-  const hasAuditTable = tableCheck.rows[0]?.present === true;
+async function readSavedSlips(pool: Pool): Promise<SavedSlipsScan> {
+  const schemaCheck = await pool.query<{
+    has_pre_match_column: boolean;
+    has_audit_table: boolean;
+  }>(`
+    SELECT
+      EXISTS (
+        SELECT 1
+          FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'saved_slips'
+           AND column_name = 'is_pre_match'
+      ) AS has_pre_match_column,
+      to_regclass('public.accumulator_performance') IS NOT NULL AS has_audit_table
+  `);
+  const hasPreMatchColumn = schemaCheck.rows[0]?.has_pre_match_column === true;
+  const hasAuditTable = schemaCheck.rows[0]?.has_audit_table === true;
+  const preMatchSelect = hasPreMatchColumn
+    ? "s.is_pre_match AS is_pre_match, true AS has_pre_match_column"
+    : "NULL::boolean AS is_pre_match, false AS has_pre_match_column";
 
   const auditSelect = hasAuditTable
     ? `p.slip_id AS audit_slip_id,
@@ -198,14 +221,14 @@ async function readSavedSlips(pool: Pool): Promise<RecoveryDbRow[]> {
   const result = await pool.query<RecoveryDbRow>(`
     SELECT
       s.id, s.name, s.slip_type, s.picks, s.combined_odds, s.combined_prob,
-      s.stake, s.status, s.ranking_mode, s.is_pre_match, s.tracking_key, s.created_at,
+      s.stake, s.status, s.ranking_mode, ${preMatchSelect}, s.tracking_key, s.created_at,
       ${auditSelect}
     FROM public.saved_slips s
     ${auditJoin}
     ORDER BY s.id ASC
   `);
 
-  return result.rows;
+  return { rows: result.rows, hasPreMatchColumn, hasAuditTable };
 }
 
 async function updateTrackingKey(
@@ -213,6 +236,22 @@ async function updateTrackingKey(
   record: LegacySlipRecord,
   trackingKey: string,
 ): Promise<boolean> {
+  const preMatchGuard = record.preMatchColumnPresent ? "AND is_pre_match = $11" : "";
+  const trackingKeyParameter = record.preMatchColumnPresent ? "$12" : "$11";
+  const values = [
+    trackingKey,
+    record.id,
+    record.name,
+    record.slipType,
+    JSON.stringify(record.picks),
+    record.combinedOdds,
+    record.combinedProb,
+    record.stake,
+    record.status,
+    record.rankingMode,
+    ...(record.preMatchColumnPresent ? [record.isPreMatch] : []),
+    record.trackingKey,
+  ];
   const result = await pool.query<{ id: number }>(`
     UPDATE public.saved_slips
        SET tracking_key = $1
@@ -225,23 +264,10 @@ async function updateTrackingKey(
        AND stake IS NOT DISTINCT FROM $8
        AND status = $9
        AND ranking_mode IS NOT DISTINCT FROM $10
-       AND is_pre_match = $11
-       AND tracking_key IS NOT DISTINCT FROM $12
+       ${preMatchGuard}
+       AND tracking_key IS NOT DISTINCT FROM ${trackingKeyParameter}
     RETURNING id
-  `, [
-    trackingKey,
-    record.id,
-    record.name,
-    record.slipType,
-    JSON.stringify(record.picks),
-    record.combinedOdds,
-    record.combinedProb,
-    record.stake,
-    record.status,
-    record.rankingMode,
-    record.isPreMatch,
-    record.trackingKey,
-  ]);
+  `, values);
   return result.rows.length === 1;
 }
 
@@ -286,7 +312,14 @@ async function main(): Promise<void> {
       idle_in_transaction_session_timeout: 15_000,
       max: 2,
     });
-    const rows = await readSavedSlips(pool);
+    const scan = await readSavedSlips(pool);
+    const { rows } = scan;
+    await logger.write({
+      event: "schema",
+      savedSlipsPreMatchColumn: scan.hasPreMatchColumn ? "present" : "absent",
+      preMatchFallback: scan.hasPreMatchColumn ? null : "legacy_key_plus_fixture_dates",
+      accumulatorPerformanceTable: scan.hasAuditTable ? "present" : "absent",
+    });
     let eligible = 0;
     let updated = 0;
     let unchanged = 0;
@@ -349,6 +382,7 @@ async function main(): Promise<void> {
           legCount: assessment.proof.legs.length,
           combinedBookOdds: assessment.proof.combinedBookOdds,
           settlementAuditChecked: assessment.proof.auditChecked,
+          preMatchEvidence: assessment.proof.preMatchEvidence,
           changed: false,
         });
         continue;
@@ -365,6 +399,7 @@ async function main(): Promise<void> {
         legCount: assessment.proof.legs.length,
         combinedBookOdds: assessment.proof.combinedBookOdds,
         settlementAuditChecked: assessment.proof.auditChecked,
+        preMatchEvidence: assessment.proof.preMatchEvidence,
         changed: false,
       });
 
@@ -383,6 +418,7 @@ async function main(): Promise<void> {
             legCount: assessment.proof.legs.length,
             combinedBookOdds: assessment.proof.combinedBookOdds,
             settlementAuditChecked: assessment.proof.auditChecked,
+            preMatchEvidence: assessment.proof.preMatchEvidence,
             changed: true,
             statusChanged: false,
           });

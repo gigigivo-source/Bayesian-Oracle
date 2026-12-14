@@ -34,7 +34,9 @@ export interface LegacySlipRecord {
   stake: unknown;
   status: string;
   rankingMode: string | null;
-  isPreMatch: boolean;
+  /** Null only when the legacy DB schema has no is_pre_match column. */
+  isPreMatch: boolean | null;
+  preMatchColumnPresent: boolean;
   trackingKey: string | null;
   createdAt: Date | string;
   audit: LegacySlipAudit | null;
@@ -59,6 +61,7 @@ export interface LegacySlipRecoveryProof {
   combinedBookOdds: number;
   combinedProbability: number;
   auditChecked: boolean;
+  preMatchEvidence: "stored_flag" | "server_key_and_fixture_dates";
 }
 
 export type LegacySlipRecoveryAssessment =
@@ -235,7 +238,7 @@ export function assessLegacySlipForRecovery(row: LegacySlipRecord): LegacySlipRe
 
   const legacyKey = isValidLegacyAccumulatorKey(row.trackingKey);
   if (!legacyKey) return reject("not_a_supported_legacy_server_key");
-  if (row.isPreMatch !== true) return reject("not_marked_pre_match");
+  if (row.preMatchColumnPresent && row.isPreMatch !== true) return reject("not_marked_pre_match");
   if (row.rankingMode !== legacyKey.rankingMode) return reject("ranking_mode_mismatch");
   if (row.slipType !== legacyKey.slipType) return reject("slip_type_mismatch");
   if (row.name !== `${legacyKey.name} · ${legacyKey.date}`) return reject("slip_name_does_not_match_server_key");
@@ -264,6 +267,9 @@ export function assessLegacySlipForRecovery(row: LegacySlipRecord): LegacySlipRe
 
     if (!fixtureId || !leagueSlug || !validDay(date) || !marketName || !selection) {
       return reject(`leg_${index + 1}_missing_fixture_or_market_identity`);
+    }
+    if (!row.preMatchColumnPresent && date < legacyKey.date) {
+      return reject(`leg_${index + 1}_date_precedes_server_key_day`);
     }
     if (fixtureIds.has(fixtureId)) return reject(`leg_${index + 1}_duplicates_a_fixture`);
     fixtureIds.add(fixtureId);
@@ -327,6 +333,7 @@ export function assessLegacySlipForRecovery(row: LegacySlipRecord): LegacySlipRe
       combinedBookOdds,
       combinedProbability,
       auditChecked: row.audit !== null,
+      preMatchEvidence: row.preMatchColumnPresent ? "stored_flag" : "server_key_and_fixture_dates",
     },
   };
 }

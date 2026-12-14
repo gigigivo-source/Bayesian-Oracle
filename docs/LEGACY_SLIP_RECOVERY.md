@@ -24,8 +24,13 @@ mode, a valid direct decimal bookmaker quote (`oddsSource: "book"`), a named
 non-aggregate bookmaker, and a consistent `odds`/`bookOdds` value. All legs
 must name the same bookmaker; duplicate fixtures, unsupported Double Chance
 markets, missing quote fields, and inconsistent combined odds/probability are
-rejected. The historical key, saved name, row date, status, and prematch flags
-must also agree.
+rejected. The historical key, saved name, row date, status, and prematch
+evidence must also agree. The utility checks the actual `saved_slips` columns
+before reading rows. If the legacy DB has no `is_pre_match` column, it does not
+alter the schema or fail: it uses the exact server-generated accumulator key
+plus a check that every leg date is on or after the key's UTC day, and logs
+that fallback as `server_key_and_fixture_dates`. If the column exists, its
+value must be `true`.
 
 For pending or lost rows, the saved combined price must equal the product of
 leg quotes (within the same two-decimal rounding tolerance used by settlement).
