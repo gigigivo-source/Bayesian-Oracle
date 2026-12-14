@@ -27,13 +27,14 @@ import {
   type LegEvaluation,
   type MatchResult,
 } from "./evaluate";
-import { settleAccumulatorOutcomes } from "./accumulator";
+import { settleAccumulatorOutcomes, storedAccumulatorLegOdds } from "./accumulator";
 import { fetchSettlementResults, getSettlementBoxscore, prefetchBoxscores, type ResultsProvider } from "./results";
 import type { CanonicalMatchStats } from "@/lib/data/types";
 
 interface StoredLeg {
   fixtureId?: string; eventId?: string; matchLabel?: string; match?: string;
-  marketName?: string; name?: string; selection?: string; outcome?: string; odds?: number | string;
+  marketName?: string; name?: string; selection?: string; outcome?: string;
+  odds?: number | string; bookOdds?: number | string; oddsSource?: string; bookProvider?: string;
 }
 
 /** Human status label per market — WIN | LOSS | PUSH | VOID (no stats) | PENDING. */
@@ -128,9 +129,15 @@ async function processAccumulator(
     legs.map((leg) => `${leg.matchLabel ?? leg.match ?? legMarketLabel(leg)} · ${legMarketLabel(leg)}: ${settlementStatusLabel(leg.evaluation)}`),
   );
   const decision = settleAccumulatorOutcomes({
-    legs: legs.map((leg) => ({ outcome: leg.evaluation.outcome, odds: leg.odds })),
+    legs: legs.map((leg) => ({
+      outcome: leg.evaluation.outcome,
+      odds: storedAccumulatorLegOdds(leg),
+      oddsSource: leg.oddsSource,
+      bookProvider: leg.bookProvider,
+    })),
     combinedOdds: slip.combinedOdds,
     stake: slip.stake,
+    trackingKey: slip.trackingKey,
   });
   if (decision.kind === "pending") return null;
   if (decision.kind === "manual_review") {
@@ -150,6 +157,7 @@ async function processAccumulator(
     pnl,
     legResults: legs.map(({ result: _result, evaluation, ...leg }) => ({
       ...leg,
+      odds: storedAccumulatorLegOdds(leg),
       outcome: evaluation.outcome,
       finalScore: _result ? `${_result.homeScore}-${_result.awayScore}` : undefined,
     })),

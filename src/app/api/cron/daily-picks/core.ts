@@ -29,6 +29,7 @@ import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
 import { runOracleAllModesWithStandings, type OracleResult } from "@/lib/engine/oracle";
 import { type RankingMode } from "@/lib/engine/selector";
 import { requireCronAuth } from "@/lib/apiAuth";
+import { commonBookmakerName } from "@/lib/engine/accumulatorPricing";
 import { findValueBets, type BookmakerOdds } from "@/lib/engine/value";
 import { evaluateLeg, type MatchResult } from "@/lib/settlement/evaluate";
 import { LEAGUES, LEAGUE_MAP } from "@/lib/leagues";
@@ -790,16 +791,25 @@ export async function saveDailyPickRow(
   return true;
 }
 
-/** Build BookmakerOdds from a fixture's own odds payload (scoreboard odds). */
+/** Build BookmakerOdds from a fixture's own direct odds payload. */
 export function oddsFromFixture(fx: FixtureLite): BookmakerOdds | null {
   const o = fx.odds;
-  if (!o || (!o.homeML && !o.drawML && !o.awayML)) return null;
+  if (!o) return null;
+  const hasAmericanPrice = [o.homeML, o.drawML, o.awayML, o.overOdds, o.underOdds]
+    .some((value) => typeof value === "number" && Number.isFinite(value) && value !== 0);
+  const hasDirectDoubleChancePrice = Object.values(o.doubleChance ?? {})
+    .some((value) => typeof value === "number" && Number.isFinite(value) && value > 1);
+  if (!hasAmericanPrice && !hasDirectDoubleChancePrice) return null;
   return {
-    provider:   o.provider ?? "ESPN",
+    provider:   o.provider ?? "",
     homeML:     o.homeML ?? undefined,
     drawML:     o.drawML ?? undefined,
     awayML:     o.awayML ?? undefined,
     overUnder:  o.overUnder ?? undefined,
+    overOdds:   o.overOdds ?? undefined,
+    underOdds:  o.underOdds ?? undefined,
+    doubleChance: o.doubleChance,
+    doubleChanceProvider: o.doubleChanceProvider,
   };
 }
 
@@ -819,10 +829,22 @@ export async function saveAutoSlip(
     selection: string;
     odds: number;
     prob: number;
+    bookProvider: string;
   }>,
   rankingMode: RankingMode = "B",
 ): Promise<boolean> {
-  if (legs.length < 3) return false;
+  if (
+    legs.length < 3 ||
+    commonBookmakerName(legs.map((leg) => leg.bookProvider)) === null ||
+    legs.some((leg) =>
+      !Number.isFinite(leg.odds) || leg.odds <= 1 ||
+      !Number.isFinite(leg.prob) || leg.prob <= 0 || leg.prob > 1,
+    )
+  ) return false;
+  const combinedOdds = legs.reduce((acc, leg) => acc * leg.odds, 1);
+  const combinedProb = legs.reduce((acc, leg) => acc * leg.prob, 1);
+  if (!Number.isFinite(combinedOdds) || !Number.isFinite(combinedProb) || combinedProb <= 0) return false;
+
   const today = new Date().toISOString().slice(0, 10);
   const name = `Auto ${today} · ${competitionName}`;
   const trackingKey = `daily-value:${today}:${leagueSlug}:${rankingMode}`;
@@ -837,13 +859,16 @@ export async function saveAutoSlip(
       fixtureId: l.fixtureId,
       leagueSlug,
       matchLabel: l.matchLabel,
-      marketName: l.marketName,
-      selection:  l.selection,
-      odds:       l.odds,
+      marketName:  l.marketName,
+      selection:   l.selection,
+      odds:        l.odds,
+      bookOdds:    l.odds,
+      oddsSource:  "book",
+      bookProvider: l.bookProvider.trim(),
       rankingMode,
     })),
-    combinedOdds:    legs.reduce((acc, l) => acc * l.odds, 1),
-    combinedProb:    legs.reduce((acc, l) => acc * l.prob, 1),
+    combinedOdds,
+    combinedProb,
     stake:           10,
     status:          "pending",
     rankingMode,
@@ -940,7 +965,7 @@ export async function processCompetition(
   // Auto-slip leg accumulator (high-confidence value legs only).
   const slipLegs: Array<{
     fixtureId: string; matchLabel: string; marketName: string;
-    selection: string; odds: number; prob: number;
+    selection: string; odds: number; prob: number; bookProvider: string;
   }> = [];
 
   for (const { fixture: fx } of comp.fixtures) {
@@ -1022,6 +1047,7 @@ export async function processCompetition(
             selection:   vb.market.selection,
             odds:        vb.bookDecimalOdds,
             prob:        vb.oracleProbability,
+            bookProvider: vb.provider,
           });
         }
       }

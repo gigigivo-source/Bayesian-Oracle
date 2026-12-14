@@ -114,10 +114,10 @@ function queues(): unknown {
     accumulators: [
       {
         id: 21, name: "Test slip", slipType: "accumulator", combinedOdds: 3, stake: 10,
-        status: "pending", leagueSlug: "eng.1",
+        status: "pending", leagueSlug: "eng.1", trackingKey: "accumulator:test:book-v1",
         picks: [
-          { fixtureId: STALE_ID, leagueSlug: "eng.1", matchLabel: "Arsenal vs Chelsea", date: day(STALE_KICKOFF), marketName: "Match Winner", selection: "Home Win" },
-          { fixtureId: STALE_ID, leagueSlug: "eng.1", matchLabel: "Arsenal vs Chelsea", date: day(STALE_KICKOFF), marketName: "Total Corners O/U 9.5", selection: "Over 9.5" },
+          { fixtureId: STALE_ID, leagueSlug: "eng.1", matchLabel: "Arsenal vs Chelsea", date: day(STALE_KICKOFF), marketName: "Match Winner", selection: "Home Win", odds: 1.5, bookOdds: 1.5, oddsSource: "book", bookProvider: "Test Book" },
+          { fixtureId: STALE_ID, leagueSlug: "eng.1", matchLabel: "Arsenal vs Chelsea", date: day(STALE_KICKOFF), marketName: "Total Corners O/U 9.5", selection: "Over 9.5", odds: 2, bookOdds: 2, oddsSource: "book", bookProvider: "Test Book" },
         ],
       },
     ],

@@ -52,7 +52,7 @@ export async function GET() {
     homeLogo: string | null;
     awayLogo: string | null;
     top3: Array<{ name: string; selection: string; hitRate: number; reason: string }>;
-    valueBets: Array<{ name: string; selection: string; edge: number; odds: number; kelly: number }>;
+    valueBets: Array<{ name: string; selection: string; edge: number; odds: number; kelly: number; provider: string }>;
   }> = [];
 
   for (const fx of upcoming.slice(0, 10)) {
@@ -68,11 +68,15 @@ export async function GET() {
 
       const odds: BookmakerOdds | null = sum?.odds
         ? {
-            provider: sum.odds.provider ?? "DK",
+            provider: sum.odds.provider ?? "",
             homeML:    sum.odds.homeML    ?? undefined,
             drawML:    sum.odds.drawML    ?? undefined,
             awayML:    sum.odds.awayML    ?? undefined,
             overUnder: sum.odds.overUnder ?? undefined,
+            overOdds:  sum.odds.overOdds  ?? undefined,
+            underOdds: sum.odds.underOdds ?? undefined,
+            doubleChance: sum.odds.doubleChance,
+            doubleChanceProvider: sum.odds.doubleChanceProvider,
           }
         : null;
 
@@ -93,7 +97,7 @@ export async function GET() {
         awayLogo: fx.away.logo,
         top3,
         valueBets: vb
-          .filter((v) => v.valueEdge > 0)
+          .filter((v) => v.valueEdge > 0 && v.provider !== "Unknown")
           .slice(0, 2)
           .map((v) => ({
             name:      v.market.name,
@@ -101,6 +105,7 @@ export async function GET() {
             edge:      v.valueEdge,
             odds:      v.bookDecimalOdds,
             kelly:     v.kellyStake,
+            provider:  v.provider,
           })),
       });
 

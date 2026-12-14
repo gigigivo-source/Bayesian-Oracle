@@ -5,7 +5,7 @@ import { requireCronAuth } from "@/lib/apiAuth";
 import type { FixtureLite } from "@/lib/espn";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { settleAccumulator } from "@/db/queries/settlement";
-import { settleAccumulatorOutcomes } from "@/lib/settlement/accumulator";
+import { settleAccumulatorOutcomes, storedAccumulatorLegOdds } from "@/lib/settlement/accumulator";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -141,6 +141,9 @@ async function runVerification() {
         marketName?: string;
         selection?: string;
         odds?: number | string;
+        bookOdds?: number | string;
+        oddsSource?: string;
+        bookProvider?: string;
       };
       if (!Array.isArray(slip.picks) || slip.picks.length === 0) continue;
       const picks = slip.picks as PickShape[];
@@ -173,9 +176,15 @@ async function runVerification() {
       }
 
       const decision = settleAccumulatorOutcomes({
-        legs: settledLegs.map(({ pick, outcome }) => ({ outcome, odds: pick.odds })),
+        legs: settledLegs.map(({ pick, outcome }) => ({
+          outcome,
+          odds: storedAccumulatorLegOdds(pick),
+          oddsSource: pick.oddsSource,
+          bookProvider: pick.bookProvider,
+        })),
         combinedOdds: slip.combinedOdds,
         stake: slip.stake,
+        trackingKey: slip.trackingKey,
       });
       if (decision.kind === "pending") continue;
       if (decision.kind === "manual_review") {
@@ -187,7 +196,11 @@ async function runVerification() {
       const changed = await settleAccumulator(slip, {
         status, wonLegs, lostLegs, voidLegs, effectiveOdds, stake,
         returnAmount, pnl,
-        legResults: settledLegs.map(({ pick, outcome }) => ({ ...pick, outcome })),
+        legResults: settledLegs.map(({ pick, outcome }) => ({
+          ...pick,
+          odds: storedAccumulatorLegOdds(pick),
+          outcome,
+        })),
       });
       if (changed) slipsSettled++;
     }

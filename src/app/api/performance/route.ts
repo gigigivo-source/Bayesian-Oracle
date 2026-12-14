@@ -5,6 +5,7 @@ import { requireAppAuth } from "@/lib/apiAuth";
 import { dedupeMatchRows, RANKING_MODES } from "@/lib/performance/modeAnalytics";
 import { verifiedActualScore } from "@/lib/performance/resultState";
 import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
+import { hasCommonBookmakerQuoteProvenance } from "@/lib/engine/accumulatorPricing";
 
 export const dynamic = "force-dynamic";
 
@@ -189,7 +190,7 @@ export async function GET(req: Request) {
       recentMatches:  [],
       leagueBreakdown: [],
       accumulatorPerformance: {
-        total: 0, won: 0, lost: 0, void: 0, pending: 0, roi: null, winRate: null,
+        total: 0, won: 0, lost: 0, void: 0, pending: 0, unverified: 0, roi: null, winRate: null,
         totalStaked: 0, totalReturns: 0, totalPnl: 0, slips: [],
       },
     });
@@ -200,43 +201,48 @@ export async function GET(req: Request) {
 
 async function getAccaPerformance() {
   try {
-    const slips = await db
+    const allSlips = await db
       .select()
       .from(savedSlips)
       .orderBy(desc(savedSlips.createdAt))
       .limit(100);
-    const auditRows = slips.length > 0
+    const priceVerifiedSlips = allSlips.filter((slip) =>
+      hasCommonBookmakerQuoteProvenance(slip.picks, slip.trackingKey),
+    );
+    const auditRows = priceVerifiedSlips.length > 0
       ? await db.select().from(accumulatorPerformance)
-          .where(inArray(accumulatorPerformance.slipId, slips.map((slip) => slip.id)))
+          .where(inArray(accumulatorPerformance.slipId, priceVerifiedSlips.map((slip) => slip.id)))
       : [];
     const auditBySlipId = new Map(auditRows.map((row) => [row.slipId, row]));
+    const slips = priceVerifiedSlips.filter((slip) =>
+      slip.status === "pending" || auditBySlipId.has(slip.id),
+    );
+    const unverifiedSlips = allSlips.filter((slip) =>
+      !hasCommonBookmakerQuoteProvenance(slip.picks, slip.trackingKey) ||
+      (slip.status !== "pending" && !auditBySlipId.has(slip.id)),
+    );
 
-    function calcStats(filtered: typeof slips) {
+    function calcStats(filtered: typeof slips, unverifiedCount: number) {
       const won = filtered.filter((s) => s.status === "won");
       const lost = filtered.filter((s) => s.status === "lost");
       const voids = filtered.filter((s) => s.status === "void");
       const pending = filtered.filter((s) => s.status === "pending");
-      const performanceSettled = filtered.filter((s) => s.status === "won" || s.status === "lost");
+      const performanceSettled = filtered.filter(
+        (s) => (s.status === "won" || s.status === "lost") && auditBySlipId.has(s.id),
+      );
       const settled = won.length + lost.length;
       const totalStaked = performanceSettled.reduce((sum, slip) => sum + (slip.stake ?? 10), 0);
-      const totalReturns = won.reduce((sum, slip) => {
-        const audit = auditBySlipId.get(slip.id);
-        return sum + (audit?.returnAmount ?? (slip.stake ?? 10) * (audit?.combinedOdds ?? slip.combinedOdds ?? 1));
-      }, 0);
-      const totalPnl = performanceSettled.reduce((sum, slip) => {
-        const audit = auditBySlipId.get(slip.id);
-        const stake = slip.stake ?? 10;
-        const pnl = audit?.pnl ?? (slip.status === "won"
-          ? (audit?.returnAmount ?? stake * (audit?.combinedOdds ?? slip.combinedOdds ?? 1)) - stake
-          : -stake);
-        return sum + pnl;
-      }, 0);
+      const totalReturns = won.reduce((sum, slip) =>
+        sum + (auditBySlipId.get(slip.id)?.returnAmount ?? 0), 0);
+      const totalPnl = performanceSettled.reduce((sum, slip) =>
+        sum + (auditBySlipId.get(slip.id)?.pnl ?? 0), 0);
       return {
         total: filtered.length,
         won: won.length,
         lost: lost.length,
         void: voids.length,
         pending: pending.length,
+        unverified: unverifiedCount,
         settled,
         winRate: settled > 0 ? (won.length / settled) * 100 : null,
         roi: totalStaked > 0 ? (totalPnl / totalStaked) * 100 : null,
@@ -250,11 +256,8 @@ async function getAccaPerformance() {
           const effectiveOdds = audit && (audit.status === "won" || audit.status === "void")
             ? audit.combinedOdds
             : null;
-          const payoutOdds = effectiveOdds ?? savedOdds;
-          const actualReturn = audit?.returnAmount ?? (slip.status === "won" ? stake * payoutOdds : null);
-          const pnl = audit?.pnl ?? (slip.status === "won"
-            ? (actualReturn ?? stake * payoutOdds) - stake
-            : slip.status === "lost" ? -stake : null);
+          const actualReturn = audit?.returnAmount ?? null;
+          const pnl = audit?.pnl ?? null;
           return {
             id: slip.id,
             name: slip.name,
@@ -274,13 +277,19 @@ async function getAccaPerformance() {
     }
 
     return {
-      all: calcStats(slips),
-      highHit: calcStats(slips.filter((s) => s.slipType === "highhit")),
-      value: calcStats(slips.filter((s) => s.slipType === "value")),
+      all: calcStats(slips, unverifiedSlips.length),
+      highHit: calcStats(
+        slips.filter((s) => s.slipType === "highhit"),
+        unverifiedSlips.filter((s) => s.slipType === "highhit").length,
+      ),
+      value: calcStats(
+        slips.filter((s) => s.slipType === "value"),
+        unverifiedSlips.filter((s) => s.slipType === "value").length,
+      ),
     };
   } catch {
     const empty = {
-      total: 0, won: 0, lost: 0, void: 0, pending: 0, settled: 0,
+      total: 0, won: 0, lost: 0, void: 0, pending: 0, unverified: 0, settled: 0,
       roi: null, winRate: null, totalStaked: 0, totalReturns: 0, totalPnl: 0, slips: [],
     };
     return { all: empty, highHit: empty, value: empty };

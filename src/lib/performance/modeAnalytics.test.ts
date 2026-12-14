@@ -571,13 +571,16 @@ describe("row normalisers", () => {
     const slip: SavedSlipLike = {
       id: 3,
       name: "Saturday banker",
+      trackingKey: "book-v1:analytics-test",
       leagueSlug: "eng.1",
       competitionName: "Premier League",
-      picks: [{ rankingMode: "A" }],
+      picks: [{ rankingMode: "A", odds: 4, bookOdds: 4, oddsSource: "book", bookProvider: "Trusted Book" }],
       combinedOdds: 4,
       combinedProb: 0.3,
       stake: 10,
       status: "won",
+      returnAmount: 40,
+      pnl: 30,
       createdAt: new Date("2026-08-12T18:30:00Z"),
       rankingMode: "C",
       isPreMatch: true,
@@ -587,6 +590,12 @@ describe("row normalisers", () => {
       pnl: 30,
       marketFamily: "Accumulators",
     });
+    expect(betFromSlipRow({
+      ...slip,
+      trackingKey: null,
+      picks: [{ odds: 1.8, oddsSource: "book", bookOdds: 1.8, bookProvider: "Trusted Book" }],
+    })).toBeNull();
+    expect(betFromSlipRow({ ...slip, pnl: null, returnAmount: null })).toBeNull();
     expect(betFromSlipRow({ ...slip, rankingMode: "S" })).toBeNull();
     expect(betFromSlipRow({
       ...slip,
@@ -605,9 +614,13 @@ describe("row normalisers", () => {
     const partialVoidWin = betFromSlipRow({
       id: 4,
       name: "Partial void",
+      trackingKey: "book-v1:partial-void",
       leagueSlug: "eng.1",
       competitionName: "Premier League",
-      picks: [{}, {}],
+      picks: [
+        { odds: 1.8, bookOdds: 1.8, oddsSource: "book", bookProvider: "Trusted Book" },
+        { odds: 2.1, bookOdds: 2.1, oddsSource: "book", bookProvider: "Trusted Book" },
+      ],
       combinedOdds: 4.2,
       effectiveOdds: 1.75,
       combinedProb: 0.3,
@@ -629,9 +642,13 @@ describe("row normalisers", () => {
     const fullVoid = betFromSlipRow({
       id: 5,
       name: "All void",
+      trackingKey: "book-v1:all-void",
       leagueSlug: "eng.1",
       competitionName: "Premier League",
-      picks: [{}, {}],
+      picks: [
+        { odds: 1.8, bookOdds: 1.8, oddsSource: "book", bookProvider: "Trusted Book" },
+        { odds: 2.1, bookOdds: 2.1, oddsSource: "book", bookProvider: "Trusted Book" },
+      ],
       combinedOdds: 1,
       effectiveOdds: 1,
       combinedProb: 0.3,

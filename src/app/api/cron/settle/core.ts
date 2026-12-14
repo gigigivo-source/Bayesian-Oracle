@@ -62,7 +62,7 @@ import { captureError } from "@/lib/monitoring";
 import { evaluateFinishedMatch } from "@/lib/engine";
 import { toMode } from "@/lib/performance/modeAnalytics";
 import { verifiedActualScore } from "@/lib/performance/resultState";
-import { settleAccumulatorOutcomes } from "@/lib/settlement/accumulator";
+import { settleAccumulatorOutcomes, storedAccumulatorLegOdds } from "@/lib/settlement/accumulator";
 import { runOracleWithStandings } from "@/lib/engine/oracle";
 import type { RankingMode } from "@/lib/engine/selector";
 import { LEAGUE_MAP } from "@/lib/leagues";
@@ -905,12 +905,12 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
       interface Leg {
         fixtureId?: string; leagueSlug?: string; matchLabel?: string; date?: string;
         marketName?: string; selection?: string; odds?: number | string; outcome?: string;
+        bookOdds?: number | string; oddsSource?: string; bookProvider?: string;
       }
       const legs = slip.picks as Leg[];
       const evaluated: Array<{
         leg: Leg;
         outcome: "won" | "lost" | "void" | "pending";
-        odds?: number | string;
         push: boolean;
         result?: MatchResult | null;
       }> = [];
@@ -920,7 +920,7 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
         if (!leg?.fixtureId || !leg?.leagueSlug) {
           const evaluation = { outcome: "pending" as const, push: false };
           countMarket(null, evaluation);
-          evaluated.push({ leg, outcome: evaluation.outcome, odds: leg?.odds, push: false });
+          evaluated.push({ leg, outcome: evaluation.outcome, push: false });
           legLabels.push(`${leg?.matchLabel ?? "Unknown match"} · ${(leg?.marketName ?? "Unknown market").trim()}: PENDING`);
           continue;
         }
@@ -928,7 +928,7 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
         if (!result) {
           const evaluation = { outcome: "pending" as const, push: false };
           countMarket(null, evaluation);
-          evaluated.push({ leg, outcome: evaluation.outcome, odds: leg.odds, push: false });
+          evaluated.push({ leg, outcome: evaluation.outcome, push: false });
           legLabels.push(`${leg.matchLabel ?? "Unknown match"} · ${(leg.marketName ?? "Unknown market").trim()}: PENDING`);
           continue;
         }
@@ -938,14 +938,20 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
         legLabels.push(
           `${(leg.matchLabel ?? `${result.homeName} vs ${result.awayName}`)} · ${(leg.marketName ?? "Unknown market").trim()}: ${settlementStatusLabel(evaluation)}`,
         );
-        evaluated.push({ leg, outcome: evaluation.outcome, odds: leg.odds, push: evaluation.push, result });
+        evaluated.push({ leg, outcome: evaluation.outcome, push: evaluation.push, result });
       }
       logMarkets(`Slip #${slip.id}`, legLabels);
 
       const decision = settleAccumulatorOutcomes({
-        legs: evaluated.map(({ outcome, odds }) => ({ outcome, odds })),
+        legs: evaluated.map(({ leg, outcome }) => ({
+          outcome,
+          odds: storedAccumulatorLegOdds(leg),
+          oddsSource: leg.oddsSource,
+          bookProvider: leg.bookProvider,
+        })),
         combinedOdds: slip.combinedOdds,
         stake: slip.stake,
+        trackingKey: slip.trackingKey,
       });
       if (decision.kind === "pending") { pass.stillPending++; continue; }
       if (decision.kind === "manual_review") {
@@ -960,6 +966,7 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
         returnAmount, pnl,
         legResults: evaluated.map(({ leg, outcome, result }) => ({
           ...leg,
+          odds: storedAccumulatorLegOdds(leg),
           outcome,
           finalScore: result ? `${result.homeScore}-${result.awayScore}` : undefined,
         })),

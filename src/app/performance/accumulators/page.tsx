@@ -56,6 +56,7 @@ interface Slip {
   combinedProb: number;
   stake: number | null;
   status: string; // pending | won | lost | void
+  priceProvenance?: "verified_book" | "unverified";
   createdAt: string;
 }
 
@@ -75,9 +76,8 @@ function stakeOf(s: Slip): number {
 
 /** Net P&L for a settled slip. */
 function slipPnl(s: Slip): number | null {
-  if (s.status === "won") return s.pnl ?? (s.actualReturn ?? stakeOf(s) * (s.effectiveOdds ?? s.combinedOdds ?? 1)) - stakeOf(s);
-  if (s.status === "lost") return s.pnl ?? -stakeOf(s);
-  return null;
+  if (s.priceProvenance !== "verified_book" || typeof s.pnl !== "number" || !Number.isFinite(s.pnl)) return null;
+  return s.status === "won" || s.status === "lost" ? s.pnl : null;
 }
 
 function slipResult(status: string): { result: BetResult; label: string } {
@@ -108,7 +108,6 @@ export default function AccumulatorsPerformancePage() {
   const [authRequired, setAuthRequired] = useState(false);
 
   const load = useCallback(() => {
-    setAuthRequired(false);
     // Fetch-only: all state updates happen asynchronously in the promise chain
     // (initial `loading` already defaults to true via useState).
     fetch("/api/slips")
@@ -133,6 +132,7 @@ export default function AccumulatorsPerformancePage() {
   const retry = useCallback(() => {
     setLoading(true);
     setError(null);
+    setAuthRequired(false);
     load();
   }, [load]);
 
@@ -154,7 +154,17 @@ export default function AccumulatorsPerformancePage() {
           message="Slips are tracked automatically from the Accumulators tab and verified after each leg settles. Performance appears here once slips resolve."
         />
       ) : (
-        <AccaContent slips={slips} onRefresh={load} />
+        <>
+          {slips.some((slip) =>
+            slip.priceProvenance !== "verified_book" ||
+            ((slip.status === "won" || slip.status === "lost" || slip.status === "void") && (slip.pnl == null || slip.actualReturn == null))
+          ) && (
+            <div role="status" className="mb-5 rounded-lg border border-rose-400/20 bg-rose-400/5 px-4 py-3 text-sm text-rose-200">
+              Some stored slips lack direct same-book quote provenance or a settlement audit. Their cash results are withheld and excluded from performance metrics pending review.
+            </div>
+          )}
+          <AccaContent slips={slips} onRefresh={load} />
+        </>
       )}
     </PerformanceShell>
   );
@@ -165,19 +175,29 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
   const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [expanded, setExpanded] = useState<number | null>(null);
 
-  const settled = useMemo(() => slips.filter((s) => s.status === "won" || s.status === "lost"), [slips]);
-  const won = slips.filter((s) => s.status === "won");
-  const lost = slips.filter((s) => s.status === "lost");
-  const voids = slips.filter((s) => s.status === "void");
-  const pending = slips.filter((s) => s.status === "pending");
+  const verifiedSlips = useMemo(() => slips.filter((s) => s.priceProvenance === "verified_book"), [slips]);
+  const unverifiedSlips = useMemo(() => slips.filter((s) => s.priceProvenance !== "verified_book"), [slips]);
+  const missingAuditSlips = useMemo(
+    () => slips.filter((s) => (s.status === "won" || s.status === "lost" || s.status === "void") && (s.pnl == null || s.actualReturn == null)),
+    [slips],
+  );
+  const settled = useMemo(
+    () => verifiedSlips.filter((s) => (s.status === "won" || s.status === "lost") && slipPnl(s) !== null),
+    [verifiedSlips],
+  );
+  const won = useMemo(() => settled.filter((s) => s.status === "won"), [settled]);
+  const lost = useMemo(() => settled.filter((s) => s.status === "lost"), [settled]);
+  const voids = useMemo(
+    () => verifiedSlips.filter((s) => s.status === "void" && s.actualReturn != null),
+    [verifiedSlips],
+  );
+  const pending = useMemo(() => verifiedSlips.filter((s) => s.status === "pending"), [verifiedSlips]);
 
   const winRate = settled.length > 0 ? won.length / settled.length : null;
-  const performanceSettled = slips.filter((s) => s.status === "won" || s.status === "lost");
+  const performanceSettled = settled;
   const totalStaked = performanceSettled.reduce((s, r) => s + stakeOf(r), 0);
-  const totalReturns = won.reduce((s, r) => s + (r.actualReturn ?? stakeOf(r) * (r.effectiveOdds ?? r.combinedOdds ?? 1)), 0);
-  const totalPnl = performanceSettled.reduce((sum, r) => sum + (r.pnl ?? (r.status === "won"
-    ? (r.actualReturn ?? stakeOf(r) * (r.effectiveOdds ?? r.combinedOdds ?? 1)) - stakeOf(r)
-    : -stakeOf(r))), 0);
+  const totalReturns = won.reduce((sum, slip) => sum + (slip.actualReturn ?? 0), 0);
+  const totalPnl = performanceSettled.reduce((sum, slip) => sum + (slip.pnl ?? 0), 0);
   const roi = totalStaked > 0 ? (totalPnl / totalStaked) * 100 : null;
 
   // Average effective combined odds (stake-weighted, settled wins/losses only).
@@ -187,7 +207,7 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
     return t > 0 ? w / t : 0;
   }, [performanceSettled]);
 
-  const avgLegs = slips.length > 0 ? slips.reduce((s, r) => s + r.picks.length, 0) / slips.length : 0;
+  const avgLegs = verifiedSlips.length > 0 ? verifiedSlips.reduce((s, r) => s + r.picks.length, 0) / verifiedSlips.length : 0;
 
   // Current streak over settled slips (newest first)
   const streak = useMemo(() => {
@@ -225,18 +245,18 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
 
   // Accuracy breakdown by slip type
   const typeFactors: FactorStat[] = useMemo(() => {
-    const types = Array.from(new Set(slips.map((s) => s.slipType || "highhit")));
+    const types = Array.from(new Set(settled.map((s) => s.slipType || "highhit")));
     return types.map((t) => {
-      const group = slips.filter((s) => (s.slipType || "highhit") === t && (s.status === "won" || s.status === "lost"));
+      const group = settled.filter((s) => (s.slipType || "highhit") === t);
       const hits = group.filter((s) => s.status === "won").length;
       return { label: typeLabel(t), hits, total: group.length, description: `${group.length} settled slips` };
     });
-  }, [slips]);
+  }, [settled]);
 
   // Leg-level hit rate by market family
   const legFactors: FactorStat[] = useMemo(() => {
     const map: Record<string, { hits: number; total: number }> = {};
-    for (const s of slips) {
+    for (const s of verifiedSlips) {
       for (const leg of s.picks) {
         if (leg.outcome !== "HIT" && leg.outcome !== "MISS") continue;
         const fam = familyOf(leg.marketName ?? leg.family ?? "");
@@ -246,10 +266,10 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
       }
     }
     return Object.entries(map).map(([label, v]) => ({ label, hits: v.hits, total: v.total }));
-  }, [slips]);
+  }, [verifiedSlips]);
 
   const sortedSlips = useMemo(() => {
-    const arr = [...slips];
+    const arr = [...verifiedSlips];
     arr.sort((a, b) => {
       let cmp = 0;
       if (sortKey === "date") cmp = dateKey(a).localeCompare(dateKey(b));
@@ -258,7 +278,7 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
       return sortDir === "asc" ? cmp : -cmp;
     });
     return arr;
-  }, [slips, sortKey, sortDir]);
+  }, [verifiedSlips, sortKey, sortDir]);
 
   const toggleSort = (key: "date" | "odds" | "pnl") => {
     if (sortKey === key) setSortDir((d) => (d === "asc" ? "desc" : "asc"));
@@ -272,7 +292,7 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
     <>
       {/* ── Summary Cards ─────────────────────────────────────────────────── */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-4">
-        <StatCard label="Total Slips" value={slips.length} sub={`${settled.length} settled · ${pending.length} pending`} tone="neutral" />
+        <StatCard label="Quote-Verified Slips" value={verifiedSlips.length} sub={`${unverifiedSlips.length} quote-unverified · ${missingAuditSlips.length} audit missing · ${settled.length} settled · ${pending.length} pending`} tone="neutral" />
         <StatCard
           label="Win Rate"
           value={winRate === null ? "—" : pct(winRate, 0)}
@@ -300,7 +320,7 @@ function AccaContent({ slips, onRefresh }: { slips: Slip[]; onRefresh: () => voi
           sub={`stake-weighted, settled`}
           tone="info"
         />
-        <StatCard label="Avg Legs" value={avgLegs.toFixed(1)} sub={`across ${slips.length} slips`} tone="accent" />
+        <StatCard label="Avg Legs" value={avgLegs.toFixed(1)} sub={`across ${verifiedSlips.length} verified slips`} tone="accent" />
         <div className="flex flex-col justify-between rounded-xl border border-slate-700 bg-slate-900 p-4">
           <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">Current Streak</span>
           <div className="mt-2">

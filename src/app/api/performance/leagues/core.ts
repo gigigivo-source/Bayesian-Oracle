@@ -19,6 +19,7 @@ import { and, eq, gte, inArray, isNull } from "drizzle-orm";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import { dedupeMatchRows, dedupeValueBetRows, RANKING_MODES, toMode } from "@/lib/performance/modeAnalytics";
 import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
+import { hasCommonBookmakerQuoteProvenance } from "@/lib/engine/accumulatorPricing";
 import { requireAppAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
@@ -269,7 +270,12 @@ export function groupRecords(perfRows: Awaited<ReturnType<typeof loadWindow>>["p
   }
 
   for (const row of slipRows) {
-    if (row.isPreMatch !== true || !toMode(row.rankingMode)) continue;
+    if (
+      row.isPreMatch !== true ||
+      !toMode(row.rankingMode) ||
+      !hasCommonBookmakerQuoteProvenance(row.picks, row.trackingKey) ||
+      (row.status !== "pending" && !row.settlement)
+    ) continue;
     const slug = row.leagueSlug ?? "unknown";
     const a = get(slug, nameFor(row.leagueSlug, row.competitionName, row.name));
     const audit = row.settlement;
@@ -277,9 +283,7 @@ export function groupRecords(perfRows: Awaited<ReturnType<typeof loadWindow>>["p
     const odds = audit && (row.status === "won" || row.status === "void")
       ? audit.combinedOdds
       : audit?.combinedOdds ?? row.combinedOdds;
-    const pnl = audit?.pnl ?? (row.status === "won" ? stake * (odds ?? 1) - stake
-      : row.status === "lost" ? -stake
-      : null);
+    const pnl = audit?.pnl ?? null;
     a.slips.push({
       date: row.createdAt.toISOString().slice(0, 10),
       stake,

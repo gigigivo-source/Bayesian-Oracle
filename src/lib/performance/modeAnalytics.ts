@@ -11,6 +11,8 @@
 //   · percentages are PERCENT NUMBERS (62.5 === 62.5%), fractions (EV, model
 //     probability) stay fractions and are formatted in the UI.
 
+import { hasCommonBookmakerQuoteProvenance } from "@/lib/engine/accumulatorPricing";
+
 // ─── Core types ───────────────────────────────────────────────────────────────
 
 export const RANKING_MODES = ["A", "B", "C", "D"] as const;
@@ -1834,6 +1836,8 @@ export interface SavedSlipLike {
   /** Explicit mode and provenance; legacy/manual rows are never inferred. */
   rankingMode?: string | null;
   isPreMatch?: boolean | null;
+  /** Server-issued marker for the direct bookmaker quote lineage. */
+  trackingKey?: string | null;
 }
 
 /** Ranked picks stored on a settled match row. */
@@ -1932,32 +1936,22 @@ export function betFromValueBetRow(row: ValueBetLogLike): ModeBet | null {
 
 /**
  * Accumulator slips. Legacy and manual rows are excluded unless the writer
- * persisted both a trusted pre-kickoff marker and an explicit known mode.
+ * persisted a trusted pre-kickoff marker, explicit mode, direct quote lineage,
+ * and a server-issued verification key.
  */
 export function betFromSlipRow(row: SavedSlipLike): ModeBet | null {
-  if (row.isPreMatch !== true) return null;
+  if (row.isPreMatch !== true || !hasCommonBookmakerQuoteProvenance(row.picks, row.trackingKey)) return null;
   const mode = toMode(row.rankingMode);
   if (!mode) return null;
   const picks = Array.isArray(row.picks) ? row.picks : [];
   const result = toResult(row.status);
+  if (result !== "PENDING" && row.pnl == null) return null;
   const stake = row.stake ?? null;
   const odds = row.effectiveOdds ?? row.combinedOdds;
-  const pnl = row.pnl ?? (
-    stake === null
-      ? null
-      : result === "WIN"
-        ? round(stake * (odds - 1), 2)
-        : result === "LOSS"
-          ? -stake
-          : result === "PUSH" || result === "VOID"
-            ? 0
-            : null
-  );
-  const returnAmount = row.returnAmount ?? (
-    result === "WIN" && stake !== null ? round(stake * odds, 2)
-      : result === "VOID" && stake !== null ? stake
-        : null
-  );
+  // Realized cashflows must come from the immutable settlement audit row;
+  // quoted combined odds are not enough to reconstruct partial-void returns.
+  const pnl = row.pnl ?? null;
+  const returnAmount = row.returnAmount ?? null;
   const market = `Accumulator (${picks.length || "—"} legs)`;
 
   return {
