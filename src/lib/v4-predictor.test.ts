@@ -470,11 +470,36 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
         away: { name: "Tottenham Hotspur FC", score: "1", logo: null },
       },
     ];
+    const fetchEspnFixturesMock = vi.fn().mockResolvedValue({
+      fixtures,
+      attempt: {
+        source: "espn+openfootball",
+        kind: "fixtures",
+        ok: true,
+        contributed: fixtures.length,
+        detail: "week 8",
+      },
+    });
 
     vi.resetModules();
     vi.doMock("@/lib/espn", () => ({
       fetchScoreboard: vi.fn().mockResolvedValue(fixtures),
       getCurrentMatchweek: vi.fn().mockResolvedValue(8),
+    }));
+    vi.doMock("@/lib/v4-predictor-sources", () => ({
+      fetchEspnFixtures: fetchEspnFixturesMock,
+      priceFromBzzoiro: vi.fn(),
+    }));
+    vi.doMock("@/lib/data/historical", () => ({
+      loadMatchesFromOpenfootball: vi.fn().mockResolvedValue({
+        matches: [{ home: "Arsenal", away: "Chelsea", matchDate: "2026-08-01", homeGoals: 1, awayGoals: 0 }],
+        notes: [],
+      }),
+      matchesBefore: vi.fn((matches: unknown[]) => matches),
+      seasonCodes: vi.fn(() => ["2022-23", "2023-24", "2024-25", "2025-26", "2026-27"]),
+    }));
+    vi.doMock("@/lib/va/realOddsFetcher", () => ({
+      fetchLeagueRealOdds: vi.fn().mockResolvedValue([]),
     }));
     vi.doMock("@/lib/engine", () => {
       throw new Error("Engine must not be imported by V4 route");
@@ -496,6 +521,7 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
       expect(response.status).toBe(200);
       const { week, fixtures: rows } = await response.json();
 
+      expect(fetchEspnFixturesMock).toHaveBeenCalledWith(8);
       expect(week).toBe(8);
       expect(rows).toEqual([
         {
@@ -536,6 +562,9 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
       vi.doUnmock("@/lib/espn");
       vi.doUnmock("@/lib/engine");
       vi.doUnmock("@/lib/v4-predictor-server");
+      vi.doUnmock("@/lib/v4-predictor-sources");
+      vi.doUnmock("@/lib/data/historical");
+      vi.doUnmock("@/lib/va/realOddsFetcher");
       vi.resetModules();
     }
   }, 15_000);

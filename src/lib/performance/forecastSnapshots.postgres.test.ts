@@ -14,7 +14,7 @@ dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
   let schemaName: string | null = null;
 
   beforeAll(async () => {
-    client = new Client({ connectionString: databaseUrl });
+    client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 15_000 });
     await client.connect();
 
     schemaName = `forecast_snapshot_test_${randomUUID().replaceAll("-", "")}`;
@@ -56,7 +56,7 @@ dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
       const sql = statement.trim();
       if (sql) await client.query(sql);
     }
-  });
+  }, 30_000);
 
   afterAll(async () => {
     try {
@@ -64,7 +64,7 @@ dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
     } finally {
       await client?.end();
     }
-  });
+  }, 30_000);
 
   async function insertSnapshot(eventId: string, mode: "A" | "B" | "C" | "D") {
     const kickoffAt = new Date(Date.now() + 60 * 60_000);
