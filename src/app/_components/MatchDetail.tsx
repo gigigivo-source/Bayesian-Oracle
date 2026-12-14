@@ -10,6 +10,7 @@ import type {
 } from "@/lib/engine/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
 import type { BookmakerOdds } from "@/lib/engine/value";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import {
   ConfidenceBar,
   formatUtcDateTime,
@@ -22,13 +23,22 @@ import {
 import { EventIcon, IconTrophy, OutcomeBadge } from "./Icons";
 import { CHIP, CHIP_OFF, CHIP_ON_AMBER, CHIP_ON_EMERALD, CHIP_ON_ROSE, OUTLINE_NEUTRAL } from "./design";
 
+function formatFixtureScore(fx: FixtureLite): string {
+  if (fx.state === "pre") return "VS";
+  const homeScore = parseNonNegativeIntegerScore(fx.home.score);
+  const awayScore = parseNonNegativeIntegerScore(fx.away.score);
+  if (homeScore !== null && awayScore !== null) return `${homeScore} - ${awayScore}`;
+  return fx.state === "in" ? "LIVE" : "Score unavailable";
+}
+
 function getActualStat(
   marketName: string,
   fx: FixtureLite,
   bs?: Record<string, number> | null
 ): string | null {
-  const hScore = Number(fx.home.score) || 0;
-  const aScore = Number(fx.away.score) || 0;
+  const hScore = parseNonNegativeIntegerScore(fx.home.score);
+  const aScore = parseNonNegativeIntegerScore(fx.away.score);
+  if (fx.state !== "post" || hScore === null || aScore === null) return null;
   const hn = fx.home.name;
   const an = fx.away.name;
 
@@ -703,6 +713,10 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const summary = cached?.summary ?? null;
   const valueBets = activePayload?.valueBets ?? [];
   const boxscore = activePayload?.boxscore ?? null;
+  const hasFinalFixtureScore =
+    fixture.state === "post" &&
+    parseNonNegativeIntegerScore(fixture.home.score) !== null &&
+    parseNonNegativeIntegerScore(fixture.away.score) !== null;
 
   const families = useMemo(() => (result ? Object.keys(result.familyCounts).sort() : []), [result]);
   const registry: Market[] = useMemo(() => {
@@ -797,7 +811,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             </div>
             <div className="text-center min-w-[80px] sm:min-w-[100px]">
               <div className="font-mono text-2xl sm:text-3xl font-extrabold text-amber-300">
-                {fixture.state === "pre" ? "VS" : `${fixture.home.score ?? 0} - ${fixture.away.score ?? 0}`}
+                {formatFixtureScore(fixture)}
               </div>
               <div className="text-[11px] font-mono text-emerald-400 mt-1">{fixture.statusDetail}</div>
             </div>
@@ -863,7 +877,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                   Live Match Centre
                 </button>
               )}
-              {(fixture.state === "post" || (fixture.home.score !== null && fixture.away.score !== null && fixture.state !== "pre")) && (
+              {hasFinalFixtureScore && (
                 <button
                   onClick={() => scrollToSection("sec-verified")}
                   className={`${CHIP} ${CHIP_ON_EMERALD} animate-pulse px-3 py-1 text-xs`}
@@ -889,7 +903,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
         ) : result ? (
           <div className="space-y-6">
             {/* POST MATCH VERIFICATION ACCURACY BANNER */}
-            {result.evaluatedCount && result.evaluatedCount > 0 ? (
+            {hasFinalFixtureScore && result.evaluatedCount && result.evaluatedCount > 0 ? (
               <div className="rounded-xl border border-emerald-500/40 bg-gradient-to-r from-emerald-950/60 via-slate-900 to-emerald-950/60 p-5 shadow-2xl">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -897,7 +911,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                       POST-MATCH ORACLE VERIFICATION: {result.hitCount}/{result.evaluatedCount} HIT ({((result.hitCount! / result.evaluatedCount!) * 100).toFixed(0)}% ACCURACY)
                     </h3>
                     <p className="text-xs text-slate-300 mt-1 font-mono">
-                      Final Score: {fixture.home.name} {fixture.home.score} - {fixture.away.score} {fixture.away.name}. Evaluated against Bayesian Top 10 Picks.
+                      Final Score: {fixture.home.name} {formatFixtureScore(fixture)} {fixture.away.name}. Evaluated against Bayesian Top 10 Picks.
                     </p>
                   </div>
                   <div className="rounded-lg bg-emerald-500/20 border border-emerald-500/40 px-4 py-2 font-mono text-center">
@@ -1136,11 +1150,11 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             ) : null}
 
             {/* POST-MATCH TOP 10 VERIFICATION */}
-            {(fixture.state === "post" || (fixture.home.score !== null && fixture.away.score !== null)) && result.evaluatedCount && result.evaluatedCount > 0 ? (
+            {hasFinalFixtureScore && result.evaluatedCount && result.evaluatedCount > 0 ? (
               <Section
                 id="sec-verified"
                 title="POST-MATCH TOP 10 VERIFICATION"
-                subtitle={`Oracle predictions verified against real ESPN boxscore · Final Score: ${fixture.home.name} ${fixture.home.score} - ${fixture.away.score} ${fixture.away.name}`}
+                subtitle={`Oracle predictions verified against real ESPN boxscore · Final Score: ${fixture.home.name} ${formatFixtureScore(fixture)} ${fixture.away.name}`}
               >
                 <div className="bg-slate-800 rounded-lg p-4 mb-4">
                   <div className="flex items-center justify-between">

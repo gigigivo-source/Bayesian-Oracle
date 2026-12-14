@@ -44,6 +44,7 @@ import type { CanonicalMatchStats, TeamStats } from "@/lib/data/types";
 import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
 import { resilientJson, isHostSkippedForLatency } from "@/lib/httpClient";
 import { rankProviders, recordProviderFailure, recordProviderSuccess } from "@/lib/providerScore";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { resolveCrests } from "@/lib/crests";
 
 export const dynamic = "force-dynamic";
@@ -601,9 +602,11 @@ function buildLite(params: {
   statusDetail: string;
   homeName: string;
   awayName: string;
-  homeScore: string | null;
-  awayScore: string | null;
+  homeScore: unknown;
+  awayScore: unknown;
 }): FixtureLite {
+  const homeScore = params.state === "pre" ? null : parseNonNegativeIntegerScore(params.homeScore);
+  const awayScore = params.state === "pre" ? null : parseNonNegativeIntegerScore(params.awayScore);
   return {
     id: params.id,
     leagueSlug: params.leagueSlug,
@@ -620,7 +623,7 @@ function buildLite(params: {
       abbrev: params.homeName.slice(0, 3),
       logo: null,
       color: null,
-      score: params.homeScore,
+      score: homeScore === null ? null : String(homeScore),
       homeAway: "home",
     },
     away: {
@@ -630,7 +633,7 @@ function buildLite(params: {
       abbrev: params.awayName.slice(0, 3),
       logo: null,
       color: null,
-      score: params.awayScore,
+      score: awayScore === null ? null : String(awayScore),
       homeAway: "away",
     },
     odds: null,
@@ -681,8 +684,8 @@ async function fetchTheSportsDbFixtures(
           statusDetail: ev.strStatus ?? "",
           homeName,
           awayName,
-          homeScore: state === "post" ? (ev.intHomeScore ?? "0") : null,
-          awayScore: state === "post" ? (ev.intAwayScore ?? "0") : null,
+          homeScore: state === "post" ? ev.intHomeScore ?? null : null,
+          awayScore: state === "post" ? ev.intAwayScore ?? null : null,
         }),
         source: "TheSportsDB",
       });
@@ -732,8 +735,8 @@ async function fetchOpenLigaDbFixtures(from: Date, to: Date): Promise<SourcedFix
           statusDetail: finished ? "Match Finished" : "Not Started",
           homeName,
           awayName,
-          homeScore: finished ? String(finalResult?.pointsTeam1 ?? 0) : null,
-          awayScore: finished ? String(finalResult?.pointsTeam2 ?? 0) : null,
+          homeScore: finished && typeof finalResult?.pointsTeam1 === "number" ? String(finalResult.pointsTeam1) : null,
+          awayScore: finished && typeof finalResult?.pointsTeam2 === "number" ? String(finalResult.pointsTeam2) : null,
         }),
         source: "OpenLigaDB",
       });
@@ -761,7 +764,7 @@ async function fetchSportScoreFixtures(catalogue: CatalogueCompetition[]): Promi
           const status = (asString(rec.status) ?? "").toLowerCase();
           const hs = rec.home_score ?? rec.homeScore;
           const as = rec.away_score ?? rec.awayScore;
-          const finished = status.includes("finish") || (hs !== null && hs !== undefined && hs !== "");
+          const finished = /(?:finish|complete|full.?time|\bft\b|\bfinal\b|\baet\b|\bpen)/.test(status);
           const competition =
             asString(rec.competition ?? rec.league ?? rec.tournament) ?? "Unknown Competition";
           out.push({
@@ -778,8 +781,8 @@ async function fetchSportScoreFixtures(catalogue: CatalogueCompetition[]): Promi
               statusDetail: asString(rec.status) ?? "",
               homeName: home,
               awayName: away,
-              homeScore: finished ? String(hs ?? 0) : null,
-              awayScore: finished ? String(as ?? 0) : null,
+              homeScore: finished && hs !== null && hs !== undefined && hs !== "" ? String(hs) : null,
+              awayScore: finished && as !== null && as !== undefined && as !== "" ? String(as) : null,
             }),
             source: "SportScore",
           });
@@ -844,8 +847,8 @@ async function fetchApiFootballFixtures(
           statusDetail: f.fixture?.status?.long ?? short,
           homeName,
           awayName,
-          homeScore: state === "post" ? String(f.goals?.home ?? 0) : null,
-          awayScore: state === "post" ? String(f.goals?.away ?? 0) : null,
+          homeScore: state === "post" && f.goals?.home != null ? String(f.goals.home) : null,
+          awayScore: state === "post" && f.goals?.away != null ? String(f.goals.away) : null,
         }),
         source: "ApiFootball",
       });

@@ -4,6 +4,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
 import { requireSchedulerAuth } from "@/lib/apiAuth";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 export const dynamic = "force-dynamic";
 
@@ -27,15 +28,17 @@ export async function POST(request: Request) {
     const boards = await Promise.all(
       slugs.map((s) => fetchScoreboard(s).catch(() => [] as FixtureLite[])),
     );
-    const finished = boards.flat().filter(
-      (f) => f.state === "post" && f.home.score !== null,
+    const finished = boards.flat().filter((fixture) =>
+      fixture.state === "post" &&
+      parseNonNegativeIntegerScore(fixture.home.score) !== null &&
+      parseNonNegativeIntegerScore(fixture.away.score) !== null,
     );
 
     // Build lookup: "teamA vs teamB" → { home, away }
     const scoreMap = new Map<string, { home: number; away: number }>();
     for (const f of finished) {
-      const hGoals = Number(f.home.score) || 0;
-      const aGoals = Number(f.away.score) || 0;
+      const hGoals = parseNonNegativeIntegerScore(f.home.score)!;
+      const aGoals = parseNonNegativeIntegerScore(f.away.score)!;
       scoreMap.set(`${f.home.name} vs ${f.away.name}`.toLowerCase(), { home: hGoals, away: aGoals });
       scoreMap.set(`${f.away.name} vs ${f.home.name}`.toLowerCase(), { home: aGoals, away: hGoals });
     }

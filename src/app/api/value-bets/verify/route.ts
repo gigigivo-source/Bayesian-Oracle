@@ -7,6 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { fetchScoreboard } from "@/lib/espn";
 import type { FixtureLite } from "@/lib/espn";
 import { requireSchedulerAuth } from "@/lib/apiAuth";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 export const dynamic = "force-dynamic";
 
@@ -41,9 +42,10 @@ async function buildResultsMap(pending: PendingValueBet[]) {
   for (const r of boards) {
     if (r.status !== "fulfilled") continue;
     for (const fx of r.value) {
-      if (fx.state !== "post" || fx.home.score === null || fx.away.score === null) continue;
-      const h = Number(fx.home.score) || 0;
-      const a = Number(fx.away.score) || 0;
+      if (fx.state !== "post") continue;
+      const h = parseNonNegativeIntegerScore(fx.home.score);
+      const a = parseNonNegativeIntegerScore(fx.away.score);
+      if (h === null || a === null) continue;
       const entry = { hScore: h, aScore: a, total: h + a, homeName: fx.home.name, awayName: fx.away.name };
       map.set(fx.id, entry);
       map.set(`${fx.home.name} vs ${fx.away.name}`.toLowerCase(), entry);

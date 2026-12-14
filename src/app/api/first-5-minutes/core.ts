@@ -1349,10 +1349,11 @@ async function persistFirst5Picks(matches: First5Match[]): Promise<void> {
           leagueSlug: match.leagueSlug,
           competitionName: match.league,
           matchDate: match.date.slice(0, 10),
-          // Pre-match row: the settlement cron's feature pass stamps the
-          // final score, outcome and settledAt once the match has finished.
-          homeScore: 0,
-          awayScore: 0,
+          // Pre-match rows have no actual score; settlement stamps only a
+          // provider-verified result after the fixture is final.
+          homeScore: null,
+          awayScore: null,
+          actualResultStatus: "pending",
           totalPicks: 1,
           hits: 0,
           misses: 0,
@@ -1369,6 +1370,7 @@ async function persistFirst5Picks(matches: First5Match[]): Promise<void> {
           }],
           lowConfidence: false,
           rankingMode: "F",
+          isPreMatch: true,
           feature: "first5",
           market: market.label,
           selection,

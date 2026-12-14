@@ -71,6 +71,20 @@
       "when": 1797203773694,
       "tag": "0009_performance_product_provenance",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797250733000,
+      "tag": "0010_explicit_actual_result_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797250734000,
+      "tag": "0011_immutable_ranking_forecast_snapshots",
+      "breakpoints": true
     }
   ]
 }

@@ -61,6 +61,7 @@ import { canonicalLeagueSlug } from "@/lib/leaguePriority";
 import { captureError } from "@/lib/monitoring";
 import { evaluateFinishedMatch } from "@/lib/engine";
 import { toMode } from "@/lib/performance/modeAnalytics";
+import { verifiedActualScore } from "@/lib/performance/resultState";
 import { runOracleWithStandings } from "@/lib/engine/oracle";
 import type { RankingMode } from "@/lib/engine/selector";
 import { LEAGUE_MAP } from "@/lib/leagues";
@@ -87,7 +88,8 @@ const CAPTURE_LIMIT = 5;
 // ─── Fixture reconstruction for performance_log refresh ─────────────────────
 
 function fixtureFromPerformanceRow(row: typeof performanceLog.$inferSelect): FixtureLite | null {
-  if (!row.leagueSlug) return null;
+  const score = verifiedActualScore(row);
+  if (!row.leagueSlug || !score) return null;
   return {
     id:          row.eventId,
     leagueSlug:  row.leagueSlug,
@@ -99,11 +101,11 @@ function fixtureFromPerformanceRow(row: typeof performanceLog.$inferSelect): Fix
     neutralSite: false,
     home: {
       id: "", name: row.homeTeam, shortName: row.homeTeam, abbrev: row.homeTeam.slice(0, 3),
-      logo: null, color: null, score: String(row.homeScore), homeAway: "home",
+      logo: null, color: null, score: String(score.homeScore), homeAway: "home",
     },
     away: {
       id: "", name: row.awayTeam, shortName: row.awayTeam, abbrev: row.awayTeam.slice(0, 3),
-      logo: null, color: null, score: String(row.awayScore), homeAway: "away",
+      logo: null, color: null, score: String(score.awayScore), homeAway: "away",
     },
     odds: null,
   };
@@ -483,20 +485,21 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
       console.log(`[Settle][refresh] Fetching result for ${row.matchLabel} (event ${row.eventId})`);
       const lookedUp = resultsProvider?.find(row.eventId, row.matchLabel);
 
-      // Pre-match snapshots store 0 only because the legacy schema requires an
-      // integer before kickoff. Never treat that placeholder as a final 0-0 if
-      // the result provider cannot supply the actual completed result.
-      if (row.isPreMatch && !lookedUp) {
+      // Only a source-confirmed result is usable. New pre-match rows have NULL
+      // scores; legacy/manual numbers remain unverified until a trusted provider
+      // independently returns the final score. In particular, 0-0 is valid only
+      // when it came from that provider, never from a placeholder.
+      const storedVerifiedScore = verifiedActualScore(row);
+      if (!lookedUp && !storedVerifiedScore) {
         console.log(
-          `[Settle][refresh] Waiting for a real result for ${row.matchLabel} (event ${row.eventId}); ` +
-          "pre-match score placeholders are not settlement evidence.",
+          `[Settle][refresh] Waiting for a verified result for ${row.matchLabel} (event ${row.eventId}); ` +
+          `current result state is ${row.actualResultStatus}.`,
         );
         continue;
       }
 
-      // Prefer the row's own fixture; fall back to one rebuilt from the
-      // summary-first result when the row carries no usable leagueSlug. Either
-      // way a row is only skipped with a logged reason — never silently.
+      // Prefer the row's own fixture only when its stored score has already
+      // been verified; otherwise rebuild it from the fresh provider result.
       let fx = fixtureFromPerformanceRow(row);
       if (!fx && lookedUp) fx = fixtureFromResult(row, lookedUp);
       if (!fx) {
@@ -529,6 +532,7 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
             awayName:   lookedUp.awayName,
             homeScore:  lookedUp.homeScore,
             awayScore:  lookedUp.awayScore,
+            resultSource: lookedUp.resultSource ?? "settlement-provider",
           }
         : {
             eventId:    fx.id,
@@ -536,8 +540,9 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
             date:       row.matchDate,
             homeName:   row.homeTeam,
             awayName:   row.awayTeam,
-            homeScore:  row.homeScore,
-            awayScore:  row.awayScore,
+            homeScore:  storedVerifiedScore!.homeScore,
+            awayScore:  storedVerifiedScore!.awayScore,
+            resultSource: row.actualResultSource ?? "previously-verified",
           };
       if (lookedUp) {
         console.log(`[Settle][refresh] ESPN summary returned: home ${lookedUp.homeScore}, away ${lookedUp.awayScore}`);
@@ -608,16 +613,31 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
       const stampOutcome =
         rowOutcome && (row.outcome ?? "pending") === "pending" ? { outcome: rowOutcome } : {};
 
+      const homeScoreSnapshot = row.homeScore === null
+        ? isNull(performanceLog.homeScore)
+        : eq(performanceLog.homeScore, row.homeScore);
+      const awayScoreSnapshot = row.awayScore === null
+        ? isNull(performanceLog.awayScore)
+        : eq(performanceLog.awayScore, row.awayScore);
       const updated = await db.update(performanceLog).set({
         top10Detail: detail,
         hits, misses, pending,
         homeScore: matchResult.homeScore,
         awayScore: matchResult.awayScore,
+        ...(lookedUp ? {
+          actualResultStatus: "verified",
+          actualResultSource: matchResult.resultSource ?? "settlement-provider",
+          actualResultVerifiedAt: new Date(),
+          actualResultReason: null,
+        } : {}),
         accuracy: decided > 0 ? hits / decided : row.accuracy,
         ...stampOutcome,
       }).where(and(
         eq(performanceLog.id, row.id),
         gt(performanceLog.pending, 0),
+        eq(performanceLog.actualResultStatus, row.actualResultStatus),
+        homeScoreSnapshot,
+        awayScoreSnapshot,
         // The provider calls above may take minutes. Compare the complete JSON
         // snapshot as well as pending>0 so a concurrent resolver's detail edits
         // cannot be overwritten by this stale selection.
@@ -1335,6 +1355,10 @@ export async function settleFeaturePicks(force = false): Promise<FeatureSettlePa
               settledAt: new Date(),
               homeScore: result.homeScore,
               awayScore: result.awayScore,
+              actualResultStatus: "verified",
+              actualResultSource: result.resultSource ?? "settlement-provider",
+              actualResultVerifiedAt: new Date(),
+              actualResultReason: null,
               hits: outcome === "WIN" ? 1 : 0,
               misses: outcome === "LOSS" ? 1 : 0,
               pending: 0,

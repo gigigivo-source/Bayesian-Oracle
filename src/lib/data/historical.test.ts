@@ -1,9 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadMatchesFromCsvSources } from "./historical";
+import { loadMatchesFromCsvSources, parseGoals } from "./historical";
 
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+});
+
+describe("historical final-score parsing", () => {
+  it("accepts genuine integer scores, including 0, and rejects missing or fractional values", () => {
+    expect(parseGoals("0")).toBe(0);
+    expect(parseGoals(2)).toBe(2);
+    expect(parseGoals(null)).toBeNull();
+    expect(parseGoals("")).toBeNull();
+    expect(parseGoals("Final")).toBeNull();
+    expect(parseGoals(1.5)).toBeNull();
+    expect(parseGoals("1.5")).toBeNull();
+    expect(parseGoals(-1)).toBeNull();
+  });
 });
 
 describe("historical CSV fallback policy", () => {

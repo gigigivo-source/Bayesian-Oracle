@@ -267,6 +267,10 @@ describe("refreshPendingPerformanceRows — finishes what the boxscore can, void
       matchDate: dayOffset(72),
       homeScore: 2,
       awayScore: 1,
+      actualResultStatus: "verified",
+      actualResultSource: "test-provider",
+      actualResultVerifiedAt: new Date("2026-12-01T00:00:00.000Z"),
+      actualResultReason: null,
       hits: 1,
       misses: 0,
       pending: 2,
@@ -282,11 +286,14 @@ describe("refreshPendingPerformanceRows — finishes what the boxscore can, void
     };
   }
 
-  it("does not settle a pre-match score placeholder as a false 0-0 when no real result exists", async () => {
+  it("leaves a pre-match result pending when no trusted source returns a final score", async () => {
     const preMatch = makePerfRow({
       isPreMatch: true,
-      homeScore: 0,
-      awayScore: 0,
+      homeScore: null,
+      awayScore: null,
+      actualResultStatus: "pending",
+      actualResultSource: null,
+      actualResultVerifiedAt: null,
       hits: 0,
       misses: 0,
       pending: 1,

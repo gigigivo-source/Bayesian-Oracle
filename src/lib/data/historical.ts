@@ -32,6 +32,7 @@
 
 import { fetchWithTimeout } from "./http";
 import { parseCsv } from "./sources/githubDatasets";
+import { parseNonNegativeIntegerScore } from "../performance/resultState";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -261,16 +262,9 @@ export function parseHistoricalDate(value: unknown): string | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
 
-/** Non-negative integer goals, or null. Rejects blank cells and negatives. */
+/** Non-negative integer goals, or null. Rejects blank, malformed, and fractional scores. */
 export function parseGoals(value: unknown): number | null {
-  if (typeof value === "number") {
-    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
-  }
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : null;
+  return parseNonNegativeIntegerScore(value);
 }
 
 /** Season label ("2024-25") for a kickoff date on the August–May calendar. */

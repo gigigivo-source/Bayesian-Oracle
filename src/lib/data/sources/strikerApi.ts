@@ -20,6 +20,7 @@ import {
   roundTo,
   teamNamesMatch,
 } from "./shared";
+import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import type {
   MatchStatsQuery,
   PartialTeamStats,
@@ -275,6 +276,14 @@ function numberField(row: Record<string, unknown>, keys: readonly string[]): num
   return null;
 }
 
+function scoreField(row: Record<string, unknown>, keys: readonly string[]): number | null {
+  for (const key of keys) {
+    const value = parseNonNegativeIntegerScore(row[key]);
+    if (value !== null) return value;
+  }
+  return null;
+}
+
 function getGameBody(payload: unknown): Record<string, unknown> | null {
   const body = dataBody(payload);
   return body ? asRecord(body.game) ?? body : null;
@@ -335,16 +344,16 @@ function mapTeamStats(
   const home: PartialTeamStats = {};
   const away: PartialTeamStats = {};
   for (const [field, keys] of Object.entries(DIRECT_FIELDS) as [DirectStatField, readonly string[]][]) {
-    const homeValue = numberField(homeRow, keys);
-    const awayValue = numberField(awayRow, keys);
+    const homeValue = field === "goals" ? scoreField(homeRow, keys) : numberField(homeRow, keys);
+    const awayValue = field === "goals" ? scoreField(awayRow, keys) : numberField(awayRow, keys);
     if (homeValue !== null) home[field] = homeValue;
     if (awayValue !== null) away[field] = awayValue;
   }
 
   // Score is a match observation too; use the game score only when a team-stat
   // row did not carry its own goals value. Zero is a valid observed value.
-  const homeGoals = numberField(homeRow, ["goals"]) ?? numberField(asRecord(game.home) ?? {}, ["score"]);
-  const awayGoals = numberField(awayRow, ["goals"]) ?? numberField(asRecord(game.away) ?? {}, ["score"]);
+  const homeGoals = scoreField(homeRow, ["goals"]) ?? scoreField(asRecord(game.home) ?? {}, ["score"]);
+  const awayGoals = scoreField(awayRow, ["goals"]) ?? scoreField(asRecord(game.away) ?? {}, ["score"]);
   if (homeGoals !== null) home.goals = homeGoals;
   if (awayGoals !== null) away.goals = awayGoals;
   if (homeGoals !== null && awayGoals !== null) {
@@ -478,11 +487,11 @@ function logFirstSuccessfulApiPayload(ctx: SourceContext, endpoint: string, payl
 function scoreForSide(row: Record<string, unknown>, side: "home" | "away"): number | null {
   const node = fixtureTeam(row, side);
   const score = asRecord(row.score);
-  return numberField(node ?? {}, ["score", "goals"]) ??
-    numberField(row, [
+  return scoreField(node ?? {}, ["score", "goals"]) ??
+    scoreField(row, [
       `${side}_score`, `score_${side}`, `${side}_goals`,
     ]) ??
-    numberField(score ?? {}, [side]);
+    scoreField(score ?? {}, [side]);
 }
 
 function isCompletedFixture(row: Record<string, unknown>): boolean {

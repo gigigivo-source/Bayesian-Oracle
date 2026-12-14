@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { and, eq } from "drizzle-orm";
-import { predictions, performanceLog, valueBetLog } from "@/db/schema";
+import { predictions, valueBetLog } from "@/db/schema";
 import { fetchScoreboard, fetchSummary, type FixtureLite } from "@/lib/espn";
 import type { RankingMode } from "@/lib/engine/selector";
 import { resolveRankingMode } from "@/lib/engine/selector";
@@ -12,6 +12,8 @@ import {
 } from "@/lib/engine";
 import { findValueBets, type BookmakerOdds, type ValueBet } from "@/lib/engine/value";
 import { canCapturePreMatchForecast } from "@/lib/performance/provenance";
+import { captureRankingForecast } from "@/lib/performance/forecastCapture";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import { fetchTheOddsApiBookPrices } from "@/lib/theOddsApiMarket";
 import type { MarketBookPrice } from "@/lib/market-odds";
@@ -215,57 +217,46 @@ async function persistAndEvaluate(
   rankingMode: RankingMode,
   valueBets: ValueBet[] = [],
   allowPreMatchCapture = false,
-): Promise<Record<string, number> | null> {
+): Promise<{ boxscore: Record<string, number> | null; forecastSnapshotId: number | null }> {
   // Never persist or settle a model-only ranking as if it were a sourced pick.
-  if (!prediction.deepStats?.provenance?.hasUsableEvidence) return null;
+  if (!prediction.deepStats?.provenance?.hasUsableEvidence) {
+    return { boxscore: null, forecastSnapshotId: null };
+  }
   // Finished requests still evaluate the displayed prediction, but must never
   // create a historical ranking record from final-score or match-observation
   // inputs. Only a pre-kickoff request can create the immutable report row.
   let boxscore: Record<string, number> | null = null;
-  if (fixture.state === "post" && fixture.home.score !== null) {
+  let forecastSnapshotId: number | null = null;
+  if (
+    fixture.state === "post" &&
+    parseNonNegativeIntegerScore(fixture.home.score) !== null &&
+    parseNonNegativeIntegerScore(fixture.away.score) !== null
+  ) {
     boxscore = await fetchBoxscore(fixture.leagueSlug, fixture.id);
     evaluateFinishedMatch(fixture, prediction, boxscore);
   }
 
-  if (allowPreMatchCapture && canCapturePreMatchForecast(fixture.state, fixture.date) && prediction.top10.length > 0) {
+  if (allowPreMatchCapture && canCapturePreMatchForecast(fixture.state, fixture.date)) {
     try {
-      await db.insert(performanceLog).values({
-        eventId:         fixture.id,
-        matchLabel:      `${fixture.home.name} vs ${fixture.away.name}`,
-        homeTeam:        fixture.home.name,
-        awayTeam:        fixture.away.name,
-        league:          fixture.leagueName,
-        leagueSlug:      fixture.leagueSlug,
-        competitionName: fixture.leagueName,
-        matchDate:       fixture.date.slice(0, 10),
-        // Required legacy score fields are placeholders until the settle pass
-        // obtains the real final result; 0-0 must never be used as fallback.
-        homeScore:       0,
-        awayScore:       0,
-        totalPicks:      prediction.top10.length,
-        hits:            0,
-        misses:          0,
-        pending:         prediction.top10.length,
-        accuracy:        0,
-        top10Detail:     prediction.top10.map((m) => {
-          const odds = m.marketOdds ?? m.fairOdds ?? null;
-          return {
-            name:      m.name,
-            selection: m.selection,
-            hitRate:   m.hitRate,
-            outcome:   "PENDING",
-            family:    m.family,
-            reason:    m.reason,
-            odds,
-            ev:        odds !== null ? Math.round((m.hitRate * odds - 1) * 1000) / 1000 : null,
-            factors:   m.factors ?? null,
-          };
-        }),
+      const capture = await captureRankingForecast({
+        fixture: {
+          state: fixture.state,
+          eventId: fixture.id,
+          kickoffAt: fixture.date,
+          matchLabel: `${fixture.home.name} vs ${fixture.away.name}`,
+          homeTeam: fixture.home.name,
+          awayTeam: fixture.away.name,
+          league: fixture.leagueName,
+          leagueSlug: fixture.leagueSlug,
+          competitionName: fixture.leagueName,
+          matchDate: fixture.date.slice(0, 10),
+        },
         rankingMode,
-        isPreMatch: true,
-      }).onConflictDoNothing();
+        prediction,
+      });
+      forecastSnapshotId = capture.snapshotId;
     } catch (e) {
-      console.error("pre-match performance snapshot failed", e);
+      console.error("pre-match immutable forecast capture failed", e);
     }
   }
 
@@ -324,6 +315,8 @@ async function persistAndEvaluate(
       league:           fixture.leagueName,
       leagueSlug:       fixture.leagueSlug,
       eventId:          fixture.id,
+      rankingMode,
+      forecastSnapshotId,
       matchDate:        fixture.date.slice(0, 10),
       tournamentStage:  prediction.match.tournamentStage ?? "",
       topPick:          prediction.top1[0]?.name ?? "N/A",
@@ -337,7 +330,7 @@ async function persistAndEvaluate(
     console.error("persist match prediction failed", e);
   }
 
-  return boxscore;
+  return { boxscore, forecastSnapshotId };
 }
 
 /**
@@ -1074,7 +1067,10 @@ async function handlePost(req: Request): Promise<Response> {
   // We keep the same behaviour as the single-mode route: every mode's result
   // is evaluated against the boxscore and persisted, so DB consumers see one
   // row per (eventId, rankingMode).
-  const boxscores = new Map<RankingMode, Record<string, number> | null>();
+  const boxscores = new Map<
+    RankingMode,
+    { boxscore: Record<string, number> | null; forecastSnapshotId: number | null }
+  >();
   for (const mode of modes) {
     const pred = predictions.get(mode);
     if (!pred) continue;
@@ -1106,7 +1102,7 @@ async function handlePost(req: Request): Promise<Response> {
     for (const mode of modes) {
       rankings[mode] = {
         prediction:  enrichedByMode.get(mode) ?? predictions.get(mode)!,
-        boxscore:    boxscores.get(mode) ?? null,
+        boxscore:    boxscores.get(mode)?.boxscore ?? null,
         valueBets:   valueBetsByMode.get(mode) ?? [],
         rankingMode: mode,
       };
@@ -1138,7 +1134,7 @@ async function handlePost(req: Request): Promise<Response> {
     prediction: singlePrediction,
     top10Criteria: enrichedByMode.get(singleMode)?.top10Criteria ?? null,
     monteCarlo: enrichedByMode.get(singleMode)?.monteCarlo ?? null,
-    boxscore:   boxscores.get(singleMode) ?? null,
+    boxscore:   boxscores.get(singleMode)?.boxscore ?? null,
     bookOdds,
     valueBets:  valueBetsByMode.get(singleMode) ?? [],
     multiBookOdds,

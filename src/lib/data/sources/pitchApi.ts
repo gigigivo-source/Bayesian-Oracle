@@ -22,6 +22,7 @@ import {
   roundTo,
   teamNamesMatch,
 } from "./shared";
+import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import type {
   MatchStatsQuery,
   PartialTeamStats,
@@ -287,6 +288,7 @@ function nonNegativeNumber(value: unknown): number | null {
 }
 
 function parseStatValue(value: unknown, formatType: unknown, field: NumericStatField): number | null {
+  if (field === "goals") return parseNonNegativeIntegerScore(value);
   if (field === "possession") {
     const text = asString(value);
     if (text) {
@@ -375,7 +377,7 @@ function parseFullMatchStatsBoth(period: unknown): { home: PartialTeamStats; awa
 }
 
 function scoreValue(match: Record<string, unknown>, key: string): number | null {
-  return nonNegativeNumber(match[key]);
+  return parseNonNegativeIntegerScore(match[key]);
 }
 
 function mapPitchApiStats(
@@ -508,7 +510,7 @@ function leagueMatchRows(payload: unknown): { season: string | null; rows: Recor
 function completedMatchScore(row: Record<string, unknown>, side: "home" | "away"): number | null {
   const team = asRecord(row[`${side}_team`] ?? row[`${side}Team`] ?? row[side]);
   const score = asRecord(row.score);
-  return nonNegativeNumber(row[`score_${side}`] ?? row[`${side}_score`] ??
+  return parseNonNegativeIntegerScore(row[`score_${side}`] ?? row[`${side}_score`] ??
     team?.score ?? team?.goals ?? score?.[side]);
 }
 

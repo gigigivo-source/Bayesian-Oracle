@@ -23,6 +23,7 @@
 // placeholder while the upcoming-fixtures board keeps working.
 
 import { performanceLog } from "@/db/schema";
+import { verifiedActualScore } from "@/lib/performance/resultState";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
@@ -69,6 +70,10 @@ export interface First5ResultMatch {
   matchDate: string;
   homeScore: number | null;
   awayScore: number | null;
+  actualResultStatus: string;
+  actualResultSource: string | null;
+  actualResultVerifiedAt: string | null;
+  actualResultReason: string | null;
   markets: First5ResultMarket[];
 }
 
@@ -124,8 +129,9 @@ function asHitRate(value: unknown): number {
 
 /** Integer final score, or null while no source has published one. */
 function asScore(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
   const score = typeof value === "number" ? value : Number(value);
-  return Number.isInteger(score) ? score : null;
+  return Number.isInteger(score) && score >= 0 ? score : null;
 }
 
 /** YYYY-MM-DD slice of the stored match date. */
@@ -151,6 +157,10 @@ interface SettledRow {
   matchDate: string;
   homeScore: number | null;
   awayScore: number | null;
+  actualResultStatus: string;
+  actualResultSource: string | null;
+  actualResultVerifiedAt: Date | null;
+  actualResultReason: string | null;
   market: string;
   selection: string;
   hitRate: number;
@@ -187,8 +197,17 @@ function groupRows(rows: SettledRow[], limit: number, windowStart: string): Firs
     };
 
     const existing = groups.get(eventId);
+    const verifiedScore = verifiedActualScore(row);
     if (existing) {
       existing.markets.push(market);
+      if (!verifiedActualScore(existing) && verifiedScore) {
+        existing.homeScore = verifiedScore.homeScore;
+        existing.awayScore = verifiedScore.awayScore;
+        existing.actualResultStatus = row.actualResultStatus;
+        existing.actualResultSource = row.actualResultSource;
+        existing.actualResultVerifiedAt = row.actualResultVerifiedAt?.toISOString() ?? null;
+        existing.actualResultReason = row.actualResultReason;
+      }
       continue;
     }
 
@@ -198,8 +217,12 @@ function groupRows(rows: SettledRow[], limit: number, windowStart: string): Firs
       league: asText(row.league),
       leagueSlug: asText(row.leagueSlug),
       matchDate,
-      homeScore: asScore(row.homeScore),
-      awayScore: asScore(row.awayScore),
+      homeScore: verifiedScore?.homeScore ?? null,
+      awayScore: verifiedScore?.awayScore ?? null,
+      actualResultStatus: row.actualResultStatus,
+      actualResultSource: row.actualResultSource,
+      actualResultVerifiedAt: row.actualResultVerifiedAt?.toISOString() ?? null,
+      actualResultReason: row.actualResultReason,
       markets: [market],
     });
   }
@@ -233,6 +256,10 @@ export async function GET(req: Request): Promise<Response> {
         matchDate: performanceLog.matchDate,
         homeScore: performanceLog.homeScore,
         awayScore: performanceLog.awayScore,
+        actualResultStatus: performanceLog.actualResultStatus,
+        actualResultSource: performanceLog.actualResultSource,
+        actualResultVerifiedAt: performanceLog.actualResultVerifiedAt,
+        actualResultReason: performanceLog.actualResultReason,
         market: performanceLog.market,
         selection: performanceLog.selection,
         hitRate: performanceLog.hitRate,

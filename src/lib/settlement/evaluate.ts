@@ -33,6 +33,8 @@ export interface MatchResult {
   awayName: string;
   homeScore: number;
   awayScore: number;
+  /** Trusted feed that supplied these final scores, when known. */
+  resultSource?: string;
   /**
    * Exact kickoff timestamp (full ISO, e.g. "2026-08-21T19:00:00Z") when the
    * result provider knows it. The 24h stats-void grace is measured from the

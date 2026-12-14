@@ -15,6 +15,11 @@ vi.mock("@/db/schema", () => {
       isPreMatch: column("isPreMatch"),
       feature: column("feature"),
       rankingMode: column("rankingMode"),
+      forecastSnapshotId: column("forecastSnapshotId"),
+    },
+    rankingForecastSnapshots: {
+      name: "rankingForecastSnapshots",
+      id: column("id"),
     },
   };
 });
@@ -33,6 +38,7 @@ vi.mock("@/db", () => ({
     select: () => {
       const query = {
         from: () => query,
+        leftJoin: () => query,
         where: (condition: unknown) => {
           mocks.whereCondition = condition;
           return query;
@@ -40,7 +46,7 @@ vi.mock("@/db", () => ({
         orderBy: () => query,
         limit: (limit: number) => {
           mocks.rowLimit = limit;
-          return Promise.resolve(mocks.rows);
+          return Promise.resolve(mocks.rows.map((performance) => ({ performance, snapshot: null })));
         },
       };
       return query;

@@ -14,6 +14,11 @@ vi.mock("@/db/schema", () => {
       feature: column("performanceLog", "feature"),
       isPreMatch: column("performanceLog", "isPreMatch"),
       rankingMode: column("performanceLog", "rankingMode"),
+      forecastSnapshotId: column("performanceLog", "forecastSnapshotId"),
+    },
+    rankingForecastSnapshots: {
+      name: "rankingForecastSnapshots",
+      id: column("rankingForecastSnapshots", "id"),
     },
     valueBetLog: {
       name: "valueBetLog",
@@ -48,9 +53,14 @@ vi.mock("@/db", () => ({
   db: {
     select: () => {
       let table = "";
+      let joinedSnapshot = false;
       const query = {
         from(value: { name: string }) {
           table = value.name;
+          return query;
+        },
+        leftJoin() {
+          joinedSnapshot = true;
           return query;
         },
         where(condition: unknown) {
@@ -58,7 +68,10 @@ vi.mock("@/db", () => ({
           return query;
         },
         limit() {
-          return Promise.resolve(mocks.rowsByTable.get(table) ?? []);
+          const rows = mocks.rowsByTable.get(table) ?? [];
+          return Promise.resolve(joinedSnapshot
+            ? rows.map((performance) => ({ performance, snapshot: null }))
+            : rows);
         },
       };
       return query;

@@ -7,6 +7,7 @@
 
 import type { SourceHandler } from "./context";
 import { asArray, asNumber, asRecord, asString, getPath, namesMatch } from "./shared";
+import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField } from "../types";
 
 const BASE = "https://www.openligadb.de/api";
@@ -57,8 +58,8 @@ export const openligadbSource: SourceHandler = {
       for (const r of asArray(rec?.matchResults)) {
         const rr = asRecord(r);
         if (asNumber(rr?.resultTypeID) === 2) {
-          hs = asNumber(rr?.pointsTeam1);
-          as = asNumber(rr?.pointsTeam2);
+          hs = parseNonNegativeIntegerScore(rr?.pointsTeam1);
+          as = parseNonNegativeIntegerScore(rr?.pointsTeam2);
         }
       }
 

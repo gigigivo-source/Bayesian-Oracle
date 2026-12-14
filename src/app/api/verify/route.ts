@@ -1,6 +1,7 @@
 import { fetchSummary, fetchScoreboard, type FixtureLite } from "@/lib/espn";
 import { runEngineFromReal, evaluateFinishedMatch } from "@/lib/engine";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 export const dynamic = "force-dynamic";
 
@@ -80,7 +81,11 @@ export async function GET() {
 
   const allFinished: FixtureLite[] = boards
     .flat()
-    .filter((f) => f.state === "post" && f.home.score !== null)
+    .filter((fixture) =>
+      fixture.state === "post" &&
+      parseNonNegativeIntegerScore(fixture.home.score) !== null &&
+      parseNonNegativeIntegerScore(fixture.away.score) !== null,
+    )
     .slice(0, 12);
 
   const verified: VerifiedMatch[] = [];
@@ -95,6 +100,7 @@ export async function GET() {
 
       const prediction = runEngineFromReal(fx, summary);
       evaluateFinishedMatch(fx, prediction, boxscore);
+      if (!prediction.evaluatedCount || prediction.evaluatedCount < 1) continue;
 
       verified.push({
         fixture:        fx,

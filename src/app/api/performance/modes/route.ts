@@ -21,7 +21,7 @@
 // tested); this route only loads rows, normalises them and applies filters.
 
 import { db } from "@/db";
-import { performanceLog, savedSlips, valueBetLog } from "@/db/schema";
+import { performanceLog, rankingForecastSnapshots, savedSlips, valueBetLog } from "@/db/schema";
 import { and, eq, gte, inArray, isNull, lte } from "drizzle-orm";
 import {
   RANKING_MODES,
@@ -36,6 +36,7 @@ import {
   type ModeBet,
   type RankingModeKey,
 } from "@/lib/performance/modeAnalytics";
+import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
 
 export const dynamic = "force-dynamic";
 
@@ -126,8 +127,11 @@ export async function GET(req: Request) {
       search: url.searchParams.get("search"),
     };
 
-    const [perfRows, valueRows, slipRows] = await Promise.all([
-      db.select().from(performanceLog).where(and(
+    const [joinedPerfRows, valueRows, slipRows] = await Promise.all([
+      db.select({ performance: performanceLog, snapshot: rankingForecastSnapshots })
+        .from(performanceLog)
+        .leftJoin(rankingForecastSnapshots, eq(performanceLog.forecastSnapshotId, rankingForecastSnapshots.id))
+        .where(and(
         gte(performanceLog.matchDate, window.from),
         ...(window.to ? [lte(performanceLog.matchDate, window.to)] : []),
         isNull(performanceLog.feature),
@@ -147,6 +151,8 @@ export async function GET(req: Request) {
         inArray(savedSlips.rankingMode, [...RANKING_MODES]),
       )).limit(5000),
     ]);
+
+    const perfRows = mergePerformanceSnapshotRows(joinedPerfRows);
 
     // ── Normalise every product into a single bet stream ────────────────────
     const bets: ModeBet[] = [];

@@ -26,8 +26,8 @@ type ValidPayload = {
     date: string;
     homeName: string;
     awayName: string;
-    homeScore: number;
-    awayScore: number;
+    homeScore: number | null;
+    awayScore: number | null;
   };
   picks: TopPick[];
   rankingMode: RankingMode;
@@ -55,9 +55,9 @@ function optionalString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-function score(value: unknown): number {
+function score(value: unknown): number | null {
   const parsed = asNumber(value);
-  return parsed === null ? 0 : Math.max(0, Math.trunc(parsed));
+  return parsed !== null && Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
 function sanitizeFactors(value: unknown): Record<string, number> | null {
@@ -226,6 +226,9 @@ export async function POST(req: Request) {
         matchDate:  fixture.date.slice(0, 10),
         homeScore:  fixture.homeScore,
         awayScore:  fixture.awayScore,
+        actualResultStatus: "unverified",
+        actualResultSource: "manual-save",
+        actualResultReason: "Scores supplied through a manual compatibility save are not provider-verified.",
         totalPicks: top10picks.length,
         hits,
         misses,

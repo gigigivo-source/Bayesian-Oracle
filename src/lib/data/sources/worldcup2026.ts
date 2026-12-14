@@ -4,7 +4,8 @@
 // Provides goals / fixtures / basic match data only. Everything else stays null.
 
 import type { SourceHandler } from "./context";
-import { asArray, asNumberLoose, asRecord, asString, getPath, namesMatch } from "./shared";
+import { asArray, asRecord, asString, getPath, namesMatch } from "./shared";
+import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField } from "../types";
 
 const BASE = "https://worldcup2026-api.vercel.app/api";
@@ -33,10 +34,10 @@ function extractGoals(node: unknown): { home: number; away: number } | null {
   const rec = asRecord(node);
   if (!rec) return null;
 
-  const home = asNumberLoose(
+  const home = parseNonNegativeIntegerScore(
     rec.home_score ?? rec.homeScore ?? getPath(node, "score.home") ?? getPath(node, "result.home"),
   );
-  const away = asNumberLoose(
+  const away = parseNonNegativeIntegerScore(
     rec.away_score ?? rec.awayScore ?? getPath(node, "score.away") ?? getPath(node, "result.away"),
   );
   if (home === null || away === null) {

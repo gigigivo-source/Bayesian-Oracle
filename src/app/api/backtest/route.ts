@@ -11,6 +11,7 @@
 import { fetchScoreboard, type FixtureLite, type TeamLite } from "@/lib/espn";
 import { runEngineFromReal } from "@/lib/engine";
 import { requireAppAuth } from "@/lib/apiAuth";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -89,10 +90,16 @@ export async function POST(req: Request) {
     for (const s of settled) {
       if (s.status !== "fulfilled") continue;
       for (const fx of s.value) {
-        if (fx.state !== "post") continue;
-        if (fx.home.score === null || fx.away.score === null) continue;
-        if (!Number.isFinite(Number(fx.home.score)) || !Number.isFinite(Number(fx.away.score))) continue;
-        if (!byId.has(fx.id)) byId.set(fx.id, fx);
+        const homeScore = parseNonNegativeIntegerScore(fx.home.score);
+        const awayScore = parseNonNegativeIntegerScore(fx.away.score);
+        if (fx.state !== "post" || homeScore === null || awayScore === null) continue;
+        if (!byId.has(fx.id)) {
+          byId.set(fx.id, {
+            ...fx,
+            home: { ...fx.home, score: String(homeScore) },
+            away: { ...fx.away, score: String(awayScore) },
+          });
+        }
       }
     }
   }
@@ -104,8 +111,9 @@ export async function POST(req: Request) {
   let totalPredictions = 0;
 
   for (const ev of finished) {
-    const homeScore = Number(ev.home.score);
-    const awayScore = Number(ev.away.score);
+    const homeScore = parseNonNegativeIntegerScore(ev.home.score);
+    const awayScore = parseNonNegativeIntegerScore(ev.away.score);
+    if (homeScore === null || awayScore === null) continue;
 
     let result;
     try {

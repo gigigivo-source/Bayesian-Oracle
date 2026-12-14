@@ -1,5 +1,6 @@
 // Value Accumulator — Scanner (independent, no accumulator reuse)
 import { fetchScoreboard, fetchSummary, type FixtureLite, type MatchSummary } from "@/lib/espn";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { leagueTier } from "@/lib/leaguePriority";
 import { runEngineFromRealWithProfiles } from "@/lib/engine";
 import * as engineApi from "@/lib/engine";
@@ -1043,9 +1044,11 @@ async function fetchFinishedFixtures(days: number): Promise<FixtureLite[]> {
   for (const res of settled) {
     if (res.status !== "fulfilled") continue;
     for (const fx of res.value) {
-      if (seen.has(fx.id) || fx.state !== "post" || !Number.isFinite(Number(fx.home.score)) || !Number.isFinite(Number(fx.away.score))) continue;
+      const homeScore = parseNonNegativeIntegerScore(fx.home.score);
+      const awayScore = parseNonNegativeIntegerScore(fx.away.score);
+      if (seen.has(fx.id) || fx.state !== "post" || homeScore === null || awayScore === null) continue;
       seen.add(fx.id);
-      fixtures.push({ ...fx, state: "post" }); // FixtureLite pinned to "post" with the real final scores
+      fixtures.push({ ...fx, state: "post", home: { ...fx.home, score: String(homeScore) }, away: { ...fx.away, score: String(awayScore) } });
     }
   }
   return fixtures;
@@ -1060,10 +1063,13 @@ export async function scanFinishedLegs(
   const fixtures = await fetchFinishedFixtures(30);
   const backtestResult = await runBacktestScan(fixtures, scanId, forceRefresh);
   const results = new Map(
-    fixtures.map((fx): [string, BacktestMatchResult] => [
-      fx.id,
-      { leagueSlug: fx.leagueSlug, homeScore: Number(fx.home.score), awayScore: Number(fx.away.score), corners: null },
-    ])
+    fixtures.flatMap((fx): Array<[string, BacktestMatchResult]> => {
+      const homeScore = parseNonNegativeIntegerScore(fx.home.score);
+      const awayScore = parseNonNegativeIntegerScore(fx.away.score);
+      return homeScore === null || awayScore === null
+        ? []
+        : [[fx.id, { leagueSlug: fx.leagueSlug, homeScore, awayScore, corners: null }]];
+    })
   );
   return { ...backtestResult, results };
 }
@@ -1148,6 +1154,8 @@ export async function runBacktestScan(
   let realisedRate: number | null = null;
   let claimedAverage: number | null = null;
   let edge: number | null = null;
+  const resultScoresByEvent = new Map<string, { homeScore: number; awayScore: number }>();
+  const finishedFixtures: FixtureLite[] = [];
 
   try {
     await db.insert(vaBacktestRuns).values({
@@ -1161,6 +1169,15 @@ export async function runBacktestScan(
 
   try {
   let marketsEvaluated = 0;
+
+  for (const fx of fixtures) {
+    if (fx.state !== "post") continue;
+    const homeScore = parseNonNegativeIntegerScore(fx.home.score);
+    const awayScore = parseNonNegativeIntegerScore(fx.away.score);
+    if (homeScore === null || awayScore === null) continue;
+    resultScoresByEvent.set(fx.id, { homeScore, awayScore });
+    finishedFixtures.push(fx);
+  }
 
   // Backtest-only settlement helpers (local to this scan — the live scan path
   // and the exported settleBacktestLeg / settleBacktestTickets are untouched).
@@ -1249,7 +1266,7 @@ export async function runBacktestScan(
   // fetch (below the pooling loop), so a league the backtest cannot qualify
   // 3 legs in costs nothing.
 
-  for (const fx of fixtures) {
+  for (const fx of finishedFixtures) {
     matchesProcessed += 1;
     fixtureById.set(fx.id, fx);
 
@@ -1486,15 +1503,12 @@ export async function runBacktestScan(
     return pending;
   };
 
-  // Final scores for every fixture are already known; corners fill in below.
+  // Final scores for every validated fixture are already known; corners fill in below.
   const results = new Map<string, BacktestMatchResult>();
-  for (const fx of fixtures) {
-    results.set(fx.id, {
-      leagueSlug: fx.leagueSlug,
-      homeScore: Number(fx.home.score),
-      awayScore: Number(fx.away.score),
-      corners: null,
-    });
+  for (const fx of finishedFixtures) {
+    const score = resultScoresByEvent.get(fx.id);
+    if (!score) continue;
+    results.set(fx.id, { leagueSlug: fx.leagueSlug, ...score, corners: null });
   }
 
   // Only matches with corners/cards legs in a built ticket need a summary.
@@ -1704,7 +1718,7 @@ export async function runBacktestScan(
   };
 
   console.log(
-    `[VA] backtest scan ${scanId}: ${fixtures.length} matches, ${marketsEvaluated} markets, ` +
+    `[VA] backtest scan ${scanId}: ${finishedFixtures.length} matches, ${marketsEvaluated} markets, ` +
       `${allQualifiedLegs.length} qualified legs, ${daysSimulated} days, ${ticketsBuiltCount} tickets built ` +
       `(${won} won, ${lost} lost, ${pending} pending)`
   );
@@ -1767,7 +1781,7 @@ export async function runBacktestScan(
   }
 
   return {
-    matchesScanned: fixtures.length,
+    matchesScanned: finishedFixtures.length,
     marketsEvaluated,
     legsQualified: allQualifiedLegs.length,
     legs: allQualifiedLegs,

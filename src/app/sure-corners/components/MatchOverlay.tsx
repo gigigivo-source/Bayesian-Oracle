@@ -1,6 +1,7 @@
 "use client";
 
 import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
+import { actualResultLabel, verifiedActualScore } from "@/lib/performance/resultState";
 import { OracleFieldLifecyclePanel } from "../../_components/OracleFieldLifecyclePanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { TeamBadge, formatUtcDateTime, utcFixtureStatus } from "../../_components/ui";
@@ -70,9 +71,12 @@ export interface SureCornerMatch {
   statsFieldLifecycle?: CanonicalFixtureFieldStates;
   /** Optional – added by the API but omitted in the page's local type. */
   dataAvailability?: "HIGH" | "MEDIUM" | "LOW";
-  /** Optional score info present for live / finished fixtures. */
+  /** Scores are displayed only when a trusted result provider verified them. */
   homeScore?: number | null;
   awayScore?: number | null;
+  actualResultStatus?: string;
+  actualResultSource?: string | null;
+  actualResultReason?: string | null;
   predictedCorners: {
     home: number;
     away: number;
@@ -236,8 +240,8 @@ export default function MatchOverlay({ match, now = null, onClose }: MatchOverla
   // Markets sorted by hitRate descending
   const sortedMarkets = [...match.markets].sort((a, b) => b.hitRate - a.hitRate);
 
-  const hasScore =
-    typeof match.homeScore === "number" && typeof match.awayScore === "number";
+  const verifiedScore = verifiedActualScore(match);
+  const resultStateLabel = verifiedScore ? null : actualResultLabel(match);
 
   return (
     // Full-screen backdrop
@@ -304,12 +308,23 @@ export default function MatchOverlay({ match, now = null, onClose }: MatchOverla
 
               {/* Score or VS */}
               <div className="flex flex-col items-center gap-1">
-                {hasScore ? (
-                  <span className="font-mono text-xl font-extrabold text-white sm:text-3xl">
-                    {match.homeScore} – {match.awayScore}
+                {verifiedScore ? (
+                  <span
+                    className="font-mono text-xl font-extrabold text-white sm:text-3xl"
+                    title={`Verified by ${match.actualResultSource ?? "a trusted provider"}`}
+                  >
+                    {verifiedScore.homeScore} – {verifiedScore.awayScore}
                   </span>
                 ) : (
-                  <span className="font-mono text-sm text-slate-500">VS</span>
+                  <>
+                    <span className="font-mono text-sm text-slate-500">VS</span>
+                    <span
+                      className="font-mono text-[10px] text-slate-500"
+                      title={match.actualResultReason ?? undefined}
+                    >
+                      {resultStateLabel}
+                    </span>
+                  </>
                 )}
                 <span className="font-mono text-[10px] text-slate-500">
                   {formatDateTime(match.date)}

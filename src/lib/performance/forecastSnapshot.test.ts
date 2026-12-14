@@ -1,0 +1,157 @@
+import { describe, expect, it } from "vitest";
+import type { EngineResult } from "@/lib/engine/types";
+import {
+  buildForecastSnapshotCandidate,
+  mergeForecastSnapshotWithProjection,
+  stableForecastJson,
+  type ForecastSnapshotInput,
+} from "./forecastSnapshot";
+import type { PerformanceRow } from "@/db/schema";
+
+const NOW = new Date("2026-12-12T12:00:00.000Z");
+
+function forecastInput(rankingMode: ForecastSnapshotInput["rankingMode"] = "A"): ForecastSnapshotInput {
+  const prediction = {
+    match: { homeTeam: "Arsenal", awayTeam: "Chelsea", date: "2026-12-12", dataCompletenessScore: 84 },
+    top10: [{
+      name: "Total Goals O/U 2.5",
+      selection: "Over 2.5",
+      hitRate: 0.82,
+      family: "Goals",
+      fairOdds: 1.22,
+      marketOdds: null,
+      factors: { Poisson: 0.82 },
+    }],
+    totalMarkets: 15,
+    qualifiedMarkets: 10,
+    lowConfidence: false,
+    deepStats: {
+      sources: [
+        { name: "Provider B", trust: 0.8, coverage: "partial" },
+        { name: "Provider A", trust: 0.9, coverage: "full" },
+      ],
+      provenance: {
+        hasUsableEvidence: true,
+        dataQuality: "Real",
+        status: "qualified",
+        reason: null,
+        advancedEvidence: { qualified: true, missing: [] },
+        fields: { home: {}, away: {} },
+        statsLookup: {
+          status: "complete",
+          reason: null,
+          sourcesAttempted: ["Provider B", "Provider A"],
+          sourcesContributed: ["Provider B", "Provider A"],
+          fieldStatuses: {},
+        },
+      },
+    },
+  } as unknown as EngineResult & { lowConfidence?: boolean };
+
+  return {
+    fixture: {
+      state: "pre",
+      eventId: "event-123",
+      kickoffAt: "2026-12-12T13:00:00.000Z",
+      matchLabel: "Arsenal vs Chelsea",
+      homeTeam: "Arsenal",
+      awayTeam: "Chelsea",
+      league: "Premier League",
+      leagueSlug: "eng.1",
+      competitionName: "Premier League",
+      matchDate: "2026-12-12",
+    },
+    rankingMode,
+    prediction,
+    modelVersion: "oracle-test-v1",
+  };
+}
+
+describe("immutable ranking forecast candidate", () => {
+  it("creates distinct mode keys for A/B/C/D and stable idempotency hashes", () => {
+    const modes = ["A", "B", "C", "D"] as const;
+    const candidates = modes.map((mode) => buildForecastSnapshotCandidate(forecastInput(mode), NOW));
+    expect(candidates.every(Boolean)).toBe(true);
+    expect(candidates.map((candidate) => `${candidate!.eventId}:${candidate!.rankingMode}`)).toEqual([
+      "event-123:A", "event-123:B", "event-123:C", "event-123:D",
+    ]);
+    expect(new Set(candidates.map((candidate) => candidate!.snapshotHash)).size).toBe(4);
+
+    const replay = buildForecastSnapshotCandidate(forecastInput("A"), new Date(NOW.getTime() + 1_000));
+    expect(replay?.snapshotHash).toBe(candidates[0]?.snapshotHash);
+    expect(replay?.capturedAt).not.toEqual(candidates[0]?.capturedAt);
+  });
+
+  it("canonicalizes object-key order and refuses captures at or after kickoff", () => {
+    expect(stableForecastJson({ b: 2, a: { y: 1, x: 0 } })).toBe(
+      stableForecastJson({ a: { x: 0, y: 1 }, b: 2 }),
+    );
+    expect(buildForecastSnapshotCandidate(forecastInput(), new Date("2026-12-12T13:00:00.000Z"))).toBeNull();
+    expect(buildForecastSnapshotCandidate({
+      ...forecastInput(),
+      fixture: { ...forecastInput().fixture, state: "post" },
+    }, NOW)).toBeNull();
+  });
+
+  it("combines frozen pick fields with mutable settlement outcomes without changing the snapshot", () => {
+    const candidate = buildForecastSnapshotCandidate(forecastInput("B"), NOW)!;
+    const frozenBefore = structuredClone(candidate.forecastPayload);
+    const projection = {
+      id: 9,
+      eventId: "event-123",
+      matchLabel: "legacy/mutable label",
+      homeTeam: "Old home",
+      awayTeam: "Old away",
+      league: "Old league",
+      leagueSlug: "eng.1",
+      competitionName: "Old league",
+      matchDate: "2026-12-12",
+      homeScore: 0,
+      awayScore: 0,
+      actualResultStatus: "verified",
+      actualResultSource: "espn-summary",
+      actualResultVerifiedAt: new Date("2026-12-12T15:00:00.000Z"),
+      actualResultReason: null,
+      totalPicks: 1,
+      hits: 1,
+      misses: 0,
+      pending: 0,
+      accuracy: 1,
+      top10Detail: [{
+        name: "Total Goals O/U 2.5",
+        selection: "Over 2.5",
+        hitRate: 0.01,
+        family: "mutated",
+        outcome: "HIT",
+      }],
+      lowConfidence: true,
+      rankingMode: "B",
+      isPreMatch: true,
+      forecastSnapshotId: 44,
+      feature: null,
+      market: null,
+      selection: null,
+      outcome: "win",
+      hitRate: null,
+      confidence: null,
+      settledAt: new Date("2026-12-12T15:00:00.000Z"),
+      createdAt: new Date("2026-12-12T12:00:00.000Z"),
+    } as unknown as PerformanceRow;
+    const snapshot = {
+      id: 44,
+      eventId: candidate.eventId,
+      rankingMode: candidate.rankingMode,
+      forecastPayload: candidate.forecastPayload,
+    };
+
+    const merged = mergeForecastSnapshotWithProjection(snapshot, projection);
+    const [pick] = merged.top10Detail as Array<Record<string, unknown>>;
+    expect(merged.matchLabel).toBe("Arsenal vs Chelsea");
+    expect(merged.rankingMode).toBe("B");
+    expect(merged.hits).toBe(1);
+    expect(merged.actualResultStatus).toBe("verified");
+    expect(merged.homeScore).toBe(0);
+    expect(pick).toMatchObject({ hitRate: 0.82, family: "Goals", outcome: "HIT" });
+    expect(candidate.forecastPayload).toEqual(frozenBefore);
+  });
+});

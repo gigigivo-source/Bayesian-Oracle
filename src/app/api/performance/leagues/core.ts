@@ -14,10 +14,11 @@
 // NOTE: hitRate / roi / trend values are PERCENT NUMBERS (e.g. 62.5 = 62.5%).
 
 import { db } from "@/db";
-import { performanceLog, savedSlips, valueBetLog } from "@/db/schema";
+import { performanceLog, rankingForecastSnapshots, savedSlips, valueBetLog } from "@/db/schema";
 import { and, eq, gte, inArray, isNull } from "drizzle-orm";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import { dedupeMatchRows, dedupeValueBetRows, RANKING_MODES, toMode } from "@/lib/performance/modeAnalytics";
+import { mergePerformanceSnapshotRows } from "@/lib/performance/forecastSnapshot";
 
 export const dynamic = "force-dynamic";
 
@@ -145,13 +146,16 @@ async function loadWindow(since: Date) {
   // windowed correctly regardless of when the row was inserted. Slips carry no
   // match date, so they window on creation.
   const sinceDay = since.toISOString().slice(0, 10);
-  const [rawPerf, rawVb, slipRows] = await Promise.all([
-    db.select().from(performanceLog).where(and(
-      gte(performanceLog.matchDate, sinceDay),
-      eq(performanceLog.isPreMatch, true),
-      isNull(performanceLog.feature),
-      inArray(performanceLog.rankingMode, [...RANKING_MODES]),
-    )).limit(20000),
+  const [joinedPerf, rawVb, slipRows] = await Promise.all([
+    db.select({ performance: performanceLog, snapshot: rankingForecastSnapshots })
+      .from(performanceLog)
+      .leftJoin(rankingForecastSnapshots, eq(performanceLog.forecastSnapshotId, rankingForecastSnapshots.id))
+      .where(and(
+        gte(performanceLog.matchDate, sinceDay),
+        eq(performanceLog.isPreMatch, true),
+        isNull(performanceLog.feature),
+        inArray(performanceLog.rankingMode, [...RANKING_MODES]),
+      )).limit(20000),
     db.select().from(valueBetLog).where(and(
       gte(valueBetLog.matchDate, sinceDay),
       eq(valueBetLog.isPreMatch, true),
@@ -163,6 +167,8 @@ async function loadWindow(since: Date) {
       inArray(savedSlips.rankingMode, [...RANKING_MODES]),
     )).limit(5000),
   ]);
+  const rawPerf = mergePerformanceSnapshotRows(joinedPerf);
+
   // Each finished match carries up to one performance row PER ranking mode
   // (A/B/C/D), and each value bet is logged once per mode too. League-level
   // aggregates describe the physical bets, so collapse to one row per

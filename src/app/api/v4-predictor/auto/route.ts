@@ -31,6 +31,7 @@ import {
   priceFromBzzoiro,
 } from "@/lib/v4-predictor-sources";
 import { NextResponse } from "next/server";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 export const dynamic = "force-dynamic";
 
@@ -321,19 +322,11 @@ export async function GET(request: Request) {
       const { home: homeName, away: awayName } = v2Fixtures[index];
       const pick = v2Predictions[index];
 
-      const homeScore = fx.home.score;
-      const awayScore = fx.away.score;
-      const hasScore =
-        homeScore !== null &&
-        homeScore !== "" &&
-        awayScore !== null &&
-        awayScore !== "";
+      const homeScore = parseNonNegativeIntegerScore(fx.home.score);
+      const awayScore = parseNonNegativeIntegerScore(fx.away.score);
       const actual =
-        fx.state === "post" &&
-        hasScore &&
-        Number.isFinite(Number(homeScore)) &&
-        Number.isFinite(Number(awayScore))
-          ? [Number(homeScore), Number(awayScore)]
+        fx.state === "post" && homeScore !== null && awayScore !== null
+          ? [homeScore, awayScore]
           : null;
 
       // Per-side form. The resolvers are already built above for the engine, so

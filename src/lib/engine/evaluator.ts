@@ -5,6 +5,7 @@
 
 import type { FixtureLite } from "../espn";
 import type { EngineResult, Market } from "./types";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 function ou(actual: number, line: number, isOver: boolean): "HIT" | "MISS" {
   return (isOver ? actual > line : actual < line) ? "HIT" : "MISS";
@@ -15,13 +16,8 @@ export function evaluateFinishedMatch(
   res:       EngineResult,
   boxscore?: Record<string, number> | null,
 ): void {
-  const parseScore = (value: string | null): number | null => {
-    if (value === null || value.trim() === "") return null;
-    const parsed = Number(value);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-  };
-  const hScore = parseScore(fx.home.score);
-  const aScore = parseScore(fx.away.score);
+  const hScore = parseNonNegativeIntegerScore(fx.home.score);
+  const aScore = parseNonNegativeIntegerScore(fx.away.score);
   if (hScore === null || aScore === null) return;
 
   const totalGoals = hScore + aScore;

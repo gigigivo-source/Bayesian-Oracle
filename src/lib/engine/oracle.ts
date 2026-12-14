@@ -31,6 +31,7 @@ import type { RankingMode } from "./selector";
 import { getStandings } from "../footballData";
 import { fetchOracleStats } from "../data/oracleStatsService";
 import type { CanonicalMatchStats } from "../data/types";
+import { parseNonNegativeIntegerScore } from "../performance/resultState";
 
 /** Optional league-table context used for match-importance (title race / relegation) detection. */
 export interface TableContext {
@@ -821,8 +822,8 @@ async function fetchSportScore(fx: FixtureLite, deadline: number): Promise<Sourc
     for (const m of matches) {
       const rec = asRecord(m);
       if (!rec) continue;
-      const hs = asNumber(rec.home_score);
-      const as = asNumber(rec.away_score);
+      const hs = parseNonNegativeIntegerScore(rec.home_score);
+      const as = parseNonNegativeIntegerScore(rec.away_score);
       if (asString(rec.status) !== "finished" || hs === null || as === null) continue;
       parsed.push({
         home: asString(rec.home) ?? "",
@@ -1635,10 +1636,11 @@ export function runOracle(
 ): OracleResult {
   _mktIdx = 0;
   const prior = getPrior(fixture.leagueSlug);
-  const isPost = fixture.state === "post";
-  const hScore = Number(fixture.home.score) || 0;
-  const aScore = Number(fixture.away.score) || 0;
-  const totalGoals = hScore + aScore;
+  const parsedHomeScore = parseNonNegativeIntegerScore(fixture.home.score);
+  const parsedAwayScore = parseNonNegativeIntegerScore(fixture.away.score);
+  const finalScore = fixture.state === "post" && parsedHomeScore !== null && parsedAwayScore !== null
+    ? { homeScore: parsedHomeScore, awayScore: parsedAwayScore }
+    : null;
   const hn = fixture.home.shortName || fixture.home.name;
   const an = fixture.away.shortName || fixture.away.name;
   const hFull = fixture.home.name;
@@ -1713,7 +1715,7 @@ export function runOracle(
   markets.push(mkMarket(
     "Match Result (1X2)", resultSel, maxResult, "match_result",
     `Poisson model: H${(homeWin*100).toFixed(0)}% / D${(draw*100).toFixed(0)}% / A${(awayWin*100).toFixed(0)}%`,
-    isPost ? verifyResult(resultSel, hScore, aScore, hFull) : "PENDING"
+    finalScore ? verifyResult(resultSel, finalScore.homeScore, finalScore.awayScore, hFull) : "PENDING"
   ));
 
   // Double Chance
@@ -1723,7 +1725,7 @@ export function runOracle(
   markets.push(mkMarket(
     "Double Chance", dcSel, maxDc, "match_result",
     `Covers ${(maxDc*100).toFixed(0)}% of Poisson-modelled outcomes`,
-    isPost ? verifyDc(dcSel, hScore, aScore, hFull) : "PENDING"
+    finalScore ? verifyDc(dcSel, finalScore.homeScore, finalScore.awayScore, hFull) : "PENDING"
   ));
 
   // Draw No Bet
@@ -1743,7 +1745,7 @@ export function runOracle(
     markets.push(mkMarket(
       `Total Goals O/U ${line}`, sel, hr, "goals",
       `xG total ${expTotal.toFixed(2)} → P(>${line}) = ${(overP*100).toFixed(0)}%`,
-      isPost ? verifyGoalLine(overP >= 0.5, totalGoals, line) : "PENDING"
+      finalScore ? verifyGoalLine(overP >= 0.5, finalScore.homeScore + finalScore.awayScore, line) : "PENDING"
     ));
   }
 
@@ -1752,7 +1754,7 @@ export function runOracle(
   markets.push(mkMarket(
     "Both Teams To Score", btts >= 0.5 ? "Yes" : "No", btts >= 0.5 ? btts : 1 - btts, "goals",
     `H-score prob ${((1-Math.exp(-expHG))*100).toFixed(0)}%, A-score prob ${((1-Math.exp(-expAG))*100).toFixed(0)}%`,
-    isPost ? verifyBtts(btts >= 0.5, hScore, aScore) : "PENDING"
+    finalScore ? verifyBtts(btts >= 0.5, finalScore.homeScore, finalScore.awayScore) : "PENDING"
   ));
 
   // Team goal lines
@@ -1762,14 +1764,14 @@ export function runOracle(
     markets.push(mkMarket(
       `${hn} Goals O/U ${line}`, hSel, hOver >= 0.5 ? hOver : 1 - hOver, "goals",
       `xG(H)=${expHG.toFixed(2)} → P(>=${Math.ceil(line)})=${(hOver*100).toFixed(0)}%`,
-      isPost ? verifyGoalLine(hOver >= 0.5, hScore, line) : "PENDING"
+      finalScore ? verifyGoalLine(hOver >= 0.5, finalScore.homeScore, line) : "PENDING"
     ));
     const aOver = poissonGe(expAG, Math.ceil(line));
     const aSel = aOver >= 0.5 ? `Over ${line}` : `Under ${line}`;
     markets.push(mkMarket(
       `${an} Goals O/U ${line}`, aSel, aOver >= 0.5 ? aOver : 1 - aOver, "goals",
       `xG(A)=${expAG.toFixed(2)} → P(>=${Math.ceil(line)})=${(aOver*100).toFixed(0)}%`,
-      isPost ? verifyGoalLine(aOver >= 0.5, aScore, line) : "PENDING"
+      finalScore ? verifyGoalLine(aOver >= 0.5, finalScore.awayScore, line) : "PENDING"
     ));
   }
 
@@ -1778,13 +1780,13 @@ export function runOracle(
   markets.push(mkMarket(
     `${hn} Clean Sheet`, hCs >= 0.5 ? "Yes" : "No", hCs >= 0.5 ? hCs : 1 - hCs, "goals",
     `P(away scores 0) = e^(-${expAG.toFixed(2)}) = ${(hCs*100).toFixed(0)}%`,
-    isPost ? ((aScore === 0) === (hCs >= 0.5) ? "HIT" : "MISS") : "PENDING"
+    finalScore ? ((finalScore.awayScore === 0) === (hCs >= 0.5) ? "HIT" : "MISS") : "PENDING"
   ));
   const aCs = Math.exp(-expHG);
   markets.push(mkMarket(
     `${an} Clean Sheet`, aCs >= 0.5 ? "Yes" : "No", aCs >= 0.5 ? aCs : 1 - aCs, "goals",
     `P(home scores 0) = e^(-${expHG.toFixed(2)}) = ${(aCs*100).toFixed(0)}%`,
-    isPost ? ((hScore === 0) === (aCs >= 0.5) ? "HIT" : "MISS") : "PENDING"
+    finalScore ? ((finalScore.homeScore === 0) === (aCs >= 0.5) ? "HIT" : "MISS") : "PENDING"
   ));
 
   // ── FAMILY 3: Corners ────────────────────────────────────────────────────────
@@ -1935,7 +1937,7 @@ export function runOracle(
   markets.push(mkMarket(
     "Correct Score", bestScore, Math.min(bestP * 1.5, 0.42), "correct_score",
     `Most likely score by Poisson (${(bestP*100).toFixed(1)}% raw)`,
-    isPost ? (`${hScore}-${aScore}` === bestScore ? "HIT" : "MISS") : "PENDING"
+    finalScore ? (`${finalScore.homeScore}-${finalScore.awayScore}` === bestScore ? "HIT" : "MISS") : "PENDING"
   ));
 
   // ── FAMILY 12: Goal Times ──────────────────────────────────────────────────────
@@ -2247,7 +2249,7 @@ export function runOracle(
 
   // Verification for post-match
   let hitCount = 0, evaluatedCount = 0;
-  if (isPost) {
+  if (finalScore) {
     for (const m of top10) {
       if (m.outcome === "HIT" || m.outcome === "MISS") {
         evaluatedCount++;

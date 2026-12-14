@@ -8,6 +8,7 @@
 
 import Link from "next/link";
 import { LEAGUE_MAP } from "@/lib/leagues";
+import { actualResultLabel } from "@/lib/performance/resultState";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "./components/EmptyState";
 import { AnalyticsSheet } from "./components/AnalyticsSheet";
@@ -54,6 +55,10 @@ interface SettledMatch {
   matchDate: string;
   homeScore: number | null;
   awayScore: number | null;
+  actualResultStatus: string;
+  actualResultSource: string | null;
+  actualResultVerifiedAt: string | null;
+  actualResultReason: string | null;
   markets: SettledMarket[];
 }
 
@@ -111,8 +116,12 @@ function normaliseSettledMatches(payload: unknown): SettledMatch[] {
       league: asText(match.league),
       leagueSlug: asText(match.leagueSlug),
       matchDate: asText(match.matchDate).slice(0, 10),
-      homeScore: asScore(match.homeScore),
-      awayScore: asScore(match.awayScore),
+      homeScore: match.actualResultStatus === "verified" ? asScore(match.homeScore) : null,
+      awayScore: match.actualResultStatus === "verified" ? asScore(match.awayScore) : null,
+      actualResultStatus: asText(match.actualResultStatus) || "unverified",
+      actualResultSource: typeof match.actualResultSource === "string" ? match.actualResultSource : null,
+      actualResultVerifiedAt: typeof match.actualResultVerifiedAt === "string" ? match.actualResultVerifiedAt : null,
+      actualResultReason: typeof match.actualResultReason === "string" ? match.actualResultReason : null,
       markets,
     });
   }
@@ -519,16 +528,18 @@ function OutcomeBadge({ outcome }: { outcome: SettledOutcome }) {
 }
 
 function RecentResultRow({ match }: { match: SettledMatch }) {
-  const score =
-    match.homeScore === null || match.awayScore === null
-      ? "—"
-      : `${match.homeScore}-${match.awayScore}`;
+  const score = actualResultLabel(match);
 
   return (
     <article className="rounded-2xl border border-emerald-500/15 bg-emerald-500/[0.04] p-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h3 className="text-sm font-semibold text-slate-100">{match.matchLabel}</h3>
-        <span className="font-mono text-sm font-bold text-cyan-200" title="Final score">
+        <span
+          className="font-mono text-sm font-bold text-cyan-200"
+          title={match.actualResultStatus === "verified"
+            ? `Verified by ${match.actualResultSource ?? "a trusted provider"}`
+            : match.actualResultReason ?? match.actualResultStatus}
+        >
           {score}
         </span>
       </div>

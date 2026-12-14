@@ -9,6 +9,7 @@ import { fetchScoreboard } from "@/lib/espn";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
 import type { FixtureLite } from "@/lib/espn";
 import { requireSchedulerAuth } from "@/lib/apiAuth";
+import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
 export const dynamic = "force-dynamic";
 
@@ -37,9 +38,10 @@ async function buildResultsMap(): Promise<Map<string, { home: number; away: numb
   for (const r of boards) {
     if (r.status !== "fulfilled") continue;
     for (const fx of r.value) {
-      if (fx.state !== "post" || fx.home.score === null || fx.away.score === null) continue;
-      const h = Number(fx.home.score) || 0;
-      const a = Number(fx.away.score) || 0;
+      if (fx.state !== "post") continue;
+      const h = parseNonNegativeIntegerScore(fx.home.score);
+      const a = parseNonNegativeIntegerScore(fx.away.score);
+      if (h === null || a === null) continue;
       // Index by match label (both directions)
       const key1 = `${fx.home.name} vs ${fx.away.name}`.toLowerCase();
       const key2 = `${fx.away.name} vs ${fx.home.name}`.toLowerCase();

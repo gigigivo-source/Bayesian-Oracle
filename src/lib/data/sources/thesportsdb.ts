@@ -39,6 +39,7 @@
 import type { HttpResult } from "../http";
 import type { SourceContext, SourceHandler } from "./context";
 import { asArray, asNumber, asNumberLoose, asRecord, asString, namesMatch, roundTo } from "./shared";
+import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField, StatKey } from "../types";
 
 const BASE = "https://www.thesportsdb.com/api/v1/json";
@@ -200,8 +201,8 @@ async function lastEvents(
   const out: PastEvent[] = [];
   for (const e of asArray(asRecord(res.data)?.results)) {
     const rec = asRecord(e);
-    const hs = asNumber(rec?.intHomeScore);
-    const as = asNumber(rec?.intAwayScore);
+    const hs = parseNonNegativeIntegerScore(rec?.intHomeScore);
+    const as = parseNonNegativeIntegerScore(rec?.intAwayScore);
     const home = asString(rec?.strHomeTeam) ?? "";
     const away = asString(rec?.strAwayTeam) ?? "";
     if (hs === null || as === null || !home || !away) continue;
@@ -303,8 +304,8 @@ export const thesportsdbSource: SourceHandler = {
             if (homeName || awayName) ctx.reportFailure?.("identity-mismatch");
             ctx.log(`[TheSportsDB] Event ${eventId} did not verify as ${match.homeTeam} vs ${match.awayTeam} — refusing to use its fields.`);
           } else {
-            const hs = asNumber(ev.intHomeScore);
-            const as2 = asNumber(ev.intAwayScore);
+            const hs = parseNonNegativeIntegerScore(ev.intHomeScore);
+            const as2 = parseNonNegativeIntegerScore(ev.intAwayScore);
             const home: PartialTeamStats = {};
             const away: PartialTeamStats = {};
             if (hs !== null && as2 !== null) {
