@@ -1,22 +1,69 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const dbSuite = describe.skipIf(!databaseUrl);
 
-// Opt-in PostgreSQL coverage. Set TEST_DATABASE_URL to a database with the
-// repository migrations applied; every test runs inside a transaction and rolls back.
+// Opt-in PostgreSQL coverage. Each run creates an isolated scratch schema,
+// builds the pre-migration tables needed by migration 0011, applies that real
+// migration, and drops the schema afterward. No application tables are changed.
 dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
   let client: Client;
+  let schemaName: string | null = null;
 
   beforeAll(async () => {
     client = new Client({ connectionString: databaseUrl });
     await client.connect();
+
+    schemaName = `forecast_snapshot_test_${randomUUID().replaceAll("-", "")}`;
+    await client.query(`CREATE SCHEMA "${schemaName}"`);
+    await client.query(`SET search_path TO "${schemaName}"`);
+
+    // These represent the relevant tables immediately before migration 0011.
+    // The migration below adds the snapshot references and immutable table.
+    await client.query(`
+      CREATE TABLE performance_log (
+        event_id text NOT NULL,
+        match_label text NOT NULL,
+        home_team text NOT NULL,
+        away_team text NOT NULL,
+        league text NOT NULL,
+        match_date date NOT NULL,
+        home_score integer,
+        away_score integer,
+        actual_result_status text NOT NULL,
+        actual_result_source text,
+        actual_result_verified_at timestamptz,
+        total_picks integer NOT NULL,
+        hits integer NOT NULL,
+        misses integer NOT NULL,
+        pending integer NOT NULL,
+        accuracy double precision NOT NULL,
+        top10_detail jsonb NOT NULL,
+        ranking_mode text NOT NULL,
+        is_pre_match boolean NOT NULL
+      )
+    `);
+    await client.query("CREATE TABLE predictions (id serial PRIMARY KEY)");
+
+    const migration = readFileSync(
+      new URL("../../../drizzle/0011_immutable_ranking_forecast_snapshots.sql", import.meta.url),
+      "utf8",
+    );
+    for (const statement of migration.split("--> statement-breakpoint")) {
+      const sql = statement.trim();
+      if (sql) await client.query(sql);
+    }
   });
 
   afterAll(async () => {
-    await client?.end();
+    try {
+      if (schemaName) await client?.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+    } finally {
+      await client?.end();
+    }
   });
 
   async function insertSnapshot(eventId: string, mode: "A" | "B" | "C" | "D") {
