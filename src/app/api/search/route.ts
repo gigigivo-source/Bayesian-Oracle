@@ -1,93 +1,126 @@
-import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
-import { LEAGUES } from "@/lib/leagues";
+import { fetchScoreboardWithStatus, type FixtureLite } from "@/lib/espn";
 
 export const dynamic = "force-dynamic";
+
+const CACHE_TTL_MS = 5 * 60_000;
+const FAILED_SCAN_RETRY_MS = 30_000;
+
+type Availability = "available" | "degraded" | "unavailable";
+
+interface FixtureCacheEntry {
+  fixtures: FixtureLite[];
+  at: number;
+  availability: Availability;
+  successfulRequests: number;
+  failedRequests: number;
+  stale: boolean;
+}
+
+let fixtureCache: FixtureCacheEntry | null = null;
 
 function fmt(d: Date): string {
   return d.toISOString().slice(0, 10).replace(/-/g, "");
 }
 
-// ─── In-process fixture cache ─────────────────────────────────────────────────
-// Avoids rescanning all leagues on every keystroke. TTL = 5 minutes.
-let fixtureCache: FixtureLite[] = [];
-let cacheTime = 0;
-const CACHE_TTL = 5 * 60 * 1000;
-
-async function getFixtureCache(): Promise<FixtureLite[]> {
-  if (Date.now() - cacheTime < CACHE_TTL && fixtureCache.length > 0) {
-    return fixtureCache;
-  }
-
-  const now  = new Date();
-  const from = new Date(now); from.setDate(from.getDate() - 7);
-  const to14 = new Date(now); to14.setDate(now.getDate() + 14);
-  // Wide range: last 7 days results + next 14 days upcoming
-  const range = `${fmt(from)}-${fmt(to14)}`;
-
-  const all: FixtureLite[] = [];
-
-  // Always-active leagues — fetch with wide range
-  const activeLeagues = [
-    "bra.1","arg.1","mex.1","usa.1","ksa.1","jpn.1","kor.1","col.1","chi.1",
-    "uru.1","per.1","ecu.1","ven.1","par.1","uae.1","qat.1","egy.1","rsa.1",
-    "nor.1","swe.1","den.1","tur.1","bel.1","sco.1","pol.1","cze.1","rou.1",
-    "conmebol.libertadores","conmebol.sudamericana","caf.champions","afc.champions",
-    "fifa.friendly","fifa.world","uefa.champions","uefa.europa","conmebol.america",
-    "eng.1","esp.1","ger.1","ita.1","fra.1","ned.1","por.1",
-  ];
-
-  // Fetch active leagues with range
-  const activeResults = await Promise.all(
-    activeLeagues.map((s) => fetchScoreboard(s, range).catch(() => [] as FixtureLite[]))
-  );
-  all.push(...activeResults.flat());
-
-  // Also fetch current 3-day window for all
-  const currentResults = await Promise.all(
-    activeLeagues.slice(0, 20).map((s) => fetchScoreboard(s).catch(() => [] as FixtureLite[]))
-  );
-  all.push(...currentResults.flat());
-
-  // Deduplicate by fixture ID
+function dedupeFixtures(fixtures: FixtureLite[]): FixtureLite[] {
   const seen = new Set<string>();
-  fixtureCache = [];
-  for (const f of all) {
-    if (!seen.has(f.id)) {
-      seen.add(f.id);
-      fixtureCache.push(f);
-    }
-  }
-  cacheTime = Date.now();
-  return fixtureCache;
+  return fixtures.filter((fixture) => {
+    if (seen.has(fixture.id)) return false;
+    seen.add(fixture.id);
+    return true;
+  });
 }
 
-// ─── Route ────────────────────────────────────────────────────────────────────
+function searchDayKeys(now = new Date()): string[] {
+  const first = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 7));
+  const last = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 14));
+  const days: string[] = [];
+  for (let time = first.getTime(); time <= last.getTime(); time += 24 * 60 * 60_000) {
+    days.push(fmt(new Date(time)));
+  }
+  return days;
+}
+
+async function getFixtureCache(): Promise<FixtureCacheEntry & { cached: boolean }> {
+  if (fixtureCache) {
+    const ttl = fixtureCache.availability === "unavailable" || fixtureCache.stale
+      ? FAILED_SCAN_RETRY_MS
+      : CACHE_TTL_MS;
+    if (Date.now() - fixtureCache.at < ttl) return { ...fixtureCache, cached: true };
+  }
+
+  const previous = fixtureCache;
+  // The global ESPN scoreboard covers all competitions in one request per day.
+  // Searching a 22-day window through every league's date-range helper would
+  // expand into hundreds of sequential calls; bounded day slices keep Search
+  // responsive while still covering recent results and upcoming fixtures.
+  const days = searchDayKeys();
+  const sources = await Promise.all(
+    days.map((day) => fetchScoreboardWithStatus("all", day)),
+  );
+  const successfulRequests = sources.filter((source) => source.available).length;
+  const failedRequests = sources.length - successfulRequests;
+
+  if (successfulRequests === 0) {
+    // If a refresh fails completely, preserve the last known fixtures but mark
+    // them stale/degraded. With no prior data, report unavailable instead of
+    // silently converting an outage into a valid empty search result.
+    fixtureCache = {
+      fixtures: previous?.fixtures ?? [],
+      at: Date.now(),
+      availability: previous?.fixtures.length ? "degraded" : "unavailable",
+      successfulRequests: 0,
+      failedRequests: sources.length,
+      stale: Boolean(previous?.fixtures.length),
+    };
+    return { ...fixtureCache, cached: false };
+  }
+
+  fixtureCache = {
+    fixtures: dedupeFixtures(sources.flatMap((source) => source.fixtures)),
+    at: Date.now(),
+    availability: failedRequests === 0 ? "available" : "degraded",
+    successfulRequests,
+    failedRequests,
+    stale: false,
+  };
+  return { ...fixtureCache, cached: false };
+}
 
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
   const q = (searchParams.get("q") ?? "").toLowerCase().trim();
 
   if (q.length < 2) {
-    return Response.json({ results: [] });
+    return Response.json({
+      results: [],
+      availability: "available" satisfies Availability,
+      cached: false,
+      stale: false,
+      total: 0,
+    });
   }
 
-  const fixtures = await getFixtureCache();
-
-  const matches = fixtures.filter((f) => {
-    const text = `${f.home.name} ${f.away.name} ${f.home.shortName} ${f.away.shortName} ${f.leagueName}`.toLowerCase();
+  const snapshot = await getFixtureCache();
+  const matches = snapshot.fixtures.filter((fixture) => {
+    const text = `${fixture.home.name} ${fixture.away.name} ${fixture.home.shortName} ${fixture.away.shortName} ${fixture.leagueName}`.toLowerCase();
     return text.includes(q);
   });
 
-  // Live → upcoming → finished; within each group sort by date ascending
+  // Live → upcoming → finished; within each group sort by date ascending.
   matches.sort((a, b) => {
-    const rank = (s: string) => (s === "in" ? 0 : s === "pre" ? 1 : 2);
+    const rank = (state: string) => (state === "in" ? 0 : state === "pre" ? 1 : 2);
     if (rank(a.state) !== rank(b.state)) return rank(a.state) - rank(b.state);
     return new Date(a.date).getTime() - new Date(b.date).getTime();
   });
 
   return Response.json({
     results: matches.slice(0, 20),
-    cached:  true,
-    total:   fixtures.length,
+    availability: snapshot.availability,
+    cached: snapshot.cached,
+    stale: snapshot.stale,
+    successfulRequests: snapshot.successfulRequests,
+    failedRequests: snapshot.failedRequests,
+    total: snapshot.fixtures.length,
   });
 }

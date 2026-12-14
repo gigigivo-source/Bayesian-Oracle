@@ -59,10 +59,14 @@ describe("league financial metrics", () => {
     const rows = [
       {
         id: 41,
+        trackingKey: "book-v1:partial-void",
         leagueSlug: "eng.1",
         competitionName: "Premier League",
         name: "Partial void win",
-        picks: [{}, {}],
+        picks: [
+          { odds: 1.8, bookOdds: 1.8, oddsSource: "book", bookProvider: "Trusted Book" },
+          { odds: 2.1, bookOdds: 2.1, oddsSource: "book", bookProvider: "Trusted Book" },
+        ],
         combinedOdds: 4.2,
         combinedProb: 0.3,
         stake: 20,
@@ -74,10 +78,14 @@ describe("league financial metrics", () => {
       },
       {
         id: 42,
+        trackingKey: "book-v1:full-void",
         leagueSlug: "eng.1",
         competitionName: "Premier League",
         name: "Full void refund",
-        picks: [{}, {}],
+        picks: [
+          { odds: 1.8, bookOdds: 1.8, oddsSource: "book", bookProvider: "Trusted Book" },
+          { odds: 2.1, bookOdds: 2.1, oddsSource: "book", bookProvider: "Trusted Book" },
+        ],
         combinedOdds: 1,
         combinedProb: 0.2,
         stake: 15,
@@ -89,10 +97,14 @@ describe("league financial metrics", () => {
       },
       {
         id: 43,
+        trackingKey: "book-v1:pending",
         leagueSlug: "eng.1",
         competitionName: "Premier League",
         name: "Open slip",
-        picks: [{}, {}],
+        picks: [
+          { odds: 1.8, bookOdds: 1.8, oddsSource: "book", bookProvider: "Trusted Book" },
+          { odds: 2.1, bookOdds: 2.1, oddsSource: "book", bookProvider: "Trusted Book" },
+        ],
         combinedOdds: 2,
         combinedProb: 0.4,
         stake: 40,
@@ -101,6 +113,21 @@ describe("league financial metrics", () => {
         isPreMatch: true,
         rankingMode: "C",
         settlement: null,
+      },
+      {
+        id: 44,
+        leagueSlug: "eng.1",
+        competitionName: "Premier League",
+        name: "Legacy model-priced slip",
+        picks: [{ odds: 1.8, oddsSource: "model_derived", fairOdds: 1.8 }],
+        combinedOdds: 1.8,
+        combinedProb: 0.5,
+        stake: 10,
+        status: "won",
+        createdAt,
+        isPreMatch: true,
+        rankingMode: "C",
+        settlement: { status: "won", combinedOdds: 1.8, stake: 10, returnAmount: 18, pnl: 8 },
       },
     ];
     const groups = groupRecords([], [], rows as unknown as Parameters<typeof groupRecords>[2]);

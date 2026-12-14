@@ -26,17 +26,26 @@ const OPENFOOTBALL_TTL_MS = 30 * 60_000;
  * caller the same `null` the transport path uses — callers already treat
  * `null` as "no data from the feed" and degrade to their empty state.
  */
+interface ScoreboardStatusTracker {
+  attempts: number;
+  successfulResponses: number;
+}
+
 async function espnFetch<T>(
   url: string,
   cacheTtlMs = 60_000,
   opts?: { retries?: number; timeoutMs?: number; totalTimeoutMs?: number },
+  status?: ScoreboardStatusTracker,
 ): Promise<T | null> {
+  if (status) status.attempts++;
   try {
-    return await resilientJson<T>(url, {
+    const data = await resilientJson<T>(url, {
       revalidate: Math.max(1, Math.ceil(cacheTtlMs / 1000)),
       cacheTtlMs,
       ...opts,
     });
+    if (status && data !== null) status.successfulResponses++;
+    return data;
   } catch (error) {
     console.warn(`[espn] request failed: ${url} — ${String(error)}`);
     return null;
@@ -68,6 +77,12 @@ export interface OddsInfo {
   awayML?:    number | null;
   drawML?:    number | null;
   provider?:  string;
+  /** Direct American-odds prices, when a source supplies both sides of the total. */
+  overOdds?:  number | null;
+  underOdds?: number | null;
+  /** Direct decimal quotes; never reconstructed from 1X2 odds. */
+  doubleChance?: Partial<Record<"1X" | "12" | "X2", number>>;
+  doubleChanceProvider?: string;
 }
 
 export interface FixtureLite {
@@ -140,9 +155,20 @@ interface EspnOdds {
   provider?:      { name?: string };
   details?:       string;
   overUnder?:     number;
+  /** Scoreboard odds shape. */
   homeTeamOdds?:  { moneyLine?: number };
   awayTeamOdds?:  { moneyLine?: number };
   drawOdds?:      { moneyLine?: number };
+  /** Summary/pickcenter shape, used by the raw summary adapter as well. */
+  moneyline?: {
+    home?: { close?: { odds?: number }; open?: { odds?: number } };
+    draw?: { close?: { odds?: number }; open?: { odds?: number } };
+    away?: { close?: { odds?: number }; open?: { odds?: number } };
+  };
+  total?: {
+    over?:  { close?: { odds?: number }; open?: { odds?: number } };
+    under?: { close?: { odds?: number }; open?: { odds?: number } };
+  };
 }
 
 // ─── Normalisation ────────────────────────────────────────────────────────────
@@ -169,10 +195,12 @@ function normalizeOdds(o: EspnOdds): OddsInfo {
   return {
     details:   o.details,
     overUnder: o.overUnder,
-    homeML:    o.homeTeamOdds?.moneyLine ?? null,
-    awayML:    o.awayTeamOdds?.moneyLine ?? null,
-    drawML:    o.drawOdds?.moneyLine     ?? null,
+    homeML:    o.homeTeamOdds?.moneyLine ?? o.moneyline?.home?.close?.odds ?? null,
+    awayML:    o.awayTeamOdds?.moneyLine ?? o.moneyline?.away?.close?.odds ?? null,
+    drawML:    o.drawOdds?.moneyLine     ?? o.moneyline?.draw?.close?.odds ?? null,
     provider:  o.provider?.name,
+    overOdds:  o.total?.over?.close?.odds,
+    underOdds: o.total?.under?.close?.odds,
   };
 }
 
@@ -266,10 +294,18 @@ function normalizeScoreboard(
  * successful scoreboard with no events. The shorter internal cache keeps live
  * clocks and scores fresh without restoring the old 70-request polling fanout.
  */
-export async function fetchAllScoreboard(dates: string): Promise<FixtureLite[] | null> {
+export async function fetchAllScoreboard(
+  dates: string,
+  status?: ScoreboardStatusTracker,
+): Promise<FixtureLite[] | null> {
   const url = `${BASE}/all/scoreboard?dates=${dates}&limit=1000`;
-  const data = await espnFetch<EspnScoreboard>(url, 12_000);
-  if (!data?.events) return null;
+  const data = await espnFetch<EspnScoreboard>(url, 12_000, undefined, status);
+  if (!Array.isArray(data?.events)) {
+    // A parsed JSON object without the scoreboard event list is not a valid
+    // successful-empty response; do not let it mask a feed outage.
+    if (status && data !== null) status.successfulResponses = Math.max(0, status.successfulResponses - 1);
+    return null;
+  }
   return normalizeScoreboard(data, "all", "Other Competition");
 }
 
@@ -517,6 +553,7 @@ async function fetchMatchweekFixtures(
   leagueName: string,
   week: number,
   probeData: EspnScoreboard | null,
+  status?: ScoreboardStatusTracker,
 ): Promise<FixtureLite[]> {
   const rows = await fetchOpenfootballSeasonRows(slug);
   const weekRows = (rows ?? []).filter((r) => parseRoundNumber(r.round) === week);
@@ -532,7 +569,7 @@ async function fetchMatchweekFixtures(
       retries: 0,
       timeoutMs: 3000,
       totalTimeoutMs: 3500,
-    });
+    }, status);
   }
 
   if (ofFixtures.length > 0) {
@@ -541,7 +578,7 @@ async function fetchMatchweekFixtures(
       if (days.length > 0) {
         const boards = await Promise.all(
           days.map((day) =>
-            espnFetch<EspnScoreboard>(`${BASE}/${slug}/scoreboard?dates=${day}&limit=50`),
+            espnFetch<EspnScoreboard>(`${BASE}/${slug}/scoreboard?dates=${day}&limit=50`, undefined, undefined, status),
           ),
         );
         const espnPool: FixtureLite[] = [];
@@ -579,7 +616,7 @@ async function fetchMatchweekFixtures(
     if (days.length > 0) {
       const boards = await Promise.all(
         days.map((day) =>
-          espnFetch<EspnScoreboard>(`${BASE}/${slug}/scoreboard?dates=${day}&limit=50`),
+          espnFetch<EspnScoreboard>(`${BASE}/${slug}/scoreboard?dates=${day}&limit=50`, undefined, undefined, status),
         ),
       );
       const seen = new Set<string>();
@@ -669,10 +706,33 @@ export async function fetchScoreboard(
   }
 }
 
+export interface ScoreboardFetchResult {
+  fixtures: FixtureLite[];
+  /** True when a provider returned a valid response, even if it had no events. */
+  available: boolean;
+}
+
+/** Status-aware scoreboard fetch for search and feed-health consumers. */
+export async function fetchScoreboardWithStatus(
+  slug: string,
+  dates?: string | null,
+  week?: number,
+): Promise<ScoreboardFetchResult> {
+  const status: ScoreboardStatusTracker = { attempts: 0, successfulResponses: 0 };
+  try {
+    const fixtures = await fetchScoreboardUnsafe(slug, dates, week, status);
+    return { fixtures, available: status.successfulResponses > 0 || fixtures.length > 0 };
+  } catch (error) {
+    console.warn(`[espn] status-aware scoreboard failed for ${slug} (${dates ?? "default window"}): ${String(error)}`);
+    return { fixtures: [], available: false };
+  }
+}
+
 async function fetchScoreboardUnsafe(
   slug:   string,
   dates?: string | null,
   week?:  number,
+  status?: ScoreboardStatusTracker,
 ): Promise<FixtureLite[]> {
   const leagueName = LEAGUE_MAP[slug]?.name ?? slug;
 
@@ -684,7 +744,7 @@ async function fetchScoreboardUnsafe(
       retries: 1,
       timeoutMs: 4000,
       totalTimeoutMs: 6000,
-    });
+    }, status);
 
     const hasExplicitWeek =
       probeData?.week?.number === week ||
@@ -699,7 +759,7 @@ async function fetchScoreboardUnsafe(
       if (matched.length > 0) return matched;
     }
 
-    return fetchMatchweekFixtures(slug, leagueName, week, probeData);
+    return fetchMatchweekFixtures(slug, leagueName, week, probeData, status);
   }
 
   // When no date supplied, fetch a 3-day window: yesterday, today, tomorrow.
@@ -723,7 +783,7 @@ async function fetchScoreboardUnsafe(
       const seen   = new Set<string>();
       const merged: FixtureLite[] = [];
       for (const day of days) {
-        const partial = await fetchScoreboard(slug, day);
+        const partial = await fetchScoreboardUnsafe(slug, day, undefined, status).catch(() => [] as FixtureLite[]);
         for (const fixture of partial) {
           if (seen.has(fixture.id)) continue;
           seen.add(fixture.id);
@@ -737,10 +797,10 @@ async function fetchScoreboardUnsafe(
     }
   }
 
-  if (slug === "all") return (await fetchAllScoreboard(dates)) ?? [];
+  if (slug === "all") return (await fetchAllScoreboard(dates, status)) ?? [];
 
   const url  = `${BASE}/${slug}/scoreboard?dates=${dates}&limit=50`;
-  const data = await espnFetch<EspnScoreboard>(url);
+  const data = await espnFetch<EspnScoreboard>(url, undefined, undefined, status);
   if (!data?.events) return [];
   const normalized = normalizeScoreboard(data, slug, leagueName);
   if (typeof week === "number" && Number.isInteger(week) && week > 0) {

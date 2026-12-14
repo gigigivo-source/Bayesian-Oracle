@@ -62,7 +62,8 @@ const CALIBRATION_BUCKETS = [0, 0.05, 0.1, 0.15, 0.2, 1.01] as const;
 const BASELINE_MODEL = "correct-score-poisson-v1";
 /** This feature is restricted to the Premier League; every other league is ignored. */
 const PREMIER_LEAGUE_SLUG = "eng.1";
-const NO_PREMIER_LEAGUE_MESSAGE = "No Premier League matches available for backtesting.";
+const NO_PREMIER_LEAGUE_MESSAGE = "No eligible Premier League backtest sample is available for this date range. Metrics are unavailable, not zero.";
+const INSUFFICIENT_HISTORY_MESSAGE = "No matches could be scored: the available fixtures did not meet the minimum prior-history requirement. Metrics are unavailable, not zero.";
 
 export interface CalibrationBucket {
   label: string;
@@ -75,13 +76,14 @@ export interface CalibrationBucket {
 
 export interface BacktestMetrics {
   matchesTested: number;
-  top1Accuracy: number;
-  top3Accuracy: number;
-  top5Accuracy: number;
-  meanAbsoluteError: number;
-  meanAbsoluteErrorTop3: number;
-  calibrationScore: number;
-  brierScore: number;
+  /** Null means no scored sample exists; zero is a measured value only. */
+  top1Accuracy: number | null;
+  top3Accuracy: number | null;
+  top5Accuracy: number | null;
+  meanAbsoluteError: number | null;
+  meanAbsoluteErrorTop3: number | null;
+  calibrationScore: number | null;
+  brierScore: number | null;
   calibrationBuckets: CalibrationBucket[];
 }
 
@@ -343,24 +345,19 @@ function calibrationLabel(lower: number, upper: number): string {
   return `${Math.round(lower * 100)}–${Math.round(upper * 100)}%`;
 }
 
-function emptyMetrics(): BacktestMetrics {
+export function emptyMetrics(): BacktestMetrics {
   return {
     matchesTested: 0,
-    top1Accuracy: 0,
-    top3Accuracy: 0,
-    top5Accuracy: 0,
-    meanAbsoluteError: 0,
-    meanAbsoluteErrorTop3: 0,
-    calibrationScore: 0,
-    brierScore: 0,
-    calibrationBuckets: CALIBRATION_BUCKETS.slice(0, -1).map((lower, index) => ({
-      label: calibrationLabel(lower, CALIBRATION_BUCKETS[index + 1]),
-      lowerBound: lower,
-      upperBound: Math.min(1, CALIBRATION_BUCKETS[index + 1]),
-      predictedProbability: 0,
-      actualFrequency: 0,
-      observations: 0,
-    })),
+    top1Accuracy: null,
+    top3Accuracy: null,
+    top5Accuracy: null,
+    meanAbsoluteError: null,
+    meanAbsoluteErrorTop3: null,
+    calibrationScore: null,
+    brierScore: null,
+    // Empty buckets falsely draw a zero-vs-zero calibration chart. No sample
+    // means no plotted calibration observations.
+    calibrationBuckets: [],
   };
 }
 
@@ -461,7 +458,8 @@ const COMPARISON_METRICS: Array<{ metric: string; betterWhen: "higher" | "lower"
   { metric: "calibrationScore", betterWhen: "higher", decimals: 6 },
 ];
 
-function compareMetrics(baseline: BacktestMetrics, supercomputer: BacktestMetrics): MetricComparison[] {
+export function compareMetrics(baseline: BacktestMetrics, supercomputer: BacktestMetrics): MetricComparison[] {
+  if (baseline.matchesTested === 0 || supercomputer.matchesTested === 0) return [];
   return COMPARISON_METRICS.map(({ metric, betterWhen, decimals }) => {
     const before = baseline[metric as keyof BacktestMetrics] as number;
     const after = supercomputer[metric as keyof BacktestMetrics] as number;
@@ -739,9 +737,10 @@ async function runBacktest(days: number, force: boolean): Promise<CorrectScoreBa
   );
 
   const { evaluations, targets } = evaluateHistoricalMatches(matches, { days });
-  if (!targets.length) {
-    console.info(`[CorrectScoreBacktest] ${NO_PREMIER_LEAGUE_MESSAGE}`);
-  }
+  const noSampleMessage = evaluations.length > 0
+    ? undefined
+    : targets.length > 0 ? INSUFFICIENT_HISTORY_MESSAGE : NO_PREMIER_LEAGUE_MESSAGE;
+  if (noSampleMessage) console.info(`[CorrectScoreBacktest] ${noSampleMessage}`);
 
   const grouped = new Map<string, Evaluation[]>();
   for (const evaluation of evaluations) {
@@ -773,7 +772,7 @@ async function runBacktest(days: number, force: boolean): Promise<CorrectScoreBa
     byLeague,
     matches: evaluations.map((evaluation) => evaluation.log),
     historySources: sources,
-    ...(evaluations.length ? {} : { message: NO_PREMIER_LEAGUE_MESSAGE }),
+    ...(noSampleMessage ? { message: noSampleMessage } : {}),
   };
 }
 

@@ -1,6 +1,7 @@
 import { fetchScoreboard, fetchSummary, type FixtureLite } from "@/lib/espn";
 import { runEngineFromRealWithProfiles } from "@/lib/engine";
-import { findValueBets, type BookmakerOdds } from "@/lib/engine/value";
+import { bookmakerQuoteForMarket, findValueBets, type BookmakerOdds } from "@/lib/engine/value";
+import { accumulatorPrices } from "@/lib/engine/accumulatorPricing";
 import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 import { db } from "@/db";
 import { savedSlips } from "@/db/schema";
@@ -64,20 +65,19 @@ interface AccaPick {
   homeTeam: string; awayTeam: string; homeLogo: string | null; awayLogo: string | null;
   marketName: string; selection: string; hitRate: number; fairOdds: number;
   reason: string; family: string; fixtureId: string; isElite: boolean;
-  valueEdge: number; bookOdds: number;
-  /**
-   * Where `bookOdds` came from.
-   *   "book"          — a real bookmaker price; valueEdge is a true market edge.
-   *   "model_derived" — 1/hitRate, the app's own model point price. Not a market
-   *                     price; valueEdge is a property of the model, not an edge.
-   */
+  valueEdge: number; bookOdds: number | null; bookProvider: string | null;
+  /** `book` is a direct market quote; `model_derived` is fairOdds only. */
   oddsSource: "book" | "model_derived";
   rankingMode: RankingMode;
 }
 
 interface Accumulator {
   name: string; picks: AccaPick[]; combinedProbability: number;
-  combinedOdds: number; legs: number; risk: "LOW" | "MEDIUM" | "HIGH";
+  /** Null unless every leg has a directly sourced bookmaker quote. */
+  combinedOdds: number | null;
+  /** Model fair-price product, for reference only; never a payout quote. */
+  combinedFairOdds: number;
+  legs: number; risk: "LOW" | "MEDIUM" | "HIGH";
   type: "highhit" | "value";
 }
 
@@ -150,7 +150,6 @@ async function fetchOwnFixturesFeed(origin: string): Promise<FixtureLite[]> {
 
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
-  const save = searchParams.get("save") === "true";
 
   const url = new URL(req.url);
   const cacheKey = cacheKeyFromUrl(url);
@@ -209,11 +208,15 @@ export async function GET(req: Request) {
 
       const odds: BookmakerOdds | null = summary?.odds
         ? {
-            provider: summary.odds.provider ?? "DK",
+            provider: summary.odds.provider ?? "",
             homeML: summary.odds.homeML ?? undefined,
             drawML: summary.odds.drawML ?? undefined,
             awayML: summary.odds.awayML ?? undefined,
             overUnder: summary.odds.overUnder ?? undefined,
+            overOdds: summary.odds.overOdds ?? undefined,
+            underOdds: summary.odds.underOdds ?? undefined,
+            doubleChance: summary.odds.doubleChance,
+            doubleChanceProvider: summary.odds.doubleChanceProvider,
           }
         : null;
 
@@ -226,6 +229,8 @@ export async function GET(req: Request) {
         .slice(0, 3)
         .map((m) => {
           const val = valueMap.get(m.name + m.selection);
+          const quote = bookmakerQuoteForMarket(m, odds, fx.home.name, fx.away.name);
+          const fairOdds = m.fairOdds ?? 1 / m.hitRate;
           return {
             matchLabel: `${fx.home.name} vs ${fx.away.name}`,
             league: fx.leagueName,
@@ -238,19 +243,17 @@ export async function GET(req: Request) {
             marketName: m.name,
             selection: m.selection,
             hitRate: m.hitRate,
-            fairOdds: m.fairOdds ?? 1 / m.hitRate,
+            fairOdds,
             reason: m.reason ?? "",
             family: m.family,
             fixtureId: fx.id,
             isElite,
-            // C4: never present the model's own price as a book price. When no
-            // real bookmaker odds exist for this fixture, the fallback is
-            // Point-estimate model odds are never presented as bookmaker
-            // prices. The fallback is explicitly tagged model_derived, and
-            // its valueEdge remains 0 because a model cannot beat itself.
+            // A quote is independent of whether the model finds positive value.
+            // Never substitute the model's point estimate for missing book data.
             valueEdge: val?.valueEdge ?? 0,
-            bookOdds: val?.bookDecimalOdds ?? (m.fairOdds ?? 1 / m.hitRate),
-            oddsSource: val ? "book" : "model_derived",
+            bookOdds: quote?.decimalOdds ?? null,
+            bookProvider: quote?.provider ?? null,
+            oddsSource: quote ? "book" : "model_derived",
             rankingMode,
           } satisfies AccaPick;
         });
@@ -321,41 +324,40 @@ export async function GET(req: Request) {
   const combo = buildWinningCombo(matchPicks);
   if (combo) accumulators.push(combo);
 
-  // ── AUTO-TRACK: persist each accumulator once per day ────────────────────
-  // Idempotent — slip name is stamped with today's date; skipped if already exists.
+  // ── AUTO-TRACK: persist only fully bookmaker-priced slips ─────────────────
+  // Model fair odds remain a useful reference for unpriced recommendations,
+  // but must never enter the cash settlement ledger as a bookmaker payout.
   const today = new Date().toISOString().slice(0, 10);
-  const alwaysSave = save || true; // always track now (was opt-in via ?save=true)
-  // Names of accumulators that are returned to the caller but failed to persist.
   const untrackedAccumulators: string[] = [];
-  if (alwaysSave) {
-    for (const a of accumulators) {
-      try {
-        const stampedName = `${a.name} · ${today}`;
-        const trackingKey = `accumulator:${today}:${rankingMode}:${a.type}:${a.name}`;
-        await db.insert(savedSlips).values({
-          name: stampedName,
-          trackingKey,
-          isPreMatch: true,
-          slipType: a.type,
-          picks: a.picks,
-          combinedOdds: a.combinedOdds,
-          combinedProb: a.combinedProbability,
-          stake: 10,
-          status: "pending",
-          rankingMode,
-        }).onConflictDoNothing();
-      } catch (err) {
-        // This catch used to discard the failure entirely, which created a
-        // divergence that is invisible from the API response: the slip was
-        // already in the `accumulators` array returned to the caller (and
-        // counted in highHitCount / valueCount / totalMatchesAnalysed), but it
-        // was never persisted — so it never appears in /api/performance or in
-        // the settlement queues. The response now reports how many were lost.
-        untrackedAccumulators.push(a.name);
-        await captureError("accumulator:autoTrack", err, {
-          context: { accumulator: a.name, slipName: `${a.name} · ${today}`, today },
-        });
-      }
+  const unpricedAccumulators = accumulators
+    .filter((a) => a.combinedOdds === null)
+    .map((a) => a.name);
+  for (const a of accumulators) {
+    if (a.combinedOdds === null) continue;
+    try {
+      const stampedName = `${a.name} · ${today}`;
+      const trackingKey = `accumulator:${today}:${rankingMode}:${a.type}:${a.name}:book-v1`;
+      await db.insert(savedSlips).values({
+        name: stampedName,
+        trackingKey,
+        isPreMatch: true,
+        slipType: a.type,
+        // `odds` is the price the settlement engine consumes; set it only to
+        // the same directly sourced bookmaker quote exposed as `bookOdds`.
+        picks: a.picks.map((pick) => ({ ...pick, odds: pick.bookOdds, oddsSource: "book" })),
+        combinedOdds: a.combinedOdds,
+        combinedProb: a.combinedProbability,
+        stake: 10,
+        status: "pending",
+        rankingMode,
+      }).onConflictDoNothing();
+    } catch (err) {
+      // Distinguish persistence failures from intentionally unpriced model
+      // references; only the former are shown as failed tracking.
+      untrackedAccumulators.push(a.name);
+      await captureError("accumulator:autoTrack", err, {
+        context: { accumulator: a.name, slipName: `${a.name} · ${today}`, today },
+      });
     }
   }
 
@@ -365,9 +367,8 @@ export async function GET(req: Request) {
     sourceRejectedMatches,
     highHitCount: accumulators.filter((a) => a.type === "highhit").length,
     valueCount: accumulators.filter((a) => a.type === "value").length,
-    // Non-empty means these slips were shown but not saved for tracking.
-    // Previously this divergence was completely silent.
     untrackedAccumulators,
+    unpricedAccumulators,
   };
 
   if (untrackedAccumulators.length > 0) {
@@ -412,12 +413,12 @@ function buildAcca(
   }
   if (candidates.length < Math.min(legs, 2)) return null;
   const prob = candidates.reduce((p, c) => p * c.hitRate, 1);
-  const odds = candidates.reduce((o, c) => o * c.bookOdds, 1);
+  const prices = accumulatorPrices(candidates.map(({ fairOdds, bookOdds, bookProvider }) => ({ fairOdds, bookOdds, bookProvider })));
   return {
     name,
     picks: candidates,
     combinedProbability: prob,
-    combinedOdds: Math.round(odds * 100) / 100,
+    ...prices,
     legs: candidates.length,
     risk: prob > 0.65 ? "LOW" : prob > 0.40 ? "MEDIUM" : "HIGH",
     type,
@@ -439,12 +440,12 @@ function buildWinningCombo(
   if (legs.length < 3) return null;
 
   const prob = legs.reduce((p, c) => p * c.hitRate, 1);
-  const odds = legs.reduce((o, c) => o * c.bookOdds, 1);
+  const prices = accumulatorPrices(legs.map(({ fairOdds, bookOdds, bookProvider }) => ({ fairOdds, bookOdds, bookProvider })));
   return {
     name: `Winning Combo (${legs.length} Matches)`,
     picks: legs,
     combinedProbability: prob,
-    combinedOdds: Math.round(odds * 100) / 100,
+    ...prices,
     legs: legs.length,
     risk: prob > 0.55 ? "LOW" : prob > 0.35 ? "MEDIUM" : "HIGH",
     type: "highhit",
@@ -464,12 +465,12 @@ function buildCrossLeague(
   const c = [...byLeague.values()].slice(0, 5);
   if (c.length < 2) return null;
   const prob = c.reduce((p, pk) => p * pk.hitRate, 1);
-  const odds = c.reduce((o, pk) => o * pk.bookOdds, 1);
+  const prices = accumulatorPrices(c.map(({ fairOdds, bookOdds, bookProvider }) => ({ fairOdds, bookOdds, bookProvider })));
   return {
     name: `Cross-League ${c.length}-Fold`,
     picks: c,
     combinedProbability: prob,
-    combinedOdds: Math.round(odds * 100) / 100,
+    ...prices,
     legs: c.length,
     risk: prob > 0.55 ? "LOW" : "MEDIUM",
     type: "highhit",

@@ -14,11 +14,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   fetchOpenfootballFixturesInRange as FetchOpenfootballFixturesInRange,
   fetchScoreboard as FetchScoreboard,
+  fetchScoreboardWithStatus as FetchScoreboardWithStatus,
   getCurrentMatchweek as GetCurrentMatchweek,
 } from "./espn";
 
 let fetchOpenfootballFixturesInRange: typeof FetchOpenfootballFixturesInRange;
 let fetchScoreboard: typeof FetchScoreboard;
+let fetchScoreboardWithStatus: typeof FetchScoreboardWithStatus;
 let getCurrentMatchweek: typeof GetCurrentMatchweek;
 let fetchMock: ReturnType<typeof vi.fn>;
 
@@ -73,7 +75,7 @@ beforeEach(async () => {
   vi.resetModules();
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
-  ({ fetchOpenfootballFixturesInRange, fetchScoreboard, getCurrentMatchweek } = await import("./espn"));
+  ({ fetchOpenfootballFixturesInRange, fetchScoreboard, fetchScoreboardWithStatus, getCurrentMatchweek } = await import("./espn"));
 });
 
 afterEach(() => {
@@ -378,6 +380,87 @@ describe("fetchOpenfootballFixturesInRange", () => {
       ),
     ).resolves.toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("fetchScoreboardWithStatus", () => {
+  it("tracks successful empty responses from the global scoreboard", async () => {
+    fetchMock.mockImplementation(async () => scoreboard([]));
+
+    await expect(fetchScoreboardWithStatus("all", "20260916")).resolves.toEqual({
+      fixtures: [],
+      available: true,
+    });
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/all/scoreboard?dates=20260916");
+  });
+
+  it("does not count a malformed global payload as a valid empty scan", async () => {
+    fetchMock.mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({}),
+    }) as unknown as Response);
+
+    await expect(fetchScoreboardWithStatus("all", "20260918")).resolves.toEqual({
+      fixtures: [],
+      available: false,
+    });
+  });
+
+  it("distinguishes a successful empty scoreboard from an unavailable provider", async () => {
+    fetchMock.mockImplementation(async () => scoreboard([]));
+    await expect(fetchScoreboardWithStatus("eng.1", "20260916")).resolves.toEqual({
+      fixtures: [],
+      available: true,
+    });
+
+    vi.resetModules();
+    fetchMock = vi.fn(async () => { throw new TypeError("network down"); });
+    vi.stubGlobal("fetch", fetchMock);
+    ({ fetchScoreboardWithStatus } = await import("./espn"));
+    await expect(fetchScoreboardWithStatus("eng.1", "20260917")).resolves.toEqual({
+      fixtures: [],
+      available: false,
+    });
+  });
+});
+
+describe("fetchSummary odds normalization", () => {
+  it("preserves direct over/under prices from ESPN pickcenter", async () => {
+    fetchMock.mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({
+        pickcenter: [{
+          provider: { name: "Test Book" },
+          overUnder: 2.5,
+          moneyline: {
+            home: { close: { odds: -130 } },
+            draw: { close: { odds: 240 } },
+            away: { close: { odds: 310 } },
+          },
+          total: {
+            over: { close: { odds: 110 } },
+            under: { close: { odds: -120 } },
+          },
+        }],
+      }),
+    }) as unknown as Response);
+    const { fetchSummary } = await import("./espn");
+
+    const summary = await fetchSummary("eng.1", "event-with-total-prices");
+
+    expect(summary?.odds).toMatchObject({
+      provider: "Test Book",
+      homeML: -130,
+      drawML: 240,
+      awayML: 310,
+      overUnder: 2.5,
+      overOdds: 110,
+      underOdds: -120,
+    });
   });
 });
 

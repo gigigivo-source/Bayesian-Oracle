@@ -18,13 +18,13 @@ interface CalibrationBucket {
 
 interface BacktestMetrics {
   matchesTested: number;
-  top1Accuracy: number;
-  top3Accuracy: number;
-  top5Accuracy: number;
-  meanAbsoluteError: number;
-  meanAbsoluteErrorTop3: number;
-  calibrationScore: number;
-  brierScore: number;
+  top1Accuracy: number | null;
+  top3Accuracy: number | null;
+  top5Accuracy: number | null;
+  meanAbsoluteError: number | null;
+  meanAbsoluteErrorTop3: number | null;
+  calibrationScore: number | null;
+  brierScore: number | null;
   calibrationBuckets: CalibrationBucket[];
 }
 
@@ -68,8 +68,12 @@ interface BacktestResponse {
 const RANGES = [7, 30, 90] as const;
 const PAGE_SIZE = 12;
 
-function percent(value: number): string {
-  return `${(value * 100).toFixed(1)}%`;
+function percent(value: number | null): string {
+  return value === null || !Number.isFinite(value) ? "—" : `${(value * 100).toFixed(1)}%`;
+}
+
+function metricNumber(value: number | null, decimals: number): string {
+  return value === null || !Number.isFinite(value) ? "—" : value.toFixed(decimals);
 }
 
 const dateLabel = formatUtcDate;
@@ -258,6 +262,13 @@ export default function CorrectScoreBacktestPage() {
           </div>
         )}
 
+        {data && data.overall.matchesTested === 0 && (
+          <div role="status" className="rounded-2xl border border-amber-300/20 bg-amber-300/[0.06] p-4 text-sm text-amber-100">
+            <div className="font-bold">No scored sample</div>
+            <p className="mt-1 text-xs text-amber-100/70">{data.message ?? "Metrics are unavailable until eligible historical matches can be replayed."} Zeroes are not reported as measured performance.</p>
+          </div>
+        )}
+
         {loading && !data ? (
           <BacktestSkeleton />
         ) : data ? (
@@ -272,7 +283,7 @@ export default function CorrectScoreBacktestPage() {
                 <MetricCard label="Top 1 Accuracy" value={percent(data.overall.top1Accuracy)} hint="exact top prediction" accent="text-emerald-300" />
                 <MetricCard label="Top 3 Accuracy" value={percent(data.overall.top3Accuracy)} hint="actual score in top three" accent="text-cyan-300" />
                 <MetricCard label="Top 5 Accuracy" value={percent(data.overall.top5Accuracy)} hint="actual score in top five" accent="text-violet-300" />
-                <MetricCard label="Mean Absolute Error" value={data.overall.meanAbsoluteError.toFixed(2)} hint="top 1 · both teams combined" accent="text-amber-300" />
+                <MetricCard label="Mean Absolute Error" value={metricNumber(data.overall.meanAbsoluteError, 2)} hint="top 1 · both teams combined" accent="text-amber-300" />
               </div>
             </section>
 
@@ -308,8 +319,8 @@ export default function CorrectScoreBacktestPage() {
                           <td className="px-3 py-3 text-right font-mono font-bold text-emerald-300">{percent(league.top1Accuracy)}</td>
                           <td className="px-3 py-3 text-right font-mono text-cyan-300">{percent(league.top3Accuracy)}</td>
                           <td className="px-3 py-3 text-right font-mono text-violet-300">{percent(league.top5Accuracy)}</td>
-                          <td className="px-3 py-3 text-right font-mono text-slate-300">{league.meanAbsoluteError.toFixed(2)}</td>
-                          <td className="px-5 py-3 text-right font-mono text-slate-400">{league.brierScore.toFixed(3)}</td>
+                          <td className="px-3 py-3 text-right font-mono text-slate-300">{metricNumber(league.meanAbsoluteError, 2)}</td>
+                          <td className="px-5 py-3 text-right font-mono text-slate-400">{metricNumber(league.brierScore, 3)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -359,12 +370,12 @@ export default function CorrectScoreBacktestPage() {
                 <div className="mt-5 grid grid-cols-2 gap-3 border-t border-white/[0.06] pt-4">
                   <div className="rounded-xl bg-black/15 p-3">
                     <div className="font-mono text-[8px] uppercase tracking-wider text-slate-600">Brier Score</div>
-                    <div className="mt-1 font-mono text-lg font-bold text-slate-200">{data.overall.brierScore.toFixed(3)}</div>
+                    <div className="mt-1 font-mono text-lg font-bold text-slate-200">{metricNumber(data.overall.brierScore, 3)}</div>
                     <div className="text-[9px] text-slate-600">lower is better</div>
                   </div>
                   <div className="rounded-xl bg-black/15 p-3">
                     <div className="font-mono text-[8px] uppercase tracking-wider text-slate-600">MAE · Top 3</div>
-                    <div className="mt-1 font-mono text-lg font-bold text-slate-200">{data.overall.meanAbsoluteErrorTop3.toFixed(2)}</div>
+                    <div className="mt-1 font-mono text-lg font-bold text-slate-200">{metricNumber(data.overall.meanAbsoluteErrorTop3, 2)}</div>
                     <div className="text-[9px] text-slate-600">average of top three</div>
                   </div>
                 </div>

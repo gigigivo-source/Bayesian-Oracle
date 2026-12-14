@@ -6,7 +6,7 @@ import { TOP_FEED_SLUGS } from "@/lib/leagues";
 import { requireSchedulerAuth } from "@/lib/apiAuth";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { evaluateLegDetailed, type MatchResult } from "@/lib/settlement/evaluate";
-import { settleAccumulatorOutcomes } from "@/lib/settlement/accumulator";
+import { settleAccumulatorOutcomes, storedAccumulatorLegOdds } from "@/lib/settlement/accumulator";
 import { settleAccumulator } from "@/db/queries/settlement";
 
 export const dynamic = "force-dynamic";
@@ -73,6 +73,9 @@ export async function POST(request: Request) {
         marketName?: string;
         selection?: string;
         odds?: number | string;
+        bookOdds?: number | string;
+        oddsSource?: string;
+        bookProvider?: string;
         fixtureId?: string;
       }>;
       const evaluated = picks.map((pick) => {
@@ -91,9 +94,15 @@ export async function POST(request: Request) {
       });
 
       const decision = settleAccumulatorOutcomes({
-        legs: evaluated.map(({ pick, evaluation }) => ({ outcome: evaluation.outcome, odds: pick.odds })),
+        legs: evaluated.map(({ pick, evaluation }) => ({
+          outcome: evaluation.outcome,
+          odds: storedAccumulatorLegOdds(pick),
+          oddsSource: pick.oddsSource,
+          bookProvider: pick.bookProvider,
+        })),
         combinedOdds: slip.combinedOdds,
         stake: slip.stake,
+        trackingKey: slip.trackingKey,
       });
       if (decision.kind === "pending") continue;
       if (decision.kind === "manual_review") {
@@ -108,9 +117,11 @@ export async function POST(request: Request) {
         returnAmount, pnl,
         legResults: evaluated.map(({ pick, matched, outcome }) => ({
           ...pick,
+          odds: storedAccumulatorLegOdds(pick),
           outcome,
           finalScore: matched ? `${matched.homeScore}-${matched.awayScore}` : undefined,
         })),
+
       });
       if (changed) {
         verified++;

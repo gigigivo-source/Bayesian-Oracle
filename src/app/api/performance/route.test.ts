@@ -152,9 +152,13 @@ describe("GET /api/performance accumulator cashflows", () => {
     const slip = (id: number, status: string, stake: number, combinedOdds: number) => ({
       id,
       name: `Slip ${id}`,
+      trackingKey: "book-v1:performance-test",
       leagueSlug: "eng.1",
       competitionName: "Premier League",
-      picks: [{}, {}],
+      picks: [
+        { oddsSource: "book", odds: 1.8, bookOdds: 1.8, bookProvider: "Trusted Book" },
+        { oddsSource: "book", odds: 2.1, bookOdds: 2.1, bookProvider: "Trusted Book" },
+      ],
       combinedOdds,
       combinedProb: 0.4,
       stake,
@@ -162,11 +166,19 @@ describe("GET /api/performance accumulator cashflows", () => {
       slipType: "highhit",
       createdAt,
     });
+    const unverifiedSlip = {
+      ...slip(5, "won", 10, 1.8),
+      trackingKey: null,
+      picks: [{ oddsSource: "book", odds: 1.8, bookOdds: 1.8, bookProvider: "Trusted Book" }],
+    };
+    const missingAuditSlip = slip(6, "won", 10, 1.8);
     mocks.slips = [
       slip(1, "won", 20, 4.2),
       slip(2, "lost", 10, 3),
       slip(3, "void", 15, 1),
       slip(4, "pending", 50, 2),
+      unverifiedSlip,
+      missingAuditSlip,
     ];
     mocks.accumulatorAudits = [
       { slipId: 1, combinedOdds: 1.75, returnAmount: 35, pnl: 15, status: "won", legResults: [{ outcome: "HIT" }, { outcome: "VOID" }] },
@@ -183,6 +195,7 @@ describe("GET /api/performance accumulator cashflows", () => {
       lost: 1,
       void: 1,
       pending: 1,
+      unverified: 2,
       settled: 2,
       totalStaked: 30,
       totalReturns: 35,

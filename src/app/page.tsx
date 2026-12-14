@@ -1524,21 +1524,64 @@ function ManualOracle() {
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<FixtureLite[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchStatus, setSearchStatus] = useState<{
+    availability: "available" | "degraded" | "unavailable" | "error";
+    cached: boolean;
+    stale: boolean;
+    successfulRequests: number;
+    failedRequests: number;
+  } | null>(null);
   const [selectedFx, setSelectedFx] = useState<FixtureLite | null>(null);
 
   useEffect(() => {
-    // All state updates happen inside the debounce callback / promise chain,
-    // never synchronously in the effect body.
+    // All state updates happen inside the debounce callback / promise chain.
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      if (query.length < 2) { setSearchResults([]); return; }
+      if (query.length < 2) {
+        setSearchResults([]);
+        setSearchStatus(null);
+        setSearching(false);
+        return;
+      }
       setSearching(true);
-      fetch(`/api/search?q=${encodeURIComponent(query)}`)
-        .then((r) => r.json())
-        .then((d: { results: FixtureLite[] }) => setSearchResults(d.results ?? []))
-        .catch(() => setSearchResults([]))
-        .finally(() => setSearching(false));
+      setSearchResults([]);
+      setSearchStatus(null);
+      fetch(`/api/search?q=${encodeURIComponent(query)}`, { signal: controller.signal })
+        .then(async (r) => {
+          const data = await r.json() as {
+            results?: FixtureLite[];
+            availability?: "available" | "degraded" | "unavailable";
+            cached?: boolean;
+            stale?: boolean;
+            successfulRequests?: number;
+            failedRequests?: number;
+          };
+          if (!r.ok) throw new Error(`Search HTTP ${r.status}`);
+          return data;
+        })
+        .then((data) => {
+          setSearchResults(data.results ?? []);
+          setSearchStatus({
+            availability: data.availability ?? "unavailable",
+            cached: data.cached ?? false,
+            stale: data.stale ?? false,
+            successfulRequests: data.successfulRequests ?? 0,
+            failedRequests: data.failedRequests ?? 0,
+          });
+        })
+        .catch((error: unknown) => {
+          if (error instanceof DOMException && error.name === "AbortError") return;
+          setSearchResults([]);
+          setSearchStatus({ availability: "error", cached: false, stale: false, successfulRequests: 0, failedRequests: 0 });
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setSearching(false);
+        });
     }, query.length < 2 ? 0 : 400);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [query]);
 
   return (
@@ -1588,9 +1631,29 @@ function ManualOracle() {
         </div>
       )}
 
+      {query.length >= 2 && !searching && searchResults.length > 0 && searchStatus?.availability === "degraded" && (
+        <div role="status" className="rounded-lg border border-amber-400/25 bg-amber-400/10 p-3 text-xs text-amber-100">
+          Fixture search is partial{searchStatus.stale ? " and uses a stale cached snapshot" : ""}; some scoreboard date windows could not be checked
+          {searchStatus.failedRequests > 0 ? ` (${searchStatus.failedRequests} failed)` : ""}. Results may be incomplete.
+        </div>
+      )}
+
       {query.length >= 2 && searchResults.length === 0 && !searching && (
-        <div className="bg-slate-900 rounded-lg p-6 text-center text-slate-400 text-sm font-mono">
-          No matches found for &quot;{query}&quot;
+        <div role="status" className={`rounded-lg p-6 text-center text-sm font-mono ${
+          searchStatus?.availability === "unavailable" || searchStatus?.availability === "error"
+            ? "border border-rose-400/25 bg-rose-400/10 text-rose-200"
+            : searchStatus?.availability === "degraded"
+              ? "border border-amber-400/25 bg-amber-400/10 text-amber-100"
+              : "bg-slate-900 text-slate-400"
+        }`}>
+          {searchStatus?.availability === "unavailable"
+            ? "Fixture search is temporarily unavailable. Please try again shortly."
+            : searchStatus?.availability === "error"
+              ? "Search request failed. Please retry."
+              : searchStatus?.availability === "degraded"
+                ? `Some scoreboard date windows could not be checked${searchStatus.stale ? " and only a stale cache is available" : ""}; no match was returned, so results may be incomplete.`
+                : `No matches found for “${query}”.`}
+          {searchStatus?.cached && <span className="ml-2 text-[10px] opacity-70">cached scan</span>}
         </div>
       )}
 
@@ -1821,7 +1884,6 @@ function ValueBetsPage() {
   // Fetch-only: all state updates happen asynchronously in the promise chain
   // (initial `loading` already defaults to true).
   const load = useCallback(() => {
-    setAuthRequired(false);
     fetch("/api/value-bets").then((r) => {
       if (r.status === 401) {
         setAuthRequired(true);
@@ -1856,7 +1918,7 @@ function ValueBetsPage() {
   }
 
   if (loading) return <LoadingGrid label="Loading value bet tracker…" />;
-  if (authRequired) return <AuthRequiredNotice onRetry={() => { setLoading(true); load(); }} />;
+  if (authRequired) return <AuthRequiredNotice onRetry={() => { setLoading(true); setAuthRequired(false); load(); }} />;
 
   return (
     <div className="space-y-6">
@@ -2928,7 +2990,9 @@ interface AccaPick {
   fixtureId?: string;
   leagueSlug?: string;
   valueEdge?: number;
-  bookOdds?: number;
+  bookOdds?: number | null;
+  bookProvider?: string | null;
+  oddsSource?: "book" | "model_derived";
   outcome?: "HIT" | "MISS" | "PUSH" | "VOID" | "PENDING";
   odds?: number | string;
   finalScore?: string;
@@ -2938,7 +3002,10 @@ interface Acca {
   name: string;
   picks: AccaPick[];
   combinedProbability: number;
-  combinedOdds: number;
+  /** Null when at least one leg has no direct bookmaker quote. */
+  combinedOdds: number | null;
+  /** Model point-price product; reference only, never a payout quote. */
+  combinedFairOdds: number;
   legs: number;
   risk: "LOW" | "MEDIUM" | "HIGH";
   type?: "highhit" | "value";
@@ -2956,11 +3023,12 @@ interface SavedSlip {
   combinedProb: number;
   stake: number | null;
   status: string;
+  priceProvenance?: "verified_book" | "unverified";
   createdAt: string;
 }
 
 type AccaStats = {
-  total: number; won: number; lost: number; void: number; pending: number; settled: number;
+  total: number; won: number; lost: number; void: number; pending: number; unverified: number; settled: number;
   winRate: number | null; roi: number | null; totalStaked: number; totalReturns: number; totalPnl: number;
   slips: Array<{ id: number; name: string; type: string; legs: number; odds: number; prob: number; stake: number | null; status: string; potentialReturn: number; actualReturn: number | null; pnl: number | null }>;
 };
@@ -2979,7 +3047,6 @@ function AccumulatorPage() {
   const [perfData, setPerfData]         = useState<{ all: AccaStats; highHit: AccaStats; value: AccaStats } | null>(null);
 
   const loadAll = useCallback(() => {
-    setAuthRequired(false);
     fetch("/api/accumulator").then(r => r.json()).then((d: {
       accumulators: Acca[];
       totalMatchesAnalysed: number;
@@ -3058,19 +3125,19 @@ function AccumulatorPage() {
     loadAll();
   }
 
-  const valueAccas    = accas.filter(a => a.picks.some(p => (p.valueEdge ?? 0) > 0));
-  const pendingSlips  = savedSlips.filter(s => s.status === "pending");
-  const wonSlips      = savedSlips.filter(s => s.status === "won");
-  const lostSlips     = savedSlips.filter(s => s.status === "lost");
-  const voidSlips     = savedSlips.filter(s => s.status === "void");
-  const performanceSlips = savedSlips.filter(s => s.status === "won" || s.status === "lost");
+  const valueAccas = accas.filter((a) => a.picks.some((p) => (p.valueEdge ?? 0) > 0));
+  const verifiedSlips = savedSlips.filter((s) => s.priceProvenance === "verified_book");
+  const unverifiedSlips = savedSlips.filter((s) => s.priceProvenance !== "verified_book");
+  const pendingSlips = verifiedSlips.filter((s) => s.status === "pending");
+  const wonSlips = verifiedSlips.filter((s) => s.status === "won" && s.pnl !== null && s.pnl !== undefined);
+  const lostSlips = verifiedSlips.filter((s) => s.status === "lost" && s.pnl !== null && s.pnl !== undefined);
+  const voidSlips = verifiedSlips.filter((s) => s.status === "void" && s.actualReturn !== null && s.actualReturn !== undefined);
+  const performanceSlips = [...wonSlips, ...lostSlips];
   const overallPnl = performanceSlips.length > 0
-    ? performanceSlips.reduce((sum, r) => sum + (r.pnl ?? (r.status === "won"
-      ? (r.actualReturn ?? (r.stake ?? 10) * (r.effectiveOdds ?? r.combinedOdds ?? 1)) - (r.stake ?? 10)
-      : -(r.stake ?? 10))), 0)
+    ? performanceSlips.reduce((sum, slip) => sum + (slip.pnl ?? 0), 0)
     : null;
-  const winRate = (wonSlips.length + lostSlips.length) > 0
-    ? (wonSlips.length / (wonSlips.length + lostSlips.length)) * 100
+  const winRate = performanceSlips.length > 0
+    ? (wonSlips.length / performanceSlips.length) * 100
     : null;
 
   if (loading) return <LoadingGrid label="Scanning upcoming matches…" />;
@@ -3105,6 +3172,11 @@ function AccumulatorPage() {
           {accaMessage ?? `${sourceRejectedMatches} match(es) did not meet the field-attributed advanced-stat evidence gate.`}
         </div>
       ) : null}
+      {unverifiedSlips.length > 0 && (
+        <div role="status" className="rounded-lg border border-rose-400/20 bg-rose-400/5 px-4 py-2 text-xs text-rose-200 font-mono">
+          {unverifiedSlips.length} stored slip(s) lack verifiable direct same-book quotes. Their payout and P&L are withheld and they are excluded from performance metrics pending manual review.
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex gap-2 flex-wrap items-center">
@@ -3158,7 +3230,7 @@ function AccumulatorPage() {
       {accaTab === "slips" && (
         <div className="space-y-3">
           {authRequired ? (
-            <AuthRequiredNotice onRetry={loadAll} />
+            <AuthRequiredNotice onRetry={() => { setAuthRequired(false); loadAll(); }} />
           ) : savedSlips.length === 0 ? (
             <div className="bg-slate-900 rounded-lg p-10 text-center">
               <div className="text-2xl mb-3">📋</div>
@@ -3176,7 +3248,7 @@ function AccumulatorPage() {
       {/* ── PERFORMANCE ── */}
       {accaTab === "performance" && (
         <div className="space-y-6">
-          {authRequired ? <AuthRequiredNotice onRetry={loadAll} /> : (
+          {authRequired ? <AuthRequiredNotice onRetry={() => { setAuthRequired(false); loadAll(); }} /> : (
             <>
           {/* Stats grid */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
@@ -3232,17 +3304,23 @@ function SavedSlipCard({
   const [expanded, setExpanded]         = useState(false);
 
   const picks = (slip.picks ?? []) as AccaPick[];
-  const hits    = picks.filter(p => p.outcome === "HIT").length;
-  const misses  = picks.filter(p => p.outcome === "MISS").length;
   const pending = picks.filter(p => !p.outcome || p.outcome === "PENDING").length;
   const allSettled = pending === 0 && picks.length > 0;
+  const hasBookmakerPrices = slip.priceProvenance === "verified_book";
   const hasAuditedEffectiveOdds = slip.effectiveOdds !== null && slip.effectiveOdds !== undefined;
-  const effectiveOdds = hasAuditedEffectiveOdds ? slip.effectiveOdds! : slip.combinedOdds;
+  const effectiveOdds = hasBookmakerPrices
+    ? hasAuditedEffectiveOdds ? slip.effectiveOdds! : slip.combinedOdds
+    : null;
   const oddsLabel = slip.status === "pending" ? "quoted" : hasAuditedEffectiveOdds ? "effective" : "saved";
-  const actualReturn = slip.actualReturn ?? (slip.status === "won" ? (slip.stake ?? 10) * effectiveOdds : null);
-  const shownPnl = slip.pnl ?? (slip.status === "won" ? (actualReturn ?? 0) - (slip.stake ?? 10) : slip.status === "lost" ? -(slip.stake ?? 10) : null);
+  // Settled cash values come only from the immutable settlement audit;
+  // quoted combined odds are not enough to reconstruct an actual payout.
+  const actualReturn = hasBookmakerPrices ? slip.actualReturn ?? null : null;
+  const shownPnl = hasBookmakerPrices ? slip.pnl ?? null : null;
+  const hasSettlementAudit = slip.status === "pending" || (slip.pnl != null && slip.actualReturn != null);
 
-  const statusColor = slip.status === "won"  ? "border-l-emerald-500" :
+  const missingSettlementAudit = (slip.status === "won" || slip.status === "lost") && !hasSettlementAudit;
+  const statusColor = !hasBookmakerPrices || missingSettlementAudit ? "border-l-rose-500" :
+                      slip.status === "won"  ? "border-l-emerald-500" :
                       slip.status === "lost" ? "border-l-rose-500" :
                       slip.status === "void" ? "border-l-slate-500" :
                                                "border-l-amber-500";
@@ -3255,7 +3333,7 @@ function SavedSlipCard({
           <div>
             <div className="text-sm font-bold text-white">{slip.name}</div>
             <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-              {picks.length} legs · {oddsLabel} odds {effectiveOdds?.toFixed(2)} · {formatUtcDate(slip.createdAt)}
+              {picks.length} legs · {hasBookmakerPrices ? `${oddsLabel} odds ${effectiveOdds?.toFixed(2) ?? "—"}` : "price provenance unverified"} · {formatUtcDate(slip.createdAt)}
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -3273,13 +3351,18 @@ function SavedSlipCard({
             </div>
             {/* Status badge */}
             <span className={`rounded px-2 py-0.5 text-[10px] font-bold font-mono ${
+              !hasBookmakerPrices || missingSettlementAudit ? "bg-rose-500/20 text-rose-300" :
               slip.status === "won"     ? "bg-emerald-500/20 text-emerald-300" :
               slip.status === "lost"   ? "bg-rose-500/20 text-rose-300" :
               slip.status === "void"   ? "bg-slate-500/20 text-slate-300" :
               allSettled               ? "bg-amber-500/20 text-amber-300" :
                                          "bg-slate-700/50 text-slate-400"
             }`}>
-              {slip.status === "won" ? "WON ✓" : slip.status === "lost" ? "LOST ✗" : slip.status === "void" ? actualReturn === null ? "CANCELLED" : "VOID · REFUNDED" : allSettled ? "SETTLED" : `${pending} PENDING`}
+              {!hasBookmakerPrices
+                ? "UNVERIFIED · REVIEW"
+                : missingSettlementAudit
+                  ? "SETTLEMENT AUDIT MISSING"
+                  : slip.status === "won" ? "WON ✓" : slip.status === "lost" ? "LOST ✗" : slip.status === "void" ? actualReturn === null ? "CANCELLED" : "VOID · REFUNDED" : allSettled ? "SETTLED" : `${pending} PENDING`}
             </span>
             {/* Realised P&L excludes full-void refunds from win/loss samples. */}
             {shownPnl !== null && (
@@ -3303,7 +3386,7 @@ function SavedSlipCard({
             </div>
           ) : slip.status === "pending" ? (
             <button onClick={() => setEditingStake(true)} className="cursor-pointer select-none text-[10px] text-amber-300 font-mono transition-all duration-200 hover:text-amber-200 active:scale-95">
-              ${slip.stake ?? 10} → ${((slip.stake ?? 10) * effectiveOdds).toFixed(2)} · <span className="underline">edit</span>
+              ${slip.stake ?? 10} → {effectiveOdds === null ? "return unavailable" : `$${((slip.stake ?? 10) * effectiveOdds).toFixed(2)}`} · <span className="underline">edit</span>
             </button>
           ) : (
             <span className="text-[10px] text-slate-400 font-mono">
@@ -3350,8 +3433,14 @@ function AccaCardRender({ acca, onSave }: { acca: Acca; onSave?: () => void }) {
   const [stake, setStake]     = useState(10);
   const [saving, setSaving]   = useState(false);
   const [saved, setSaved]     = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const hasBookmakerPrices = acca.combinedOdds !== null && acca.picks.every((pick) =>
+    pick.oddsSource === "book" && typeof pick.bookOdds === "number" && Number.isFinite(pick.bookOdds) && pick.bookOdds > 1,
+  );
 
   async function trackSlip() {
+    if (!hasBookmakerPrices) return;
+    setSaveError(null);
     setSaving(true);
     try {
       const r = await fetch("/api/slips", {
@@ -3366,11 +3455,12 @@ function AccaCardRender({ acca, onSave }: { acca: Acca; onSave?: () => void }) {
           stake,
         }),
       });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const response = await r.json().catch(() => ({})) as { error?: string };
+      if (!r.ok) throw new Error(response.error ?? `HTTP ${r.status}`);
       setSaved(true);
       onSave?.();
-    } catch {
-      // leave the button usable so the user can retry
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : "Unable to track this slip.");
     } finally {
       setSaving(false);
     }
@@ -3391,8 +3481,17 @@ function AccaCardRender({ acca, onSave }: { acca: Acca; onSave?: () => void }) {
                                      "bg-rose-500/20 border-rose-500/30 text-rose-300"
           }`}>{acca.risk} RISK</div>
           <div className="text-right">
-            <div className="text-lg font-extrabold font-mono text-amber-300">{acca.combinedOdds.toFixed(2)}</div>
-            <div className="text-[10px] text-slate-400">odds</div>
+            {acca.combinedOdds !== null ? (
+              <>
+                <div className="text-lg font-extrabold font-mono text-amber-300">{acca.combinedOdds.toFixed(2)}</div>
+                <div className="text-[10px] text-slate-400">same-book combined quote</div>
+              </>
+            ) : (
+              <>
+                <div className="text-lg font-extrabold font-mono text-slate-300">{acca.combinedFairOdds.toFixed(2)}</div>
+                <div className="text-[10px] text-slate-400">model fair ref · no combined quote</div>
+              </>
+            )}
           </div>
           <div className="text-right">
             <div className="text-lg font-extrabold font-mono text-emerald-300">{(acca.combinedProbability * 100).toFixed(1)}%</div>
@@ -3414,10 +3513,17 @@ function AccaCardRender({ acca, onSave }: { acca: Acca; onSave?: () => void }) {
               <div className="text-[10px] font-mono text-amber-300 font-bold">{pick.marketName}</div>
               <span className="rounded bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 text-[10px] font-mono font-bold text-emerald-300">{pick.selection}</span>
             </div>
-            <div className="text-right shrink-0 w-14">
+            <div className="text-right shrink-0 min-w-20">
               <div className="text-sm font-bold font-mono text-emerald-300">{(pick.hitRate * 100).toFixed(0)}%</div>
-              {(pick.valueEdge ?? 0) > 0 && (
-                <div className="text-[9px] text-cyan-300 font-mono">+{((pick.valueEdge ?? 0) * 100).toFixed(1)}%</div>
+              {pick.oddsSource === "book" && typeof pick.bookOdds === "number" ? (
+                <div className="text-[9px] text-amber-200 font-mono">
+                  Price {pick.bookOdds.toFixed(2)} · {pick.bookProvider ?? "provider unknown"}
+                </div>
+              ) : (
+                <div className="text-[9px] text-slate-400 font-mono">Fair {pick.fairOdds.toFixed(2)} · no quote</div>
+              )}
+              {(pick.valueEdge ?? 0) > 0 && pick.oddsSource === "book" && (
+                <div className="text-[9px] text-cyan-300 font-mono">+{((pick.valueEdge ?? 0) * 100).toFixed(1)}% edge</div>
               )}
             </div>
           </div>
@@ -3434,20 +3540,29 @@ function AccaCardRender({ acca, onSave }: { acca: Acca; onSave?: () => void }) {
               onChange={e => setStake(Math.max(1, parseInt(e.target.value) || 1))}
               className="w-16 rounded bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-white outline-none font-mono focus:border-amber-400"
             />
-            <span className="text-xs text-slate-400 font-mono">→</span>
-            <span className="text-xs font-bold text-amber-300 font-mono">${(stake * acca.combinedOdds).toFixed(2)}</span>
+            {hasBookmakerPrices ? (
+              <>
+                <span className="text-xs text-slate-400 font-mono">quoted return →</span>
+                <span className="text-xs font-bold text-amber-300 font-mono">${(stake * acca.combinedOdds!).toFixed(2)}</span>
+              </>
+            ) : (
+              <span className="text-[10px] text-slate-400 font-mono">Model fair reference only; not a bookmaker payout.</span>
+            )}
           </div>
-          <div className="ml-auto flex gap-2">
+          <div className="ml-auto flex flex-col items-end gap-1">
             {saved ? (
               <span className="rounded bg-emerald-500/20 border border-emerald-500/40 px-3 py-1.5 text-xs font-bold text-emerald-300 font-mono">✓ Tracked</span>
             ) : (
-              <button onClick={trackSlip} disabled={saving}
-                className={`${ACTION_AMBER} px-4 py-1.5 text-xs`}>
-                {saving ? "Saving…" : "📋 Track Slip"}
+              <button onClick={trackSlip} disabled={saving || !hasBookmakerPrices}
+                title={!hasBookmakerPrices ? "Every leg needs a current direct bookmaker quote before this slip can be tracked." : undefined}
+                className={`${ACTION_AMBER} px-4 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50`}>
+                {saving ? "Saving…" : hasBookmakerPrices ? "📋 Track Slip" : "Bookmaker quote required"}
               </button>
             )}
+            {saveError && <span role="alert" className="max-w-64 text-right text-[10px] text-rose-300">{saveError}</span>}
           </div>
         </div>
+        <p className="mt-2 text-[9px] text-slate-500">Quotes are snapshots from the named source. Confirm the price with the bookmaker before placing a bet.</p>
       </div>
     </div>
   );
@@ -3594,7 +3709,6 @@ function BankrollTracker() {
   // Fetch-only: all state updates happen asynchronously in the promise chain
   // (initial `loading` already defaults to true).
   const load = useCallback(() => {
-    setAuthRequired(false);
     fetch("/api/bankroll").then((r) => {
       if (r.status === 401) {
         setAuthRequired(true);
@@ -3609,7 +3723,7 @@ function BankrollTracker() {
   useEffect(() => { load(); }, [load]);
 
   if (loading) return <LoadingGrid label="Loading bankroll..." />;
-  if (authRequired) return <AuthRequiredNotice onRetry={() => { setLoading(true); load(); }} />;
+  if (authRequired) return <AuthRequiredNotice onRetry={() => { setLoading(true); setAuthRequired(false); load(); }} />;
 
   async function submit() {
     if (!amount || !desc) return;
@@ -3771,7 +3885,7 @@ interface DailyPicksData {
   picks: Array<{
     match: string; league: string; date: string; homeLogo: string | null; awayLogo: string | null;
     top3: Array<{ name: string; selection: string; hitRate: number; reason: string }>;
-    valueBets: Array<{ name: string; selection: string; edge: number; odds: number; kelly: number }>;
+    valueBets: Array<{ name: string; selection: string; edge: number; odds: number; kelly: number; provider: string }>;
   }>;
 }
 
@@ -3824,7 +3938,7 @@ function DailyPicksPage() {
                 <div key={i} className="flex items-center gap-2 bg-emerald-500/5 border border-emerald-500/15 rounded px-3 py-2 text-xs mb-1">
                   <span className="text-white flex-1">{vb.name} — {vb.selection}</span>
                   <span className="text-emerald-300 font-mono font-bold">+{(vb.edge*100).toFixed(1)}% edge</span>
-                  <span className="text-amber-300 font-mono">{vb.odds.toFixed(2)}</span>
+                  <span className="text-right font-mono text-amber-300">{vb.odds.toFixed(2)}<span className="ml-1 block text-[9px] text-slate-500">{vb.provider}</span></span>
                 </div>
               ))}
             </div>
@@ -3967,16 +4081,22 @@ function OddsCalculator() {
 
 // --------------- ACCA PERF BLOCK ---------------
 function AccaPerfBlock({ data }: { data: AccaStats }) {
-  if (data.total === 0) return (
+  if (data.total === 0 && data.unverified === 0) return (
     <div className="bg-slate-900 rounded-lg p-6 text-center text-slate-400 text-sm font-mono">
       No records yet — slips appear here automatically after verification.
     </div>
   );
   return (
     <div className="space-y-3">
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-7">
+      {data.unverified > 0 && (
+        <div role="status" className="rounded-lg border border-rose-400/20 bg-rose-400/5 px-3 py-2 text-xs text-rose-200">
+          {data.unverified} slip(s) lack server-verified quote provenance or a settlement audit and are excluded from cash performance.
+        </div>
+      )}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
         {[
-          { val: String(data.total),                                              label: "Total",    color: "text-amber-300" },
+          { val: String(data.total),                                              label: "Verified Total", color: "text-amber-300" },
+          { val: String(data.unverified),                                         label: "Unverified", color: data.unverified > 0 ? "text-rose-300" : "text-slate-400" },
           { val: String(data.won),                                                label: "Won",      color: "text-emerald-300" },
           { val: String(data.lost),                                               label: "Lost",     color: "text-rose-300" },
           { val: String(data.void),                                               label: "Void / Refunded", color: "text-slate-300" },
@@ -4021,7 +4141,7 @@ function AccaPerfBlock({ data }: { data: AccaStats }) {
 function ValueAlerts() {
   const [alerts, setAlerts] = useState<Array<{
     match: string; league: string; market: string; selection: string;
-    edge: number; odds: number; kelly: number;
+    edge: number; odds: number; kelly: number; provider: string;
     homeLogo: string | null;
   }>>([]);
   const [loading, setLoading] = useState(true);
@@ -4037,7 +4157,7 @@ function ValueAlerts() {
               values.push({
                 match: pick.match, league: pick.league,
                 market: vb.name, selection: vb.selection,
-                edge: vb.edge, odds: vb.odds, kelly: vb.kelly,
+                edge: vb.edge, odds: vb.odds, kelly: vb.kelly, provider: vb.provider,
                 homeLogo: pick.homeLogo,
               });
             }
@@ -4064,7 +4184,7 @@ function ValueAlerts() {
             </div>
             <div className="text-right shrink-0">
               <div className="text-sm font-extrabold font-mono text-emerald-300">+{(a.edge * 100).toFixed(1)}%</div>
-              <div className="text-[10px] text-slate-400 font-mono">{a.odds.toFixed(2)} odds</div>
+              <div className="text-[10px] text-slate-400 font-mono">{a.odds.toFixed(2)} · {a.provider}</div>
             </div>
           </div>
         ))}

@@ -11,7 +11,7 @@ import type { FixtureLite } from "@/lib/espn";
 import { requireSchedulerAuth } from "@/lib/apiAuth";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { evaluateLegDetailed, type MatchResult } from "@/lib/settlement/evaluate";
-import { settleAccumulatorOutcomes } from "@/lib/settlement/accumulator";
+import { settleAccumulatorOutcomes, storedAccumulatorLegOdds } from "@/lib/settlement/accumulator";
 import { settleAccumulator } from "@/db/queries/settlement";
 
 export const dynamic = "force-dynamic";
@@ -24,6 +24,9 @@ interface AccaPick {
   fixtureId?: string;
   leagueSlug?: string;
   odds?: number | string;
+  bookOdds?: number | string;
+  oddsSource?: string;
+  bookProvider?: string;
 }
 
 async function buildResultsMap(): Promise<Map<string, MatchResult>> {
@@ -101,9 +104,15 @@ export async function POST(request: Request) {
       verified++;
 
       const decision = settleAccumulatorOutcomes({
-        legs: pickResults.map(({ pick, evaluation }) => ({ outcome: evaluation.outcome, odds: pick.odds })),
+        legs: pickResults.map(({ pick, evaluation }) => ({
+          outcome: evaluation.outcome,
+          odds: storedAccumulatorLegOdds(pick),
+          oddsSource: pick.oddsSource,
+          bookProvider: pick.bookProvider,
+        })),
         combinedOdds: slip.combinedOdds,
         stake: slip.stake,
+        trackingKey: slip.trackingKey,
       });
       if (decision.kind === "pending") continue;
       if (decision.kind === "manual_review") {
@@ -118,9 +127,11 @@ export async function POST(request: Request) {
         returnAmount, pnl,
         legResults: pickResults.map(({ pick, result, outcome }) => ({
           ...pick,
+          odds: storedAccumulatorLegOdds(pick),
           outcome,
           finalScore: result ? `${result.homeScore}-${result.awayScore}` : undefined,
         })),
+
       });
       if (!changed) continue;
       settled++;

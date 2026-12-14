@@ -100,7 +100,6 @@ export default function ValueBetsPerformancePage() {
   const [authRequired, setAuthRequired] = useState(false);
 
   const load = useCallback(() => {
-    setAuthRequired(false);
     // Fetch-only: all state updates happen asynchronously in the promise chain
     // (initial `loading` already defaults to true via useState).
     fetch("/api/value-bets")
@@ -125,6 +124,7 @@ export default function ValueBetsPerformancePage() {
   const retry = useCallback(() => {
     setLoading(true);
     setError(null);
+    setAuthRequired(false);
     load();
   }, [load]);
 

@@ -1,13 +1,13 @@
 /**
  * Pure accumulator result and payout rules shared by every settlement writer.
  *
- * A loss decides the ticket immediately, even when another leg is pending.
- * Without a loss, every leg must be final. Voided legs contribute no price;
- * all-void tickets are a stake refund at effective odds 1. Partial-void tickets
- * need a valid stored decimal price for every surviving leg. When legacy rows
- * do not contain those prices, leave the slip pending for manual review rather
- * than estimating a payout from the original combined price.
+ * A bookmaker price and its source must be present for every leg before any
+ * settlement record is written. Missing lineage, model-derived prices, mixed
+ * bookmakers, and malformed combined prices go to manual review; no cash result
+ * is reconstructed from fair odds or an unverified legacy combined price.
  */
+
+import { commonBookmakerName, isVerifiedBookmakerTrackingKey } from "@/lib/engine/accumulatorPricing";
 
 export type AccumulatorLegOutcome = "won" | "lost" | "void" | "pending";
 export type AccumulatorSlipStatus = "won" | "lost" | "void";
@@ -16,6 +16,23 @@ export interface AccumulatorLegInput {
   outcome: unknown;
   /** Decimal price captured for this leg at slip creation, if available. */
   odds?: unknown;
+  /** Explicit lineage; only direct bookmaker prices enter cash settlement. */
+  oddsSource?: unknown;
+  /** Named sportsbook that supplied the direct quote. */
+  bookProvider?: unknown;
+}
+
+/**
+ * Read a stored leg's settlement price without treating fair odds or an
+ * untagged legacy price as a bookmaker quote.
+ */
+export function storedAccumulatorLegOdds(leg: {
+  oddsSource?: unknown;
+  bookOdds?: unknown;
+  odds?: unknown;
+}): unknown {
+  if (leg.oddsSource !== "book") return undefined;
+  return leg.bookOdds ?? leg.odds;
 }
 
 export type AccumulatorSettlementDecision =
@@ -28,7 +45,18 @@ export type AccumulatorSettlementDecision =
     }
   | {
       kind: "manual_review";
-      reason: "invalid_legs" | "invalid_outcome" | "missing_partial_void_odds" | "invalid_partial_void_odds" | "missing_winning_odds" | "invalid_stake";
+      reason:
+        | "invalid_legs"
+        | "invalid_outcome"
+        | "missing_partial_void_odds"
+        | "invalid_partial_void_odds"
+        | "missing_winning_odds"
+        | "invalid_stake"
+        | "non_book_odds"
+        | "unverified_book_quote"
+        | "missing_bookmaker_provenance"
+        | "invalid_bookmaker_provenance"
+        | "invalid_bookmaker_odds";
       wonLegs: number;
       lostLegs: number;
       voidLegs: number;
@@ -97,15 +125,16 @@ function counts(outcomes: Array<AccumulatorLegOutcome | null>) {
 }
 
 /**
- * Decide an accumulator and calculate its actual return from leg outcomes.
- * `combinedOdds` is used only for an all-win legacy ticket when its per-leg
- * prices were not saved. Partial-void tickets always require the surviving
- * legs' own captured prices.
+ * Decide an accumulator and calculate its actual return from verified leg
+ * quotes. `combinedOdds` must match the product of the recorded direct prices
+ * (within normal two-decimal display rounding); it is never used as a fallback.
  */
 export function settleAccumulatorOutcomes(input: {
   legs: readonly AccumulatorLegInput[];
   combinedOdds?: unknown;
   stake?: unknown;
+  /** Server-issued marker that the quote was validated at slip creation. */
+  trackingKey?: unknown;
 }): AccumulatorSettlementDecision {
   if (input.legs.length === 0) {
     return {
@@ -121,8 +150,66 @@ export function settleAccumulatorOutcomes(input: {
   const outcomes = input.legs.map((leg) => normalizeAccumulatorOutcome(leg.outcome));
   const legCounts = counts(outcomes);
 
-  // Any loss fixes the ticket result. Remaining pending or legacy-unknown legs
-  // cannot change that result, and no odds reconstruction is needed.
+  if (input.legs.some((leg) => leg.oddsSource !== "book")) {
+    const hasExplicitNonBookSource = input.legs.some((leg) =>
+      leg.oddsSource !== undefined && leg.oddsSource !== null && leg.oddsSource !== "book",
+    );
+    return {
+      kind: "manual_review",
+      reason: hasExplicitNonBookSource ? "non_book_odds" : "missing_bookmaker_provenance",
+      ...legCounts,
+    };
+  }
+
+  const providers = input.legs.map((leg) =>
+    typeof leg.bookProvider === "string" ? leg.bookProvider : null,
+  );
+  if (providers.some((provider) => !provider?.trim())) {
+    return { kind: "manual_review", reason: "missing_bookmaker_provenance", ...legCounts };
+  }
+  if (commonBookmakerName(providers) === null) {
+    return { kind: "manual_review", reason: "invalid_bookmaker_provenance", ...legCounts };
+  }
+  if (!isVerifiedBookmakerTrackingKey(input.trackingKey)) {
+    return { kind: "manual_review", reason: "unverified_book_quote", ...legCounts };
+  }
+
+  const prices = input.legs.map((leg) => decimalOdds(leg.odds));
+  if (prices.some((price) => price === null)) {
+    const hasVoidedLeg = outcomes.some((outcome) => outcome === "void");
+    const hasInvalidPrice = input.legs.some((leg, index) =>
+      leg.odds != null && prices[index] === null,
+    );
+    return {
+      kind: "manual_review",
+      reason: hasInvalidPrice
+        ? "invalid_partial_void_odds"
+        : hasVoidedLeg ? "missing_partial_void_odds" : "missing_winning_odds",
+      ...legCounts,
+    };
+  }
+
+  let combinedLegPrice = 1;
+  for (const price of prices) {
+    combinedLegPrice *= price!;
+    if (!Number.isFinite(combinedLegPrice)) {
+      return { kind: "manual_review", reason: "invalid_bookmaker_odds", ...legCounts };
+    }
+  }
+  const savedCombinedOdds = decimalOdds(input.combinedOdds);
+  if (
+    savedCombinedOdds === null ||
+    Math.abs(combinedLegPrice - savedCombinedOdds) > 0.005 + Number.EPSILON
+  ) {
+    return { kind: "manual_review", reason: "invalid_bookmaker_odds", ...legCounts };
+  }
+
+  if (outcomes.some((outcome) => outcome === null)) {
+    return { kind: "manual_review", reason: "invalid_outcome", ...legCounts };
+  }
+
+  // A verified loss decides the ticket immediately, even while another match
+  // remains pending. Quote provenance was already validated above.
   if (legCounts.lostLegs > 0) {
     const stake = finiteStake(input.stake);
     if (stake === null) return { kind: "manual_review", reason: "invalid_stake", ...legCounts };
@@ -137,9 +224,6 @@ export function settleAccumulatorOutcomes(input: {
     };
   }
 
-  if (outcomes.some((outcome) => outcome === null)) {
-    return { kind: "manual_review", reason: "invalid_outcome", ...legCounts };
-  }
   if (legCounts.pendingLegs > 0) return { kind: "pending", ...legCounts };
 
   const stake = finiteStake(input.stake);
@@ -158,57 +242,18 @@ export function settleAccumulatorOutcomes(input: {
     };
   }
 
-  let effectiveOdds: number;
-  if (legCounts.voidLegs > 0) {
-    let product = 1;
-    for (let i = 0; i < input.legs.length; i++) {
-      if (outcomes[i] === "void") continue;
-      const odds = decimalOdds(input.legs[i].odds);
-      if (odds === null) {
-        const reason = input.legs[i].odds == null
-          ? "missing_partial_void_odds"
-          : "invalid_partial_void_odds";
-        return { kind: "manual_review", reason, ...legCounts };
-      }
-      product *= odds;
-      if (!Number.isFinite(product)) {
-        return { kind: "manual_review", reason: "invalid_partial_void_odds", ...legCounts };
-      }
-    }
-    effectiveOdds = product;
-  } else {
-    // Use the captured per-leg product when available. Older slips may have
-    // only their original combined quote; that is safe when no legs are void.
-    let product = 1;
-    let allLegPricesPresent = true;
-    for (const leg of input.legs) {
-      const odds = decimalOdds(leg.odds);
-      if (odds === null) {
-        allLegPricesPresent = false;
-        break;
-      }
-      product *= odds;
-      if (!Number.isFinite(product)) {
-        allLegPricesPresent = false;
-        break;
-      }
-    }
-    const savedCombinedOdds = decimalOdds(input.combinedOdds);
-    if (allLegPricesPresent) effectiveOdds = product;
-    else if (savedCombinedOdds !== null) effectiveOdds = savedCombinedOdds;
-    else {
-      const allMissing = input.legs.every((leg) => leg.odds == null);
-      return {
-        kind: "manual_review",
-        reason: allMissing ? "missing_winning_odds" : "invalid_partial_void_odds",
-        ...legCounts,
-      };
+  let effectiveOdds = 1;
+  for (let i = 0; i < input.legs.length; i++) {
+    if (outcomes[i] === "void") continue;
+    effectiveOdds *= prices[i]!;
+    if (!Number.isFinite(effectiveOdds)) {
+      return { kind: "manual_review", reason: "invalid_bookmaker_odds", ...legCounts };
     }
   }
 
   const returnAmount = stake * effectiveOdds;
   if (!Number.isFinite(returnAmount)) {
-    return { kind: "manual_review", reason: "missing_winning_odds", ...legCounts };
+    return { kind: "manual_review", reason: "invalid_bookmaker_odds", ...legCounts };
   }
   return {
     kind: "settled",
