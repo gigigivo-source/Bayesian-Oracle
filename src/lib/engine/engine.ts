@@ -210,8 +210,14 @@ export interface RealEngineInputs {
 
 const REAL_STATS_LOOKUP_BUDGET_MS = 4_000;
 
+export interface LoadRealEngineInputsOptions {
+  /** Re-query canonical provider statistics instead of using the result cache. */
+  forceRefresh?: boolean;
+}
+
 async function fetchCanonicalStatsWithBudget(
   fixture: FixtureLite,
+  forceRefresh = false,
 ): Promise<{ stats: CanonicalMatchStats | null; lookup: OracleStatsLookupProvenance }> {
   const query: MatchStatsQuery = {
     leagueSlug: fixture.leagueSlug,
@@ -221,7 +227,7 @@ async function fetchCanonicalStatsWithBudget(
     date: fixture.date,
     state: fixture.state,
   };
-  const work = fetchOracleStats(query).then(
+  const work = fetchOracleStats(query, forceRefresh ? { force: true } : {}).then(
     (result) => ({ kind: "complete" as const, result }),
     (error: unknown) => ({ kind: "failed" as const, error }),
   );
@@ -237,7 +243,7 @@ async function fetchCanonicalStatsWithBudget(
       stats: null,
       lookup: {
         status: "deferred",
-        reason: `Canonical source lookup exceeded the ${REAL_STATS_LOOKUP_BUDGET_MS} ms response budget; eligible providers may still be running. Refresh to use a completed cached result.`,
+        reason: `Canonical source lookup exceeded the ${REAL_STATS_LOOKUP_BUDGET_MS} ms response budget; eligible providers may still be running. This response has no completed source trace; use Refresh All to start or join another lookup.`,
         sourcesAttempted: [],
         sourcesContributed: [],
         fieldStatuses: {},
@@ -321,10 +327,12 @@ async function fetchCanonicalStatsWithBudget(
 export async function loadRealEngineInputs(
   fx: FixtureLite,
   beforeDate?: string,
+  options: LoadRealEngineInputsOptions = {},
 ): Promise<RealEngineInputs> {
+  const forceRefresh = options.forceRefresh === true;
   const [home, away] = await Promise.all([
-    getCachedMeshProfile(fx.home.name, fx.leagueSlug, beforeDate).catch(() => null),
-    getCachedMeshProfile(fx.away.name, fx.leagueSlug, beforeDate).catch(() => null),
+    getCachedMeshProfile(fx.home.name, fx.leagueSlug, beforeDate, forceRefresh).catch(() => null),
+    getCachedMeshProfile(fx.away.name, fx.leagueSlug, beforeDate, forceRefresh).catch(() => null),
   ]);
   const profiles = home || away ? { home, away } : undefined;
 
@@ -342,7 +350,7 @@ export async function loadRealEngineInputs(
     };
   }
 
-  const stats = await fetchCanonicalStatsWithBudget(fx);
+  const stats = await fetchCanonicalStatsWithBudget(fx, forceRefresh);
   return { profiles, stats: stats.stats, statsLookup: stats.lookup };
 }
 

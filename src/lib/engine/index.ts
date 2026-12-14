@@ -7,7 +7,7 @@ export {
   runEngineFromReal,
   runEngineFromRealWithProfiles,
 } from "./engine";
-export type { RealEngineInputs } from "./engine";
+export type { LoadRealEngineInputsOptions, RealEngineInputs } from "./engine";
 export { evaluateFinishedMatch } from "./evaluator";
 export { runOracle } from "./oracle";
 export type { EngineResult, Market, MarketPick, DeepStatsVector, PredictInput, AgentSignal } from "./types";

@@ -273,6 +273,8 @@ interface FetchOpts {
   revalidate?:    number;
   retries?:       number;
   cacheTtlMs?:    number;
+  /** Bypass the in-memory and framework fetch caches for an explicit refresh. */
+  forceRefresh?:  boolean;
   /** Per-attempt network timeout override (ms). */
   timeoutMs?:     number;
   /** Whole-call timeout override (ms). */
@@ -349,7 +351,10 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
             ...(opts.headers ?? {}),
           },
           signal: controller.signal,
-          next: opts.revalidate !== undefined ? { revalidate: opts.revalidate } : undefined,
+          cache: opts.forceRefresh ? "no-store" : undefined,
+          next: !opts.forceRefresh && opts.revalidate !== undefined
+            ? { revalidate: opts.revalidate }
+            : undefined,
         });
 
         // Rate-limited or transient server error → back off and retry.
@@ -434,8 +439,8 @@ export async function resilientJson<T>(
   url:  string,
   opts: FetchOpts = {},
 ): Promise<T | null> {
-  const ttl    = opts.cacheTtlMs ?? MEM_TTL_MS;
-  const cached = memCache.get(url);
+  const ttl = opts.cacheTtlMs ?? MEM_TTL_MS;
+  const cached = opts.forceRefresh ? undefined : memCache.get(url);
   if (cached) {
     const age = Date.now() - cached.at;
     if (cached.ok && age < ttl) return cached.data as T;
