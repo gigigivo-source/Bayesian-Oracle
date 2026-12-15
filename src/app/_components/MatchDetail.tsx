@@ -1463,6 +1463,8 @@ export function deepStatCellInfo(
   const provenance = stats.provenance;
   const lineage: DeepStatsFieldProvenance | undefined = provenance?.fields[side][field];
   const lookup = provenance?.statsLookup;
+  const teamProfileLookup = provenance?.teamProfileLookup;
+  const teamProfileStatus = teamProfileLookup?.totalShots[side];
   const metric = CANONICAL_STATUS_KEY[field];
   const lifecycle = metric ? lookup?.fieldStatuses[metric] : undefined;
   const pendingSources = metric ? lookup?.fieldPendingSources?.[metric] ?? [] : [];
@@ -1522,6 +1524,15 @@ export function deepStatCellInfo(
     };
   }
 
+  if (field === "shots" && teamProfileStatus === "deferred") {
+    return {
+      value: "PENDING",
+      status: "PENDING",
+      tone: "text-amber-300",
+      detail: teamProfileLookup?.reason ?? "Team profile providers have not completed; total shots are not reported as N/A yet.",
+    };
+  }
+
   if (lifecycle === "deferred" || lifecycle === "unresolved" || pendingSources.length > 0 ||
       (lookup?.status === "deferred" && lifecycle === undefined)) {
     const pending = pendingSources.length > 0 ? ` Pending source(s): ${pendingSources.join(", ")}.` : "";
@@ -1530,6 +1541,15 @@ export function deepStatCellInfo(
       status: "PENDING",
       tone: "text-amber-300",
       detail: `${lookup?.fieldReasons?.[metric ?? ""] ?? lookup?.reason ?? "Eligible providers have not completed."}${pending}`,
+    };
+  }
+
+  if (field === "shots" && teamProfileStatus === "exhausted" && !hasNumber) {
+    return {
+      value: "N/A",
+      status: "EXHAUSTED",
+      tone: "text-slate-400",
+      detail: teamProfileLookup?.reason ?? `Eligible team-profile sources completed without a total-shots value for ${side}.`,
     };
   }
 
@@ -1580,6 +1600,7 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
   const provenance = stats.provenance;
   const advanced = provenance?.advancedEvidence;
   const lookup = provenance?.statsLookup;
+  const teamProfileLookup = provenance?.teamProfileLookup;
   const lookupFields = [
     ["team_xG", "Team xG"],
     ["team_xGA", "Team xGA"],
@@ -1637,31 +1658,56 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
         {provenance?.reason ? <p className="mt-1 text-[10px] leading-relaxed opacity-75">{provenance.reason}</p> : null}
         {lookup?.status === "deferred" ? (
           <p className="mt-1 text-[10px] leading-relaxed text-amber-200/90">
-            Provider status: pending — {lookup.reason ?? "eligible source attempts remain"}
+            Canonical provider status: pending — {lookup.reason ?? "eligible source attempts remain"}
           </p>
         ) : null}
-        {lookup ? (
+        {teamProfileLookup?.status === "deferred" ? (
+          <p className="mt-1 text-[10px] leading-relaxed text-amber-200/90">
+            Team profile status: pending — {teamProfileLookup.reason ?? "eligible profile sources remain in progress"}
+          </p>
+        ) : null}
+        {lookup || teamProfileLookup ? (
           <details className="mt-2 rounded-md border border-slate-700/80 bg-slate-950/25 px-2 py-1.5 text-[10px]">
             <summary className="cursor-pointer font-semibold text-slate-300">
-              Provider lookup details: {lookup.status}{lookup.fromCache === true ? " · cached" : lookup.fromCache === false ? " · fresh lookup" : ""}
+              Provider lookup details{lookup ? `: ${lookup.status}${lookup.fromCache === true ? " · cached" : lookup.fromCache === false ? " · fresh lookup" : ""}` : ""}
             </summary>
             <div className="mt-2 space-y-1 leading-relaxed text-slate-400">
-              <div>Attempted: {lookup.sourcesAttempted.length ? lookup.sourcesAttempted.join(", ") : "No completed provider attempts recorded."}</div>
-              <div>Contributed: {lookup.sourcesContributed.length ? lookup.sourcesContributed.join(", ") : "No canonical provider fields contributed."}</div>
-              <div className="grid gap-x-3 sm:grid-cols-2">
-                {lookupFields.map(([field, label]) => {
-                  const status = lookup.fieldStatuses[field] ?? "not returned";
-                  const pending = lookup.fieldPendingSources?.[field] ?? [];
-                  const reason = lookup.fieldReasons?.[field];
-                  return (
-                    <div key={field}>
-                      <span className="text-slate-300">{label}:</span> {status}
-                      {pending.length ? ` · pending ${pending.join(", ")}` : ""}
-                      {reason ? ` · ${reason}` : ""}
-                    </div>
-                  );
-                })}
-              </div>
+              {lookup ? (
+                <>
+                  <div>Canonical stats attempted: {lookup.sourcesAttempted.length ? lookup.sourcesAttempted.join(", ") : "No completed provider attempts recorded."}</div>
+                  <div>Canonical stats contributed: {lookup.sourcesContributed.length ? lookup.sourcesContributed.join(", ") : "No canonical provider fields contributed."}</div>
+                  <div className="grid gap-x-3 sm:grid-cols-2">
+                    {lookupFields.map(([field, label]) => {
+                      const status = lookup.fieldStatuses[field] ?? "not returned";
+                      const pending = lookup.fieldPendingSources?.[field] ?? [];
+                      const reason = lookup.fieldReasons?.[field];
+                      return (
+                        <div key={field}>
+                          <span className="text-slate-300">{label}:</span> {status}
+                          {pending.length ? ` · pending ${pending.join(", ")}` : ""}
+                          {reason ? ` · ${reason}` : ""}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : null}
+              {teamProfileLookup ? (
+                <>
+                  <div>
+                    Team profiles: {teamProfileLookup.status} · home {teamProfileLookup.teams.home} · away {teamProfileLookup.teams.away}
+                  </div>
+                  <div>
+                    Total shots: home {teamProfileLookup.totalShots.home} · away {teamProfileLookup.totalShots.away}
+                  </div>
+                  <div>
+                    Profile sources contributed: {teamProfileLookup.sourcesContributed.length
+                      ? teamProfileLookup.sourcesContributed.join(", ")
+                      : "No source-backed profile fields contributed."}
+                  </div>
+                  {teamProfileLookup.reason ? <div>{teamProfileLookup.reason}</div> : null}
+                </>
+              ) : null}
             </div>
           </details>
         ) : null}

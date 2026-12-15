@@ -63,8 +63,12 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
     await loadRealEngineInputs(fixture, undefined, { forceRefresh: true });
 
     expect(mocks.getCachedMeshProfile).toHaveBeenCalledTimes(2);
-    expect(mocks.getCachedMeshProfile).toHaveBeenCalledWith("Crystal Palace", "eng.1", undefined, true);
-    expect(mocks.getCachedMeshProfile).toHaveBeenCalledWith("Manchester United", "eng.1", undefined, true);
+    expect(mocks.getCachedMeshProfile).toHaveBeenCalledWith(
+      "Crystal Palace", "eng.1", undefined, true, expect.any(AbortSignal),
+    );
+    expect(mocks.getCachedMeshProfile).toHaveBeenCalledWith(
+      "Manchester United", "eng.1", undefined, true, expect.any(AbortSignal),
+    );
     expect(mocks.fetchOracleStats).toHaveBeenCalledWith(
       expect.objectContaining({ eventId: "refresh-event", homeTeam: "Crystal Palace", awayTeam: "Manchester United" }),
       { force: true },
@@ -75,7 +79,55 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
     await loadRealEngineInputs(fixture);
 
     expect(mocks.getCachedMeshProfile).toHaveBeenCalledTimes(2);
-    expect(mocks.getCachedMeshProfile).toHaveBeenCalledWith("Crystal Palace", "eng.1", undefined, false);
+    expect(mocks.getCachedMeshProfile).toHaveBeenCalledWith(
+      "Crystal Palace", "eng.1", undefined, false, expect.any(AbortSignal),
+    );
     expect(mocks.fetchOracleStats).toHaveBeenCalledWith(expect.any(Object), {});
+  });
+
+  it("marks profile total shots available only with exact field-level provider attribution", async () => {
+    mocks.getCachedMeshProfile
+      .mockResolvedValueOnce({
+        teamId: "home-id",
+        samples: 5,
+        shots: { mean: 12, std: 2, n: 5 },
+        providers: ["ESPN Boxscore"],
+        fieldSources: { shots: ["ESPN Boxscore"] },
+      })
+      .mockResolvedValueOnce(null);
+
+    const result = await loadRealEngineInputs(fixture);
+
+    expect(result.teamProfileLookup.totalShots).toEqual({ home: "available", away: "exhausted" });
+    expect(result.teamProfileLookup.teams).toEqual({ home: "available", away: "exhausted" });
+  });
+
+  it("returns within the profile budget, cancels outstanding provider calls, and reports pending teams", async () => {
+    vi.useFakeTimers();
+    const signals: AbortSignal[] = [];
+    mocks.getCachedMeshProfile.mockImplementation(
+      (_team: string, _league: string, _before: string | undefined, _refresh: boolean, signal: AbortSignal) => {
+        signals.push(signal);
+        return new Promise(() => undefined);
+      },
+    );
+
+    try {
+      const load = loadRealEngineInputs(fixture);
+      await vi.advanceTimersByTimeAsync(3_000);
+      const result = await load;
+
+      expect(result.profiles).toBeUndefined();
+      expect(result.teamProfileLookup).toMatchObject({
+        status: "deferred",
+        teams: { home: "deferred", away: "deferred" },
+      });
+      expect(result.teamProfileLookup.reason).toContain("3000 ms response budget");
+      expect(result.statsLookup.status).toBe("exhausted");
+      expect(signals).toHaveLength(2);
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

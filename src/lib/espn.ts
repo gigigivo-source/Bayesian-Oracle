@@ -31,6 +31,8 @@ interface ScoreboardStatusTracker {
   successfulResponses: number;
 }
 
+const ESPN_REQUEST_BUDGET_MS = 3_000;
+
 async function espnFetch<T>(
   url: string,
   cacheTtlMs = 60_000,
@@ -43,6 +45,10 @@ async function espnFetch<T>(
       revalidate: Math.max(1, Math.ceil(cacheTtlMs / 1000)),
       cacheTtlMs,
       ...opts,
+      // Call-site overrides may lower the budget but can never make an ESPN
+      // request hold a caller beyond the Constitution's 3-second ceiling.
+      timeoutMs: Math.max(1, Math.min(opts?.timeoutMs ?? ESPN_REQUEST_BUDGET_MS, ESPN_REQUEST_BUDGET_MS)),
+      totalTimeoutMs: Math.max(1, Math.min(opts?.totalTimeoutMs ?? ESPN_REQUEST_BUDGET_MS, ESPN_REQUEST_BUDGET_MS)),
     });
     if (status && data !== null) status.successfulResponses++;
     return data;
@@ -383,6 +389,8 @@ async function fetchOpenfootballSeasonRows(
     headers: { Accept: "application/vnd.github.raw+json" },
     revalidate: 1800,
     cacheTtlMs: OPENFOOTBALL_TTL_MS,
+    timeoutMs: ESPN_REQUEST_BUDGET_MS,
+    totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
   });
   if (!data) return null;
   return Array.isArray(data) ? data : (data.matches ?? []);

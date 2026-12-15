@@ -76,6 +76,66 @@ describe("MatchDetail deep-stat provenance labels", () => {
     expect(info.source).toBe("Source: Model Estimate");
   });
 
+  it("shows profile-backed total shots as pending while eligible team lookups are still running", () => {
+    const stats = {
+      homeShotsAvg: null,
+      provenance: {
+        fields: { home: {}, away: {} },
+        statsLookup: {
+          status: "exhausted",
+          reason: "Canonical stat providers completed.",
+          sourcesAttempted: [],
+          sourcesContributed: [],
+          fieldStatuses: {},
+        },
+        teamProfileLookup: {
+          status: "deferred",
+          reason: "ESPN team profiles are still loading for Arsenal.",
+          teams: { home: "deferred", away: "exhausted" },
+          totalShots: { home: "deferred", away: "exhausted" },
+          sourcesContributed: [],
+        },
+      },
+    } as unknown as DeepStatsVector;
+
+    expect(deepStatCellInfo(stats, "home", "shots", stats.homeShotsAvg)).toMatchObject({
+      value: "PENDING",
+      status: "PENDING",
+    });
+    expect(deepStatCellInfo(stats, "home", "shots", stats.homeShotsAvg).detail)
+      .toContain("still loading for Arsenal");
+  });
+
+  it("uses an exhausted status for total shots only after that team's profile lookup completes", () => {
+    const stats = {
+      homeShotsAvg: null,
+      provenance: {
+        fields: { home: {}, away: {} },
+        statsLookup: {
+          status: "exhausted",
+          reason: "Canonical stat providers completed.",
+          sourcesAttempted: [],
+          sourcesContributed: [],
+          fieldStatuses: {},
+        },
+        teamProfileLookup: {
+          status: "exhausted",
+          reason: "Team profile providers completed without source-backed data.",
+          teams: { home: "exhausted", away: "exhausted" },
+          totalShots: { home: "exhausted", away: "exhausted" },
+          sourcesContributed: [],
+        },
+      },
+    } as unknown as DeepStatsVector;
+
+    expect(deepStatCellInfo(stats, "home", "shots", stats.homeShotsAvg)).toMatchObject({
+      value: "N/A",
+      status: "EXHAUSTED",
+    });
+    expect(deepStatCellInfo(stats, "home", "shots", stats.homeShotsAvg).detail)
+      .toContain("completed without source-backed data");
+  });
+
   it("suppresses a number when field provenance is absent", () => {
     const info = deepStatCellInfo({} as DeepStatsVector, "home", "xg", 1.2);
 

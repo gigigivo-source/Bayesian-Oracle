@@ -598,7 +598,12 @@ function buildDeepStatsProvenance(
   const lineupEvidence = Boolean(sum?.lineupAvailable && sum.homeLineup.length + sum.awayLineup.length > 0);
   const oddsEvidence = Boolean(odds && [odds.homeML, odds.drawML, odds.awayML].some((value) => value != null));
   const profileEvidence = ([profiles?.home, profiles?.away] as const).some((profile) =>
-    profile && profile.samples > 0 && profileContributors(profile).length > 0,
+    profile && profile.samples > 0 &&
+    Object.entries(profile.fieldSources ?? {}).some(([field, sources]) => {
+      const distribution = profile[field as keyof typeof profile] as StatDistribution | undefined;
+      return hasProfileSamples(distribution) && Array.isArray(sources) &&
+        cleanProviderNames(sources).length > 0;
+    }),
   );
   const hasAttributedXg = (side: "home" | "away", source: XgSource, value: number | null) =>
     source !== "anchor" && source !== "proxy" && isFiniteNonnegative(value) &&

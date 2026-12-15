@@ -177,6 +177,13 @@ describe("runEngineFromRealWithProfiles — source lifecycle availability", () =
           ? { team_xG: "deferred" }
           : { team_xG: "exhausted", team_xGA: "exhausted" },
       },
+      teamProfileLookup: {
+        status: "exhausted",
+        reason: "Both team profile lookups completed without usable profiles.",
+        teams: { home: "exhausted", away: "exhausted" },
+        totalShots: { home: "exhausted", away: "exhausted" },
+        sourcesContributed: [],
+      },
     };
   }
 
@@ -189,6 +196,26 @@ describe("runEngineFromRealWithProfiles — source lifecycle availability", () =
     expect(result.deepStats?.provenance?.statsLookup?.status).toBe("deferred");
     expect(result.markets).toEqual([]);
     expect(result.lambdas).toEqual({});
+  });
+
+  it("keeps a timed-out team-profile lookup pending even when canonical stats are exhausted", async () => {
+    const inputs = preloaded("exhausted");
+    inputs.teamProfileLookup = {
+      status: "deferred",
+      reason: "ESPN team-profile requests are still running for Barcelona and Real Madrid.",
+      teams: { home: "deferred", away: "deferred" },
+      totalShots: { home: "deferred", away: "deferred" },
+      sourcesContributed: [],
+    };
+
+    const result = await runEngineFromRealWithProfiles(
+      espn1Fixture(), null, null, undefined, undefined, inputs,
+    );
+
+    expect(result.deepStats?.provenance?.hasUsableEvidence).toBe(false);
+    expect(result.deepStats?.provenance?.status).toBe("pending");
+    expect(result.deepStats?.provenance?.reason).toContain("team-profile requests are still running");
+    expect(result.markets).toEqual([]);
   });
 
   it("keeps no-data after eligible source exhaustion as N/A, not pending", async () => {
