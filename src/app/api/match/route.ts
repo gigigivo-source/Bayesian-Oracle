@@ -164,25 +164,18 @@ type EngineResult = Awaited<ReturnType<typeof runEngineFromRealWithProfiles>>;
 type MatchSummaryLite = Awaited<ReturnType<typeof fetchSummary>>;
 
 /**
- * Run the engine for a single ranking mode. Sets RANKING_MODE for the duration
- * of the call so the selector picks up the requested mode via
- * `resolveRankingMode`. The env var is restored in a `finally` block.
+ * Run the engine with a request-scoped ranking mode. Never mutate
+ * process.env.RANKING_MODE: concurrent requests share one Node process, while
+ * the selector already accepts the mode explicitly through SelectOptions.
  */
-async function runEngineForMode(
+function runEngineForMode(
   fixture: FixtureLite,
   summary: MatchSummaryLite,
   liveStats: Record<string, number> | null,
   rankingMode: RankingMode,
   inputs: RealEngineInputs,
 ): Promise<EngineResult> {
-  const prevRankingEnv = process.env.RANKING_MODE;
-  process.env.RANKING_MODE = rankingMode;
-  try {
-    return await runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode, undefined, inputs);
-  } finally {
-    if (prevRankingEnv === undefined) delete process.env.RANKING_MODE;
-    else process.env.RANKING_MODE = prevRankingEnv;
-  }
+  return runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode, undefined, inputs);
 }
 
 function withholdModelOnlyPicks(prediction: EngineResult): EngineResult {
