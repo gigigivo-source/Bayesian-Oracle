@@ -1,0 +1,126 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  buildTeamStatProfile: vi.fn(),
+  resilientJson: vi.fn(),
+  dbSelect: vi.fn(() => { throw new Error("database cache must not be accessed without DATABASE_URL"); }),
+  dbInsert: vi.fn(),
+  dbUpdate: vi.fn(),
+}));
+
+vi.mock("./sofascore", () => ({
+  buildTeamStatProfile: mocks.buildTeamStatProfile,
+}));
+
+vi.mock("../httpClient", () => ({
+  resilientJson: mocks.resilientJson,
+}));
+
+vi.mock("@/db", () => ({
+  db: {
+    select: mocks.dbSelect,
+    insert: mocks.dbInsert,
+    update: mocks.dbUpdate,
+  },
+  pool: {},
+}));
+
+import { getCachedMeshProfile } from "./dataMesh";
+
+function distribution(mean = 0, n = 0) {
+  return { mean, std: 0, n };
+}
+
+function profile() {
+  return {
+    teamId: "espn-team-1",
+    samples: 1,
+    shots: distribution(12, 1),
+    sot: distribution(),
+    corners: distribution(),
+    cards: distribution(),
+    fouls: distribution(),
+    offsides: distribution(),
+    saves: distribution(),
+    possession: distribution(),
+    passes: distribution(),
+    passAccuracy: distribution(),
+    crosses: distribution(),
+    longBalls: distribution(),
+    tackles: distribution(),
+    clearances: distribution(),
+    interceptions: distribution(),
+    blockedShots: distribution(),
+  };
+}
+
+beforeEach(() => {
+  mocks.buildTeamStatProfile.mockReset().mockResolvedValue(profile());
+  mocks.resilientJson.mockReset().mockResolvedValue(null);
+  mocks.dbSelect.mockClear();
+  mocks.dbInsert.mockClear();
+  mocks.dbUpdate.mockClear();
+  vi.stubEnv("DATABASE_URL", "");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+describe("getCachedMeshProfile", () => {
+  it("uses provider-backed profiles when the optional database cache is not configured", async () => {
+    const result = await getCachedMeshProfile("Arsenal", "eng.1");
+
+    expect(mocks.buildTeamStatProfile).toHaveBeenCalledWith("Arsenal", "eng.1", undefined, false, undefined);
+    expect(result?.shots).toEqual({ mean: 12, std: 0, n: 1 });
+    expect(result?.providers).toEqual(["ESPN Boxscore"]);
+    expect(result?.fieldSources).toEqual({ shots: ["ESPN Boxscore"] });
+    expect(mocks.dbSelect).not.toHaveBeenCalled();
+    expect(mocks.dbInsert).not.toHaveBeenCalled();
+    expect(mocks.dbUpdate).not.toHaveBeenCalled();
+  });
+
+  it("passes request cancellation through the profile mesh to ESPN fetches", async () => {
+    const controller = new AbortController();
+    await getCachedMeshProfile("Arsenal", "eng.1", undefined, true, controller.signal);
+
+    expect(mocks.buildTeamStatProfile).toHaveBeenCalledWith(
+      "Arsenal", "eng.1", undefined, true, controller.signal,
+    );
+    expect(mocks.resilientJson).toHaveBeenCalledWith(
+      expect.stringContaining("sports.core.api.espn.com"),
+      expect.objectContaining({ signal: controller.signal, totalTimeoutMs: 3_000 }),
+    );
+  });
+
+  it("rebuilds cached profiles that lack exact field attribution", async () => {
+    vi.stubEnv("DATABASE_URL", "postgres://configured");
+    const legacyProfile = { ...profile(), providers: ["ESPN Boxscore"], providerCount: 1 };
+    const cacheQuery = { from: vi.fn(), where: vi.fn(), orderBy: vi.fn(), limit: vi.fn() };
+    cacheQuery.from.mockReturnValue(cacheQuery);
+    cacheQuery.where.mockReturnValue(cacheQuery);
+    cacheQuery.orderBy.mockReturnValue(cacheQuery);
+    cacheQuery.limit.mockResolvedValue([{ updatedAt: new Date(), profile: legacyProfile }]);
+    const existingQuery = { from: vi.fn(), where: vi.fn(), limit: vi.fn() };
+    existingQuery.from.mockReturnValue(existingQuery);
+    existingQuery.where.mockReturnValue(existingQuery);
+    existingQuery.limit.mockResolvedValue([]);
+    mocks.dbSelect.mockReturnValueOnce(cacheQuery as never).mockReturnValueOnce(existingQuery as never);
+
+    const result = await getCachedMeshProfile("Arsenal", "eng.1");
+
+    expect(mocks.buildTeamStatProfile).toHaveBeenCalledWith("Arsenal", "eng.1", undefined, false, undefined);
+    expect(result?.fieldSources?.shots).toEqual(["ESPN Boxscore"]);
+  });
+
+  it("does not start provider work for an already cancelled lookup", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(getCachedMeshProfile("Arsenal", "eng.1", undefined, true, controller.signal))
+      .resolves.toBeNull();
+    expect(mocks.buildTeamStatProfile).not.toHaveBeenCalled();
+    expect(mocks.resilientJson).not.toHaveBeenCalled();
+  });
+});

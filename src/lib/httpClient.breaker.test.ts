@@ -272,6 +272,89 @@ describe("host circuit breaker", () => {
     expect(hostBreakerSnapshot().length).toBeGreaterThan(0);
   });
 
+  it("caps environment and per-call timeout overrides at 3 seconds", async () => {
+    process.env.HTTP_HARD_TIMEOUT_MS = "9000";
+    process.env.HTTP_TIMEOUT_MS = "9000";
+    process.env.HTTP_TOTAL_TIMEOUT_MS = "9000";
+    vi.useFakeTimers();
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+    const requestState: { signal?: AbortSignal } = {};
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_input, init) => new Promise((_resolve, reject) => {
+        requestState.signal = (init as RequestInit | undefined)?.signal as AbortSignal;
+        requestState.signal.addEventListener("abort", () =>
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+        );
+      }),
+    );
+
+    const request = resilientJson("https://capped.example/slow", {
+      timeoutMs: 9_000,
+      totalTimeoutMs: 9_000,
+      retries: 0,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requestState.signal).toBeDefined();
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(requestState.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(request).resolves.toBeNull();
+    expect(requestState.signal?.aborted).toBe(true);
+    expect(hostBreakerSnapshot()).toHaveLength(0); // only one failure
+  });
+
+  it("cancels a signal-bound request without poisoning caches or the host breaker", async () => {
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementationOnce(
+      (_input, init) => new Promise((_resolve, reject) => {
+        const signal = (init as RequestInit | undefined)?.signal;
+        signal?.addEventListener("abort", () =>
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+        );
+      }),
+    ).mockResolvedValueOnce(new Response(JSON.stringify({ fresh: true }), { status: 200 }));
+    const controller = new AbortController();
+    const request = resilientJson("https://cancel.example/profile", {
+      signal: controller.signal,
+      retries: 0,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await expect(request).resolves.toBeNull();
+    expect(hostBreakerSnapshot()).toHaveLength(0);
+
+    await expect(resilientJson("https://cancel.example/profile", { retries: 0 }))
+      .resolves.toEqual({ fresh: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces signal-bound requests only within the same cancellation scope", async () => {
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_input, init) => new Promise((_resolve, reject) => {
+        const signal = (init as RequestInit | undefined)?.signal;
+        signal?.addEventListener("abort", () =>
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+        );
+      }),
+    );
+    const controller = new AbortController();
+    const options = { signal: controller.signal, retries: 0 };
+    const first = resilientJson("https://scoped.example/profile", options);
+    const second = resilientJson("https://scoped.example/profile", options);
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await expect(Promise.all([first, second])).resolves.toEqual([null, null]);
+    expect(hostBreakerSnapshot()).toHaveLength(0);
+  });
+
   it("forceRefresh bypasses response caches and replaces the cached result", async () => {
     const { resilientJson } = await loadClient();
     let revision = 0;

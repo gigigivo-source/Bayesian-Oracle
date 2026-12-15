@@ -397,6 +397,17 @@ describe("buildRealLambdas — real-input provenance and betting evidence", () =
     expect(deepStats.sources.map((source) => source.name)).toContain("ESPN Boxscore");
   });
 
+  it("does not treat a profile-wide provider label as field-attributed usable evidence", () => {
+    const profile = statProfile("home-id");
+    delete profile.fieldSources;
+
+    const { deepStats } = buildRealLambdas(engFixture(), null, { home: profile, away: null });
+
+    expect(deepStats.provenance?.hasUsableEvidence).toBe(false);
+    expect(deepStats.provenance?.advancedEvidence.qualified).toBe(false);
+    expect(deepStats.provenance?.status).toBe("no-data");
+  });
+
   it("qualifies only when xG, xGA and total shots are field-attributed for each side", () => {
     const canonicalStats = attributedAdvancedStats();
     const { deepStats } = buildRealLambdas(engFixture(), null, undefined, canonicalStats);

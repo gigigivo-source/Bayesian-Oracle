@@ -249,12 +249,29 @@ export interface OracleStatsLookupProvenance {
   fromCache?: boolean;
 }
 
+export interface TeamProfileLookupProvenance {
+  status: "complete" | "partial" | "deferred" | "exhausted" | "not-requested";
+  reason: string | null;
+  /** Per-team result of the bounded profile lookup; deferred is never N/A. */
+  teams: {
+    home: "available" | "exhausted" | "deferred" | "not-requested";
+    away: "available" | "exhausted" | "deferred" | "not-requested";
+  };
+  totalShots: {
+    home: "available" | "exhausted" | "deferred" | "not-requested";
+    away: "available" | "exhausted" | "deferred" | "not-requested";
+  };
+  sourcesContributed: string[];
+}
+
 export interface DeepStatsProvenance {
   /** Per-side basis for the model values shown in the Deep Statistics panel. */
   fields: {
     home: Partial<Record<DeepStatsField, DeepStatsFieldProvenance>>;
     away: Partial<Record<DeepStatsField, DeepStatsFieldProvenance>>;
   };
+  /** Lifecycle for ESPN-derived team profiles, separate from canonical stats. */
+  teamProfileLookup?: TeamProfileLookupProvenance;
   /** Source-backed advanced inputs; derived xG proxies do not count as xG. */
   advancedEvidence: {
     home: { xg: boolean; xga: boolean; shots: boolean };
