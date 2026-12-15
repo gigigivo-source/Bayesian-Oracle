@@ -2,7 +2,7 @@
 import { buildMatchContext } from "./context";
 import { buildLambdas, type LambdaSet } from "./lambdas";
 import { buildRealLambdas, type RealProfiles } from "./realLambdas";
-import { getCachedMeshProfile } from "./dataMesh";
+import { getCachedMeshProfileWithStatus } from "./dataMesh";
 import { MarketEngine } from "./markets";
 import {
   selectTopPicks,
@@ -234,7 +234,7 @@ async function fetchTeamProfilesWithBudget(
   const loadTeam = async (side: "home" | "away"): Promise<void> => {
     const name = fx[side].name;
     try {
-      const profile = await getCachedMeshProfile(
+      const result = await getCachedMeshProfileWithStatus(
         name,
         fx.leagueSlug,
         beforeDate,
@@ -242,16 +242,25 @@ async function fetchTeamProfilesWithBudget(
         controller.signal,
       );
       if (controller.signal.aborted) return;
+      const profile = result.profile;
       profiles[side] = profile;
-      teams[side] = profile ? "available" : "exhausted";
+      teams[side] = result.status;
       const hasAttributedShots = Boolean(
         profile?.shots && Number.isFinite(profile.shots.n) && profile.shots.n > 0 &&
         profile.fieldSources?.shots?.some((source) => typeof source === "string" && source.trim().length > 0),
       );
-      totalShots[side] = hasAttributedShots ? "available" : "exhausted";
+      const shotsMayStillBeAvailable =
+        result.status === "deferred" || result.failedProviders.length > 0;
+      totalShots[side] = hasAttributedShots
+        ? "available"
+        : shotsMayStillBeAvailable ? "deferred" : "exhausted";
+      if ((result.status === "deferred" || result.failedProviders.length > 0) && result.reason) {
+        failures.push(`${name}: ${result.reason}`);
+      }
     } catch (error) {
       if (controller.signal.aborted) return;
       teams[side] = "deferred";
+      totalShots[side] = "deferred";
       const detail = error instanceof Error ? error.message : String(error);
       failures.push(`${name}: ${detail}`);
     }
@@ -280,19 +289,22 @@ async function fetchTeamProfilesWithBudget(
     ...(profiles.away?.providers ?? []),
   ].filter((source) => typeof source === "string" && source.trim().length > 0))];
 
-  const status: TeamProfileLookupProvenance["status"] = pendingTeams.length > 0
+  const shotsPending = totalShots.home === "deferred" || totalShots.away === "deferred";
+  const status: TeamProfileLookupProvenance["status"] = pendingTeams.length > 0 || shotsPending
     ? "deferred"
     : hasHome && hasAway
-      ? "complete"
+      ? failures.length > 0 ? "partial" : "complete"
       : hasHome || hasAway
         ? "partial"
         : "exhausted";
   const reason = status === "deferred"
     ? failures.length > 0
-      ? `Team profile lookup failed before source exhaustion could be verified (${failures.join("; ")}); unresolved team(s): ${pendingTeams.join(", ")}.`
+      ? `Team profile lookup could not verify source exhaustion (${failures.join("; ")}).`
       : `Team profile lookup exceeded the ${TEAM_PROFILE_LOOKUP_BUDGET_MS} ms response budget; eligible sources may still be running for ${pendingTeams.join(", ")}.`
     : status === "partial"
-      ? `Team profile lookup completed, but no usable profile was returned for ${hasHome ? fx.away.name : fx.home.name}.`
+      ? failures.length > 0
+        ? `Team profile lookup returned partial data because provider requests failed (${failures.join("; ")}).`
+        : `Team profile lookup completed, but no usable profile was returned for ${hasHome ? fx.away.name : fx.home.name}.`
       : status === "exhausted"
         ? "Team profile lookups completed without usable source-backed profiles for either team."
         : null;

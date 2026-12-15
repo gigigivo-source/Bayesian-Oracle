@@ -21,7 +21,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const espnJson = vi.hoisted(() =>
   vi.fn(async (_url?: string, _options?: { forceRefresh?: boolean }): Promise<unknown> => null),
 );
-vi.mock("@/lib/httpClient", () => ({ resilientJson: espnJson }));
+const espnOutcome = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/httpClient", () => ({ resilientJsonWithOutcome: espnOutcome }));
 
 const { buildTeamStatProfile, buildHistoricalTeamForm, findTeamId } = await import("./sofascore");
 
@@ -101,6 +102,17 @@ function summaryCalls(): string[] {
 beforeEach(() => {
   espnJson.mockReset();
   espnJson.mockResolvedValue(null);
+  espnOutcome.mockReset();
+  espnOutcome.mockImplementation(async (url: string, options: unknown) => {
+    try {
+      return {
+        kind: "response",
+        data: await espnJson(url, options as { forceRefresh?: boolean }),
+      };
+    } catch {
+      return { kind: "transport-error", data: null };
+    }
+  });
 });
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -187,6 +199,24 @@ describe("buildTeamStatProfile — minimum-sample & look-back policy", () => {
     const profile = await buildTeamStatProfile("Arsenal", "eng.1");
 
     expect(profile).toBeNull();
+  });
+
+  it("tracks provider soft-fail null separately from successful no-data results", async () => {
+    stubEspn({});
+    const emptyDiagnostics = { failedProviders: new Set<string>() };
+    const emptyProfile = await buildTeamStatProfile(
+      "Arsenal", "eng.1", undefined, false, undefined, emptyDiagnostics,
+    );
+    expect(emptyProfile).toBeNull();
+    expect(emptyDiagnostics.failedProviders.size).toBe(0);
+
+    const failedDiagnostics = { failedProviders: new Set<string>() };
+    espnOutcome.mockResolvedValue({ kind: "transport-error", data: null });
+    const failedProfile = await buildTeamStatProfile(
+      "Arsenal", "eng.1", undefined, false, undefined, failedDiagnostics,
+    );
+    expect(failedProfile).toBeNull();
+    expect(failedDiagnostics.failedProviders).toContain("ESPN");
   });
 
   it("uses up to 20 recent finished matches (default lastN), keeping the most recent", async () => {

@@ -45,6 +45,12 @@ vi.mock("@/lib/data/oracleStatsService", () => ({
 
 vi.mock("@/lib/engine/dataMesh", () => ({
   getCachedMeshProfile: vi.fn().mockResolvedValue(null),
+  getCachedMeshProfileWithStatus: vi.fn().mockResolvedValue({
+    profile: null,
+    status: "exhausted",
+    reason: "Eligible profile providers completed without source-backed data.",
+    failedProviders: [],
+  }),
 }));
 
 function makeMockTeam(id: string, name: string): espn.TeamLite {

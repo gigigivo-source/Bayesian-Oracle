@@ -1345,28 +1345,14 @@ function emptyResponse(overrides: Partial<First5MinutesResponse> = {}): First5Mi
  */
 async function persistFirst5Picks(matches: First5Match[]): Promise<void> {
   try {
-    const { db } = await import("@/db");
-    const { performanceLog } = await import("@/db/schema");
-    const { and, eq } = await import("drizzle-orm");
+    const { insertFeaturePerformancePickIfAbsent } = await import("@/db/queries/pickWrites");
 
     let saved = 0;
     for (const match of matches) {
       for (const market of match.markets) {
         // The pick is the market's selected side: "Yes" or "No".
         const selection = market.outcome;
-        const existing = await db
-          .select({ id: performanceLog.id })
-          .from(performanceLog)
-          .where(and(
-            eq(performanceLog.eventId, match.fixtureId),
-            eq(performanceLog.feature, "first5"),
-            eq(performanceLog.market, market.label),
-            eq(performanceLog.selection, selection),
-          ))
-          .limit(1);
-        if (existing[0]) continue;
-
-        await db.insert(performanceLog).values({
+        const inserted = await insertFeaturePerformancePickIfAbsent({
           eventId: match.fixtureId,
           matchLabel: `${match.homeTeam} vs ${match.awayTeam}`,
           homeTeam: match.homeTeam,
@@ -1404,7 +1390,7 @@ async function persistFirst5Picks(matches: First5Match[]): Promise<void> {
           hitRate: market.hitRate,
           confidence: market.confidence,
         });
-        saved++;
+        if (inserted) saved++;
       }
     }
     console.info(
