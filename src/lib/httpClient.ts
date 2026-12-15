@@ -299,8 +299,8 @@ function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
 interface CacheEntry {
   at:   number;
   data: unknown;
-  /** Failures are cached too, for a shorter window, to avoid retry storms. */
-  ok:   boolean;
+  /** Whether the provider returned a successful JSON response (including JSON null). */
+  kind: "response" | "transport-error" | "http-error";
 }
 const memCache = new Map<string, CacheEntry>();
 const MEM_TTL_MS = 60 * 1000; // 60 s for successful responses
@@ -321,7 +321,7 @@ const inFlightByUrl = new Map<string, Promise<unknown>>();
 // scope; aborting one request must not cancel an unrelated caller's flight.
 const inFlightBySignal = new WeakMap<AbortSignal, Map<string, Promise<unknown>>>();
 
-interface FetchOpts {
+export interface ResilientJsonOptions {
   headers?:       Record<string, string>;
   revalidate?:    number;
   retries?:       number;
@@ -336,11 +336,25 @@ interface FetchOpts {
   signal?: AbortSignal;
 }
 
+type FetchOpts = ResilientJsonOptions;
+
+/**
+ * Result of a resilient JSON request. A successful JSON `null` is a response,
+ * not a transport failure; callers that need exhaustion provenance can keep
+ * those cases distinct instead of treating every soft-fail null as no-data.
+ */
+export type ResilientJsonOutcome<T> =
+  | { kind: "response"; data: T | null }
+  | { kind: "transport-error"; data: null }
+  | { kind: "http-error"; data: null }
+  | { kind: "cancelled"; data: null };
+
 function pruneCache(): void {
   if (memCache.size <= 500) return;
   const now = Date.now();
   for (const [k, v] of memCache) {
-    if (now - v.at > (v.ok ? MEM_TTL_MS : NEG_TTL_MS)) memCache.delete(k);
+    const ttl = v.kind === "response" ? MEM_TTL_MS : NEG_TTL_MS;
+    if (now - v.at > ttl) memCache.delete(k);
   }
   // Still oversized (lots of fresh entries) — drop oldest insertions.
   if (memCache.size > 500) {
@@ -353,14 +367,18 @@ function pruneCache(): void {
   }
 }
 
-async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null> {
+async function performRequest<T>(url: string, opts: FetchOpts): Promise<ResilientJsonOutcome<T>> {
   const retries = Math.max(0, Math.floor(opts.retries ?? 2));
   const totalMs = configuredTimeoutMs(opts.totalTimeoutMs?.toString(), TOTAL_TIMEOUT_MS);
   const deadline = Date.now() + totalMs;
   const host = hostOf(url);
 
-  if (opts.signal?.aborted) return null;
-  if (hostIsOpen(host) || slowHostIsOpen(host)) return null;
+  if (opts.signal?.aborted) return { kind: "cancelled", data: null };
+  // A breaker-open host is not exhausted. It was skipped because prior
+  // transport failures made it temporarily ineligible.
+  if (hostIsOpen(host) || slowHostIsOpen(host)) {
+    return { kind: "transport-error", data: null };
+  }
 
   // Start the whole-call timer before waiting for a concurrency slot, so queue
   // time and retry backoff cannot silently exceed the external-call budget.
@@ -378,17 +396,21 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
   const maxAttempts = retries + 1;
   const acquired = await acquire(requestSignal);
   if (!acquired) {
-    if (!opts.signal?.aborted) recordTransportFailure(host);
+    if (opts.signal?.aborted) {
+      clearCallDeadline();
+      return { kind: "cancelled", data: null };
+    }
+    recordTransportFailure(host);
     clearCallDeadline();
-    return null;
+    return { kind: "transport-error", data: null };
   }
 
   try {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (opts.signal?.aborted) return null;
+      if (opts.signal?.aborted) return { kind: "cancelled", data: null };
       if (requestSignal.aborted || Date.now() >= deadline) {
         recordTransportFailure(host);
-        return null;
+        return { kind: "transport-error", data: null };
       }
 
       const attemptStartedAt = Date.now();
@@ -416,10 +438,10 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
             : undefined,
         });
 
-        if (opts.signal?.aborted) return null;
+        if (opts.signal?.aborted) return { kind: "cancelled", data: null };
         if (requestSignal.aborted) {
           recordTransportFailure(host);
-          return null;
+          return { kind: "transport-error", data: null };
         }
 
         // Rate-limited or transient server error → back off and retry.
@@ -429,18 +451,18 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
           shouldRetry = attempt + 1 < maxAttempts && Date.now() + retryAfterMs < deadline;
           if (shouldRetry) continue;
           recordTransportFailure(host);
-          return null;
+          return { kind: "transport-error", data: null };
         }
 
         // 4xx (other than 429) is a permanent answer. The host is healthy; this
-        // URL is not. Never trips the breaker.
-        if (!res.ok) return null;
+        // URL is not. It is a completed provider response, not a network outage.
+        if (!res.ok) return { kind: "http-error", data: null };
 
-        const data = (await res.json()) as T;
-        if (opts.signal?.aborted) return null;
+        const data = (await res.json()) as T | null;
+        if (opts.signal?.aborted) return { kind: "cancelled", data: null };
         if (requestSignal.aborted) {
           recordTransportFailure(host);
-          return null;
+          return { kind: "transport-error", data: null };
         }
         const elapsed = Date.now() - attemptStartedAt;
 
@@ -449,17 +471,15 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
           console.warn(
             `[http] ${host} answered in ${elapsed}ms (> ${HARD_REQUEST_TIMEOUT_MS}ms ceiling) — counted as a failure`,
           );
-          return null;
+          return { kind: "transport-error", data: null };
         }
 
         recordSuccess(host);
         recordLatency(host, elapsed);
-        memCache.set(url, { at: Date.now(), data, ok: true });
-        pruneCache();
-        return data;
+        return { kind: "response", data };
       } catch (error) {
         // A caller cancellation is not evidence that the provider is unhealthy.
-        if (opts.signal?.aborted) return null;
+        if (opts.signal?.aborted) return { kind: "cancelled", data: null };
 
         const timedOut =
           error instanceof Error &&
@@ -476,7 +496,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
               `[http] ${host} exceeded ${requestSignal.aborted ? totalMs : attemptMs}ms — aborted and counted as a failure`,
             );
           }
-          return null;
+          return { kind: "transport-error", data: null };
         }
       } finally {
         clearTimeout(timeoutId);
@@ -484,13 +504,14 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
       }
 
       if (shouldRetry && !(await sleep(retryAfterMs, requestSignal))) {
-        if (!opts.signal?.aborted) recordTransportFailure(host);
-        return null;
+        if (opts.signal?.aborted) return { kind: "cancelled", data: null };
+        recordTransportFailure(host);
+        return { kind: "transport-error", data: null };
       }
     }
 
     recordTransportFailure(host);
-    return null;
+    return { kind: "transport-error", data: null };
   } finally {
     release();
     clearCallDeadline();
@@ -498,52 +519,55 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
 }
 
 /**
- * Resilient JSON GET. Returns parsed JSON or null (never throws).
- * Concurrency-limited, timeout-bounded, retries on 429/5xx with exponential
- * backoff, coalesces identical calls, and memoizes both successes and failures
- * for a short window. Signal-bound calls only coalesce with callers sharing the
- * same cancellation signal.
+ * Resilient JSON GET with an explicit transport outcome. A successful JSON
+ * `null` stays distinguishable from a request that failed before source
+ * exhaustion could be verified. Concurrency-limited, timeout-bounded, retries
+ * on 429/5xx, and single-flight coalesced.
  */
-export async function resilientJson<T>(
-  url:  string,
-  opts: FetchOpts = {},
-): Promise<T | null> {
-  if (opts.signal?.aborted) return null;
+export async function resilientJsonWithOutcome<T>(
+  url: string,
+  opts: ResilientJsonOptions = {},
+): Promise<ResilientJsonOutcome<T>> {
+  if (opts.signal?.aborted) return { kind: "cancelled", data: null };
 
   const ttl = opts.cacheTtlMs ?? MEM_TTL_MS;
   const cached = opts.forceRefresh ? undefined : memCache.get(url);
   if (cached) {
     const age = Date.now() - cached.at;
-    if (cached.ok && age < ttl) return cached.data as T;
-    // Negative cache: suppress the retry storm, but only for a moment. Once it
-    // expires the entry is dropped entirely so the next caller genuinely
-    // retries instead of being served a stale failure as if it were a result.
-    if (!cached.ok) {
-      if (age < NEG_TTL_MS) return null;
+    if (cached.kind === "response" && age < ttl) {
+      return { kind: "response", data: cached.data as T | null };
+    }
+    if (cached.kind !== "response") {
+      // A negative cache is only a short-lived outcome, never evidence that a
+      // provider was exhausted. Preserve whether the miss was transport-level
+      // or a completed HTTP error for callers that track source lifecycle.
+      if (age < NEG_TTL_MS) return { kind: cached.kind, data: null };
       memCache.delete(url);
     }
   }
 
-  const request = () => performRequest<T>(url, opts).then((data) => {
-    // A deliberately cancelled deadline is not a provider miss; do not poison
-    // the shared negative cache with work this caller chose to stop.
-    if (data === null && !opts.signal?.aborted) {
-      memCache.set(url, { at: Date.now(), data: null, ok: false });
+  const request = async (): Promise<ResilientJsonOutcome<T>> => {
+    const result = await performRequest<T>(url, opts);
+    if (result.kind === "response") {
+      memCache.set(url, { at: Date.now(), data: result.data, kind: "response" });
+      pruneCache();
+    } else if (result.kind !== "cancelled") {
+      memCache.set(url, { at: Date.now(), data: null, kind: result.kind });
       pruneCache();
     }
-    return data;
-  });
+    return result;
+  };
 
   if (opts.signal) {
     let scopedFlights = inFlightBySignal.get(opts.signal);
     const scopedExisting = scopedFlights?.get(url);
-    if (scopedExisting) return (await scopedExisting) as T | null;
+    if (scopedExisting) return (await scopedExisting) as ResilientJsonOutcome<T>;
     if (!scopedFlights) {
       scopedFlights = new Map<string, Promise<unknown>>();
       inFlightBySignal.set(opts.signal, scopedFlights);
     }
     const flights = scopedFlights;
-    let promise: Promise<T | null>;
+    let promise: Promise<ResilientJsonOutcome<T>>;
     promise = request().finally(() => {
       if (flights.get(url) === promise) flights.delete(url);
     });
@@ -551,13 +575,25 @@ export async function resilientJson<T>(
     return promise;
   }
 
-  // Single-flight: if the same URL is already being fetched, await that one.
+  // Single-flight: identical GETs share the same provider outcome.
   const existing = inFlightByUrl.get(url);
-  if (existing) return (await existing) as T | null;
+  if (existing) return (await existing) as ResilientJsonOutcome<T>;
 
   const promise = request().finally(() => {
     inFlightByUrl.delete(url);
   });
   inFlightByUrl.set(url, promise);
   return promise;
+}
+
+/**
+ * Backwards-compatible resilient JSON GET. Non-response outcomes continue to
+ * soft-fail to null for callers that do not need provider lifecycle details.
+ */
+export async function resilientJson<T>(
+  url: string,
+  opts: ResilientJsonOptions = {},
+): Promise<T | null> {
+  const result = await resilientJsonWithOutcome<T>(url, opts);
+  return result.kind === "response" ? result.data : null;
 }

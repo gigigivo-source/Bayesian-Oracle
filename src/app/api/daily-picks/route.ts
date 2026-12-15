@@ -3,9 +3,7 @@ import { runEngineFromRealWithProfiles } from "@/lib/engine";
 import { findValueBets, type BookmakerOdds } from "@/lib/engine/value";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
 import { withoutUnsupportedDoubleChance } from "@/lib/engine/unsupportedMarkets";
-import { db } from "@/db";
-import { dailyPicks } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
+import { insertDailyPickIfAbsent } from "@/db/queries/pickWrites";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -110,31 +108,24 @@ export async function GET() {
           })),
       });
 
-      // AUTO-TRACK: record this match's top-3 picks once per day so their real
-      // outcomes can be settled and surfaced in the Performance dashboard.
-      // Idempotent by (pickDate, eventId) — safe to call on every page load.
+      // AUTO-TRACK: record this match's top-3 picks so their real outcomes can
+      // be settled and surfaced in the Performance dashboard. Both the web
+      // route and cron use eventId as the same fixture identity; the database
+      // unique index makes overlapping requests race-safe across dates.
       try {
         const pickDate = new Date().toISOString().slice(0, 10);
-        const existing = await db
-          .select({ id: dailyPicks.id })
-          .from(dailyPicks)
-          .where(and(eq(dailyPicks.pickDate, pickDate), eq(dailyPicks.eventId, fx.id)))
-          .limit(1);
-
-        if (!existing[0]) {
-          await db.insert(dailyPicks).values({
-            pickDate,
-            match:      `${fx.home.name} vs ${fx.away.name}`,
-            league:     fx.leagueName,
-            leagueSlug: fx.leagueSlug,
-            eventId:    fx.id,
-            picks:      top3.map((p) => ({ ...p, outcome: "PENDING" })),
-            hits:    0,
-            misses:  0,
-            pending: top3.length,
-            status:  "pending",
-          });
-        }
+        await insertDailyPickIfAbsent({
+          pickDate,
+          match:      `${fx.home.name} vs ${fx.away.name}`,
+          league:     fx.leagueName,
+          leagueSlug: fx.leagueSlug,
+          eventId:    fx.id,
+          picks:      top3.map((p) => ({ ...p, outcome: "PENDING" })),
+          hits:    0,
+          misses:  0,
+          pending: top3.length,
+          status:  "pending",
+        });
       } catch {
         // tracking is best-effort — never fail the main response
       }

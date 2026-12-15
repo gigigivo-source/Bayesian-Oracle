@@ -113,6 +113,36 @@ describe("host circuit breaker", () => {
     expect(hostBreakerSnapshot()).toHaveLength(0);
   });
 
+  it("distinguishes successful JSON null from transport and permanent HTTP errors", async () => {
+    const { resilientJsonWithOutcome } = await loadClient();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("transport.example")) throw new Error("ENOTFOUND");
+      if (url.includes("missing.example")) {
+        return new Response("not found", { status: 404 });
+      }
+      return new Response("null", { status: 200, headers: { "content-type": "application/json" } });
+    });
+
+    await expect(resilientJsonWithOutcome("https://empty-body.example/null", { retries: 0 }))
+      .resolves.toEqual({ kind: "response", data: null });
+    await expect(resilientJsonWithOutcome("https://missing.example/profile", { retries: 0 }))
+      .resolves.toEqual({ kind: "http-error", data: null });
+    await expect(resilientJsonWithOutcome("https://transport.example/profile", { retries: 0 }))
+      .resolves.toEqual({ kind: "transport-error", data: null });
+  });
+
+  it("preserves transport-failure provenance when serving a negative-cache hit", async () => {
+    const { resilientJsonWithOutcome } = await loadClient();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ENOTFOUND"));
+
+    await expect(resilientJsonWithOutcome("https://cached-failure.example/profile", { retries: 0 }))
+      .resolves.toMatchObject({ kind: "transport-error" });
+    await expect(resilientJsonWithOutcome("https://cached-failure.example/profile", { retries: 0 }))
+      .resolves.toMatchObject({ kind: "transport-error" });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("closes again once the host answers", async () => {
     const { resilientJson, hostBreakerSnapshot } = await loadClient();
     let dead = true;

@@ -1773,26 +1773,12 @@ async function fetchProfiles(fx: FixtureLite): Promise<{ home: MeshProfile | nul
  */
 async function persistSureCornerPicks(matches: SureCornerMatch[]): Promise<void> {
   try {
-    const { db } = await import("@/db");
-    const { performanceLog } = await import("@/db/schema");
-    const { and, eq } = await import("drizzle-orm");
+    const { insertFeaturePerformancePickIfAbsent } = await import("@/db/queries/pickWrites");
 
     let saved = 0;
     for (const match of matches) {
       for (const market of match.markets) {
-        const existing = await db
-          .select({ id: performanceLog.id })
-          .from(performanceLog)
-          .where(and(
-            eq(performanceLog.eventId, match.fixtureId),
-            eq(performanceLog.rankingMode, "S"),
-            eq(performanceLog.market, market.name),
-            eq(performanceLog.selection, market.selection),
-          ))
-          .limit(1);
-        if (existing[0]) continue;
-
-        await db.insert(performanceLog).values({
+        const inserted = await insertFeaturePerformancePickIfAbsent({
           eventId: match.fixtureId,
           matchLabel: `${match.homeTeam} vs ${match.awayTeam}`,
           homeTeam: match.homeTeam,
@@ -1834,7 +1820,7 @@ async function persistSureCornerPicks(matches: SureCornerMatch[]): Promise<void>
           // Every sure-bet pick passes the strict filters by construction.
           confidence: "HIGH",
         });
-        saved++;
+        if (inserted) saved++;
       }
     }
     console.info(

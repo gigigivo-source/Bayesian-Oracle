@@ -192,6 +192,35 @@ describe("cron-protected routes — the handler invokes requireCronAuth", () => 
   });
 });
 
+describe("warm-profile cron — the GET handler requires cron authentication", () => {
+  it("denies in production before fetching fixtures or warming profiles", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const mod = await route("cron/warm-profiles");
+    const request = new Request("https://app.test/api/cron/warm-profiles");
+    const res = await mod.GET!(request);
+
+    expect(mocks.requireCronAuth).toHaveBeenCalledTimes(1);
+    expect(mocks.requireCronAuth).toHaveBeenCalledWith(request);
+    expect(res.status).toBe(401);
+    expect(mocks.fetchScoreboard).not.toHaveBeenCalled();
+    expect(mocks.dbTouched).toBe(false);
+  });
+
+  it("allows the cron bearer secret to proceed to the fixture scan", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("CRON_SECRET", "scheduled-secret");
+    const mod = await route("cron/warm-profiles");
+    const request = new Request("https://app.test/api/cron/warm-profiles", {
+      headers: { authorization: "Bearer scheduled-secret" },
+    });
+    const res = await mod.GET!(request);
+
+    expect(res.status).toBe(200);
+    expect(mocks.requireCronAuth).toHaveBeenCalledWith(request);
+    expect(mocks.fetchScoreboard).toHaveBeenCalled();
+  });
+});
+
 describe("backfill-protected routes — the handler invokes requireBackfillAuth", () => {
   it.each(BACKFILL_GUARDED)("%s denies before parsing or doing work when secrets are unset", async (path) => {
     vi.stubEnv("NODE_ENV", "production");
