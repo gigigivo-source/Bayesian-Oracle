@@ -151,15 +151,21 @@ The app runs without them; only the DB is mandatory.
 
 ## 6. Create the tables
 
-The schema lives in `src/db/schema.ts` — **23 tables**. There are no migration
-files in the repo, so the tables must be pushed from the schema:
+The schema lives in `src/db/schema.ts` — **23 tables** — and versioned SQL
+migrations are in `drizzle/`. For a brand-new local database, push the current
+schema:
 
 ```bash
 npm run db:push
 ```
 
-Drizzle reads `drizzle.config.json` and creates every missing table. Expect a
-list of tables and a prompt to confirm; answer yes.
+Drizzle reads `drizzle.config.json` and creates missing tables; review its
+proposed changes before confirming. For an existing database with schema drift,
+back it up and apply the applicable migration rather than assuming the full
+schema is present. In particular, the idempotent
+`drizzle/0013_repair_slip_provenance_columns.sql` repairs the saved-slip and
+value-bet provenance columns; its Termux command is documented in
+`docs/LEGACY_SLIP_RECOVERY.md`.
 
 ### Verify
 

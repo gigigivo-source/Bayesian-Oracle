@@ -92,6 +92,13 @@
       "when": 1797276459115,
       "tag": "0012_value_bet_book_provider",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797276459116,
+      "tag": "0013_repair_slip_provenance_columns",
+      "breakpoints": true
     }
   ]
 }

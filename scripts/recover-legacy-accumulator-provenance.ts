@@ -48,6 +48,7 @@ interface RecoveryDbRow extends QueryResultRow {
   is_pre_match: boolean | null;
   has_pre_match_column: boolean;
   tracking_key: string | null;
+  has_tracking_key_column: boolean;
   created_at: Date | string;
   audit_slip_id: number | null;
   audit_status: string | null;
@@ -70,6 +71,7 @@ interface LogRecord {
 interface SavedSlipsScan {
   rows: RecoveryDbRow[];
   hasPreMatchColumn: boolean;
+  hasTrackingKeyColumn: boolean;
   hasAuditTable: boolean;
 }
 
@@ -109,6 +111,7 @@ Usage:
 
 Dry-run is the default. --apply changes only tracking_key for rows that pass
 all lineage, quote, and settlement-audit checks. No status or odds are changed.
+If tracking_key is absent, rows remain unverified; the script never invents keys.
 The script reads .env.local and .env, and never prints DATABASE_URL.
 `);
 }
@@ -165,6 +168,7 @@ function toSlipRecord(row: RecoveryDbRow): LegacySlipRecord {
     isPreMatch: row.is_pre_match,
     preMatchColumnPresent: row.has_pre_match_column,
     trackingKey: row.tracking_key,
+    trackingKeyColumnPresent: row.has_tracking_key_column,
     createdAt: row.created_at,
     audit: toAudit(row),
   };
@@ -173,6 +177,7 @@ function toSlipRecord(row: RecoveryDbRow): LegacySlipRecord {
 async function readSavedSlips(pool: Pool): Promise<SavedSlipsScan> {
   const schemaCheck = await pool.query<{
     has_pre_match_column: boolean;
+    has_tracking_key_column: boolean;
     has_audit_table: boolean;
   }>(`
     SELECT
@@ -183,13 +188,24 @@ async function readSavedSlips(pool: Pool): Promise<SavedSlipsScan> {
            AND table_name = 'saved_slips'
            AND column_name = 'is_pre_match'
       ) AS has_pre_match_column,
+      EXISTS (
+        SELECT 1
+          FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'saved_slips'
+           AND column_name = 'tracking_key'
+      ) AS has_tracking_key_column,
       to_regclass('public.accumulator_performance') IS NOT NULL AS has_audit_table
   `);
   const hasPreMatchColumn = schemaCheck.rows[0]?.has_pre_match_column === true;
+  const hasTrackingKeyColumn = schemaCheck.rows[0]?.has_tracking_key_column === true;
   const hasAuditTable = schemaCheck.rows[0]?.has_audit_table === true;
   const preMatchSelect = hasPreMatchColumn
     ? "s.is_pre_match AS is_pre_match, true AS has_pre_match_column"
     : "NULL::boolean AS is_pre_match, false AS has_pre_match_column";
+  const trackingKeySelect = hasTrackingKeyColumn
+    ? "s.tracking_key AS tracking_key, true AS has_tracking_key_column"
+    : "NULL::text AS tracking_key, false AS has_tracking_key_column";
 
   const auditSelect = hasAuditTable
     ? `p.slip_id AS audit_slip_id,
@@ -221,14 +237,14 @@ async function readSavedSlips(pool: Pool): Promise<SavedSlipsScan> {
   const result = await pool.query<RecoveryDbRow>(`
     SELECT
       s.id, s.name, s.slip_type, s.picks, s.combined_odds, s.combined_prob,
-      s.stake, s.status, s.ranking_mode, ${preMatchSelect}, s.tracking_key, s.created_at,
+      s.stake, s.status, s.ranking_mode, ${preMatchSelect}, ${trackingKeySelect}, s.created_at,
       ${auditSelect}
     FROM public.saved_slips s
     ${auditJoin}
     ORDER BY s.id ASC
   `);
 
-  return { rows: result.rows, hasPreMatchColumn, hasAuditTable };
+  return { rows: result.rows, hasPreMatchColumn, hasTrackingKeyColumn, hasAuditTable };
 }
 
 async function updateTrackingKey(
@@ -236,6 +252,7 @@ async function updateTrackingKey(
   record: LegacySlipRecord,
   trackingKey: string,
 ): Promise<boolean> {
+  if (!record.trackingKeyColumnPresent) return false;
   const preMatchGuard = record.preMatchColumnPresent ? "AND is_pre_match = $11" : "";
   const trackingKeyParameter = record.preMatchColumnPresent ? "$12" : "$11";
   const values = [
@@ -317,7 +334,13 @@ async function main(): Promise<void> {
     await logger.write({
       event: "schema",
       savedSlipsPreMatchColumn: scan.hasPreMatchColumn ? "present" : "absent",
-      preMatchFallback: scan.hasPreMatchColumn ? null : "legacy_key_plus_fixture_dates",
+      savedSlipsTrackingKeyColumn: scan.hasTrackingKeyColumn ? "present" : "absent",
+      preMatchFallback: !scan.hasPreMatchColumn && scan.hasTrackingKeyColumn
+        ? "legacy_key_plus_fixture_dates"
+        : null,
+      trackingKeyFallback: scan.hasTrackingKeyColumn
+        ? null
+        : "none_existing_rows_unverifiable_without_server_marker",
       accumulatorPerformanceTable: scan.hasAuditTable ? "present" : "absent",
     });
     let eligible = 0;
