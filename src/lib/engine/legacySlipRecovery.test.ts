@@ -76,6 +76,7 @@ function makeRecord(overrides: Partial<LegacySlipRecord> = {}): LegacySlipRecord
     isPreMatch: true,
     preMatchColumnPresent: true,
     trackingKey: LEGACY_KEY,
+    trackingKeyColumnPresent: true,
     createdAt: new Date(`${DAY}T12:00:00.000Z`),
     audit: null,
     ...overrides,
@@ -112,6 +113,11 @@ describe("assessLegacySlipForRecovery", () => {
       .toMatchObject({ eligible: false, reason: "missing_server_tracking_key" });
     expect(assessLegacySlipForRecovery(makeRecord({ trackingKey: "manual:custom-slip" })))
       .toMatchObject({ eligible: false, reason: "not_a_supported_legacy_server_key" });
+  });
+
+  it("fails closed when the database schema has no tracking_key column", () => {
+    expect(assessLegacySlipForRecovery(makeRecord({ trackingKey: null, trackingKeyColumnPresent: false })))
+      .toMatchObject({ eligible: false, reason: "tracking_key_column_missing_no_server_lineage" });
   });
 
   it("does not reinterpret current verified namespaces as legacy rows", () => {

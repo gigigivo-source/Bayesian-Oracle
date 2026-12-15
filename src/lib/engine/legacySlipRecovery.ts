@@ -38,6 +38,7 @@ export interface LegacySlipRecord {
   isPreMatch: boolean | null;
   preMatchColumnPresent: boolean;
   trackingKey: string | null;
+  trackingKeyColumnPresent: boolean;
   createdAt: Date | string;
   audit: LegacySlipAudit | null;
 }
@@ -234,6 +235,7 @@ function auditFailure(
  */
 export function assessLegacySlipForRecovery(row: LegacySlipRecord): LegacySlipRecoveryAssessment {
   if (!Number.isInteger(row.id) || row.id <= 0) return reject("invalid_slip_id");
+  if (!row.trackingKeyColumnPresent) return reject("tracking_key_column_missing_no_server_lineage");
   if (typeof row.trackingKey !== "string" || row.trackingKey.trim() === "") return reject("missing_server_tracking_key");
 
   const legacyKey = isValidLegacyAccumulatorKey(row.trackingKey);
