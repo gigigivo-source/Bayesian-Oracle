@@ -32,7 +32,7 @@ import { runEngineFromReal, runEngineFromRealWithProfiles, type RealEngineInputs
 import { buildRealLambdas } from "./realLambdas";
 import { MarketEngine } from "./markets";
 import { calibrateAgainstBacktest } from "./calibration";
-import type { FixtureLite } from "../espn";
+import type { FixtureLite, MatchSummary } from "../espn";
 import type { LockedMatchObject, Market } from "./types";
 
 // Minimal synthetic fixture — esp.1 (La Liga), pre-match, no summary,
@@ -162,6 +162,40 @@ describe("assemble() — scanner path emits raw probabilities (no backtest calib
 });
 
 describe("runEngineFromRealWithProfiles — source lifecycle availability", () => {
+  function summaryWithForm(): MatchSummary {
+    const form = (teamId: string, teamName: string) => ({
+      teamId,
+      teamName,
+      source: "ESPN",
+      games: [{
+        date: "2026-09-12",
+        opponent: "Opponent",
+        opponentLogo: null,
+        result: "W",
+        scoreFor: 2,
+        scoreAgainst: 1,
+        atVs: "vs",
+        competition: "La Liga",
+      }],
+      gfAvg: 2,
+      gaAvg: 1,
+      points: 3,
+    });
+    return {
+      odds: null,
+      homeForm: form("home-id", "FC Barcelona"),
+      awayForm: form("away-id", "Real Madrid"),
+      h2h: [],
+      homeLineup: [],
+      awayLineup: [],
+      lineupAvailable: false,
+      homeFormation: null,
+      awayFormation: null,
+      venue: null,
+      boxscore: null,
+    };
+  }
+
   function preloaded(status: "deferred" | "exhausted"): RealEngineInputs {
     return {
       profiles: undefined,
@@ -196,6 +230,30 @@ describe("runEngineFromRealWithProfiles — source lifecycle availability", () =
     expect(result.deepStats?.provenance?.statsLookup?.status).toBe("deferred");
     expect(result.markets).toEqual([]);
     expect(result.lambdas).toEqual({});
+  });
+
+  it("keeps rank-only form predictions pending while advanced-stat providers are still running", async () => {
+    const result = await runEngineFromRealWithProfiles(
+      espn1Fixture(), summaryWithForm(), null, undefined, undefined, preloaded("deferred"),
+    );
+
+    expect(result.deepStats?.provenance?.hasUsableEvidence).toBe(true);
+    expect(result.deepStats?.provenance?.advancedEvidence.qualified).toBe(false);
+    expect(result.deepStats?.provenance?.status).toBe("pending");
+    expect(result.deepStats?.provenance?.reason).toContain("Eligible provider requests remain pending.");
+    expect(result.markets.length).toBeGreaterThan(0);
+  });
+
+  it("uses rank-only after advanced-stat and team-shot lookups have completed", async () => {
+    const result = await runEngineFromRealWithProfiles(
+      espn1Fixture(), summaryWithForm(), null, undefined, undefined, preloaded("exhausted"),
+    );
+
+    expect(result.deepStats?.provenance?.hasUsableEvidence).toBe(true);
+    expect(result.deepStats?.provenance?.advancedEvidence.qualified).toBe(false);
+    expect(result.deepStats?.provenance?.status).toBe("rank-only");
+    expect(result.deepStats?.provenance?.statsLookup?.status).toBe("exhausted");
+    expect(result.markets.length).toBeGreaterThan(0);
   });
 
   it("keeps a timed-out team-profile lookup pending even when canonical stats are exhausted", async () => {

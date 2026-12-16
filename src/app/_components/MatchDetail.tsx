@@ -184,6 +184,31 @@ function dataQualityBadgeClass(quality: PredictionDataQuality): string {
   return "border-amber-500/40 bg-amber-500/15 text-amber-300";
 }
 
+export interface MonteCarloEvidenceNotice {
+  heading: string;
+  explanation: string;
+  fieldLabel: string;
+  fields: string;
+}
+
+/** Explain why a numeric Monte Carlo estimate is still rank-only/provisional. */
+export function monteCarloEvidenceNotice(
+  provenance: DeepStatsVector["provenance"],
+): MonteCarloEvidenceNotice | null {
+  if (!provenance || provenance.advancedEvidence.qualified) return null;
+  const pending = provenance.status === "pending";
+  return {
+    heading: pending
+      ? "Provisional · provider lookup pending"
+      : "Rank-only · not betting-qualified",
+    explanation: "Monte Carlo simulates the current model goal rates with the available context. Its percentages are simulation frequencies; they do not satisfy the advanced evidence gate or constitute a betting-qualified recommendation.",
+    fieldLabel: pending
+      ? "Not yet available in this response; eligible source work may still be running"
+      : "Below the source-evidence threshold",
+    fields: provenance.advancedEvidence.missing.join(", "),
+  };
+}
+
 /** Small scoreboard SVG icon (no emojis) for the expected-score tile. */
 function ScoreboardIcon({ size = 18 }: { size?: number }) {
   return (
@@ -392,6 +417,7 @@ function Top10PredictionBanner({
   const criteria = resolveTop10Criteria(result);
   const monteCarlo = resolveMonteCarloPrediction(result, fixture);
   const provenance = result.deepStats?.provenance;
+  const evidenceNotice = monteCarloEvidenceNotice(provenance);
   const criteriaReady = Boolean(
     criteria.available &&
       criteria.winner &&
@@ -436,6 +462,21 @@ function Top10PredictionBanner({
       : badgeQuality === "Mixed"
         ? "Prediction grounded in partially available real data"
         : "Prediction from league-average fallback (limited real data)";
+  const advancedGatePending = !criteriaReady &&
+    provenance?.status === "pending" && provenance.advancedEvidence.qualified === false;
+  const advancedGateRankOnly = !criteriaReady &&
+    provenance?.status === "rank-only" && provenance.advancedEvidence.qualified === false;
+  const badgeLabel = advancedGatePending
+    ? "PENDING"
+    : advancedGateRankOnly ? "RANK-ONLY" : badgeQuality;
+  const badgeClass = advancedGatePending || advancedGateRankOnly
+    ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+    : dataQualityBadgeClass(badgeQuality);
+  const badgeTitle = advancedGatePending
+    ? "Advanced provider evidence is still being checked; any Monte Carlo output is provisional."
+    : advancedGateRankOnly
+      ? "The advanced-source evidence threshold is not met. This is rank-only and is not betting-qualified."
+      : qualityTitle;
 
   return (
     <div className="mb-4 overflow-hidden rounded-xl border border-amber-400/30 bg-gradient-to-r from-slate-900/90 via-slate-900/70 to-amber-950/30 shadow-lg shadow-black/30 backdrop-blur-xl">
@@ -445,10 +486,10 @@ function Top10PredictionBanner({
           MODEL PREDICTION
         </span>
         <span
-          className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${dataQualityBadgeClass(badgeQuality)}`}
-          title={qualityTitle}
+          className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${badgeClass}`}
+          title={badgeTitle}
         >
-          {badgeQuality}
+          {badgeLabel}
         </span>
       </div>
 
@@ -499,6 +540,21 @@ function Top10PredictionBanner({
           <div className="px-4 pt-3 font-mono text-[10px] font-bold uppercase tracking-widest text-slate-400">
             <span id="monte-carlo-heading">MONTE CARLO</span>
           </div>
+          {evidenceNotice ? (
+            <div
+              role="note"
+              data-testid="monte-carlo-evidence-note"
+              className="mx-4 mt-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[10px] leading-relaxed text-amber-100/80"
+            >
+              <div className="font-mono font-bold uppercase tracking-wide text-amber-200">
+                {evidenceNotice.heading}
+              </div>
+              <p className="mt-1">{evidenceNotice.explanation}</p>
+              {evidenceNotice.fields ? (
+                <p className="mt-1">{evidenceNotice.fieldLabel}: {evidenceNotice.fields}.</p>
+              ) : null}
+            </div>
+          ) : null}
           <PredictionCards
             winner={monteCarlo.winner}
             winnerProbability={monteCarlo.winnerProbability}
@@ -1484,7 +1540,15 @@ export function deepStatCellInfo(
     lineage?.basis === "market_derived" || lineage?.basis === "shot_proxy";
 
   if (hasNumber && isModelDerived && lineage) {
-    const source = "Source: Model Estimate";
+    // Keep the displayed value labelled as a model output, but expose any
+    // provider names that grounded its inputs. They are not attribution for
+    // the forecast itself or proof of a target-match observation.
+    const source = sourceNames.length > 0
+      ? `Source: Model Estimate · inputs: ${sourceNames.join(" + ")}`
+      : "Source: Model Estimate";
+    const inputNote = sourceNames.length > 0
+      ? " Provider names refer to model inputs, not a provider observation of this displayed value."
+      : "";
     return {
       value: field === "possession"
         ? `${rawValue.toFixed(0)}%`
@@ -1492,7 +1556,7 @@ export function deepStatCellInfo(
       status: "MODEL ESTIMATE",
       tone: "text-amber-300",
       source,
-      detail: `${source}. ${lineage.note}`,
+      detail: `${source}. ${lineage.note}${inputNote}`,
     };
   }
 

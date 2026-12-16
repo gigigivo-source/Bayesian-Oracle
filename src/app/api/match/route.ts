@@ -758,7 +758,7 @@ function buildTop10Criteria(
     const provenance = prediction.deepStats?.provenance;
     const lookup = provenance?.statsLookup;
     const reason = provenance?.status === "pending"
-      ? lookup?.reason ?? "Canonical source-backed inputs are still pending; refresh before relying on this match."
+      ? provenance.reason ?? lookup?.reason ?? "Canonical source-backed inputs are still pending; refresh before relying on this match."
       : provenance?.status === "no-data"
         ? lookup?.reason ?? provenance.reason ?? "No usable source-backed inputs were available; prediction withheld."
         : provenance?.advancedEvidence.qualified && missing.length
