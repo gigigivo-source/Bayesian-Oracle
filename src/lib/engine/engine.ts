@@ -424,6 +424,7 @@ async function fetchCanonicalStatsWithBudget(
       fieldStatuses,
       fieldPendingSources,
       fieldReasons,
+      fieldLifecycle: result.lifecycle,
       fromCache: result.from_cache,
     },
   };
@@ -519,13 +520,42 @@ export async function runEngineFromRealWithProfiles(
   if (result.deepStats?.provenance) {
     result.deepStats.provenance.statsLookup = inputs.statsLookup;
     result.deepStats.provenance.teamProfileLookup = inputs.teamProfileLookup;
+
+    const provenance = result.deepStats.provenance;
+    const advanced = provenance.advancedEvidence;
+    const missingShotsSides = (["home", "away"] as const).filter((side) => !advanced[side].shots);
+    const profileShotsPending = missingShotsSides.some((side) =>
+      inputs.teamProfileLookup.totalShots[side] === "deferred",
+    );
+    // A partial source such as ESPN form can still support rank-only output,
+    // but it must not make missing xG/xGA/shots look final while the canonical
+    // provider walk (or a team-shot lookup) is still running. Keep the result
+    // explicitly pending until every lookup relevant to the missing advanced
+    // evidence has completed.
+    const advancedEvidencePending = !advanced.qualified && (
+      inputs.statsLookup.status === "deferred" || profileShotsPending
+    );
     const pendingReasons = [
-      inputs.statsLookup.status === "deferred" ? inputs.statsLookup.reason : null,
-      inputs.teamProfileLookup.status === "deferred" ? inputs.teamProfileLookup.reason : null,
+      advancedEvidencePending && inputs.statsLookup.status === "deferred"
+        ? inputs.statsLookup.reason
+        : null,
+      advancedEvidencePending && profileShotsPending
+        ? inputs.teamProfileLookup.reason
+        : null,
+      !provenance.hasUsableEvidence && inputs.statsLookup.status === "deferred"
+        ? inputs.statsLookup.reason
+        : null,
+      !provenance.hasUsableEvidence && inputs.teamProfileLookup.status === "deferred"
+        ? inputs.teamProfileLookup.reason
+        : null,
     ].filter((reason): reason is string => Boolean(reason));
-    if (!result.deepStats.provenance.hasUsableEvidence && pendingReasons.length > 0) {
-      result.deepStats.provenance.status = "pending";
-      result.deepStats.provenance.reason = pendingReasons.join(" ");
+    const distinctPendingReasons = [...new Set(pendingReasons)];
+    if (advancedEvidencePending && distinctPendingReasons.length === 0) {
+      distinctPendingReasons.push("Provider-backed advanced evidence is still being checked; absent xG, xGA, or total-shots fields are not final yet.");
+    }
+    if ((advancedEvidencePending || !provenance.hasUsableEvidence) && distinctPendingReasons.length > 0) {
+      provenance.status = "pending";
+      provenance.reason = distinctPendingReasons.join(" ");
     }
   }
   if (!result.deepStats?.provenance?.hasUsableEvidence) {

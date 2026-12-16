@@ -450,7 +450,15 @@ function findNumericAlias(
   return search(row, 0);
 }
 
-function readCachedPayload(cache: Map<string, TimedPayload>, key: string): unknown | undefined {
+function readCachedPayload(
+  cache: Map<string, TimedPayload>,
+  key: string,
+  forceRefresh = false,
+): unknown | undefined {
+  if (forceRefresh) {
+    cache.delete(key);
+    return undefined;
+  }
   const entry = cache.get(key);
   if (!entry) return undefined;
   if (Date.now() >= entry.expiresAt) {
@@ -543,7 +551,7 @@ async function listTeamSeasonGames(
   ctx: SourceContext,
 ): Promise<HttpResult> {
   const cacheKey = `${league}:${season}:${teamIdValue}:${throughDay}`;
-  const cached = readCachedPayload(teamGamesCache, cacheKey);
+  const cached = readCachedPayload(teamGamesCache, cacheKey, ctx.forceRefresh === true);
   if (cached !== undefined) return { status: "ok", data: cached, httpStatus: 200 };
 
   const rows: unknown[] = [];
@@ -586,7 +594,7 @@ async function getHistoricalGame(
   headers: Record<string, string>,
   ctx: SourceContext,
 ): Promise<HttpResult> {
-  const cached = readCachedPayload(historicalGameCache, gameId);
+  const cached = readCachedPayload(historicalGameCache, gameId, ctx.forceRefresh === true);
   if (cached !== undefined) return { status: "ok", data: cached, httpStatus: 200 };
   const result = await ctx.http(`${BASE}/get_game`, {
     method: "POST",
