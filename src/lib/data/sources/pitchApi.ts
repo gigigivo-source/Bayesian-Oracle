@@ -435,7 +435,15 @@ function mapPitchApiStats(
   return hasAny ? { home, away } : null;
 }
 
-function readTimedPayload(cache: Map<string, TimedPayload>, key: string): unknown | undefined {
+function readTimedPayload(
+  cache: Map<string, TimedPayload>,
+  key: string,
+  forceRefresh = false,
+): unknown | undefined {
+  if (forceRefresh) {
+    cache.delete(key);
+    return undefined;
+  }
   const entry = cache.get(key);
   if (!entry) return undefined;
   if (Date.now() >= entry.expiresAt) {
@@ -466,7 +474,7 @@ async function getLeagueMatches(
   ctx: SourceContext,
 ): Promise<HttpResult> {
   const cacheKey = `${leagueId}:${season ?? "current"}`;
-  const cached = readTimedPayload(leagueMatchCache, cacheKey);
+  const cached = readTimedPayload(leagueMatchCache, cacheKey, ctx.forceRefresh === true);
   if (cached !== undefined) return { status: "ok", data: cached, httpStatus: 200 };
   const url = new URL(`${BASE}/leagues/${encodeURIComponent(leagueId)}/matches`);
   url.searchParams.set("status", "all");
@@ -486,7 +494,7 @@ async function getMatchStats(
   headers: Record<string, string>,
   ctx: SourceContext,
 ): Promise<HttpResult> {
-  const cached = readTimedPayload(matchStatsCache, matchId);
+  const cached = readTimedPayload(matchStatsCache, matchId, ctx.forceRefresh === true);
   if (cached !== undefined) return { status: "ok", data: cached, httpStatus: 200 };
   const result = await ctx.http(`${BASE}/matches/${encodeURIComponent(matchId)}/stats`, {
     headers,

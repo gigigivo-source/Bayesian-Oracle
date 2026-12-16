@@ -221,6 +221,51 @@ describe("runEngineFromRealWithProfiles — source lifecycle availability", () =
     };
   }
 
+  it("preserves field-level provider observations for the UI evidence panel", async () => {
+    const fieldLifecycle = {
+      team_xG: {
+        status: "observed" as const,
+        metric: "team_xG" as const,
+        observations: [{
+          metric: "team_xG" as const,
+          value: 1.45,
+          unit: "goals" as const,
+          measurement_basis: "average" as const,
+          subject: {
+            entity_type: "team" as const,
+            canonical_team_id: "team:esp-1:fc-barcelona",
+            canonical_competition_id: "competition:esp-1",
+            canonical_event_id: "event:esp-1:901",
+            home_away_orientation: "home" as const,
+          },
+          provenance: {
+            source_name: "PitchAPI",
+            timestamp: "2026-09-19T18:55:00.000Z",
+            as_of_date: "2026-09-18",
+            measurement_basis: "average" as const,
+            sample_size: 5,
+          },
+        }] as const,
+        failures: [],
+        pending_source_names: [],
+      },
+    };
+    const inputs = preloaded("exhausted");
+    inputs.statsLookup = {
+      ...inputs.statsLookup,
+      status: "partial",
+      sourcesContributed: ["PitchAPI"],
+      fieldStatuses: { team_xG: "observed" },
+      fieldLifecycle,
+    };
+
+    const result = await runEngineFromRealWithProfiles(
+      espn1Fixture(), summaryWithForm(), null, undefined, undefined, inputs,
+    );
+
+    expect(result.deepStats?.provenance?.statsLookup?.fieldLifecycle).toEqual(fieldLifecycle);
+  });
+
   it("keeps deadline-deferred no-data distinct from N/A and marks the prediction pending", async () => {
     const result = await runEngineFromRealWithProfiles(
       espn1Fixture(), null, null, undefined, undefined, preloaded("deferred"),

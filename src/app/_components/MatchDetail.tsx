@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, useCallback } from "react";
+import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import type {
   DeepStatsField,
   DeepStatsFieldProvenance,
@@ -21,6 +21,7 @@ import {
   TeamBadge,
 } from "./ui";
 import { EventIcon, IconTrophy, OutcomeBadge } from "./Icons";
+import { OracleFieldLifecyclePanel } from "./OracleFieldLifecyclePanel";
 import { CHIP, CHIP_OFF, CHIP_ON_AMBER, CHIP_ON_EMERALD, CHIP_ON_ROSE, OUTLINE_NEUTRAL } from "./design";
 
 function formatFixtureScore(fx: FixtureLite): string {
@@ -625,6 +626,8 @@ interface MatchAllRankingsResponse {
 // ─── In-memory cache (per-eventId, 30-minute TTL) ────────────────────────────
 
 const RANKINGS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const PENDING_PROVIDER_RETRY_DELAY_MS = 1_200;
+const MAX_PENDING_PROVIDER_RETRIES = 3;
 
 /** One cached entry — shared fields + every mode's prediction payload. */
 interface CachedRankings {
@@ -645,6 +648,19 @@ if (typeof globalThis !== "undefined") {
   (globalThis as { __matchDetailRankingsCache?: Map<string, CachedRankings> }).__matchDetailRankingsCache = rankingsCache;
 }
 
+export function hasPendingProviderEvidence(stats: DeepStatsVector | null | undefined): boolean {
+  const provenance = stats?.provenance;
+  return provenance?.status === "pending" ||
+    provenance?.statsLookup?.status === "deferred" ||
+    provenance?.teamProfileLookup?.status === "deferred";
+}
+
+function rankingsHavePendingProviderEvidence(rankings: Record<RankingMode, RankingPayload>): boolean {
+  return Object.values(rankings).some(({ prediction }) =>
+    hasPendingProviderEvidence(prediction.deepStats),
+  );
+}
+
 function getCachedRankings(eventId: string): CachedRankings | null {
   const entry = rankingsCache.get(eventId);
   if (!entry) return null;
@@ -656,6 +672,13 @@ function getCachedRankings(eventId: string): CachedRankings | null {
 }
 
 function setCachedRankings(entry: CachedRankings): void {
+  // A response that arrived before eligible providers finished is not a stable
+  // fixture result. Keep showing it in the open modal, but never pin that
+  // incomplete snapshot in the 30-minute client cache.
+  if (rankingsHavePendingProviderEvidence(entry.rankings)) {
+    rankingsCache.delete(entry.fixture.id);
+    return;
+  }
   rankingsCache.set(entry.fixture.id, entry);
 }
 
@@ -696,6 +719,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [dataSource, setDataSource] = useState<"cache" | "api">("api");
+  const pendingRetryState = useRef({ fixtureId: fixture.id, attempts: 0 });
 
   const [familyFilter, setFamilyFilter] = useState("ALL");
   const [showJson, setShowJson] = useState(false);
@@ -762,6 +786,26 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
     // eslint-disable-next-line react-hooks/set-state-in-effect
     loadRankings(fixture);
   }, [fixture, loadRankings]);
+
+  useEffect(() => {
+    if (!cached || loading || error) return;
+    if (!rankingsHavePendingProviderEvidence(cached.rankings)) {
+      pendingRetryState.current = { fixtureId: fixture.id, attempts: 0 };
+      return;
+    }
+    if (pendingRetryState.current.fixtureId !== fixture.id) {
+      pendingRetryState.current = { fixtureId: fixture.id, attempts: 0 };
+    }
+    if (pendingRetryState.current.attempts >= MAX_PENDING_PROVIDER_RETRIES) return;
+
+    const retryTimer = window.setTimeout(() => {
+      pendingRetryState.current.attempts += 1;
+      // Do not force another provider walk. The service will join the active
+      // lookup or return its completed result-cache entry once enrichment ends.
+      loadRankings(fixture, false);
+    }, PENDING_PROVIDER_RETRY_DELAY_MS);
+    return () => window.clearTimeout(retryTimer);
+  }, [cached, error, fixture, loading, loadRankings]);
 
   // Derived view for the currently-selected ranking mode — purely client-side.
   const activePayload: RankingPayload | null = cached?.rankings[selectedMode] ?? null;
@@ -847,7 +891,10 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           />
           <button
             type="button"
-            onClick={() => loadRankings(fixture, true)}
+            onClick={() => {
+              pendingRetryState.current = { fixtureId: fixture.id, attempts: 0 };
+              loadRankings(fixture, true);
+            }}
             title="Re-run provider stats; bypass the stats-result and team-profile caches"
             className={`${IX_BASE} w-full sm:w-auto sm:ml-auto inline-flex items-center justify-center gap-1 rounded-full border border-slate-600 bg-slate-800 px-3 py-2 text-[11px] font-bold uppercase tracking-wider text-slate-200 hover:bg-slate-700`}
           >
@@ -1833,6 +1880,10 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
         </table>
       </div>
 
+      {lookup ? (
+        <OracleFieldLifecyclePanel fields={lookup.fieldLifecycle} />
+      ) : null}
+
       <div>
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
           <span>Sources that contributed to this result</span>
@@ -1853,7 +1904,7 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
           </div>
         ) : (
           <div className="rounded-md border border-slate-700 bg-slate-900/40 p-3 text-xs text-slate-400">
-            No source was recorded as contributing data to this result. Displayed numeric model-only values are suppressed.
+            No aggregate source list was recorded for this result. Per-field provider observations and their provenance are shown above when available.
           </div>
         )}
         <p className="mt-2 text-[10px] leading-relaxed text-slate-500">

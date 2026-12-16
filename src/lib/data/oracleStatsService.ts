@@ -129,7 +129,7 @@ export interface OracleStatsProviderAdapter extends MockSourceAdapter {
 export interface OracleStatsFetchOptions {
   /** Existing callers may provide a historical-first source order. */
   priority?: readonly string[];
-  /** Bypass the result cache for explicit refresh operations. */
+  /** Bypass result and provider-local response caches for explicit refresh operations. */
   force?: boolean;
   /** Deadline for the v1 snapshot; source timeouts are bounded independently. */
   global_deadline_ms?: number;
@@ -362,6 +362,7 @@ function sanitizedUrl(url: string): string {
 function createSourceContext(
   sourceName: OracleProviderSourceName,
   runtime: SourceRuntimeTrace,
+  forceRefresh = false,
 ): SourceContext {
   return {
     http: async (url, options) => {
@@ -379,6 +380,7 @@ function createSourceContext(
     },
     env: sourceEnv,
     timeoutMs: MAX_SOURCE_TIMEOUT_MS,
+    forceRefresh,
     now: Date.now,
     log: (message) => console.log(`[oracle:${sourceName}] ${message}`),
     reportRateLimit: () => { runtime.rateLimited = true; },
@@ -908,7 +910,7 @@ async function runOracleStatsAsk(
           match,
           priority,
           now: Date.now,
-          context_for_source: (source) => createSourceContext(source, runtimeFor(source)),
+          context_for_source: (source) => createSourceContext(source, runtimeFor(source), options.force === true),
           on_payload: (event) => payloads.set(event.source_name, event),
         }),
         ...pythonBypassAdapters,

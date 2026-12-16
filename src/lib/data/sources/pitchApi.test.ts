@@ -380,6 +380,41 @@ describe("PitchAPI native match-stat handler", () => {
     )).toBe(true);
   });
 
+  it("Refresh All bypasses PitchAPI's cached match-stat payload", async () => {
+    const statsResponse = (homeXg: number, awayXg: number) => ({
+      data: {
+        match_id: "m_pitch_42",
+        home_team: { id: "pitch-home", name: "Arsenal" },
+        away_team: { id: "pitch-away", name: "Chelsea" },
+        periods: [{
+          period: "Match",
+          groups: [{
+            group_name: "Expected goals",
+            items: [{
+              key: "expected_goals",
+              home: String(homeXg),
+              away: String(awayXg),
+              format_type: "double",
+            }],
+          }],
+        }],
+      },
+    });
+    const responses = [statsResponse(1.35, 0.42), statsResponse(2.1, 0.8)];
+    let statRequest = 0;
+    const { context, calls } = makeContext("test-key", async (url) => {
+      if (url.includes("/date/")) return ok(DATE_FIXTURES);
+      return ok(responses[statRequest++]);
+    });
+
+    const initial = await pitchApiSource.fetch(MATCH, context);
+    const refreshed = await pitchApiSource.fetch(MATCH, { ...context, forceRefresh: true });
+
+    expect(initial).toMatchObject({ home: { xg: 1.35, xga: 0.42 } });
+    expect(refreshed).toMatchObject({ home: { xg: 2.1, xga: 0.8 } });
+    expect(calls.filter(({ url }) => url.endsWith("/stats"))).toHaveLength(2);
+  });
+
   it("refuses duplicate, reversed, not-started, and wrong-date fixtures", async () => {
     const duplicate = {
       data: {

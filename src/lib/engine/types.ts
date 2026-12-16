@@ -1,4 +1,5 @@
 import type { CanonicalMatchStats } from "../data/types";
+import type { CanonicalFixtureFieldStates } from "../data/oracleContract";
 import type { CorrectScoreGrid } from "./markets";
 
 // ĞIGI GIVØ — Shared types
@@ -246,6 +247,8 @@ export interface OracleStatsLookupProvenance {
   fieldStatuses: Partial<Record<string, OracleStatsFieldStatus>>;
   fieldPendingSources?: Partial<Record<string, string[]>>;
   fieldReasons?: Partial<Record<string, string>>;
+  /** Raw canonical observations and per-field lifecycle for the UI evidence panel. */
+  fieldLifecycle?: CanonicalFixtureFieldStates;
   fromCache?: boolean;
 }
 

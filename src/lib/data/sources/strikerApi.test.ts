@@ -383,6 +383,70 @@ describe("StrikerAPI native match-stat handler", () => {
     expect(calls.every(({ options }) => (options?.timeoutMs ?? 4_000) <= 3_000)).toBe(true);
   });
 
+  it("Refresh All bypasses StrikerAPI's cached history and boxscore payloads", async () => {
+    const target = {
+      game_id: "provider-target",
+      starts_at: PRE_MATCH.date,
+      season: "2026/2027",
+      status: "scheduled",
+      home: { team_id: "home-1", name: "Arsenal" },
+      away: { team_id: "away-1", name: "Chelsea" },
+    };
+    const previous = {
+      game_id: "history-42",
+      starts_at: "2026-08-21T12:00:00.000Z",
+      season: "2026/2027",
+      status: "finished",
+      home: { team_id: "home-1", name: "Arsenal" },
+      away: { team_id: "away-1", name: "Chelsea" },
+      score_home: 1,
+      score_away: 0,
+    };
+    const historicalXg = [
+      { home: 1.4, away: 0.4 },
+      { home: 2, away: 0.7 },
+    ];
+    let historicalRequest = 0;
+    const { context, calls } = makeContext("test-key", async (url, options) => {
+      if (url.endsWith("/list_games")) {
+        const body = JSON.parse(String(options?.body)) as { team?: string };
+        return body.team ? ok({ data: { games: [previous] } }) : ok({ data: { games: [target] } });
+      }
+      if (url.endsWith("/get_game")) {
+        const values = historicalXg[historicalRequest++];
+        return ok({
+          data: {
+            game: {
+              game_id: "history-42",
+              starts_at: previous.starts_at,
+              home: previous.home,
+              away: previous.away,
+            },
+            team_stats: [
+              { team_id: "home-1", home: true, xg: values.home },
+              { team_id: "away-1", home: false, xg: values.away },
+            ],
+          },
+        });
+      }
+      return { status: "not-found", httpStatus: 404 };
+    }, { timeoutMs: 10_000 });
+
+    const initial = await strikerApiSource.fetch(PRE_MATCH, context);
+    const refreshed = await strikerApiSource.fetch(PRE_MATCH, { ...context, forceRefresh: true });
+
+    expect(initial).toEqual({
+      home: { xg: 1.4, xga: 0.4 },
+      away: { xg: 0.4, xga: 1.4 },
+    });
+    expect(refreshed).toEqual({
+      home: { xg: 2, xga: 0.7 },
+      away: { xg: 0.7, xga: 2 },
+    });
+    expect(calls.filter(({ url }) => url.endsWith("/list_games"))).toHaveLength(6);
+    expect(calls.filter(({ url }) => url.endsWith("/get_game"))).toHaveLength(2);
+  });
+
   it("does not make a request for missing keys, pre-match fixtures, invalid dates, or unmapped leagues", async () => {
     const http = vi.fn(async () => ok(GAMES));
     const { context: noKey } = makeContext("", http);

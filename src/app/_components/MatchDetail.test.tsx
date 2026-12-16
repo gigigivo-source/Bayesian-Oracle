@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DeepStatsVector } from "@/lib/engine/types";
-import { deepStatCellInfo, monteCarloEvidenceNotice } from "./MatchDetail";
+import { deepStatCellInfo, hasPendingProviderEvidence, monteCarloEvidenceNotice } from "./MatchDetail";
 
 function statsWithHomeXgProvenance(
   basis: "model_estimate" | "provider_stat",
@@ -138,6 +138,25 @@ describe("MatchDetail deep-stat provenance labels", () => {
     });
     expect(deepStatCellInfo(stats, "home", "shots", stats.homeShotsAvg).detail)
       .toContain("completed without source-backed data");
+  });
+
+  it("recognizes deferred provider work so incomplete results are not pinned in client cache", () => {
+    const pendingStats = {
+      provenance: {
+        status: "pending",
+        statsLookup: { status: "deferred" },
+      },
+    } as unknown as DeepStatsVector;
+    const exhaustedStats = {
+      provenance: {
+        status: "rank-only",
+        statsLookup: { status: "exhausted" },
+      },
+    } as unknown as DeepStatsVector;
+
+    expect(hasPendingProviderEvidence(pendingStats)).toBe(true);
+    expect(hasPendingProviderEvidence(exhaustedStats)).toBe(false);
+    expect(hasPendingProviderEvidence(undefined)).toBe(false);
   });
 
   it("labels Monte Carlo as provisional while advanced-stat lookup is pending", () => {

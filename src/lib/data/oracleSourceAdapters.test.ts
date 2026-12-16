@@ -176,6 +176,8 @@ describe("real provider adapters through Universal Ask", () => {
     expect(byName.get("SportScore")?.timeout_ms).toBe(MAX_SOURCE_TIMEOUT_MS);
     expect(byName.get("StrikerAPI")?.timeout_ms).toBe(MAX_SOURCE_TIMEOUT_MS);
     expect(byName.get("PitchAPI")?.timeout_ms).toBe(MAX_SOURCE_TIMEOUT_MS);
+    expect(byName.get("StrikerAPI")?.speed_tier).toBe("standard");
+    expect(byName.get("PitchAPI")?.speed_tier).toBe("standard");
     expect(preMatchByName.get("StrikerAPI")).toMatchObject({
       timeout_class: "history",
       timeout_ms: MAX_HISTORY_SOURCE_TIMEOUT_MS,

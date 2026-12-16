@@ -424,6 +424,7 @@ async function fetchCanonicalStatsWithBudget(
       fieldStatuses,
       fieldPendingSources,
       fieldReasons,
+      fieldLifecycle: result.lifecycle,
       fromCache: result.from_cache,
     },
   };
