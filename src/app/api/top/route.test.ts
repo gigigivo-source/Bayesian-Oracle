@@ -110,6 +110,33 @@ describe("GET /api/top", () => {
     });
   });
 
+  it("returns live cards with the Big Five pinned in the requested order", async () => {
+    const liveMatches = [
+      ["fra.1", "Ligue 1", "2026-12-12T10:00:00.000Z"],
+      ["ita.1", "Serie A", "2026-12-12T12:00:00.000Z"],
+      ["ger.1", "Bundesliga", "2026-12-12T14:00:00.000Z"],
+      ["esp.1", "LaLiga", "2026-12-12T16:00:00.000Z"],
+      ["eng.1", "Premier League", "2026-12-12T18:00:00.000Z"],
+    ].map(([slug, leagueName, date]) => fixture({
+      id: `live-${slug}`,
+      leagueSlug: "all",
+      competitionSlug: slug,
+      leagueName,
+      date,
+      state: "in",
+    }));
+    mocks.fetchAllScoreboard.mockImplementation(async (day: string) =>
+      day === "20261212" ? liveMatches : [],
+    );
+
+    const response = await GET();
+    const body = await response.json() as { live: FixtureLite[] };
+
+    expect(body.live.map((match) => match.leagueSlug)).toEqual([
+      "eng.1", "esp.1", "ger.1", "ita.1", "fra.1",
+    ]);
+  });
+
   it("reports partial ESPN date failures while retaining successful-day fixtures", async () => {
     mocks.fetchAllScoreboard.mockImplementation(async (day: string) => {
       if (day === "20261212") return null;

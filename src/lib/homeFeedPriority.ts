@@ -116,6 +116,16 @@ export function compareHomeFeedFixtures<T extends HomeFeedPriorityFixture>(a: T,
   const tierDifference = homeFeedTier(a.leagueSlug) - homeFeedTier(b.leagueSlug);
   if (tierDifference !== 0) return tierDifference;
 
+  const aSlug = a.leagueSlug?.trim() ?? "";
+  const bSlug = b.leagueSlug?.trim() ?? "";
+  const aRank = EUROPE_TOP_FIVE_RANK.get(aSlug);
+  const bRank = EUROPE_TOP_FIVE_RANK.get(bSlug);
+  if (aRank !== undefined || bRank !== undefined) {
+    if (aRank === undefined) return 1;
+    if (bRank === undefined) return -1;
+    if (aRank !== bRank) return aRank - bRank;
+  }
+
   const aKickoff = typeof a.date === "string" ? Date.parse(a.date) : Number.POSITIVE_INFINITY;
   const bKickoff = typeof b.date === "string" ? Date.parse(b.date) : Number.POSITIVE_INFINITY;
   const safeAKickoff = Number.isFinite(aKickoff) ? aKickoff : Number.POSITIVE_INFINITY;
@@ -123,8 +133,6 @@ export function compareHomeFeedFixtures<T extends HomeFeedPriorityFixture>(a: T,
   if (safeAKickoff < safeBKickoff) return -1;
   if (safeAKickoff > safeBKickoff) return 1;
 
-  const aSlug = a.leagueSlug?.trim() ?? "";
-  const bSlug = b.leagueSlug?.trim() ?? "";
   if (aSlug < bSlug) return -1;
   if (aSlug > bSlug) return 1;
 

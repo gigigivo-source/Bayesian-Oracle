@@ -1688,13 +1688,14 @@ export async function GET(req: Request) {
   if (!leagueParam || leagueParam === "all") {
     const feed = await collectAllCompetitionFixtures({ days, attachStats });
     const split = partitionAndSort(feed.fixtures);
-    // Crests are filled after partitioning so only fixtures we actually return
-    // are looked up — not the whole history window.
-    const [upcoming, results, fixtures] = await Promise.all([
-      attachCrests(split.upcoming),
-      attachCrests(split.results),
-      attachCrests(split.fixtures),
-    ]);
+    // Resolve the visible fixture union once. Calling the resolver separately
+    // for upcoming/results/fixtures tripled the same team lookups and exhausted
+    // the small TheSportsDB budget before any response could use the results.
+    const fixtures = await attachCrests(split.fixtures);
+    const byFixtureId = new Map(fixtures.map((fixture) => [fixture.id, fixture]));
+    const withCrest = (fixture: FixtureLite) => byFixtureId.get(fixture.id) ?? fixture;
+    const upcoming = split.upcoming.map(withCrest);
+    const results = split.results.map(withCrest);
     return jsonResponse(
       {
         league: { slug: "all", name: "All Competitions", region: "Worldwide", tier: 1 },

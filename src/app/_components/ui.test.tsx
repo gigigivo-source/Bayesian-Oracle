@@ -28,7 +28,17 @@ const baseMarket: Market = {
   niche: false,
 };
 
-describe("TeamBadge image failure fallback", () => {
+describe("TeamBadge image rendering", () => {
+  it("renders a resolved provider crest URL as the team's image source", () => {
+    const html = renderToStaticMarkup(createElement(TeamBadge, {
+      logo: "https://r2.thesportsdb.com/badges/arsenal.png",
+      name: "Arsenal FC",
+    }));
+
+    expect(html).toContain('src="https://r2.thesportsdb.com/badges/arsenal.png"');
+    expect(html).toContain('alt="Arsenal FC"');
+  });
+
   it("shows team initials after a non-null crest URL fails to load", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);

@@ -5,11 +5,11 @@ import {
 } from "@/lib/espn";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import { attachFixtureCrests } from "@/lib/crests";
-import { compareHomeFeedBlocks } from "@/lib/homeFeedPriority";
 import {
-  canonicalLeagueSlug,
-  compareLeaguePriority,
-} from "@/lib/leaguePriority";
+  compareHomeFeedBlocks,
+  compareHomeFeedFixtures,
+} from "@/lib/homeFeedPriority";
+import { canonicalLeagueSlug } from "@/lib/leaguePriority";
 
 export const dynamic = "force-dynamic";
 
@@ -17,6 +17,13 @@ export const dynamic = "force-dynamic";
 // ESPN supplies the live ±1-day window; when it has no upcoming fixtures, the
 // OpenFootball fallback can show real scheduled matches up to seven days ahead.
 const FEATURED = [
+  // Keep the default payload order aligned with the visible Home feed order;
+  // explicit client/server sorting below also covers user-provided payloads.
+  { slug: "eng.1",                 label: "Premier League" },
+  { slug: "esp.1",                 label: "LaLiga" },
+  { slug: "ger.1",                 label: "Bundesliga" },
+  { slug: "ita.1",                 label: "Serie A" },
+  { slug: "fra.1",                 label: "Ligue 1" },
   { slug: "bra.1",                 label: "Brasileirão" },
   { slug: "arg.1",                 label: "Liga Profesional" },
   { slug: "mex.1",                 label: "Liga MX" },
@@ -25,11 +32,6 @@ const FEATURED = [
   { slug: "jpn.1",                 label: "J1 League" },
   { slug: "conmebol.libertadores", label: "Copa Libertadores" },
   { slug: "conmebol.sudamericana", label: "Copa Sudamericana" },
-  { slug: "eng.1",                 label: "Premier League" },
-  { slug: "esp.1",                 label: "LaLiga" },
-  { slug: "ita.1",                 label: "Serie A" },
-  { slug: "ger.1",                 label: "Bundesliga" },
-  { slug: "fra.1",                 label: "Ligue 1" },
   { slug: "ned.1",                 label: "Eredivisie" },
   { slug: "por.1",                 label: "Primeira Liga" },
   { slug: "uefa.champions",        label: "Champions League" },
@@ -378,13 +380,16 @@ async function buildTopFeed(): Promise<TopPayload> {
     };
   });
 
-  // TheSportsDB's image resolver is already used by /api/fixtures, but this
-  // global-scoreboard path used to bypass it. OpenFootball fallback fixtures
-  // explicitly carry null logos, so enrich the complete visible card set once
-  // and reuse those objects in the block and live arrays.
-  const crestFixtures = await attachFixtureCrests(
-    [...featured, ...extra].flatMap((league) => league.fixtures),
-  );
+  // Feed cards may appear in the block's fixtures, upcoming, or results array.
+  // Resolve the union once, including OpenFootball rows with no source logos,
+  // then reuse those exact enriched objects in every response view.
+  const visibleFixtures = new Map<string, FixtureLite>();
+  for (const league of [...featured, ...extra]) {
+    for (const fixture of [...league.fixtures, ...league.upcoming, ...league.results]) {
+      visibleFixtures.set(`${fixture.leagueSlug}:${fixture.id}`, fixture);
+    }
+  }
+  const crestFixtures = await attachFixtureCrests([...visibleFixtures.values()]);
   const crestByFixture = new Map(
     crestFixtures.map((fixture) => [`${fixture.leagueSlug}:${fixture.id}`, fixture]),
   );
@@ -407,9 +412,7 @@ async function buildTopFeed(): Promise<TopPayload> {
       uniqueLive.add(fixture.id);
       return true;
     })
-    .sort((a, b) =>
-      compareLeaguePriority(a, b) || Date.parse(a.date) - Date.parse(b.date),
-    );
+    .sort(compareHomeFeedFixtures);
 
   const byLeaguePriority = compareHomeFeedBlocks;
   const status: TopFeedDiagnostics["status"] = successfulDays === 0

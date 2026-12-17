@@ -50,6 +50,23 @@ describe("GET /api/live", () => {
     });
   });
 
+  it("pins live matches in the requested Big Five order instead of kickoff order", async () => {
+    mocks.fetchAllScoreboard.mockResolvedValue([
+      globalLiveFixture({ id: "fra", competitionSlug: "fra.1", leagueName: "Ligue 1", date: "2026-12-12T10:00:00Z" }),
+      globalLiveFixture({ id: "ita", competitionSlug: "ita.1", leagueName: "Serie A", date: "2026-12-12T12:00:00Z" }),
+      globalLiveFixture({ id: "ger", competitionSlug: "ger.1", leagueName: "Bundesliga", date: "2026-12-12T14:00:00Z" }),
+      globalLiveFixture({ id: "esp", competitionSlug: "esp.1", leagueName: "LaLiga", date: "2026-12-12T16:00:00Z" }),
+      globalLiveFixture({ id: "eng", competitionSlug: "eng.1", leagueName: "Premier League", date: "2026-12-12T18:00:00Z" }),
+    ]);
+
+    const response = await GET();
+    const body = await response.json() as { live: FixtureLite[] };
+
+    expect(body.live.map((fixture) => fixture.leagueSlug)).toEqual([
+      "eng.1", "esp.1", "ger.1", "ita.1", "fra.1",
+    ]);
+  });
+
   it("preserves the special global slug for an unrecognized season", async () => {
     mocks.fetchAllScoreboard.mockResolvedValue([
       globalLiveFixture({ competitionSlug: undefined, leagueSlug: "all" }),
