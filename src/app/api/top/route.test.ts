@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FixtureLite } from "@/lib/espn";
 
 const mocks = vi.hoisted(() => ({
+  attachFixtureCrests: vi.fn(),
   fetchAllScoreboard: vi.fn(),
   fetchOpenfootballFixturesInRange: vi.fn(),
 }));
@@ -9,6 +10,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/espn", () => ({
   fetchAllScoreboard: mocks.fetchAllScoreboard,
   fetchOpenfootballFixturesInRange: mocks.fetchOpenfootballFixturesInRange,
+}));
+
+vi.mock("@/lib/crests", () => ({
+  attachFixtureCrests: mocks.attachFixtureCrests,
 }));
 
 import { GET } from "./route";
@@ -51,6 +56,13 @@ beforeEach(() => {
   clearTopSnapshot();
   mocks.fetchAllScoreboard.mockReset().mockResolvedValue([]);
   mocks.fetchOpenfootballFixturesInRange.mockReset().mockResolvedValue([]);
+  mocks.attachFixtureCrests.mockReset().mockImplementation(async (fixtures: FixtureLite[]) =>
+    fixtures.map((row) => ({
+      ...row,
+      home: { ...row.home, logo: row.home.logo ?? `https://crest.test/${row.home.name}` },
+      away: { ...row.away, logo: row.away.logo ?? `https://crest.test/${row.away.name}` },
+    })),
+  );
 });
 
 afterEach(() => {
@@ -78,8 +90,17 @@ describe("GET /api/top", () => {
 
     expect(response.status).toBe(200);
     expect(mocks.fetchAllScoreboard).toHaveBeenCalledTimes(9);
+    expect(body.featured.slice(0, 5).map((league) => league.slug)).toEqual([
+      "eng.1", "esp.1", "ger.1", "ita.1", "fra.1",
+    ]);
     expect(premierLeague?.upcoming).toHaveLength(1);
-    expect(premierLeague?.upcoming[0]).toMatchObject({ leagueSlug: "eng.1", id: "global-event-1" });
+    expect(premierLeague?.upcoming[0]).toMatchObject({
+      leagueSlug: "eng.1",
+      id: "global-event-1",
+      home: { logo: "https://crest.test/Arsenal" },
+      away: { logo: "https://crest.test/Chelsea" },
+    });
+    expect(mocks.attachFixtureCrests).toHaveBeenCalledTimes(1);
     expect(body.sourceDiagnostics).toMatchObject({
       status: "available",
       requestedDays: 9,

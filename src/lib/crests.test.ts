@@ -1,5 +1,12 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { normaliseTeamName, resetCrestCaches, resolveCrest, resolveCrests } from "./crests";
+import {
+  attachFixtureCrests,
+  normaliseTeamName,
+  resetCrestCaches,
+  resolveCrest,
+  resolveCrests,
+} from "./crests";
+import type { FixtureLite } from "./espn";
 
 /**
  * Crest resolution order and, more importantly, its failure mode.
@@ -88,6 +95,56 @@ describe("identity coverage on a realistic feed", () => {
     const unresolved = [...out.entries()].filter(([, r]) => !r.url).map(([k]) => k);
     expect(unresolved).toEqual([]);
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+describe("attachFixtureCrests", () => {
+  beforeEach(() => {
+    resetCrestCaches();
+    delete process.env.API_FOOTBALL_KEY;
+    delete process.env.FOOTBALL_API_KEY;
+  });
+
+  it("fills missing fixture crests from the identity map without network requests", async () => {
+    const fixture: FixtureLite = {
+      id: "openfootball:eng.1:arsenal-chelsea",
+      leagueSlug: "eng.1",
+      leagueName: "Premier League",
+      date: "2026-12-20T15:00:00.000Z",
+      state: "pre",
+      statusDetail: "Scheduled",
+      venue: null,
+      neutralSite: false,
+      home: {
+        id: "arsenal", name: "Arsenal FC", shortName: "Arsenal", abbrev: "ARS",
+        logo: null, color: null, score: null, homeAway: "home",
+      },
+      away: {
+        id: "chelsea", name: "Chelsea", shortName: "Chelsea", abbrev: "CHE",
+        logo: null, color: null, score: null, homeAway: "away",
+      },
+    };
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const [enriched] = await attachFixtureCrests([fixture], {
+      allowTheSportsDb: false,
+      budgetMs: 100,
+      maxLookups: 0,
+    });
+
+    expect(enriched.home.logo).toContain("/arsenal/");
+    expect(enriched.away.logo).toContain("/chelsea/");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("returns crest results for provider spelling aliases used in one feed", async () => {
+    const results = await resolveCrests([
+      { name: "Arsenal FC", leagueSlug: "eng.1" },
+      { name: "Arsenal", leagueSlug: "eng.1" },
+    ], { allowTheSportsDb: false });
+
+    expect(results.get("Arsenal FC")?.url).toContain("/arsenal/");
+    expect(results.get("Arsenal")?.url).toContain("/arsenal/");
   });
 });
 

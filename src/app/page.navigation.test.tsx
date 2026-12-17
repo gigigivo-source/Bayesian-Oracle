@@ -237,7 +237,7 @@ describe("home feed hook order", () => {
     });
   });
 
-  it("renders Home league sections by tier, then earliest kickoff", async () => {
+  it("renders the European top five first, then other leagues by tier and kickoff", async () => {
     vi.resetModules();
     const { default: FreshHome } = await import("./page");
     const team = (name: string, side: "home" | "away") => ({
@@ -290,8 +290,8 @@ describe("home feed hook order", () => {
     const sectionOrder = [...container.querySelectorAll<HTMLElement>('section[id^="league-sec-"]')]
       .map((section) => section.id.replace("league-sec-", ""));
     expect(sectionOrder).toEqual([
-      "esp.1",
       "eng.1",
+      "esp.1",
       "uefa.champions",
       "eng.2",
       "uefa.europa.conf",

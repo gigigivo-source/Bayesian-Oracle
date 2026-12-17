@@ -1,18 +1,30 @@
 /**
  * Home Top Feed presentation order. This is intentionally separate from the
- * shared league-priority table used by other views and API routes: it changes
- * only how the Home feed groups leagues in the browser.
+ * shared league-priority table used by other views: the `/api/top` payload and
+ * the client both use this comparator to keep displayed blocks consistent.
  *
  * Slugs below are the canonical ESPN strings used in this repository (for
  * example, `uefa.champions`, not the shorthand `uefa.cl`). Lower tiers have
  * lower display priority; unlisted leagues fall back to Tier 4.
  */
+export const EUROPE_TOP_FIVE_ORDER = [
+  "eng.1",
+  "esp.1",
+  "ger.1",
+  "ita.1",
+  "fra.1",
+] as const;
+
+const EUROPE_TOP_FIVE_RANK: ReadonlyMap<string, number> = new Map(
+  EUROPE_TOP_FIVE_ORDER.map((slug, rank) => [slug, rank]),
+);
+
 export const LEAGUE_TIER_MAP: Readonly<Record<string, number>> = {
-  // Tier 1 — Europe top five
+  // Tier 1 — Europe top five (ordered by competition rank above)
   "eng.1": 1,
   "esp.1": 1,
-  "ita.1": 1,
   "ger.1": 1,
+  "ita.1": 1,
   "fra.1": 1,
 
   // Tier 2 — UEFA club competitions and major second divisions
@@ -67,13 +79,22 @@ function earliestUpcomingKickoff(block: HomeFeedPriorityBlock): number {
 }
 
 /**
- * Order Home feed league blocks by configured tier, then earliest upcoming
- * kickoff within the tier. Blocks without a valid upcoming kickoff follow
- * dated blocks; slug/label provide a deterministic final tie-break.
+ * Order Home feed league blocks by configured tier. Europe’s Big Five have a
+ * fixed ranking (EPL, LaLiga, Bundesliga, Serie A, Ligue 1); kickoff time must
+ * not reshuffle that requested order. Other leagues use earliest kickoff,
+ * followed by a deterministic slug/label tie-break.
  */
 export function compareHomeFeedBlocks<T extends HomeFeedPriorityBlock>(a: T, b: T): number {
   const tierDifference = homeFeedTier(a.slug) - homeFeedTier(b.slug);
   if (tierDifference !== 0) return tierDifference;
+
+  const aRank = EUROPE_TOP_FIVE_RANK.get(a.slug?.trim() ?? "");
+  const bRank = EUROPE_TOP_FIVE_RANK.get(b.slug?.trim() ?? "");
+  if (aRank !== undefined || bRank !== undefined) {
+    if (aRank === undefined) return 1;
+    if (bRank === undefined) return -1;
+    return aRank - bRank;
+  }
 
   const aKickoff = earliestUpcomingKickoff(a);
   const bKickoff = earliestUpcomingKickoff(b);

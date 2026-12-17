@@ -23,6 +23,7 @@
 // Everything is memoised: negative results included, so a team that has no crest
 // is not looked up again on the next request.
 
+import type { FixtureLite } from "./espn";
 import { resilientJson } from "./httpClient";
 
 const TSDB_BASE = () => (process.env.THESPORTSDB_BASE ?? "https://www.thesportsdb.com").replace(/\/$/, "");
@@ -312,13 +313,22 @@ export async function resolveCrests(
   opts?: { allowTheSportsDb?: boolean; maxLookups?: number },
 ): Promise<Map<string, CrestResult>> {
   const unique = new Map<string, { name: string; leagueSlug: string | null }>();
+  const namesByKey = new Map<string, Set<string>>();
   for (const team of teams) {
     const key = normaliseTeamName(team.name);
-    if (key && !unique.has(key)) unique.set(key, team);
+    if (!key) continue;
+    if (!unique.has(key)) unique.set(key, team);
+    const names = namesByKey.get(key) ?? new Set<string>();
+    names.add(team.name);
+    namesByKey.set(key, names);
   }
 
   const out = new Map<string, CrestResult>();
   const maxLookups = opts?.maxLookups ?? 6;
+  const putResult = (team: { name: string }, result: CrestResult) => {
+    const names = namesByKey.get(normaliseTeamName(team.name)) ?? new Set([team.name]);
+    for (const name of names) out.set(name, result);
+  };
   let lookups = 0;
 
   // Identity and league maps are cheap (no per-team request); run those for
@@ -328,7 +338,7 @@ export async function resolveCrests(
   for (const team of unique.values()) {
     const direct = identityCrest(team.name);
     if (direct) {
-      out.set(team.name, { url: direct, source: "identity" });
+      putResult(team, { url: direct, source: "identity" });
       continue;
     }
     unresolved.push(team);
@@ -347,12 +357,12 @@ export async function resolveCrests(
   for (const team of unresolved) {
     const hit = team.leagueSlug ? leagueMaps.get(team.leagueSlug)?.get(normaliseTeamName(team.name)) : undefined;
     if (hit) {
-      out.set(team.name, { url: hit, source: "api-football" });
+      putResult(team, { url: hit, source: "api-football" });
     } else {
       // Cached negatives and positives first — these cost no budget.
       const cached = tsdbCache.get(normaliseTeamName(team.name));
       if (cached && Date.now() - cached.at < TSDB_TTL_MS) {
-        out.set(team.name, { url: cached.url, source: cached.url ? "thesportsdb" : "none" });
+        putResult(team, { url: cached.url, source: cached.url ? "thesportsdb" : "none" });
       } else {
         stillMissing.push(team);
       }
@@ -362,17 +372,84 @@ export async function resolveCrests(
   if (opts?.allowTheSportsDb !== false) {
     for (const team of stillMissing) {
       if (lookups >= maxLookups) {
-        out.set(team.name, { url: null, source: "none" });
+        putResult(team, { url: null, source: "none" });
         continue;
       }
       lookups++;
       const url = await lookupTheSportsDb(team.name);
-      out.set(team.name, { url, source: url ? "thesportsdb" : "none" });
+      putResult(team, { url, source: url ? "thesportsdb" : "none" });
     }
   } else {
-    for (const team of stillMissing) out.set(team.name, { url: null, source: "none" });
+    for (const team of stillMissing) putResult(team, { url: null, source: "none" });
   }
 
+  return out;
+}
+
+/**
+ * Fill missing fixture team logos with the shared resolver, while keeping crest
+ * work cosmetic and bounded so a slow image source never stalls a feed route.
+ */
+export async function attachFixtureCrests(
+  fixtures: FixtureLite[],
+  opts?: {
+    allowTheSportsDb?: boolean;
+    budgetMs?: number;
+    maxLookups?: number;
+  },
+): Promise<FixtureLite[]> {
+  const missing = fixtures.filter((fixture) => !fixture.home.logo || !fixture.away.logo);
+  if (missing.length === 0) return fixtures;
+
+  const teams: Array<{ name: string; leagueSlug: string | null }> = [];
+  for (const fixture of missing) {
+    if (!fixture.home.logo) teams.push({ name: fixture.home.name, leagueSlug: fixture.leagueSlug });
+    if (!fixture.away.logo) teams.push({ name: fixture.away.name, leagueSlug: fixture.leagueSlug });
+  }
+
+  const configuredBudget = Number(process.env.FIXTURES_CREST_BUDGET_MS ?? 4_000);
+  const configuredLookups = Number(process.env.FIXTURES_CREST_MAX_LOOKUPS ?? 6);
+  const requestedBudget = opts?.budgetMs ?? configuredBudget;
+  const requestedLookups = opts?.maxLookups ?? configuredLookups;
+  const budgetMs = Number.isFinite(requestedBudget) ? Math.max(0, requestedBudget) : 4_000;
+  const maxLookups = Number.isFinite(requestedLookups)
+    ? Math.max(0, Math.floor(requestedLookups))
+    : 6;
+
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  let crests: Map<string, CrestResult>;
+  try {
+    crests = await Promise.race([
+      resolveCrests(teams, {
+        allowTheSportsDb: opts?.allowTheSportsDb,
+        maxLookups,
+      }),
+      new Promise<Map<string, CrestResult>>((resolve) => {
+        timeoutHandle = setTimeout(() => resolve(new Map()), budgetMs);
+      }),
+    ]);
+  } catch {
+    return fixtures;
+  } finally {
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+  }
+
+  if (crests.size === 0) return fixtures;
+
+  let filled = 0;
+  const out = fixtures.map((fixture) => {
+    const homeUrl = fixture.home.logo ?? crests.get(fixture.home.name)?.url ?? null;
+    const awayUrl = fixture.away.logo ?? crests.get(fixture.away.name)?.url ?? null;
+    if ((!fixture.home.logo && homeUrl) || (!fixture.away.logo && awayUrl)) filled++;
+    if (homeUrl === fixture.home.logo && awayUrl === fixture.away.logo) return fixture;
+    return {
+      ...fixture,
+      home: { ...fixture.home, logo: homeUrl },
+      away: { ...fixture.away, logo: awayUrl },
+    };
+  });
+
+  console.info(`[Crests] Filled ${filled}/${missing.length} fixture(s) within a ${budgetMs}ms budget.`);
   return out;
 }
 

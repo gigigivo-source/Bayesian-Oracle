@@ -181,7 +181,8 @@ export function TeamBadge({
   name: string;
   size?: number;
 }) {
-  if (!logo) {
+  const [failedLogo, setFailedLogo] = useState<string | null>(null);
+  if (!logo || failedLogo === logo) {
     const initials = name
       .split(/\s+/)
       .slice(0, 2)
@@ -205,6 +206,7 @@ export function TeamBadge({
       height={size}
       className="object-contain"
       unoptimized
+      onError={() => setFailedLogo(logo)}
     />
   );
 }

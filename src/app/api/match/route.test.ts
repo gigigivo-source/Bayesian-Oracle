@@ -246,6 +246,78 @@ describe("POST /api/match ranking mode isolation", () => {
     expect(init?.next).toEqual({ revalidate: 300 });
   });
 
+  it("returns Odds API prices for the selected match so the UI can render them", async () => {
+    const preFixture = {
+      ...fixture(),
+      date: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+      state: "pre" as const,
+    };
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(noEvidencePrediction());
+    mocks.fetchTheOddsApiBookPrices.mockResolvedValue([
+      { bookmaker: "Pinnacle", home: 2.0, draw: 3.6, away: 4.4 },
+      { bookmaker: "Betfair", home: 1.8, draw: 3.4, away: 4.5 },
+    ]);
+
+    const response = await POST(new Request("http://localhost/api/match?ranking=A", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fixture: preFixture }),
+    }));
+    const body = await response.json() as {
+      bookOdds: { provider: string; homeML?: number; drawML?: number; awayML?: number } | null;
+      multiBookOdds: Array<{ bookmaker: string; homeOdds: number; drawOdds: number; awayOdds: number }>;
+    };
+
+    expect(response.status).toBe(200);
+    expect(mocks.fetchTheOddsApiBookPrices).toHaveBeenCalledWith(
+      "eng.1", "Home FC", "Away FC", preFixture.date,
+    );
+    expect(body.bookOdds).toEqual({
+      provider: "Pinnacle",
+      homeML: 100,
+      drawML: 260,
+      awayML: 340,
+    });
+    expect(body.multiBookOdds).toEqual([
+      { bookmaker: "Pinnacle", homeOdds: 2.0, drawOdds: 3.6, awayOdds: 4.4 },
+      { bookmaker: "Betfair", homeOdds: 1.8, drawOdds: 3.4, awayOdds: 4.5 },
+    ]);
+  });
+
+  it("uses the global-search competition slug for stats and odds providers", async () => {
+    const globalFixture = {
+      ...fixture(),
+      leagueSlug: "all",
+      competitionSlug: "eng.1",
+      date: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+      state: "pre" as const,
+    };
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(noEvidencePrediction());
+    mocks.fetchTheOddsApiBookPrices.mockResolvedValue([
+      { bookmaker: "Pinnacle", home: 2, draw: 3.5, away: 4.6 },
+    ]);
+
+    const response = await POST(new Request("http://localhost/api/match?ranking=A", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fixture: globalFixture }),
+    }));
+    const body = await response.json() as { fixture: FixtureLite };
+
+    expect(response.status).toBe(200);
+    expect(mocks.fetchScoreboard).toHaveBeenCalledWith("all", expect.any(String));
+    expect(mocks.fetchSummary).toHaveBeenCalledWith("all", globalFixture.id);
+    expect(mocks.fetchTheOddsApiBookPrices).toHaveBeenCalledWith(
+      "eng.1", "Home FC", "Away FC", globalFixture.date,
+    );
+    expect(mocks.loadRealEngineInputs).toHaveBeenCalledWith(
+      expect.objectContaining({ leagueSlug: "eng.1", competitionSlug: "eng.1" }),
+      undefined,
+      { forceRefresh: false },
+    );
+    expect(body.fixture.leagueSlug).toBe("eng.1");
+  });
+
   it("keeps concurrent A/B requests isolated from the process-wide fallback mode", async () => {
     const observed: Array<{ mode: string; ambientMode: string | undefined }> = [];
     let started = 0;

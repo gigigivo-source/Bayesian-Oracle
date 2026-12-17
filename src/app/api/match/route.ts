@@ -15,6 +15,7 @@ import { canCapturePreMatchForecast } from "@/lib/performance/provenance";
 import { captureRankingForecast } from "@/lib/performance/forecastCapture";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { LEAGUE_MAP } from "@/lib/leagues";
+import { canonicalLeagueSlug } from "@/lib/leaguePriority";
 import { fetchTheOddsApiBookPrices } from "@/lib/theOddsApiMarket";
 import type { MarketBookPrice } from "@/lib/market-odds";
 import { withoutUnsupportedDoubleChance } from "@/lib/engine/unsupportedMarkets";
@@ -389,6 +390,7 @@ async function persistAndEvaluate(
 async function enrichBookmakerOdds(
   fixture: FixtureLite,
   summary: MatchSummaryLite,
+  espnLeagueSlug = fixture.leagueSlug,
 ): Promise<{
   bookOdds: BookmakerOdds | null;
   multiBookOdds: Array<{ bookmaker: string; homeOdds: number; drawOdds: number; awayOdds: number }>;
@@ -411,7 +413,7 @@ async function enrichBookmakerOdds(
   // ── Bookmaker odds — layer 2: ESPN pickcenter (richer, line history) ─────────
   try {
     const raw = await fetchEspnJsonWithTimeout<EspnSummaryWithPickcenter>(
-      `${ESPN_BASE}/${fixture.leagueSlug}/summary?event=${fixture.id}`,
+      `${ESPN_BASE}/${espnLeagueSlug}/summary?event=${fixture.id}`,
       { next: { revalidate: 300 } },
     );
     const pc  = raw?.pickcenter?.[0];
@@ -1044,38 +1046,48 @@ async function handlePost(req: Request): Promise<Response> {
   if (!fixture?.id || !fixture?.leagueSlug || !fixture?.home || !fixture?.away) {
     return Response.json({ error: "Missing fixture data." }, { status: 400 });
   }
-  // Fixtures discovered through ESPN's comprehensive global scoreboard carry
-  // the special `all` slug. ESPN supports it for summary/boxscore requests, so
-  // accept it even though it is not a browsable league in our local catalog.
+  // Oracle Search discovers fixtures through ESPN's global `all` scoreboard.
+  // Keep that slug for ESPN event-summary/boxscore lookups, but use the known
+  // competition slug for source coverage, model anchors, and bookmaker markets.
+  const espnLeagueSlug = fixture.leagueSlug;
+  if (fixture.leagueSlug === "all" && fixture.competitionSlug) {
+    const competitionSlug = canonicalLeagueSlug(fixture.competitionSlug);
+    if (LEAGUE_MAP[competitionSlug]) fixture = { ...fixture, leagueSlug: competitionSlug };
+  }
+  const sourceLeagueSlug = fixture.leagueSlug;
+
+  // Fixtures with an unresolved `all` slug are still valid ESPN events; retain
+  // the existing ESPN fallback rather than rejecting a match we can identify.
   if (fixture.leagueSlug !== "all" && !LEAGUE_MAP[fixture.leagueSlug]) {
     return Response.json({ error: "Unknown league." }, { status: 400 });
   }
 
   // The request fixture is client-supplied, so do not trust its `state` for
   // performance provenance. A pre-match snapshot is eligible only when ESPN's
-  // own scoreboard confirms the same event is still upcoming.
+  // own global/league scoreboard confirms the same event is still upcoming.
   let allowPreMatchCapture = false;
   if (canCapturePreMatchForecast(fixture.state, fixture.date)) {
     const day = fixture.date.slice(0, 10).replace(/-/g, "");
-    const scheduled = await fetchScoreboard(fixture.leagueSlug, day);
-    const canonicalFixture = scheduled.find((candidate) => candidate.id === fixture.id);
-    if (canonicalFixture) {
-      fixture = canonicalFixture;
+    const scheduled = await fetchScoreboard(espnLeagueSlug, day);
+    const scheduledFixture = scheduled.find((candidate) => candidate.id === fixture.id);
+    if (scheduledFixture) {
+      fixture = { ...scheduledFixture, leagueSlug: sourceLeagueSlug };
       allowPreMatchCapture = canCapturePreMatchForecast(fixture.state, fixture.date);
     }
   }
 
-  const summary = await fetchSummary(fixture.leagueSlug, fixture.id);
+  const summary = await fetchSummary(espnLeagueSlug, fixture.id);
 
   // For LIVE matches, fetch current in-play stats so the engine can calibrate
-  // against live reality
+  // against live reality.
   let liveStats: Record<string, number> | null = null;
   if (fixture.state === "in") {
-    liveStats = await fetchBoxscore(fixture.leagueSlug, fixture.id);
+    liveStats = await fetchBoxscore(espnLeagueSlug, fixture.id);
   }
 
-  // Bookmaker odds are ranking-independent — fetched once and shared.
-  const { bookOdds, multiBookOdds } = await enrichBookmakerOdds(fixture, summary);
+  // Bookmaker odds are ranking-independent — fetched once and shared. ESPN
+  // keeps the global slug; the Odds API receives the canonical competition.
+  const { bookOdds, multiBookOdds } = await enrichBookmakerOdds(fixture, summary, espnLeagueSlug);
 
   // ── Run the engine for one (single mode) or four (all) ranking modes ────────
   const modes: RankingMode[] = isAll ? ['A', 'B', 'C', 'D'] : [rankingMode];

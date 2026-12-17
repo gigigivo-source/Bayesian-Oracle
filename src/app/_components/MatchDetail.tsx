@@ -815,6 +815,8 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const activePayload: RankingPayload | null = cached?.rankings[selectedMode] ?? null;
   const result = activePayload?.prediction ?? null;
   const summary = cached?.summary ?? null;
+  const bookmakerOdds = cached?.bookOdds ?? summary?.odds ?? fixture.odds ?? null;
+  const multiBookOdds = cached?.multiBookOdds ?? [];
   const valueBets = activePayload?.valueBets ?? [];
   const boxscore = activePayload?.boxscore ?? null;
   const hasFinalFixtureScore =
@@ -1071,13 +1073,20 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
 
             {/* Odds and form panels */}
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-              <Section title="Live Bookmaker Feed" subtitle={summary?.odds?.provider ?? "Statistical Model"}>
-                {summary?.odds ? (
-                  <OddsView odds={summary.odds} home={fixture.home.abbrev} away={fixture.away.abbrev} />
-                ) : fixture.odds ? (
-                  <OddsView odds={fixture.odds} home={fixture.home.abbrev} away={fixture.away.abbrev} />
+              <Section
+                title="Live Bookmaker Feed"
+                subtitle={bookmakerOdds?.provider ?? (bookmakerOdds
+                  ? "Bookmaker odds"
+                  : multiBookOdds.length > 0
+                    ? "The Odds API · decimal prices"
+                    : "No bookmaker quote returned")}
+              >
+                {bookmakerOdds ? (
+                  <OddsView odds={bookmakerOdds} home={fixture.home.abbrev} away={fixture.away.abbrev} />
+                ) : multiBookOdds.length > 0 ? (
+                  <MultiBookOddsView quotes={multiBookOdds} home={fixture.home.abbrev} away={fixture.away.abbrev} />
                 ) : (
-                  <p className="text-sm text-slate-500">Pure statistical model mode active.</p>
+                  <p className="text-sm text-slate-500">No bookmaker odds were returned for this fixture.</p>
                 )}
               </Section>
               <FormPanel title={fixture.home.name} form={summary?.homeForm ?? null} />
@@ -1924,8 +1933,15 @@ function Empty() {
   return <p className="text-sm text-slate-500">No markets met these strict thresholds for this fixture.</p>;
 }
 
-function OddsView({ odds, home, away }: { odds: FixtureLite["odds"]; home: string; away: string }) {
-  if (!odds) return null;
+type OddsDisplay = {
+  details?: string | null;
+  overUnder?: number | null;
+  homeML?: number | null;
+  drawML?: number | null;
+  awayML?: number | null;
+};
+
+function OddsView({ odds, home, away }: { odds: OddsDisplay; home: string; away: string }) {
   return (
     <div className="space-y-2 text-sm font-mono">
       {odds.details ? (
@@ -1945,6 +1961,46 @@ function OddsView({ odds, home, away }: { odds: FixtureLite["odds"]; home: strin
         <MlBox label="Draw" ml={odds.drawML} />
         <MlBox label={away} ml={odds.awayML} />
       </div>
+    </div>
+  );
+}
+
+function MultiBookOddsView({
+  quotes,
+  home,
+  away,
+}: {
+  quotes: MatchAllRankingsResponse["multiBookOdds"];
+  home: string;
+  away: string;
+}) {
+  const formatDecimal = (value: number) =>
+    Number.isFinite(value) && value > 1 ? value.toFixed(2) : "—";
+
+  return (
+    <div className="space-y-2">
+      <div className="text-right font-mono text-[9px] uppercase tracking-wide text-slate-500">
+        Decimal odds
+      </div>
+      {quotes.map((quote) => (
+        <div key={quote.bookmaker} className="rounded-md border border-slate-700 p-2">
+          <div className="mb-2 font-mono text-xs font-bold text-slate-200">{quote.bookmaker}</div>
+          <div className="grid grid-cols-3 gap-2 text-center">
+            {[
+              [home, quote.homeOdds],
+              ["Draw", quote.drawOdds],
+              [away, quote.awayOdds],
+            ].map(([label, value]) => (
+              <div key={label} className="rounded border border-slate-700/80 px-1 py-1.5">
+                <div className="truncate font-sans text-[9px] uppercase text-slate-400">{label}</div>
+                <div className="font-mono text-sm font-bold text-slate-100">
+                  {formatDecimal(value as number)}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
     </div>
   );
 }

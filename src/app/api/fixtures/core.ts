@@ -45,7 +45,7 @@ import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
 import { resilientJson, isHostSkippedForLatency } from "@/lib/httpClient";
 import { rankProviders, recordProviderFailure, recordProviderSuccess } from "@/lib/providerScore";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
-import { resolveCrests } from "@/lib/crests";
+import { attachFixtureCrests as attachCrests } from "@/lib/crests";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -1542,67 +1542,6 @@ async function attachStatsToFixtures(
     logStatsLine(fx, stats);
     return { ...fx, stats };
   });
-}
-
-/**
- * Fill in `home.logo` / `away.logo` for fixtures whose source supplied none.
- *
- * openfootball — the source that keeps this feed alive when ESPN is blocked or
- * slow — carries no imagery at all, so every one of its fixtures rendered with
- * a null crest. This resolves them through src/lib/crests.ts, which prefers
- * sources that cost nothing per team.
- *
- * Bounded twice on purpose: a wall-clock ceiling and a cap on TheSportsDB
- * lookups. A slow crest lookup must degrade to "some crests missing", never to
- * "the fixtures page took 101 seconds". The caches make each later request more
- * complete without ever making one request slower.
- */
-const CREST_BUDGET_MS = Number(process.env.FIXTURES_CREST_BUDGET_MS ?? 4_000);
-const CREST_MAX_LOOKUPS = Number(process.env.FIXTURES_CREST_MAX_LOOKUPS ?? 6);
-
-async function attachCrests(fixtures: FixtureLite[]): Promise<FixtureLite[]> {
-  const missing = fixtures.filter((fx) => !fx.home.logo || !fx.away.logo);
-  if (missing.length === 0) return fixtures;
-
-  const teams: Array<{ name: string; leagueSlug: string | null }> = [];
-  for (const fx of missing) {
-    if (!fx.home.logo) teams.push({ name: fx.home.name, leagueSlug: fx.leagueSlug });
-    if (!fx.away.logo) teams.push({ name: fx.away.name, leagueSlug: fx.leagueSlug });
-  }
-
-  const startedAt = Date.now();
-  let crests: Map<string, { url: string | null; source: string }>;
-  try {
-    crests = await Promise.race([
-      resolveCrests(teams, { maxLookups: CREST_MAX_LOOKUPS }),
-      new Promise<Map<string, { url: string | null; source: string }>>((resolve) =>
-        setTimeout(() => resolve(new Map()), CREST_BUDGET_MS),
-      ),
-    ]);
-  } catch {
-    return fixtures;
-  }
-
-  if (crests.size === 0) return fixtures;
-
-  let filled = 0;
-  const out = fixtures.map((fx) => {
-    const homeUrl = fx.home.logo ?? crests.get(fx.home.name)?.url ?? null;
-    const awayUrl = fx.away.logo ?? crests.get(fx.away.name)?.url ?? null;
-    if ((!fx.home.logo && homeUrl) || (!fx.away.logo && awayUrl)) filled++;
-    if (homeUrl === fx.home.logo && awayUrl === fx.away.logo) return fx;
-    return {
-      ...fx,
-      home: { ...fx.home, logo: homeUrl },
-      away: { ...fx.away, logo: awayUrl },
-    };
-  });
-
-  console.log(
-    `[Fixtures] Crests: filled ${filled}/${missing.length} fixture(s) in ${Date.now() - startedAt}ms ` +
-      `(${teams.length} team slot(s), ${crests.size} resolved)`,
-  );
-  return out;
 }
 
 // ─── Stats diagnostics ───────────────────────────────────────────────────────
