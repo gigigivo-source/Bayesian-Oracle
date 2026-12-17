@@ -248,11 +248,8 @@ export interface OracleStatsLookupProvenance {
   fieldPendingSources?: Partial<Record<string, string[]>>;
   fieldReasons?: Partial<Record<string, string>>;
   /** Raw canonical observations and per-field lifecycle for the UI evidence panel. */
-  /** Lifecycle attached to the stats snapshot currently displayed (may itself be cached). */
   fieldLifecycle?: CanonicalFixtureFieldStates;
   fromCache?: boolean;
-  /** True only when Refresh All is displaying a prior cache while its own lookup is deferred or empty. */
-  fallbackFromCache?: boolean;
 }
 
 export interface TeamProfileLookupProvenance {

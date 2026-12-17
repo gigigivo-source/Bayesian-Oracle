@@ -274,13 +274,9 @@ function LifecycleRow({ metric, state }: { metric: CanonicalMetricKey; state: Fi
 export function OracleFieldLifecyclePanel({
   fields,
   className = "",
-  cachedSnapshot = false,
-  refreshStatus,
 }: {
   fields?: CanonicalFixtureFieldStates | null;
   className?: string;
-  cachedSnapshot?: boolean;
-  refreshStatus?: string;
 }) {
   const rows = CANONICAL_METRIC_KEYS.flatMap((metric) => {
     const state = fields?.[metric] as FieldLifecycleState | undefined;
@@ -294,14 +290,8 @@ export function OracleFieldLifecyclePanel({
       className={`rounded-xl border border-slate-700/80 bg-slate-900/70 p-3 ${className}`.trim()}
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-          Canonical stats source lifecycle{cachedSnapshot ? " · cached snapshot" : ""}
-        </h3>
-        <span className="text-[9px] font-mono text-slate-500">
-          {cachedSnapshot && refreshStatus
-            ? `Cached field trace · latest refresh ${refreshStatus}`
-            : cachedSnapshot ? "Cached source values and original field lifecycle" : "Source values and availability by metric"}
-        </span>
+        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">Canonical stats source lifecycle</h3>
+        <span className="text-[9px] font-mono text-slate-500">Source values and availability by metric</span>
       </div>
       {rows.length ? (
         <ul className="grid gap-2 sm:grid-cols-2">

@@ -15,12 +15,7 @@ import {
   type RankingMode,
 } from "./selector";
 import { round } from "./stats";
-import {
-  fetchOracleStats,
-  peekOracleStats,
-  ORACLE_TEAM_METRIC_FIELDS,
-  type OracleStatsFetchResult,
-} from "../data/oracleStatsService";
+import { fetchOracleStats, ORACLE_TEAM_METRIC_FIELDS, type OracleStatsFetchResult } from "../data/oracleStatsService";
 import type { CanonicalMatchStats, MatchStatsQuery } from "../data/types";
 import type {
   AgentSignal,
@@ -326,48 +321,6 @@ async function fetchTeamProfilesWithBudget(
   };
 }
 
-const NON_SOURCE_CANONICAL_LABELS = new Set([
-  "unknown",
-  "synthetic",
-  "model",
-  "model estimate",
-  "league average",
-  "anchor",
-]);
-
-function canonicalStatsSourceNames(stats: CanonicalMatchStats | null): string[] {
-  if (!stats) return [];
-  return [...new Set([
-    ...(stats.metadata.sources ?? []),
-    stats.metadata.source,
-    ...Object.values(stats.metadata.fieldSources?.home ?? {}),
-    ...Object.values(stats.metadata.fieldSources?.away ?? {}),
-  ].filter((source): source is string => {
-    if (typeof source !== "string" || !source.trim()) return false;
-    const normalized = source.trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
-    return !NON_SOURCE_CANONICAL_LABELS.has(normalized);
-  }))];
-}
-
-function hasSourcedCanonicalObservations(result: OracleStatsFetchResult | null | undefined): result is OracleStatsFetchResult {
-  const stats = result?.stats;
-  if (!stats || canonicalStatsSourceNames(stats).length === 0) return false;
-  return ([stats.home, stats.away] as const).some((side) =>
-    Object.values(side).some((value) =>
-      (typeof value === "number" && Number.isFinite(value) && value >= 0) || typeof value === "boolean",
-    ),
-  );
-}
-
-function cachedStatsDescription(result: OracleStatsFetchResult): string {
-  const fetchedAt = result.stats?.metadata.fetchedAt;
-  const parsed = fetchedAt ? Date.parse(fetchedAt) : Number.NaN;
-  const timestamp = Number.isFinite(parsed) ? new Date(parsed).toISOString() : "the previous lookup";
-  const sources = canonicalStatsSourceNames(result.stats);
-  const sourceLabel = sources.length ? ` from ${sources.join(", ")}` : "";
-  return `Displaying the previously cached source-backed stats snapshot${sourceLabel}, retrieved ${timestamp}; these values are not fresh results from this refresh.`;
-}
-
 async function fetchCanonicalStatsWithBudget(
   fixture: FixtureLite,
   forceRefresh = false,
@@ -392,43 +345,27 @@ async function fetchCanonicalStatsWithBudget(
   if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
 
   if (outcome.kind === "deferred") {
-    const cached = forceRefresh ? peekOracleStats(query) : null;
-    const cachedFallback = hasSourcedCanonicalObservations(cached) ? cached : null;
-    const pendingReason = `Canonical source lookup exceeded the ${REAL_STATS_LOOKUP_BUDGET_MS} ms response budget; eligible providers may still be running. This response has no completed source trace; use Refresh All to start or join another lookup.`;
     return {
-      stats: cachedFallback?.stats ?? null,
+      stats: null,
       lookup: {
         status: "deferred",
-        reason: cachedFallback
-          ? `${pendingReason} ${cachedStatsDescription(cachedFallback)}`
-          : pendingReason,
+        reason: `Canonical source lookup exceeded the ${REAL_STATS_LOOKUP_BUDGET_MS} ms response budget; eligible providers may still be running. This response has no completed source trace; use Refresh All to start or join another lookup.`,
         sourcesAttempted: [],
-        sourcesContributed: canonicalStatsSourceNames(cachedFallback?.stats ?? null),
+        sourcesContributed: [],
         fieldStatuses: {},
-        ...(cachedFallback ? { fieldLifecycle: cachedFallback.lifecycle } : {}),
-        fromCache: Boolean(cachedFallback),
-        ...(cachedFallback ? { fallbackFromCache: true } : {}),
       },
     };
   }
   if (outcome.kind === "failed") {
     const detail = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
-    const cached = forceRefresh ? peekOracleStats(query) : null;
-    const cachedFallback = hasSourcedCanonicalObservations(cached) ? cached : null;
-    const failureReason = `Canonical stats orchestration failed before source exhaustion could be verified: ${detail}`;
     return {
-      stats: cachedFallback?.stats ?? null,
+      stats: null,
       lookup: {
         status: "deferred",
-        reason: cachedFallback
-          ? `${failureReason} ${cachedStatsDescription(cachedFallback)}`
-          : failureReason,
+        reason: `Canonical stats orchestration failed before source exhaustion could be verified: ${detail}`,
         sourcesAttempted: [],
-        sourcesContributed: canonicalStatsSourceNames(cachedFallback?.stats ?? null),
+        sourcesContributed: [],
         fieldStatuses: {},
-        ...(cachedFallback ? { fieldLifecycle: cachedFallback.lifecycle } : {}),
-        fromCache: Boolean(cachedFallback),
-        ...(cachedFallback ? { fallbackFromCache: true } : {}),
       },
     };
   }
@@ -466,13 +403,8 @@ async function fetchCanonicalStatsWithBudget(
       : ORACLE_TEAM_METRIC_FIELDS.every((field) => fieldStatuses[field] === "exhausted")
         ? "exhausted"
         : observed ? "partial" : "deferred";
-  const cached = forceRefresh && !hasSourcedCanonicalObservations(result)
-    ? peekOracleStats(query)
-    : null;
-  const cachedFallback = hasSourcedCanonicalObservations(cached) ? cached : null;
-  const displayedResult = cachedFallback ?? result;
-  const sourcesContributed = canonicalStatsSourceNames(displayedResult.stats);
-  const baseLookupReason = lookupStatus === "complete"
+  const sourcesContributed = result.stats?.metadata.sources ?? [];
+  const lookupReason = lookupStatus === "complete"
     ? null
     : lookupStatus === "partial"
       ? "Some canonical fields were sourced, but other requested metrics were missing after eligible provider attempts completed."
@@ -481,23 +413,19 @@ async function fetchCanonicalStatsWithBudget(
           ? "The canonical stats orchestrator failed or returned incomplete lifecycle state; source exhaustion could not be verified."
           : "Some canonical metrics still have unresolved, pending, or deadline-deferred provider attempts."
         : "All eligible canonical-stat source attempts completed; no usable canonical stats were returned.";
-  const lookupReason = cachedFallback
-    ? [baseLookupReason, cachedStatsDescription(cachedFallback)].filter(Boolean).join(" ")
-    : baseLookupReason;
 
   return {
-    stats: displayedResult.stats,
+    stats: result.stats,
     lookup: {
       status: lookupStatus,
       reason: lookupReason,
       sourcesAttempted: [...new Set(result.attempts.map((attempt) => attempt.source))],
-      sourcesContributed,
+      sourcesContributed: [...sourcesContributed],
       fieldStatuses,
       fieldPendingSources,
       fieldReasons,
-      fieldLifecycle: displayedResult.lifecycle,
-      fromCache: Boolean(cachedFallback) || result.from_cache,
-      ...(cachedFallback ? { fallbackFromCache: true } : {}),
+      fieldLifecycle: result.lifecycle,
+      fromCache: result.from_cache,
     },
   };
 }

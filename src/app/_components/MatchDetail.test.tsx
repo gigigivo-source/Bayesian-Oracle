@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DeepStatsVector } from "@/lib/engine/types";
-import {
-  cachedStatsFallbackNotice,
-  deepStatCellInfo,
-  hasPendingProviderEvidence,
-  monteCarloEvidenceNotice,
-  refreshOutcomeNotice,
-} from "./MatchDetail";
+import { deepStatCellInfo, hasPendingProviderEvidence, monteCarloEvidenceNotice } from "./MatchDetail";
 
 function statsWithHomeXgProvenance(
   basis: "model_estimate" | "provider_stat",
@@ -163,71 +157,6 @@ describe("MatchDetail deep-stat provenance labels", () => {
     expect(hasPendingProviderEvidence(pendingStats)).toBe(true);
     expect(hasPendingProviderEvidence(exhaustedStats)).toBe(false);
     expect(hasPendingProviderEvidence(undefined)).toBe(false);
-  });
-
-  it("keeps Refresh All deferred and explains the provider lookup that is still pending", () => {
-    const rankings = {
-      B: {
-        prediction: {
-          deepStats: {
-            provenance: {
-              status: "pending",
-              reason: "Some source work remains.",
-              statsLookup: { status: "exhausted", reason: "Canonical providers completed." },
-              teamProfileLookup: { status: "deferred", reason: "The team profile lookup is still running." },
-            },
-          },
-        },
-      },
-    } as unknown as Parameters<typeof refreshOutcomeNotice>[0];
-
-    expect(refreshOutcomeNotice(rankings)).toEqual({
-      status: "deferred",
-      reason: "The team profile lookup is still running. Some source work remains.",
-    });
-  });
-
-  it("surfaces an exhausted Refresh All when rankings use a cached source snapshot", () => {
-    const rankings = {
-      B: {
-        prediction: {
-          deepStats: {
-            provenance: {
-              status: "qualified",
-              reason: null,
-              statsLookup: {
-                status: "exhausted",
-                reason: "The latest lookup exhausted providers; displaying the previously cached source-backed snapshot.",
-                fallbackFromCache: true,
-              },
-            },
-          },
-        },
-      },
-    } as unknown as Parameters<typeof cachedStatsFallbackNotice>[0];
-
-    expect(cachedStatsFallbackNotice(rankings)).toEqual({
-      status: "exhausted",
-      reason: "The latest lookup exhausted providers; displaying the previously cached source-backed snapshot.",
-    });
-    const freshRankings = {
-      B: {
-        prediction: {
-          deepStats: {
-            provenance: {
-              status: "qualified",
-              reason: null,
-              statsLookup: {
-                status: "exhausted",
-                reason: "No cached fallback was used.",
-                fallbackFromCache: false,
-              },
-            },
-          },
-        },
-      },
-    } as unknown as Parameters<typeof cachedStatsFallbackNotice>[0];
-    expect(cachedStatsFallbackNotice(freshRankings)).toBeNull();
   });
 
   it("labels Monte Carlo as provisional while advanced-stat lookup is pending", () => {
