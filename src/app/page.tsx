@@ -8,10 +8,6 @@ import type { FixtureLite } from "@/lib/espn";
 import type { LeagueDef } from "@/lib/leagues";
 import { actualResultLabel, parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import {
-  compareFixturesByPriority,
-  compareLeaguePriority,
-} from "@/lib/leaguePriority";
-import {
   compareHomeFeedBlocks,
   compareHomeFeedFixtures,
   EUROPE_TOP_FIVE_ORDER,
@@ -479,13 +475,9 @@ function LivePage({ onSelect }: { onSelect: (fx: FixtureLite) => void }) {
       fetchLive()
         .then((data) => {
           if (cancelled) return;
-          // The API already applies this comparator. Sorting again is a cheap
-          // client-side safety net and keeps the contract explicit here too.
-          setLive(
-            [...(data.live ?? [])].sort((a, b) =>
-              compareFixturesByPriority(a, b, (fixture) => fixture.date),
-            ),
-          );
+          // The live endpoint uses the global league priority; this second sort
+          // applies the Home feed's pinned Big Five order to the visible cards.
+          setLive([...(data.live ?? [])].sort(compareHomeFeedFixtures));
           setLiveError(false);
           setLoading(false);
         })
@@ -509,7 +501,7 @@ function LivePage({ onSelect }: { onSelect: (fx: FixtureLite) => void }) {
         const upcoming = (data.featured ?? [])
           .flatMap((block) => block.upcoming ?? [])
           .slice(0, 8);
-        setRecent([...finished, ...upcoming].sort(compareLeaguePriority));
+        setRecent([...finished, ...upcoming].sort(compareHomeFeedFixtures));
       })
       .catch(() => undefined);
 

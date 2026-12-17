@@ -1,6 +1,7 @@
 import { fetchAllScoreboard } from "@/lib/espn";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
+import { compareHomeFeedFixtures } from "@/lib/homeFeedPriority";
 import { liveScoreboardDates, selectLiveFixtures } from "@/lib/liveFixtures";
 
 export const dynamic = "force-dynamic";
@@ -26,11 +27,9 @@ export async function GET() {
     );
   }
 
-  const live = selectLiveFixtures(fixtures).map((fixture) => {
-    // `soccer/all` supplies canonical event IDs but is not itself a supported
-    // league for stats providers. Use ESPN's season slug when available so the
-    // selected live fixture can pass the same league-coverage gates as a
-    // league-specific scoreboard fixture.
+  // Canonicalize global-search fixtures before the final sort; otherwise every
+  // row retains the shared `all` slug and the pinned league ranking is lost.
+  const competitionFixtures = fixtures.map((fixture) => {
     const seasonSlug = fixture.competitionSlug
       ? canonicalLeagueSlug(fixture.competitionSlug)
       : "";
@@ -38,6 +37,7 @@ export async function GET() {
       ? { ...fixture, leagueSlug: seasonSlug }
       : fixture;
   });
+  const live = selectLiveFixtures(competitionFixtures).sort(compareHomeFeedFixtures);
   return Response.json(
     {
       live,

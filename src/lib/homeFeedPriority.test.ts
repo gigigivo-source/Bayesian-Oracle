@@ -85,6 +85,21 @@ describe("Home Top Feed league tiers", () => {
     ]);
   });
 
+  it("pins Big Five fixtures in league order before kickoff sorting", () => {
+    const fixtures = [
+      { id: "ligue-1", leagueSlug: "fra.1", date: "2026-12-05T01:00:00Z" },
+      { id: "serie-a", leagueSlug: "ita.1", date: "2026-12-05T02:00:00Z" },
+      { id: "bundesliga", leagueSlug: "ger.1", date: "2026-12-05T03:00:00Z" },
+      { id: "laliga", leagueSlug: "esp.1", date: "2026-12-05T04:00:00Z" },
+      { id: "premier", leagueSlug: "eng.1", date: "2026-12-05T23:00:00Z" },
+      { id: "championship", leagueSlug: "eng.2", date: "2026-12-05T00:00:00Z" },
+    ];
+
+    expect([...fixtures].sort(compareHomeFeedFixtures).map(({ id }) => id)).toEqual([
+      "premier", "laliga", "bundesliga", "serie-a", "ligue-1", "championship",
+    ]);
+  });
+
   it("sorts More Leagues cards with the same tier and kickoff rules", () => {
     const fixtures = [
       { id: "unknown", leagueSlug: "unknown.99", date: "2026-12-05T01:00:00Z" },

@@ -237,7 +237,7 @@ describe("home feed hook order", () => {
     });
   });
 
-  it("renders the European top five first, then other leagues by tier and kickoff", async () => {
+  it("renders the European top five sections and league filters in the requested order", async () => {
     vi.resetModules();
     const { default: FreshHome } = await import("./page");
     const team = (name: string, side: "home" | "away") => ({
@@ -271,6 +271,9 @@ describe("home feed hook order", () => {
       block("uefa.europa", "Europa League", "2026-12-05T22:00:00Z"),
       block("eng.1", "Premier League", "2026-12-05T20:00:00Z"),
       block("esp.1", "LaLiga", "2026-12-05T18:00:00Z"),
+      block("ita.1", "Serie A", "2026-12-05T08:00:00Z"),
+      block("fra.1", "Ligue 1", "2026-12-05T06:00:00Z"),
+      block("ger.1", "Bundesliga", "2026-12-05T04:00:00Z"),
       block("eng.2", "Championship", "2026-12-05T10:00:00Z"),
       block("ned.1", "Eredivisie", "2026-12-05T12:00:00Z"),
       block("uefa.champions", "Champions League", "2026-12-05T09:00:00Z"),
@@ -292,6 +295,9 @@ describe("home feed hook order", () => {
     expect(sectionOrder).toEqual([
       "eng.1",
       "esp.1",
+      "ger.1",
+      "ita.1",
+      "fra.1",
       "uefa.champions",
       "eng.2",
       "uefa.europa.conf",
@@ -300,6 +306,11 @@ describe("home feed hook order", () => {
       "ned.1",
       "unknown.99",
     ]);
+    const topFiveLabels = ["Premier League", "LaLiga", "Bundesliga", "Serie A", "Ligue 1"];
+    const pillOrder = [...container.querySelectorAll("button")]
+      .map((button) => button.textContent?.trim() ?? "")
+      .filter((label) => topFiveLabels.includes(label));
+    expect(pillOrder.slice(0, 5)).toEqual(topFiveLabels);
 
     await act(async () => {
       root.unmount();
