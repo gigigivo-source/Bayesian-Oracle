@@ -346,6 +346,8 @@ export interface EngineResult {
   top3:              Market[];
   top5:              Market[];
   top10:             Market[];
+  /** Informational candidates from partial evidence; never a betting-qualified Top Pick tier. */
+  rankOnlyMarkets?:  Market[];
   safeMode:          Market[];
   ultraSafe:         Market[];
   rejected:          Market[];

@@ -103,6 +103,23 @@ describe("unsupported Double Chance markets", () => {
     expect(result.top10.every((item) => !isDoubleChanceMarket(item))).toBe(true);
   });
 
+  it("filters unsupported markets from the informational Rank-Only tier too", () => {
+    const original = prediction();
+    original.markets = [];
+    original.top1 = [];
+    original.top3 = [];
+    original.top5 = [];
+    original.top10 = [];
+    original.safeMode = [];
+    original.ultraSafe = [];
+    original.rejected = [];
+    original.rankOnlyMarkets = [market("Double Chance 1X"), market("Total Goals O/U 2.5", "Goals")];
+
+    const result = withoutUnsupportedDoubleChance(original);
+
+    expect(result.rankOnlyMarkets?.map((item) => item.name)).toEqual(["Total Goals O/U 2.5"]);
+  });
+
   it("returns the original prediction unchanged when no tier contains DC", () => {
     const original = prediction();
     original.markets = original.markets.filter((item) => !isDoubleChanceMarket(item));

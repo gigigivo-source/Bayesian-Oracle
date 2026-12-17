@@ -76,6 +76,15 @@ const CACHE_TTL_MS = 2 * 60 * 60_000;
 const DEFAULT_INITIAL_DEADLINE_MS = 3_000;
 const MAX_CACHE_ENTRIES = 500;
 
+/** A partial observation is cacheable only after every requested field settles. */
+export function hasIncompleteOracleStatsLifecycle(lifecycle: CanonicalFixtureFieldStates): boolean {
+  return ORACLE_TEAM_METRIC_FIELDS.some((field) => {
+    const state = lifecycle[field];
+    if (!state || state.status === "deferred" || state.status === "unresolved") return true;
+    return "pending_source_names" in state && state.pending_source_names.length > 0;
+  });
+}
+
 const METRIC_TO_STAT_FIELD: Partial<Record<CanonicalMetricKey, StatKey>> = {
   team_xG: "xg",
   team_xGA: "xga",
@@ -999,7 +1008,11 @@ async function runOracleStatsAsk(
     from_cache: false,
   };
 
-  if (result.stats && injectedAdapters === undefined) {
+  if (
+    result.stats &&
+    injectedAdapters === undefined &&
+    !hasIncompleteOracleStatsLifecycle(result.lifecycle)
+  ) {
     resultCache.set(cacheKey, {
       result: cloneResult(result, false),
       expires_at: Date.now() + CACHE_TTL_MS,

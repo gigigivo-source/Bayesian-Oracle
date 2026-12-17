@@ -475,8 +475,11 @@ export async function loadRealEngineInputs(
   };
 }
 
-/** Real-data + mesh profiles (async — used by live single-match route). */
-function withholdUnusablePrediction(result: EngineResult): EngineResult {
+/** Strip betting tiers while keeping an explicitly separate partial-evidence ranking, when permitted. */
+function withholdUnavailablePrediction(
+  result: EngineResult,
+  rankOnlyMarkets: Market[] = [],
+): EngineResult {
   const reason = result.deepStats?.provenance?.reason ??
     "No usable source-backed evidence remains; model-only predictions are withheld.";
   return {
@@ -488,6 +491,7 @@ function withholdUnusablePrediction(result: EngineResult): EngineResult {
     top3: [],
     top5: [],
     top10: [],
+    rankOnlyMarkets,
     safeMode: [],
     ultraSafe: [],
     rejected: [],
@@ -523,13 +527,34 @@ export async function runEngineFromRealWithProfiles(
       inputs.statsLookup.status === "deferred" ? inputs.statsLookup.reason : null,
       inputs.teamProfileLookup.status === "deferred" ? inputs.teamProfileLookup.reason : null,
     ].filter((reason): reason is string => Boolean(reason));
-    if (!result.deepStats.provenance.hasUsableEvidence && pendingReasons.length > 0) {
-      result.deepStats.provenance.status = "pending";
-      result.deepStats.provenance.reason = pendingReasons.join(" ");
+    const provenance = result.deepStats.provenance;
+    const pendingLookup = pendingReasons.length > 0;
+
+    if (pendingLookup) {
+      // Lookup lifecycle is an overall prediction state, independent of whether
+      // partial or already-qualified evidence can support a separate display.
+      provenance.status = "pending";
+      provenance.reason = [
+        ...pendingReasons,
+        provenance.advancedEvidence.qualified
+          ? "Advanced evidence already meets the betting threshold; qualified picks remain available while eligible provider lookups are pending."
+          : provenance.hasUsableEvidence
+            ? "Partial source-backed evidence is available; only a separate Rank-Only display is permitted until eligible provider lookups complete."
+            : "Predictions are withheld until eligible provider lookups complete.",
+      ].join(" ");
+
+      if (!provenance.advancedEvidence.qualified) {
+        const rankOnlyMarkets = provenance.hasUsableEvidence
+          ? result.top10.length > 0
+            ? result.top10.slice()
+            : rankByHit(result.markets.filter((market) => !market.rejected), 10)
+          : [];
+        return withholdUnavailablePrediction(result, rankOnlyMarkets);
+      }
     }
   }
   if (!result.deepStats?.provenance?.hasUsableEvidence) {
-    return withholdUnusablePrediction(result);
+    return withholdUnavailablePrediction(result);
   }
 
   // In-play re-calibration — lock markets already decided mid-match

@@ -141,6 +141,38 @@ function noEvidencePrediction(): EngineResult {
   };
 }
 
+function pendingPredictionWithMarkets(): EngineResult {
+  const prediction = noEvidencePrediction();
+  const provenance = prediction.deepStats?.provenance;
+  if (!provenance) throw new Error("Expected test prediction provenance.");
+  provenance.hasUsableEvidence = true;
+  provenance.dataQuality = "Mixed";
+  provenance.status = "pending";
+  provenance.reason = "Eligible canonical providers remain pending.";
+  provenance.statsLookup = {
+    status: "deferred",
+    reason: "Provider search exceeded its response budget.",
+    sourcesAttempted: ["StatsBomb"],
+    sourcesContributed: [],
+    fieldStatuses: { team_xG: "deferred" },
+  };
+  const market = {
+    id: "pending-market",
+    name: "Model-generated market",
+    selection: "Over",
+    hitRate: 0.62,
+  } as unknown as EngineResult["markets"][number];
+  prediction.lambdas = { "λ Home Goals": 1.6 };
+  prediction.markets = [market];
+  prediction.top1 = [market];
+  prediction.top3 = [market];
+  prediction.top5 = [market];
+  prediction.top10 = [market];
+  prediction.totalMarkets = 1;
+  prediction.qualifiedMarkets = 1;
+  return prediction;
+}
+
 function requestForMode(mode: "A" | "B"): Request {
   return new Request(`http://localhost/api/match?ranking=${mode}`, {
     method: "POST",
@@ -214,5 +246,45 @@ describe("POST /api/match ranking mode isolation", () => {
       { mode: "B", ambientMode: "D" },
     ]));
     expect(process.env.RANKING_MODE).toBe("D");
+  });
+
+  it("withholds rank-only markets and Monte Carlo output while source lookup is pending", async () => {
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(pendingPredictionWithMarkets());
+
+    const response = await POST(requestForMode("A"));
+    const body = await response.json() as {
+      prediction: EngineResult & { monteCarlo?: unknown };
+      monteCarlo: unknown;
+      valueBets: unknown[];
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.prediction.deepStats?.provenance?.hasUsableEvidence).toBe(true);
+    expect(body.prediction.deepStats?.provenance?.status).toBe("pending");
+    expect(body.prediction.markets).toEqual([]);
+    expect(body.prediction.top1).toEqual([]);
+    expect(body.prediction.lambdas).toEqual({});
+    expect(body.prediction.rankOnlyMarkets?.map((candidate) => candidate.id)).toEqual(["pending-market"]);
+    expect(body.prediction.monteCarlo).toBeUndefined();
+    expect(body.monteCarlo).toBeNull();
+    expect(body.valueBets).toEqual([]);
+  });
+
+  it("keeps qualified Top Picks visible while the overall lookup state remains pending", async () => {
+    const prediction = pendingPredictionWithMarkets();
+    const provenance = prediction.deepStats?.provenance;
+    if (!provenance) throw new Error("Expected test prediction provenance.");
+    provenance.advancedEvidence.qualified = true;
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(prediction);
+
+    const response = await POST(requestForMode("A"));
+    const body = await response.json() as { prediction: EngineResult };
+
+    expect(response.status).toBe(200);
+    expect(body.prediction.deepStats?.provenance?.status).toBe("pending");
+    expect(body.prediction.markets).toHaveLength(1);
+    expect(body.prediction.top1).toHaveLength(1);
+    expect(body.prediction.lambdas).toEqual({ "λ Home Goals": 1.6 });
+    expect(body.prediction.rankOnlyMarkets).toBeUndefined();
   });
 });

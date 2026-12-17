@@ -179,17 +179,35 @@ function runEngineForMode(
 }
 
 function withholdModelOnlyPicks(prediction: EngineResult): EngineResult {
-  if (prediction.deepStats?.provenance?.hasUsableEvidence) return prediction;
-  const reason = prediction.deepStats?.provenance?.reason ??
+  const provenance = prediction.deepStats?.provenance;
+  // Advanced-source evidence is the only gate for betting-qualified Top Picks.
+  // A pending lookup may coexist with qualified evidence; keep those picks, but
+  // leave overall status pending. Partial evidence gets a separate rank-only
+  // display and is never passed through the Top Pick tiers.
+  if (provenance?.hasUsableEvidence && provenance.advancedEvidence.qualified) return prediction;
+
+  const reason = provenance?.reason ??
     "No usable source-backed inputs were available; model-only picks are withheld.";
+  const rankOnlyMarkets = provenance?.hasUsableEvidence
+    ? prediction.rankOnlyMarkets?.length
+      ? prediction.rankOnlyMarkets
+      : prediction.top10.length > 0
+        ? prediction.top10
+        : [...prediction.markets]
+            .filter((market) => !market.rejected && Number.isFinite(market.hitRate))
+            .sort((a, b) => b.hitRate - a.hitRate || a.name.localeCompare(b.name))
+            .slice(0, 10)
+    : [];
   return {
     ...prediction,
+    lambdas: provenance?.status === "pending" || !provenance?.hasUsableEvidence ? {} : prediction.lambdas,
     scoreGrid: undefined,
     markets: [],
     top1: [],
     top3: [],
     top5: [],
     top10: [],
+    rankOnlyMarkets,
     safeMode: [],
     ultraSafe: [],
     rejected: [],
@@ -213,8 +231,14 @@ async function persistAndEvaluate(
   valueBets: ValueBet[] = [],
   allowPreMatchCapture = false,
 ): Promise<{ boxscore: Record<string, number> | null; forecastSnapshotId: number | null }> {
-  // Never persist or settle a model-only ranking as if it were a sourced pick.
-  if (!prediction.deepStats?.provenance?.hasUsableEvidence) {
+  // Persist/evaluate only a betting-qualified result with a settled lookup.
+  // Rank-Only candidates are informational and never become tracked Top Picks.
+  const provenance = prediction.deepStats?.provenance;
+  if (
+    !provenance?.hasUsableEvidence ||
+    !provenance.advancedEvidence.qualified ||
+    provenance.status === "pending"
+  ) {
     return { boxscore: null, forecastSnapshotId: null };
   }
   // Finished requests still evaluate the displayed prediction, but must never
@@ -888,9 +912,9 @@ function enrichPredictionWithMonteCarlo(
   const dataQuality: PredictionDataQuality = provenance?.dataQuality ??
     (prediction.match?.fallbackMode === true || completeness < 45 ? "Synthetic" : "Mixed");
 
-  // No source-backed evidence means no numerical forecast is exposed. The
-  // response carries an explicit N/A/pending status via deepStats.provenance.
-  if (!provenance?.hasUsableEvidence) {
+  // Model-only or still-pending evidence means no numerical forecast is exposed.
+  // The response carries an explicit N/A/pending status via deepStats.provenance.
+  if (!provenance?.hasUsableEvidence || provenance.status === "pending") {
     return { ...prediction, dataQuality, top10Criteria };
   }
 
