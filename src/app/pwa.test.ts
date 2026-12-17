@@ -132,11 +132,26 @@ describe("manifest — Chrome installability contract", () => {
     expect(source).toContain("response.status === 200");
   });
 
-  it("prunes stale cache versions on activate", async () => {
+  it("bumps the cache namespace so this deploy evicts older client bundles", async () => {
     const { readFileSync } = await import("node:fs");
     const source = readFileSync(join(ROOT, "public", "sw.js"), "utf8");
-    // Mixing two builds in one cache is the classic half-updated white screen.
+    const version = source.match(/const VERSION = "oracle-pwa-v(\d+)"/)?.[1];
+
+    // v4 flushes v3 cached markup and chunks from before the Home-feed reorder.
+    expect(Number(version)).toBeGreaterThanOrEqual(4);
     expect(source).toContain("caches.delete");
+  });
+
+  it("reloads already-open clients when the service worker takes control after an update", async () => {
+    const { readFileSync } = await import("node:fs");
+    const source = readFileSync(
+      join(ROOT, "src", "app", "v4-predictor", "_components", "useServiceWorker.ts"),
+      "utf8",
+    );
+
+    expect(source).toContain('register("/sw.js", { updateViaCache: "none" })');
+    expect(source).toContain('addEventListener("controllerchange", reloadAfterWorkerUpdate)');
+    expect(source).toContain("window.location.reload()");
   });
 });
 

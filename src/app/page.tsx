@@ -397,6 +397,8 @@ export default function Home() {
               {TOP_LEAGUE_PILLS.map((lg) => (
                 <button
                   key={lg.slug}
+                  data-home-league-pill
+                  data-league-slug={lg.slug}
                   onClick={() => {
                     setSelectedLeagueSlug(lg.slug);
                     const el = document.getElementById(`league-sec-${lg.slug}`);

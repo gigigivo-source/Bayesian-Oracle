@@ -17,6 +17,10 @@ export interface InstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 }
 
+// Both the root PwaBridge and the Home install banner use this hook. Share the
+// update-reload guard so a single controllerchange cannot trigger two reloads.
+let serviceWorkerUpdateReloadStarted = false;
+
 /**
  * Registers `/sw.js` and returns whether the app is currently running
  * standalone (installed to the home screen).
@@ -39,11 +43,26 @@ export function useServiceWorker(): { standalone: boolean } {
     if (process.env.NODE_ENV !== "production") return;
     if (!("serviceWorker" in navigator)) return;
 
-    // A rejected registration is not fatal — the app still works, it just
-    // won't be installable. Log rather than throw.
-    navigator.serviceWorker.register("/sw.js").catch((error) => {
+    const serviceWorker = navigator.serviceWorker;
+    const wasAlreadyControlled = Boolean(serviceWorker.controller);
+    const reloadAfterWorkerUpdate = () => {
+      // A new worker can replace cached Next.js chunks while this document is
+      // still open. Reload only existing PWA clients; the first install already
+      // loaded its shell from the current deployment.
+      if (!wasAlreadyControlled || serviceWorkerUpdateReloadStarted) return;
+      serviceWorkerUpdateReloadStarted = true;
+      window.location.reload();
+    };
+    serviceWorker.addEventListener("controllerchange", reloadAfterWorkerUpdate);
+
+    // Do not let the HTTP cache delay discovering a new worker after deploy.
+    // Activation clears the old app shell, and controllerchange reloads any
+    // already-open page so its HTML and client bundle come from one build.
+    serviceWorker.register("/sw.js", { updateViaCache: "none" }).catch((error) => {
       console.warn("[pwa] service worker registration failed:", error);
     });
+
+    return () => serviceWorker.removeEventListener("controllerchange", reloadAfterWorkerUpdate);
   }, []);
 
   return { standalone };
