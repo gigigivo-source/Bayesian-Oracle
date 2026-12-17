@@ -127,6 +127,15 @@ function recordLatency(host: string, ms: number): void {
       );
     }
   }
+
+  // A caller that explicitly probes a host during its cooldown has fresh
+  // evidence. One response back inside budget is enough to close the slow
+  // circuit; a successful but still-slow response continues to honor it.
+  if (ms <= LATENCY_BUDGET_MS && entry.slowUntil > Date.now()) {
+    entry.slowUntil = 0;
+    entry.samples = [];
+    console.info(`[http] ${host} answered within the latency budget — slow circuit closed`);
+  }
   hostLatency.set(host, entry);
 }
 
@@ -334,6 +343,8 @@ export interface ResilientJsonOptions {
   totalTimeoutMs?: number;
   /** Cancel this caller's request without cancelling unrelated shared requests. */
   signal?: AbortSignal;
+  /** Make an explicit recovery attempt even while either host breaker is open. */
+  bypassHostBreaker?: boolean;
 }
 
 type FetchOpts = ResilientJsonOptions;
@@ -376,7 +387,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
   if (opts.signal?.aborted) return { kind: "cancelled", data: null };
   // A breaker-open host is not exhausted. It was skipped because prior
   // transport failures made it temporarily ineligible.
-  if (hostIsOpen(host) || slowHostIsOpen(host)) {
+  if (!opts.bypassHostBreaker && (hostIsOpen(host) || slowHostIsOpen(host))) {
     return { kind: "transport-error", data: null };
   }
 
