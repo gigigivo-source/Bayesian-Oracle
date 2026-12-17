@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import { useEffect, useMemo, useState, useCallback } from "react";
 import type {
   DeepStatsField,
   DeepStatsFieldProvenance,
@@ -21,7 +21,6 @@ import {
   TeamBadge,
 } from "./ui";
 import { EventIcon, IconTrophy, OutcomeBadge } from "./Icons";
-import { OracleFieldLifecyclePanel } from "./OracleFieldLifecyclePanel";
 import { CHIP, CHIP_OFF, CHIP_ON_AMBER, CHIP_ON_EMERALD, CHIP_ON_ROSE, OUTLINE_NEUTRAL } from "./design";
 
 function formatFixtureScore(fx: FixtureLite): string {
@@ -183,31 +182,6 @@ function dataQualityBadgeClass(quality: PredictionDataQuality): string {
     return "border-cyan-500/40 bg-cyan-500/15 text-cyan-300";
   }
   return "border-amber-500/40 bg-amber-500/15 text-amber-300";
-}
-
-export interface MonteCarloEvidenceNotice {
-  heading: string;
-  explanation: string;
-  fieldLabel: string;
-  fields: string;
-}
-
-/** Explain why a numeric Monte Carlo estimate is still rank-only/provisional. */
-export function monteCarloEvidenceNotice(
-  provenance: DeepStatsVector["provenance"],
-): MonteCarloEvidenceNotice | null {
-  if (!provenance || provenance.advancedEvidence.qualified) return null;
-  const pending = provenance.status === "pending";
-  return {
-    heading: pending
-      ? "Provisional · provider lookup pending"
-      : "Rank-only · not betting-qualified",
-    explanation: "Monte Carlo simulates the current model goal rates with the available context. Its percentages are simulation frequencies; they do not satisfy the advanced evidence gate or constitute a betting-qualified recommendation.",
-    fieldLabel: pending
-      ? "Not yet available in this response; eligible source work may still be running"
-      : "Below the source-evidence threshold",
-    fields: provenance.advancedEvidence.missing.join(", "),
-  };
 }
 
 /** Small scoreboard SVG icon (no emojis) for the expected-score tile. */
@@ -418,7 +392,6 @@ function Top10PredictionBanner({
   const criteria = resolveTop10Criteria(result);
   const monteCarlo = resolveMonteCarloPrediction(result, fixture);
   const provenance = result.deepStats?.provenance;
-  const evidenceNotice = monteCarloEvidenceNotice(provenance);
   const criteriaReady = Boolean(
     criteria.available &&
       criteria.winner &&
@@ -463,21 +436,6 @@ function Top10PredictionBanner({
       : badgeQuality === "Mixed"
         ? "Prediction grounded in partially available real data"
         : "Prediction from league-average fallback (limited real data)";
-  const advancedGatePending = !criteriaReady &&
-    provenance?.status === "pending" && provenance.advancedEvidence.qualified === false;
-  const advancedGateRankOnly = !criteriaReady &&
-    provenance?.status === "rank-only" && provenance.advancedEvidence.qualified === false;
-  const badgeLabel = advancedGatePending
-    ? "PENDING"
-    : advancedGateRankOnly ? "RANK-ONLY" : badgeQuality;
-  const badgeClass = advancedGatePending || advancedGateRankOnly
-    ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
-    : dataQualityBadgeClass(badgeQuality);
-  const badgeTitle = advancedGatePending
-    ? "Advanced provider evidence is still being checked; any Monte Carlo output is provisional."
-    : advancedGateRankOnly
-      ? "The advanced-source evidence threshold is not met. This is rank-only and is not betting-qualified."
-      : qualityTitle;
 
   return (
     <div className="mb-4 overflow-hidden rounded-xl border border-amber-400/30 bg-gradient-to-r from-slate-900/90 via-slate-900/70 to-amber-950/30 shadow-lg shadow-black/30 backdrop-blur-xl">
@@ -487,10 +445,10 @@ function Top10PredictionBanner({
           MODEL PREDICTION
         </span>
         <span
-          className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${badgeClass}`}
-          title={badgeTitle}
+          className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${dataQualityBadgeClass(badgeQuality)}`}
+          title={qualityTitle}
         >
-          {badgeLabel}
+          {badgeQuality}
         </span>
       </div>
 
@@ -541,21 +499,6 @@ function Top10PredictionBanner({
           <div className="px-4 pt-3 font-mono text-[10px] font-bold uppercase tracking-widest text-slate-400">
             <span id="monte-carlo-heading">MONTE CARLO</span>
           </div>
-          {evidenceNotice ? (
-            <div
-              role="note"
-              data-testid="monte-carlo-evidence-note"
-              className="mx-4 mt-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[10px] leading-relaxed text-amber-100/80"
-            >
-              <div className="font-mono font-bold uppercase tracking-wide text-amber-200">
-                {evidenceNotice.heading}
-              </div>
-              <p className="mt-1">{evidenceNotice.explanation}</p>
-              {evidenceNotice.fields ? (
-                <p className="mt-1">{evidenceNotice.fieldLabel}: {evidenceNotice.fields}.</p>
-              ) : null}
-            </div>
-          ) : null}
           <PredictionCards
             winner={monteCarlo.winner}
             winnerProbability={monteCarlo.winnerProbability}
@@ -626,8 +569,6 @@ interface MatchAllRankingsResponse {
 // ─── In-memory cache (per-eventId, 30-minute TTL) ────────────────────────────
 
 const RANKINGS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const PENDING_PROVIDER_RETRY_DELAY_MS = 1_200;
-const MAX_PENDING_PROVIDER_RETRIES = 3;
 
 /** One cached entry — shared fields + every mode's prediction payload. */
 interface CachedRankings {
@@ -648,19 +589,6 @@ if (typeof globalThis !== "undefined") {
   (globalThis as { __matchDetailRankingsCache?: Map<string, CachedRankings> }).__matchDetailRankingsCache = rankingsCache;
 }
 
-export function hasPendingProviderEvidence(stats: DeepStatsVector | null | undefined): boolean {
-  const provenance = stats?.provenance;
-  return provenance?.status === "pending" ||
-    provenance?.statsLookup?.status === "deferred" ||
-    provenance?.teamProfileLookup?.status === "deferred";
-}
-
-function rankingsHavePendingProviderEvidence(rankings: Record<RankingMode, RankingPayload>): boolean {
-  return Object.values(rankings).some(({ prediction }) =>
-    hasPendingProviderEvidence(prediction.deepStats),
-  );
-}
-
 function getCachedRankings(eventId: string): CachedRankings | null {
   const entry = rankingsCache.get(eventId);
   if (!entry) return null;
@@ -672,13 +600,6 @@ function getCachedRankings(eventId: string): CachedRankings | null {
 }
 
 function setCachedRankings(entry: CachedRankings): void {
-  // A response that arrived before eligible providers finished is not a stable
-  // fixture result. Keep showing it in the open modal, but never pin that
-  // incomplete snapshot in the 30-minute client cache.
-  if (rankingsHavePendingProviderEvidence(entry.rankings)) {
-    rankingsCache.delete(entry.fixture.id);
-    return;
-  }
   rankingsCache.set(entry.fixture.id, entry);
 }
 
@@ -719,7 +640,6 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [dataSource, setDataSource] = useState<"cache" | "api">("api");
-  const pendingRetryState = useRef({ fixtureId: fixture.id, attempts: 0 });
 
   const [familyFilter, setFamilyFilter] = useState("ALL");
   const [showJson, setShowJson] = useState(false);
@@ -786,26 +706,6 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
     // eslint-disable-next-line react-hooks/set-state-in-effect
     loadRankings(fixture);
   }, [fixture, loadRankings]);
-
-  useEffect(() => {
-    if (!cached || loading || error) return;
-    if (!rankingsHavePendingProviderEvidence(cached.rankings)) {
-      pendingRetryState.current = { fixtureId: fixture.id, attempts: 0 };
-      return;
-    }
-    if (pendingRetryState.current.fixtureId !== fixture.id) {
-      pendingRetryState.current = { fixtureId: fixture.id, attempts: 0 };
-    }
-    if (pendingRetryState.current.attempts >= MAX_PENDING_PROVIDER_RETRIES) return;
-
-    const retryTimer = window.setTimeout(() => {
-      pendingRetryState.current.attempts += 1;
-      // Do not force another provider walk. The service will join the active
-      // lookup or return its completed result-cache entry once enrichment ends.
-      loadRankings(fixture, false);
-    }, PENDING_PROVIDER_RETRY_DELAY_MS);
-    return () => window.clearTimeout(retryTimer);
-  }, [cached, error, fixture, loading, loadRankings]);
 
   // Derived view for the currently-selected ranking mode — purely client-side.
   const activePayload: RankingPayload | null = cached?.rankings[selectedMode] ?? null;
@@ -891,10 +791,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           />
           <button
             type="button"
-            onClick={() => {
-              pendingRetryState.current = { fixtureId: fixture.id, attempts: 0 };
-              loadRankings(fixture, true);
-            }}
+            onClick={() => loadRankings(fixture, true)}
             title="Re-run provider stats; bypass the stats-result and team-profile caches"
             className={`${IX_BASE} w-full sm:w-auto sm:ml-auto inline-flex items-center justify-center gap-1 rounded-full border border-slate-600 bg-slate-800 px-3 py-2 text-[11px] font-bold uppercase tracking-wider text-slate-200 hover:bg-slate-700`}
           >
@@ -1587,15 +1484,7 @@ export function deepStatCellInfo(
     lineage?.basis === "market_derived" || lineage?.basis === "shot_proxy";
 
   if (hasNumber && isModelDerived && lineage) {
-    // Keep the displayed value labelled as a model output, but expose any
-    // provider names that grounded its inputs. They are not attribution for
-    // the forecast itself or proof of a target-match observation.
-    const source = sourceNames.length > 0
-      ? `Source: Model Estimate · inputs: ${sourceNames.join(" + ")}`
-      : "Source: Model Estimate";
-    const inputNote = sourceNames.length > 0
-      ? " Provider names refer to model inputs, not a provider observation of this displayed value."
-      : "";
+    const source = "Source: Model Estimate";
     return {
       value: field === "possession"
         ? `${rawValue.toFixed(0)}%`
@@ -1603,7 +1492,7 @@ export function deepStatCellInfo(
       status: "MODEL ESTIMATE",
       tone: "text-amber-300",
       source,
-      detail: `${source}. ${lineage.note}${inputNote}`,
+      detail: `${source}. ${lineage.note}`,
     };
   }
 
@@ -1880,10 +1769,6 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
         </table>
       </div>
 
-      {lookup ? (
-        <OracleFieldLifecyclePanel fields={lookup.fieldLifecycle} />
-      ) : null}
-
       <div>
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
           <span>Sources that contributed to this result</span>
@@ -1904,7 +1789,7 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
           </div>
         ) : (
           <div className="rounded-md border border-slate-700 bg-slate-900/40 p-3 text-xs text-slate-400">
-            No aggregate source list was recorded for this result. Per-field provider observations and their provenance are shown above when available.
+            No source was recorded as contributing data to this result. Displayed numeric model-only values are suppressed.
           </div>
         )}
         <p className="mt-2 text-[10px] leading-relaxed text-slate-500">

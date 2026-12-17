@@ -7,7 +7,6 @@ import type { PartialTeamStats } from "./types";
 
 const harness = vi.hoisted(() => ({
   calls: [] as string[],
-  forceRefreshFlags: [] as boolean[],
   failAll: false,
   failWith403: false,
   payloads: {
@@ -52,7 +51,6 @@ vi.mock("./sources", () => {
     available: () => true,
     fetch: async (_match, context: SourceContext) => {
       harness.calls.push(sourceName);
-      harness.forceRefreshFlags.push(context.forceRefresh === true);
       const response = await context.http(`https://mock-provider.invalid/${sourceName}`);
       if (response.status !== "ok" || harness.failAll) return null;
       const payload = harness.payloads[sourceName];
@@ -97,7 +95,6 @@ const QUERY: MatchStatsQuery = {
 beforeEach(() => {
   resetOracleStatsServiceForTests();
   harness.calls.length = 0;
-  harness.forceRefreshFlags.length = 0;
   harness.failAll = false;
   harness.failWith403 = false;
   historyMocks.loadHistoricalMatches.mockReset().mockResolvedValue({ matches: [] });
@@ -200,7 +197,6 @@ describe("oracleStatsService production compatibility path", () => {
     expect(refreshed.from_cache).toBe(false);
     expect(refreshed.stats?.metadata.sources).toEqual(["Understat"]);
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(requestsAfterFetch + 2);
-    expect(harness.forceRefreshFlags).toEqual([false, false, true, true]);
 
     if (cached?.stats) cached.stats.home.xg = 999;
     expect(peekOracleStats(QUERY, { priority: ["Understat"] })?.stats?.home.xg).toBe(1.8);

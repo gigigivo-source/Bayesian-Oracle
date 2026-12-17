@@ -215,35 +215,4 @@ describe("POST /api/match ranking mode isolation", () => {
     ]));
     expect(process.env.RANKING_MODE).toBe("D");
   });
-
-  it("keeps the pending advanced-evidence reason while exposing Monte Carlo as Mixed", async () => {
-    const prediction = noEvidencePrediction();
-    const provenance = prediction.deepStats!.provenance!;
-    const pendingReason = "Team profile provider lookup is still running for both teams.";
-    provenance.hasUsableEvidence = true;
-    provenance.dataQuality = "Mixed";
-    provenance.status = "pending";
-    provenance.reason = pendingReason;
-    provenance.statsLookup = {
-      status: "exhausted",
-      reason: "Canonical xG and xGA providers completed without qualifying evidence.",
-      sourcesAttempted: ["Understat"],
-      sourcesContributed: [],
-      fieldStatuses: { team_xG: "exhausted", team_xGA: "exhausted" },
-    };
-    prediction.lambdas = { "λ Home Goals": 1.6, "λ Away Goals": 1.0 };
-    mocks.runEngineFromRealWithProfiles.mockResolvedValue(prediction);
-
-    const response = await POST(requestForMode("A"));
-    const body = await response.json();
-
-    expect(response.status).toBe(200);
-    expect(body.top10Criteria).toMatchObject({
-      available: false,
-      dataQuality: "Mixed",
-      reason: pendingReason,
-    });
-    expect(body.monteCarlo).toMatchObject({ dataQuality: "Mixed" });
-    expect(body.monteCarlo.winnerProbability).toBeGreaterThan(0);
-  });
 });

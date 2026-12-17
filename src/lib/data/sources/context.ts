@@ -24,8 +24,6 @@ export interface SourceContext {
   env: (name: string) => string;
   /** Per-source timeout budget in ms. */
   timeoutMs: number;
-  /** Bypass provider-local response caches for an explicit Refresh All request. */
-  forceRefresh?: boolean;
   /** Current time in ms (injectable for tests). */
   now: () => number;
   /** Log a line through the aggregator's log sink. */
