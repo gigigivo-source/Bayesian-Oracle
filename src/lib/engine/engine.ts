@@ -207,7 +207,13 @@ export interface RealEngineInputs {
 // made the UI look like its rankings were empty. Keep a 20s ceiling that covers
 // the declared provider budgets while still returning a bounded response.
 const REAL_STATS_LOOKUP_BUDGET_MS = 20_000;
-const TEAM_PROFILE_LOOKUP_BUDGET_MS = 3_000;
+// An ESPN team profile is a multi-step walk: team resolution, schedule lookup,
+// then up to 20 match boxscores in bounded batches. Every HTTP call still keeps
+// the repository's 3s cap; a 3s aggregate race aborted this walk at its first
+// timeout and prevented later eligible ESPN data from being tried. Leave enough
+// time for the sequential stages without allowing this branch to exceed the
+// match route's 60s maxDuration (profile work runs alongside canonical stats).
+const TEAM_PROFILE_LOOKUP_BUDGET_MS = 25_000;
 
 export interface LoadRealEngineInputsOptions {
   /** Re-query canonical provider statistics instead of using the result cache. */

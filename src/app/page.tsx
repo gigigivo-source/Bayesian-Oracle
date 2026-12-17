@@ -14,6 +14,7 @@ import {
 import {
   compareHomeFeedBlocks,
   compareHomeFeedFixtures,
+  EUROPE_TOP_FIVE_ORDER,
 } from "@/lib/homeFeedPriority";
 
 import { FixtureCard, formatUtcDate, useUtcClock, utcDateKey } from "./_components/ui";
@@ -221,7 +222,13 @@ function normalizeTopData(value: unknown): TopData {
   };
 }
 
-const TOP_LEAGUE_PILLS = [
+interface TopLeaguePill {
+  slug: string;
+  name: string;
+  logo: string;
+}
+
+const TOP_LEAGUE_PILL_DEFINITIONS: TopLeaguePill[] = [
   { slug: "fifa.world", name: "World Cup", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/4.png" },
   { slug: "eng.1", name: "Premier League", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/23.png" },
   { slug: "esp.1", name: "LaLiga", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/15.png" },
@@ -236,6 +243,52 @@ const TOP_LEAGUE_PILLS = [
   { slug: "mex.1", name: "Liga MX", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/22.png" },
   { slug: "arg.1", name: "Liga Pro", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/1.png" },
 ];
+
+const TOP_LEAGUE_PILL_BY_SLUG = new Map(
+  TOP_LEAGUE_PILL_DEFINITIONS.map((pill) => [pill.slug, pill]),
+);
+const EUROPE_TOP_FIVE_SLUGS = new Set<string>(EUROPE_TOP_FIVE_ORDER);
+const TOP_LEAGUE_PILLS: TopLeaguePill[] = [
+  ...EUROPE_TOP_FIVE_ORDER
+    .map((slug) => TOP_LEAGUE_PILL_BY_SLUG.get(slug))
+    .filter((pill): pill is TopLeaguePill => pill !== undefined),
+  ...TOP_LEAGUE_PILL_DEFINITIONS.filter((pill) => !EUROPE_TOP_FIVE_SLUGS.has(pill.slug)),
+];
+
+function LeagueCrest({
+  src,
+  name,
+  size,
+}: {
+  src: string;
+  name: string;
+  size: number;
+}) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (failedSrc === src) {
+    const initials = name.split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
+    return (
+      <span
+        aria-label={`${name} badge unavailable`}
+        className="inline-flex shrink-0 items-center justify-center rounded-full bg-slate-800 text-[8px] font-bold text-slate-300 ring-1 ring-white/10"
+        style={{ width: size, height: size }}
+      >
+        {initials}
+      </span>
+    );
+  }
+  return (
+    <Image
+      src={src}
+      alt={name}
+      width={size}
+      height={size}
+      className="object-contain opacity-90"
+      unoptimized
+      onError={() => setFailedSrc(src)}
+    />
+  );
+}
 
 const ALL_TABS: readonly Tab[] = ["top", "live", "accumulators", "performance", "leagues", "standings", "oracle", "chat", "bankroll", "slipbuilder", "dailypicks", "oddscalc", "verified", "results", "backtest", "valuebets"];
 
@@ -357,7 +410,7 @@ export default function Home() {
                     selectedLeagueSlug === lg.slug ? CHIP_PREMIUM_ON_AMBER : "bg-white/[0.05] text-slate-300 hover:bg-white/[0.1] hover:text-white border-white/[0.08]"
                   }`}
                 >
-                  <Image src={lg.logo} alt={lg.name} width={16} height={16} className="object-contain opacity-90" unoptimized />
+                  <LeagueCrest src={lg.logo} name={lg.name} size={16} />
                   <span className="ml-1.5">{lg.name}</span>
                 </button>
               ))}
@@ -1136,7 +1189,7 @@ function TopFeed({
           <section id={`league-sec-${block.slug}`} key={block.slug} className="scroll-mt-36 space-y-4">
             <div className="inline-flex items-center gap-2 bg-slate-900 rounded-lg px-3 py-1.5">
               {pill && (
-                <Image src={pill.logo} alt={block.label} width={20} height={20} className="object-contain" unoptimized />
+                <LeagueCrest src={pill.logo} name={block.label} size={20} />
               )}
               <h2 className="text-sm font-bold text-white">{block.label}</h2>
               {up.length > 0 && (
@@ -1890,7 +1943,7 @@ function ResultsPage({ onSelect }: { onSelect: (fx: FixtureLite) => void }) {
               activeSlug === lg.slug ? CHIP_ON_AMBER : CHIP_OFF
             }`}
           >
-            <Image src={lg.logo} alt={lg.name} width={14} height={14} className="object-contain" unoptimized />
+            <LeagueCrest src={lg.logo} name={lg.name} size={14} />
             {lg.name}
           </button>
         ))}

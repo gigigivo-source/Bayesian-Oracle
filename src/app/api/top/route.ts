@@ -4,9 +4,10 @@ import {
   type FixtureLite,
 } from "@/lib/espn";
 import { LEAGUE_MAP } from "@/lib/leagues";
+import { attachFixtureCrests } from "@/lib/crests";
+import { compareHomeFeedBlocks } from "@/lib/homeFeedPriority";
 import {
   canonicalLeagueSlug,
-  compareLeagueBlockPriority,
   compareLeaguePriority,
 } from "@/lib/leaguePriority";
 
@@ -377,8 +378,29 @@ async function buildTopFeed(): Promise<TopPayload> {
     };
   });
 
+  // TheSportsDB's image resolver is already used by /api/fixtures, but this
+  // global-scoreboard path used to bypass it. OpenFootball fallback fixtures
+  // explicitly carry null logos, so enrich the complete visible card set once
+  // and reuse those objects in the block and live arrays.
+  const crestFixtures = await attachFixtureCrests(
+    [...featured, ...extra].flatMap((league) => league.fixtures),
+  );
+  const crestByFixture = new Map(
+    crestFixtures.map((fixture) => [`${fixture.leagueSlug}:${fixture.id}`, fixture]),
+  );
+  const withCrest = (fixture: FixtureLite) =>
+    crestByFixture.get(`${fixture.leagueSlug}:${fixture.id}`) ?? fixture;
+  const withCrestBlock = (league: LeagueBlock): LeagueBlock => ({
+    ...league,
+    fixtures: league.fixtures.map(withCrest),
+    upcoming: league.upcoming.map(withCrest),
+    results: league.results.map(withCrest),
+  });
+  const featuredWithCrests = featured.map(withCrestBlock);
+  const extraWithCrests = extra.map(withCrestBlock);
+
   const uniqueLive = new Set<string>();
-  const live = [...featured, ...extra]
+  const live = [...featuredWithCrests, ...extraWithCrests]
     .flatMap((league) => league.fixtures)
     .filter((fixture) => {
       if (fixture.state !== "in" || uniqueLive.has(fixture.id)) return false;
@@ -389,16 +411,14 @@ async function buildTopFeed(): Promise<TopPayload> {
       compareLeaguePriority(a, b) || Date.parse(a.date) - Date.parse(b.date),
     );
 
-  const activityScore = (league: LeagueBlock) => league.upcoming.length * 2 + league.results.length;
-  const byLeaguePriority = (a: LeagueBlock, b: LeagueBlock) =>
-    compareLeagueBlockPriority(a, b) || activityScore(b) - activityScore(a);
+  const byLeaguePriority = compareHomeFeedBlocks;
   const status: TopFeedDiagnostics["status"] = successfulDays === 0
     ? "unavailable"
     : successfulDays < dayBoards.length ? "partial" : "available";
 
   return {
-    featured: [...featured].sort(byLeaguePriority),
-    extra: [...extra].sort(byLeaguePriority),
+    featured: [...featuredWithCrests].sort(byLeaguePriority),
+    extra: [...extraWithCrests].sort(byLeaguePriority),
     live,
     liveCount: live.length,
     sourceDiagnostics: {

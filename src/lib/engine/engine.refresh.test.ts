@@ -191,6 +191,41 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
     expect(result.teamProfileLookup.reason).toContain("ESPN Core failed");
   });
 
+  it("lets a multi-request ESPN profile walk finish within its aggregate budget", async () => {
+    vi.useFakeTimers();
+    mocks.getCachedMeshProfileWithStatus.mockImplementation(
+      () => new Promise((resolve) => {
+        setTimeout(() => resolve({
+          profile: {
+            teamId: "espn-team-id",
+            samples: 1,
+            shots: { mean: 12, std: 0, n: 1 },
+            providers: ["ESPN Boxscore"],
+            fieldSources: { shots: ["ESPN Boxscore"] },
+          },
+          status: "available",
+          reason: null,
+          failedProviders: [],
+        }), 20_000);
+      }),
+    );
+
+    try {
+      const load = loadRealEngineInputs(fixture);
+      await vi.advanceTimersByTimeAsync(20_000);
+      const result = await load;
+
+      expect(result.teamProfileLookup).toMatchObject({
+        status: "complete",
+        teams: { home: "available", away: "available" },
+        totalShots: { home: "available", away: "available" },
+      });
+      expect(result.profiles?.home?.fieldSources?.shots).toEqual(["ESPN Boxscore"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns within the profile budget, cancels outstanding provider calls, and reports pending teams", async () => {
     vi.useFakeTimers();
     const signals: AbortSignal[] = [];
@@ -203,7 +238,7 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
 
     try {
       const load = loadRealEngineInputs(fixture);
-      await vi.advanceTimersByTimeAsync(3_000);
+      await vi.advanceTimersByTimeAsync(25_000);
       const result = await load;
 
       expect(result.profiles).toBeUndefined();
@@ -211,7 +246,7 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
         status: "deferred",
         teams: { home: "deferred", away: "deferred" },
       });
-      expect(result.teamProfileLookup.reason).toContain("3000 ms response budget");
+      expect(result.teamProfileLookup.reason).toContain("25000 ms response budget");
       expect(result.statsLookup.status).toBe("exhausted");
       expect(signals).toHaveLength(2);
       expect(signals.every((signal) => signal.aborted)).toBe(true);

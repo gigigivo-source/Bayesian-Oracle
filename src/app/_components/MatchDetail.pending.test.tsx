@@ -179,6 +179,49 @@ async function mountMatchDetail(): Promise<void> {
   });
 }
 
+describe("MatchDetail bookmaker odds rendering", () => {
+  it("states explicitly when no odds source returned a quote", async () => {
+    await mountMatchDetail();
+
+    expect(container?.textContent).toContain("No bookmaker quote returned");
+    expect(container?.textContent).toContain("No bookmaker odds were returned for this fixture.");
+  });
+
+  it("renders enriched named-bookmaker odds when ESPN summary and fixture odds are absent", async () => {
+    const response = {
+      ...pendingResponse("rank-only"),
+      bookOdds: { provider: "Pinnacle", homeML: -120, drawML: 240, awayML: 320 },
+      multiBookOdds: [],
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => ({ json: async () => response })));
+
+    await mountMatchDetail();
+
+    expect(container?.textContent).toContain("Pinnacle");
+    expect(container?.textContent).toContain("-120");
+    expect(container?.textContent).toContain("+240");
+    expect(container?.textContent).not.toContain("Pure statistical model mode active.");
+  });
+
+  it("renders decimal multi-book quotes when no single named quote is available", async () => {
+    const response = {
+      ...pendingResponse("rank-only"),
+      bookOdds: null,
+      multiBookOdds: [{ bookmaker: "Betfair", homeOdds: 1.91, drawOdds: 3.5, awayOdds: 4.2 }],
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => ({ json: async () => response })));
+
+    await mountMatchDetail();
+
+    expect(container?.textContent).toContain("Betfair");
+    expect(container?.textContent).toContain("Decimal odds");
+    expect(container?.textContent).toContain("1.91");
+    expect(container?.textContent).toContain("3.50");
+    expect(container?.textContent).toContain("4.20");
+    expect(container?.textContent).not.toContain("Pure statistical model mode active.");
+  });
+});
+
 describe("MatchDetail deferred-response retry", () => {
   it.each(["pending", "rank-only"] as const)(
     "does not retain a %s result with deferred providers and retries automatically",
