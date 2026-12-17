@@ -26,6 +26,10 @@ import type { DeepStatsVector } from "@/lib/engine/types";
 import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
 
 export const dynamic = "force-dynamic";
+// The canonical source walk may include 10s pre-match history adapters and
+// their preceding waves; allow the route to finish within its explicit 20s
+// stats budget instead of the platform's shorter default request window.
+export const maxDuration = 60;
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 const ESPN_DIRECT_REQUEST_TIMEOUT_MS = 8_000;

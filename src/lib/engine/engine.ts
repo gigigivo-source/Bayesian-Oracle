@@ -201,7 +201,12 @@ export interface RealEngineInputs {
   teamProfileLookup: TeamProfileLookupProvenance;
 }
 
-const REAL_STATS_LOOKUP_BUDGET_MS = 4_000;
+// The canonical orchestrator has three ordered source waves. A pre-match
+// PitchAPI/StrikerAPI history adapter may use up to 10s after earlier 3s waves;
+// an outer 4s race returned before either history source could contribute and
+// made the UI look like its rankings were empty. Keep a 20s ceiling that covers
+// the declared provider budgets while still returning a bounded response.
+const REAL_STATS_LOOKUP_BUDGET_MS = 20_000;
 const TEAM_PROFILE_LOOKUP_BUDGET_MS = 3_000;
 
 export interface LoadRealEngineInputsOptions {

@@ -1,9 +1,11 @@
 import {
+  fetchAllScoreboard,
   fetchOpenfootballFixturesInRange,
-  fetchScoreboard,
   type FixtureLite,
 } from "@/lib/espn";
+import { LEAGUE_MAP } from "@/lib/leagues";
 import {
+  canonicalLeagueSlug,
   compareLeagueBlockPriority,
   compareLeaguePriority,
 } from "@/lib/leaguePriority";
@@ -115,17 +117,92 @@ interface LeagueBlock {
   results:  FixtureLite[];
 }
 
+interface TopFeedDiagnostics {
+  provider: "ESPN";
+  status: "available" | "partial" | "unavailable";
+  requestedDays: number;
+  successfulDays: number;
+  unavailableDays: string[];
+  fixturesReceived: number;
+  fixturesMapped: number;
+  fallbackLeagues: string[];
+}
+
 interface TopPayload {
   featured:  LeagueBlock[];
   extra:     LeagueBlock[];
   live:      FixtureLite[];
   liveCount: number;
+  sourceDiagnostics: TopFeedDiagnostics;
+}
+
+const TOP_LEAGUES = new Map(
+  [...FEATURED, ...EXTRA].map((league) => [canonicalLeagueSlug(league.slug), league]),
+);
+const TOP_LEAGUE_NAMES = [...TOP_LEAGUES.entries()].map(([slug, league]) => ({
+  slug,
+  names: [league.label, LEAGUE_MAP[slug]?.name ?? ""].filter(Boolean),
+}));
+
+function normalizeLeagueName(name: string): string {
+  return name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function leagueNameMatchScore(target: string, candidate: string): number {
+  if (!target || !candidate) return 0;
+  if (target === candidate) return 10_000 + candidate.length;
+  if (target.includes(candidate) || candidate.includes(target)) {
+    return 1_000 + Math.min(target.length, candidate.length);
+  }
+  const words = target.split(" ").filter((word) => word.length > 2);
+  const candidateWords = new Set(candidate.split(" ").filter((word) => word.length > 2));
+  const overlap = words.filter((word) => candidateWords.has(word)).length;
+  return words.length > 0 && overlap >= 2 && overlap / words.length >= 0.6
+    ? 100 + overlap * 10
+    : 0;
+}
+
+/** Map ESPN's global scoreboard event to one of the home feed's known leagues. */
+function resolveTopLeagueSlug(fixture: FixtureLite): string | null {
+  const seasonSlug = fixture.competitionSlug
+    ? canonicalLeagueSlug(fixture.competitionSlug)
+    : "";
+  if (seasonSlug && TOP_LEAGUES.has(seasonSlug)) return seasonSlug;
+
+  const target = normalizeLeagueName(fixture.leagueName);
+  let bestSlug: string | null = null;
+  let bestScore = 0;
+  let tied = false;
+  for (const candidate of TOP_LEAGUE_NAMES) {
+    const score = Math.max(...candidate.names.map((name) =>
+      leagueNameMatchScore(target, normalizeLeagueName(name)),
+    ));
+    if (score > bestScore) {
+      bestSlug = candidate.slug;
+      bestScore = score;
+      tied = false;
+    } else if (score > 0 && score === bestScore && candidate.slug !== bestSlug) {
+      tied = true;
+    }
+  }
+  return tied ? null : bestSlug;
+}
+
+function utcDaysBetween(from: Date, to: Date): Date[] {
+  const cursor = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate()));
+  const end = Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate());
+  const days: Date[] = [];
+  while (cursor.getTime() <= end) {
+    days.push(new Date(cursor));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return days;
 }
 
 // ─── Snapshot cache ───────────────────────────────────────────────────────────
-// The home feed fans out to ~70 upstream league scoreboards. Rebuilding that on
-// every request (the page loads it on mount and the Live tab polls it) is what
-// made the app feel frozen. We keep one shared snapshot per server instance:
+// The home feed fetches one global ESPN scoreboard per UTC day instead of
+// fanning out across every league. Keep one shared snapshot per server instance:
 //   • fresh  (< FRESH_MS)  → served immediately
 //   • stale  (< MAX_AGE)   → served immediately, refreshed in the background
 //   • absent               → built once; concurrent callers await the same build
@@ -149,7 +226,12 @@ function getSnapshot(): Promise<TopPayload> {
   if (!globalForTop.__gigiTopInFlight) {
     globalForTop.__gigiTopInFlight = buildTopFeed()
       .then((payload) => {
-        globalForTop.__gigiTopSnapshot = { at: Date.now(), payload };
+        // Do not pin an all-provider outage as a 5-minute empty snapshot. If an
+        // older good snapshot exists, stale-while-revalidate keeps serving it.
+        const hasFallback = payload.sourceDiagnostics.fallbackLeagues.length > 0;
+        if (payload.sourceDiagnostics.status !== "unavailable" || hasFallback) {
+          globalForTop.__gigiTopSnapshot = { at: Date.now(), payload };
+        }
         return payload;
       })
       .catch((err) => {
@@ -173,147 +255,177 @@ function getSnapshot(): Promise<TopPayload> {
 
 async function buildTopFeed(): Promise<TopPayload> {
   const now = new Date();
-
-  // The primary ESPN window stays tight around today. The real-schedule fallback
-  // below covers upcoming top-five fixtures through the next seven days.
-  const yesterday = new Date(now); yesterday.setDate(now.getDate() - 1);
-  const tomorrow  = new Date(now); tomorrow.setDate(now.getDate() + 1);
-  const nextWeek  = new Date(now);
+  const yesterday = new Date(now);
+  yesterday.setUTCDate(now.getUTCDate() - 1);
+  const tomorrow = new Date(now);
+  tomorrow.setUTCDate(now.getUTCDate() + 1);
+  const nextWeek = new Date(now);
   nextWeek.setUTCDate(now.getUTCDate() + 7);
   nextWeek.setUTCHours(23, 59, 59, 999);
-
-  // Recent results: last 7 days (for the results section below each league)
-  const from7 = new Date(now); from7.setDate(now.getDate() - 7);
+  const from7 = new Date(now);
+  from7.setUTCDate(now.getUTCDate() - 7);
 
   const yKey = fmt(yesterday);
   const tKey = fmt(tomorrow);
   const nKey = fmt(now);
   const rKey = fmt(from7);
-
-  // One upstream call per featured league covering BOTH windows (-7d → +1d).
-  // Previously this issued two overlapping requests per league; the union range
-  // returns a superset, so today's window and the 7-day results window are just
-  // filtered out of the same response. Halves featured-league traffic.
-  const fullRange   = `${rKey}-${tKey}`;
-  const todayWindow = `${yKey}-${tKey}`;
-
-  const inWindow = (f: FixtureLite, from: string, to: string) => {
-    const k = dayKey(f.date);
-    return k !== "" && k >= from && k <= to;
+  const inWindow = (fixture: FixtureLite, from: string, to: string) => {
+    const key = dayKey(fixture.date);
+    return key !== "" && key >= from && key <= to;
   };
 
-  const featuredSettled = await Promise.allSettled(
-    FEATURED.map(async (l): Promise<LeagueBlock> => {
-      const all = await fetchScoreboard(l.slug, fullRange).catch(() => [] as FixtureLite[]);
-
-      const todayFx  = all.filter((f) => inWindow(f, yKey, tKey));
-      const recentFx = all.filter((f) => inWindow(f, rKey, nKey));
-
-      const isUpcoming = (fixture: FixtureLite) => {
-        if (fixture.state === "in") return true;
-        const kickoff = Date.parse(fixture.date);
-        return fixture.state === "pre" && Number.isFinite(kickoff) && kickoff >= now.getTime();
-      };
-      const espnUpcoming = todayFx
-        .filter(isUpcoming)
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      let fallbackUpcoming: FixtureLite[] = [];
-      if (espnUpcoming.length === 0 && OPENFOOTBALL_FALLBACK_SLUGS.has(l.slug)) {
-        const schedule = await fetchOpenfootballFixturesInRange(l.slug, now, nextWeek).catch((err) => {
-          console.warn(`[TopFeed] OpenFootball fallback failed for ${l.slug}: ${String(err)}`);
-          return [] as FixtureLite[];
-        });
-        fallbackUpcoming = schedule.filter((fixture) =>
-          (fixture.state === "pre" || fixture.state === "in") && isUpcoming(fixture),
-        );
-        console.info(
-          `[TopFeed] ${l.slug}: ESPN upcoming=${espnUpcoming.length}; ` +
-          `OpenFootball upcoming=${fallbackUpcoming.length} through ${fmt(nextWeek)}`,
-        );
-      }
-      const upcoming = [...espnUpcoming, ...fallbackUpcoming]
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      const finished = recentFx
-        .filter((f) => f.state === "post")
-        .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-        .slice(0, 8);
-
-      // Dedup (fetchScoreboard already dedupes, kept for shape parity)
-      const seen = new Set<string>();
-      const fixtures: FixtureLite[] = [];
-      for (const fx of [...todayFx, ...recentFx, ...fallbackUpcoming]) {
-        if (!seen.has(fx.id)) { seen.add(fx.id); fixtures.push(fx); }
-      }
-
-      return { slug: l.slug, label: l.label, fixtures, upcoming, results: finished };
-    }),
-  );
-
-  const results: LeagueBlock[] = featuredSettled
-    .filter((r): r is PromiseFulfilledResult<LeagueBlock> => r.status === "fulfilled")
-    .map((r) => r.value);
-
-  // Extra leagues — today window only. Fired in one parallel wave; the shared
-  // HTTP client's concurrency limiter throttles them, so the previous manual
-  // sequential batching only added dead time between batches.
-  const extraSettled = await Promise.allSettled(
-    EXTRA.map(async (l): Promise<LeagueBlock> => {
-      const fixtures = await fetchScoreboard(l.slug, todayWindow).catch(() => [] as FixtureLite[]);
-      return {
-        slug:     l.slug,
-        label:    l.label,
-        fixtures,
-        upcoming: fixtures.filter((f) => f.state === "pre" || f.state === "in"),
-        results:  fixtures.filter((f) => f.state === "post").slice(0, 5),
-      };
-    }),
-  );
-
-  const extraResults: LeagueBlock[] = extraSettled
-    .filter((r): r is PromiseFulfilledResult<LeagueBlock> => r.status === "fulfilled")
-    .map((r) => r.value)
-    .filter((r) => r.fixtures.length > 0);
-
-  // Live matches across everything
+  // The old home feed called fetchScoreboard once for each of ~70 leagues.
+  // A range is expanded by that helper into one request per day, so a cold
+  // build could fan out hundreds of requests and silently turn ESPN failures
+  // into empty league blocks. The global soccer scoreboard already contains
+  // all competitions: request each of the nine UTC dates once, then group by
+  // the event's season slug (with a conservative name fallback).
+  const scoreboardDays = utcDaysBetween(from7, tomorrow).map(fmt);
+  const dayBoards = await Promise.all(scoreboardDays.map(async (day) => ({
+    day,
+    fixtures: await fetchAllScoreboard(day).catch(() => null),
+  })));
+  const unavailableDays = dayBoards
+    .filter((result) => result.fixtures === null)
+    .map((result) => result.day);
+  const successfulDays = dayBoards.length - unavailableDays.length;
+  const fixturesByLeague = new Map<string, FixtureLite[]>();
   const seen = new Set<string>();
-  const live = [...results, ...extraResults]
-    .flatMap((r) => r.fixtures)
-    .filter((f) => {
-      if (f.state !== "in" || seen.has(f.id)) return false;
-      seen.add(f.id);
+  let fixturesReceived = 0;
+  let fixturesMapped = 0;
+
+  for (const result of dayBoards) {
+    for (const fixture of result.fixtures ?? []) {
+      fixturesReceived++;
+      const slug = resolveTopLeagueSlug(fixture);
+      if (!slug) continue;
+      const eventKey = `${slug}:${fixture.id}`;
+      if (seen.has(eventKey)) continue;
+      seen.add(eventKey);
+      fixturesMapped++;
+      const league = TOP_LEAGUES.get(slug);
+      const mapped: FixtureLite = {
+        ...fixture,
+        leagueSlug: slug,
+        leagueName: LEAGUE_MAP[slug]?.name ?? league?.label ?? fixture.leagueName,
+      };
+      const rows = fixturesByLeague.get(slug) ?? [];
+      rows.push(mapped);
+      fixturesByLeague.set(slug, rows);
+    }
+  }
+
+  const fallbackLeagues = new Set<string>();
+  const featured = await Promise.all(FEATURED.map(async (league): Promise<LeagueBlock> => {
+    const all = fixturesByLeague.get(league.slug) ?? [];
+    const todayFixtures = all.filter((fixture) => inWindow(fixture, yKey, tKey));
+    const recentFixtures = all.filter((fixture) => inWindow(fixture, rKey, nKey));
+    const isUpcoming = (fixture: FixtureLite) => {
+      if (fixture.state === "in") return true;
+      const kickoff = Date.parse(fixture.date);
+      return fixture.state === "pre" && Number.isFinite(kickoff) && kickoff >= now.getTime();
+    };
+    const espnUpcoming = todayFixtures
+      .filter(isUpcoming)
+      .sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
+
+    let fallbackUpcoming: FixtureLite[] = [];
+    if (espnUpcoming.length === 0 && OPENFOOTBALL_FALLBACK_SLUGS.has(league.slug)) {
+      const schedule = await fetchOpenfootballFixturesInRange(league.slug, now, nextWeek).catch((error) => {
+        console.warn(`[TopFeed] OpenFootball fallback failed for ${league.slug}: ${String(error)}`);
+        return [] as FixtureLite[];
+      });
+      fallbackUpcoming = schedule.filter((fixture) =>
+        (fixture.state === "pre" || fixture.state === "in") && isUpcoming(fixture),
+      );
+      if (fallbackUpcoming.length > 0) fallbackLeagues.add(league.slug);
+      console.info(
+        `[TopFeed] ${league.slug}: ESPN upcoming=${espnUpcoming.length}; ` +
+        `OpenFootball upcoming=${fallbackUpcoming.length} through ${fmt(nextWeek)}`,
+      );
+    }
+
+    const upcoming = [...espnUpcoming, ...fallbackUpcoming]
+      .sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
+    const results = recentFixtures
+      .filter((fixture) => fixture.state === "post")
+      .sort((a, b) => Date.parse(b.date) - Date.parse(a.date))
+      .slice(0, 8);
+    const seenFixtureIds = new Set<string>();
+    const fixtures = [...todayFixtures, ...recentFixtures, ...fallbackUpcoming]
+      .filter((fixture) => {
+        if (seenFixtureIds.has(fixture.id)) return false;
+        seenFixtureIds.add(fixture.id);
+        return true;
+      });
+
+    return { slug: league.slug, label: league.label, fixtures, upcoming, results };
+  }));
+
+  const extra = EXTRA.map((league): LeagueBlock => {
+    const fixtures = (fixturesByLeague.get(league.slug) ?? [])
+      .filter((fixture) => inWindow(fixture, yKey, tKey));
+    return {
+      slug: league.slug,
+      label: league.label,
+      fixtures,
+      upcoming: fixtures.filter((fixture) => fixture.state === "pre" || fixture.state === "in"),
+      results: fixtures
+        .filter((fixture) => fixture.state === "post")
+        .sort((a, b) => Date.parse(b.date) - Date.parse(a.date))
+        .slice(0, 5),
+    };
+  });
+
+  const uniqueLive = new Set<string>();
+  const live = [...featured, ...extra]
+    .flatMap((league) => league.fixtures)
+    .filter((fixture) => {
+      if (fixture.state !== "in" || uniqueLive.has(fixture.id)) return false;
+      uniqueLive.add(fixture.id);
       return true;
     })
-    // Live feed ordered by league importance (biggest leagues first),
-    // then by kickoff time within the same tier.
-    .sort(
-      (a, b) =>
-        compareLeaguePriority(a, b) ||
-        new Date(a.date).getTime() - new Date(b.date).getTime(),
+    .sort((a, b) =>
+      compareLeaguePriority(a, b) || Date.parse(a.date) - Date.parse(b.date),
     );
 
-  // Sort featured leagues by importance tier (Champions League, Premier League,
-  // … at the top), keeping leagues with live/active matches ahead of quiet ones
-  // within the same tier.
-  const activityScore = (r: LeagueBlock) => r.upcoming.length * 2 + r.results.length;
+  const activityScore = (league: LeagueBlock) => league.upcoming.length * 2 + league.results.length;
   const byLeaguePriority = (a: LeagueBlock, b: LeagueBlock) =>
     compareLeagueBlockPriority(a, b) || activityScore(b) - activityScore(a);
+  const status: TopFeedDiagnostics["status"] = successfulDays === 0
+    ? "unavailable"
+    : successfulDays < dayBoards.length ? "partial" : "available";
 
   return {
-    featured:  [...results].sort(byLeaguePriority),
-    extra:     [...extraResults].sort(byLeaguePriority),
+    featured: [...featured].sort(byLeaguePriority),
+    extra: [...extra].sort(byLeaguePriority),
     live,
     liveCount: live.length,
+    sourceDiagnostics: {
+      provider: "ESPN",
+      status,
+      requestedDays: dayBoards.length,
+      successfulDays,
+      unavailableDays,
+      fixturesReceived,
+      fixturesMapped,
+      fallbackLeagues: [...fallbackLeagues].sort(),
+    },
   };
 }
 
 export async function GET() {
   const payload = await getSnapshot();
+  const cacheControl = payload.sourceDiagnostics.status === "unavailable"
+    ? "no-store"
+    : payload.sourceDiagnostics.status === "partial"
+      ? "public, max-age=0, s-maxage=5, stale-while-revalidate=5"
+      : "public, max-age=0, s-maxage=30, stale-while-revalidate=300";
   return Response.json(payload, {
     headers: {
-      // Let any CDN/proxy in front of the app absorb the polling traffic too.
-      "Cache-Control": "public, max-age=0, s-maxage=30, stale-while-revalidate=300",
+      // Let a CDN absorb healthy polling, but do not pin provider outages or
+      // serve long-lived stale data when the daily scoreboard scan is partial.
+      "Cache-Control": cacheControl,
     },
   });
 }

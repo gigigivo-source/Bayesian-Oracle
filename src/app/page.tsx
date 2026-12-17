@@ -78,11 +78,22 @@ interface FeaturedBlock {
   results: FixtureLite[];
 }
 
+interface TopFeedDiagnostics {
+  status: "available" | "partial" | "unavailable";
+  requestedDays: number;
+  successfulDays: number;
+  unavailableDays: string[];
+  fixturesReceived: number;
+  fixturesMapped: number;
+  fallbackLeagues: string[];
+}
+
 interface TopData {
   featured: FeaturedBlock[];
   extra: FeaturedBlock[];
   live: FixtureLite[];
   liveCount: number;
+  sourceDiagnostics?: TopFeedDiagnostics;
 }
 
 interface LiveData {
@@ -170,12 +181,35 @@ function normalizeBlocks(value: unknown): FeaturedBlock[] {
   });
 }
 
+function normalizeTopDiagnostics(value: unknown): TopFeedDiagnostics | undefined {
+  if (!isRecord(value) ||
+    (value.status !== "available" && value.status !== "partial" && value.status !== "unavailable")) {
+    return undefined;
+  }
+  const finiteNumber = (candidate: unknown) =>
+    typeof candidate === "number" && Number.isFinite(candidate) ? candidate : 0;
+  return {
+    status: value.status,
+    requestedDays: finiteNumber(value.requestedDays),
+    successfulDays: finiteNumber(value.successfulDays),
+    unavailableDays: Array.isArray(value.unavailableDays)
+      ? value.unavailableDays.filter((day): day is string => typeof day === "string")
+      : [],
+    fixturesReceived: finiteNumber(value.fixturesReceived),
+    fixturesMapped: finiteNumber(value.fixturesMapped),
+    fallbackLeagues: Array.isArray(value.fallbackLeagues)
+      ? value.fallbackLeagues.filter((slug): slug is string => typeof slug === "string")
+      : [],
+  };
+}
+
 function normalizeTopData(value: unknown): TopData {
   if (!isRecord(value) || !Array.isArray(value.featured) || !Array.isArray(value.extra)) {
     throw new Error("The top feed returned an invalid response.");
   }
 
   const live = normalizeFixtures(value.live);
+  const sourceDiagnostics = normalizeTopDiagnostics(value.sourceDiagnostics);
   return {
     featured: normalizeBlocks(value.featured),
     extra: normalizeBlocks(value.extra),
@@ -183,6 +217,7 @@ function normalizeTopData(value: unknown): TopData {
     liveCount: typeof value.liveCount === "number" && Number.isFinite(value.liveCount)
       ? value.liveCount
       : live.length,
+    ...(sourceDiagnostics ? { sourceDiagnostics } : {}),
   };
 }
 
@@ -973,8 +1008,34 @@ function TopFeed({
   if (!data) return <LoadingGrid label="Connecting to Football Data Mesh…" />;
   if (showTodayOnly && !mounted) return <LoadingGrid label="Loading today's fixtures…" />;
 
+  const sourceDiagnostics = data.sourceDiagnostics;
   return (
     <div className="space-y-10">
+      {sourceDiagnostics?.status === "unavailable" ? (
+        <div role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+          <strong>ESPN fixture feed is unavailable.</strong>{" "}
+          {sourceDiagnostics.fallbackLeagues.length > 0
+            ? `Showing OpenFootball schedule fallback for ${sourceDiagnostics.fallbackLeagues.join(", ")}.`
+            : "No fallback fixtures were available; the feed will retry after its short failure window."}
+          <span className="ml-1 text-amber-100/70">
+            ({sourceDiagnostics.successfulDays}/{sourceDiagnostics.requestedDays} daily scoreboards answered.)
+          </span>
+        </div>
+      ) : sourceDiagnostics?.status === "partial" ? (
+        <div role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+          ESPN returned {sourceDiagnostics.successfulDays} of {sourceDiagnostics.requestedDays} daily scoreboards.
+          {sourceDiagnostics.unavailableDays.length > 0
+            ? ` Missing dates: ${sourceDiagnostics.unavailableDays.slice(0, 4).join(", ")}${sourceDiagnostics.unavailableDays.length > 4 ? "…" : ""}.`
+            : " Some fixtures may be missing while the feed retries."}
+        </div>
+      ) : sourceDiagnostics?.status === "available" &&
+        sourceDiagnostics.fixturesReceived > 0 && sourceDiagnostics.fixturesMapped === 0 ? (
+        <div role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+          ESPN returned {sourceDiagnostics.fixturesReceived} event(s), but none mapped to the Top Matches competitions.
+          Check the competition slug/name mapping in the global scoreboard.
+        </div>
+      ) : null}
+
       {/* Active filter banners */}
       {showTodayOnly && (
         <div className="flex items-center justify-between rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-4 py-2 text-sm text-emerald-200">
