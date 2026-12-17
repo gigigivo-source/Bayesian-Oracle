@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   fetchOracleStats: vi.fn(),
+  peekOracleStats: vi.fn(),
   getCachedMeshProfileWithStatus: vi.fn(),
 }));
 
@@ -16,10 +17,12 @@ vi.mock("../data/oracleStatsService", () => ({
     "raw_corner_count",
   ],
   fetchOracleStats: mocks.fetchOracleStats,
+  peekOracleStats: mocks.peekOracleStats,
 }));
 vi.mock("./dataMesh", () => ({ getCachedMeshProfileWithStatus: mocks.getCachedMeshProfileWithStatus }));
 
-import { loadRealEngineInputs } from "./engine";
+import { loadRealEngineInputs, runEngineFromRealWithProfiles } from "./engine";
+import { emptyCanonicalMatchStats } from "../data/types";
 import type { FixtureLite } from "../espn";
 
 const fixture = {
@@ -53,8 +56,51 @@ function exhaustedResult() {
   };
 }
 
+function sourcedCachedResult() {
+  const stats = emptyCanonicalMatchStats({
+    leagueSlug: fixture.leagueSlug,
+    eventId: fixture.id,
+    homeTeam: fixture.home.name,
+    awayTeam: fixture.away.name,
+    date: fixture.date,
+    state: fixture.state,
+  });
+  stats.home.xg = 1.43;
+  stats.away.xg = 0.96;
+  stats.home.xga = 1.17;
+  stats.away.xga = 1.42;
+  stats.home.goals = 1.6;
+  stats.away.goals = 1.1;
+  stats.metadata.source = "Cached Stats Provider";
+  stats.metadata.sources = ["Cached Stats Provider"];
+  stats.metadata.fieldSources = {
+    home: { xg: "Cached Stats Provider", xga: "Cached Stats Provider", goals: "Cached Stats Provider" },
+    away: { xg: "Cached Stats Provider", xga: "Cached Stats Provider", goals: "Cached Stats Provider" },
+  };
+  stats.metadata.fieldMeasurementBasis = {
+    home: { xg: "rolling_average", xga: "rolling_average" },
+    away: { xg: "rolling_average", xga: "rolling_average" },
+  };
+  const lifecycle = exhaustedResult().lifecycle as Record<string, { status: string; observations: unknown[]; n_a_reason?: string }>;
+  lifecycle.team_xG = { status: "observed", observations: [] };
+  lifecycle.team_xGA = { status: "observed", observations: [] };
+  lifecycle.goals_scored = { status: "observed", observations: [] };
+  return {
+    stats,
+    cacheKey: "cached-event",
+    attempts: [{ source: "Cached Stats Provider", status: "success", fields: 4 }],
+    fieldSources: stats.metadata.fieldSources,
+    lifecycle,
+    requested_fields: ["team_xG", "team_xGA", "goals_scored", "goals_conceded", "corner_average_per_game", "raw_corner_count"],
+    version: 2,
+    initial_deadline_expired: false,
+    from_cache: true,
+  };
+}
+
 beforeEach(() => {
   mocks.fetchOracleStats.mockReset().mockResolvedValue(exhaustedResult());
+  mocks.peekOracleStats.mockReset().mockReturnValue(null);
   mocks.getCachedMeshProfileWithStatus.mockReset().mockResolvedValue({
     profile: null,
     status: "exhausted",
@@ -80,9 +126,110 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
     );
   });
 
-  it("does not force provider calls during an ordinary ranking request", async () => {
-    await loadRealEngineInputs(fixture);
+  it("uses a still-fresh cached source snapshot when Refresh All exceeds its budget", async () => {
+    vi.useFakeTimers();
+    const cached = sourcedCachedResult();
+    mocks.peekOracleStats.mockReturnValue(cached);
+    mocks.fetchOracleStats.mockReturnValue(new Promise(() => undefined));
 
+    try {
+      const loading = loadRealEngineInputs(fixture, undefined, { forceRefresh: true });
+      await vi.advanceTimersByTimeAsync(4_000);
+      const inputs = await loading;
+
+      expect(inputs.stats).toBe(cached.stats);
+      expect(inputs.statsLookup).toMatchObject({
+        status: "deferred",
+        fromCache: true,
+        fallbackFromCache: true,
+      });
+      expect(inputs.statsLookup.reason).toContain("not fresh results from this refresh");
+      expect(inputs.statsLookup.fieldLifecycle).toBe(cached.lifecycle);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses the cached snapshot after a completed refresh returns no source data without relabeling exhaustion", async () => {
+    const cached = sourcedCachedResult();
+    mocks.peekOracleStats.mockReturnValue(cached);
+    mocks.fetchOracleStats.mockResolvedValue(exhaustedResult());
+
+    const inputs = await loadRealEngineInputs(fixture, undefined, { forceRefresh: true });
+
+    expect(inputs.stats).toBe(cached.stats);
+    expect(inputs.statsLookup).toMatchObject({
+      status: "exhausted",
+      fromCache: true,
+      fallbackFromCache: true,
+    });
+    expect(inputs.statsLookup.fieldStatuses.team_xGA).toBe("exhausted");
+    expect(inputs.statsLookup.reason).toContain("All eligible canonical-stat source attempts completed");
+    expect(inputs.statsLookup.reason).toContain("not fresh results from this refresh");
+  });
+
+  it("rejects a cached canonical snapshot with placeholder source attribution", async () => {
+    const cached = sourcedCachedResult();
+    cached.stats.metadata.source = "unknown";
+    cached.stats.metadata.sources = ["unknown"];
+    cached.stats.metadata.fieldSources = { home: {}, away: {} };
+    mocks.peekOracleStats.mockReturnValue(cached);
+    mocks.fetchOracleStats.mockResolvedValue(exhaustedResult());
+
+    const inputs = await loadRealEngineInputs(fixture, undefined, { forceRefresh: true });
+
+    expect(inputs.stats).toBeNull();
+    expect(inputs.statsLookup.fallbackFromCache).toBeUndefined();
+  });
+
+  it("uses a cached source snapshot when the Refresh All orchestrator fails", async () => {
+    const cached = sourcedCachedResult();
+    mocks.peekOracleStats.mockReturnValue(cached);
+    mocks.fetchOracleStats.mockRejectedValue(new Error("provider orchestration failed"));
+
+    const inputs = await loadRealEngineInputs(fixture, undefined, { forceRefresh: true });
+
+    expect(inputs.stats).toBe(cached.stats);
+    expect(inputs.statsLookup).toMatchObject({ status: "deferred", fallbackFromCache: true });
+    expect(inputs.statsLookup.reason).toContain("orchestration failed");
+  });
+
+  it("keeps cached values and markets visible as provisional while Refresh All is pending", async () => {
+    vi.useFakeTimers();
+    const cached = sourcedCachedResult();
+    mocks.peekOracleStats.mockReturnValue(cached);
+    mocks.fetchOracleStats.mockReturnValue(new Promise(() => undefined));
+
+    try {
+      const loading = loadRealEngineInputs(fixture, undefined, { forceRefresh: true });
+      await vi.advanceTimersByTimeAsync(4_000);
+      const inputs = await loading;
+      const prediction = await runEngineFromRealWithProfiles(
+        fixture, null, null, "B", undefined, inputs,
+      );
+
+      expect(prediction.deepStats?.provenance).toMatchObject({
+        hasUsableEvidence: true,
+        status: "qualified",
+        statsLookup: { status: "deferred", fallbackFromCache: true },
+      });
+      expect(prediction.deepStats?.homeXga).toBe(1.17);
+      expect(prediction.deepStats?.awayXga).toBe(1.42);
+      expect(prediction.markets.length).toBeGreaterThan(0);
+      expect(prediction.totalMarkets).toBe(prediction.markets.length);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not use the cached fallback during an ordinary ranking request", async () => {
+    const cached = sourcedCachedResult();
+    mocks.peekOracleStats.mockReturnValue(cached);
+
+    const inputs = await loadRealEngineInputs(fixture);
+
+    expect(inputs.stats).toBeNull();
+    expect(mocks.peekOracleStats).not.toHaveBeenCalled();
     expect(mocks.getCachedMeshProfileWithStatus).toHaveBeenCalledTimes(2);
     expect(mocks.getCachedMeshProfileWithStatus).toHaveBeenCalledWith(
       "Crystal Palace", "eng.1", undefined, false, expect.any(AbortSignal),
