@@ -9,9 +9,10 @@
  * Chrome checks — and the caching rules that protect the prediction data.
  */
 
-import { describe, expect, it } from "vitest";
-import { existsSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import manifest from "@/app/manifest";
 
 const ROOT = process.cwd();
@@ -132,26 +133,76 @@ describe("manifest — Chrome installability contract", () => {
     expect(source).toContain("response.status === 200");
   });
 
-  it("bumps the cache namespace so this deploy evicts older client bundles", async () => {
-    const { readFileSync } = await import("node:fs");
+  it("bumps the cache namespace so this deploy evicts older app caches", () => {
     const source = readFileSync(join(ROOT, "public", "sw.js"), "utf8");
     const version = source.match(/const VERSION = "oracle-pwa-v(\d+)"/)?.[1];
 
-    // v4 flushes v3 cached markup and chunks from before the Home-feed reorder.
-    expect(Number(version)).toBeGreaterThanOrEqual(4);
+    // v5 clears caches that could have been populated by a stale v4 client.
+    expect(Number(version)).toBeGreaterThanOrEqual(5);
     expect(source).toContain("caches.delete");
   });
 
-  it("reloads already-open clients when the service worker takes control after an update", async () => {
-    const { readFileSync } = await import("node:fs");
+  it("does not cache Next.js client chunks in the service worker", () => {
+    const source = readFileSync(join(ROOT, "public", "sw.js"), "utf8");
+
+    // Next manages its own versioned static URLs; SW cache-first can pin an old
+    // page bundle beside HTML from a newer server deployment.
+    const nextStaticHandling = source.slice(
+      source.indexOf("// Do not SW-cache Next.js scripts or CSS."),
+      source.indexOf("// A few tiny non-runtime assets are safe"),
+    );
+    expect(nextStaticHandling).toContain('if (url.pathname.startsWith("/_next/static/")) return;');
+    expect(nextStaticHandling).not.toContain("respondWith");
+    expect(source).toContain('url.pathname.startsWith("/icons/")');
+  });
+
+  it("refreshes open tabs from the worker during an upgrade, even with stale client code", async () => {
+    const source = readFileSync(join(ROOT, "public", "sw.js"), "utf8");
+    type ActivateEvent = { waitUntil: (promise: Promise<unknown>) => void };
+    const listeners = new Map<string, (event: ActivateEvent) => void>();
+    const existingClient = {
+      url: "https://gigi.example/",
+      navigate: vi.fn(async () => null),
+    };
+    const oldCacheNames = ["oracle-pwa-v4-static", "oracle-pwa-v4-pages", "oracle-pwa-v5-static"];
+    const cacheDelete = vi.fn(async () => true);
+    const matchAll = vi.fn(async () => [existingClient]);
+    const claim = vi.fn(async () => undefined);
+    const workerSelf = {
+      addEventListener: (type: string, listener: (event: ActivateEvent) => void) => {
+        listeners.set(type, listener);
+      },
+      clients: { matchAll, claim },
+      location: { origin: "https://gigi.example" },
+      skipWaiting: vi.fn(async () => undefined),
+    };
+    const cacheStorage = {
+      keys: vi.fn(async () => oldCacheNames),
+      delete: cacheDelete,
+    };
+
+    runInNewContext(source, { self: workerSelf, caches: cacheStorage });
+
+    const activate = listeners.get("activate");
+    expect(activate).toBeDefined();
+    const pending: Promise<unknown>[] = [];
+    activate!({ waitUntil: (promise) => pending.push(promise) });
+    await Promise.all(pending);
+
+    expect(matchAll).toHaveBeenCalledWith({ type: "window", includeUncontrolled: true });
+    expect(cacheDelete).toHaveBeenCalledWith("oracle-pwa-v4-static");
+    expect(cacheDelete).toHaveBeenCalledWith("oracle-pwa-v4-pages");
+    expect(cacheDelete).not.toHaveBeenCalledWith("oracle-pwa-v5-static");
+    expect(claim).toHaveBeenCalledOnce();
+    expect(existingClient.navigate).toHaveBeenCalledWith(existingClient.url);
+  });
+
+  it("registers the worker without the HTTP cache delaying updates", () => {
     const source = readFileSync(
       join(ROOT, "src", "app", "v4-predictor", "_components", "useServiceWorker.ts"),
       "utf8",
     );
-
     expect(source).toContain('register("/sw.js", { updateViaCache: "none" })');
-    expect(source).toContain('addEventListener("controllerchange", reloadAfterWorkerUpdate)');
-    expect(source).toContain("window.location.reload()");
   });
 });
 

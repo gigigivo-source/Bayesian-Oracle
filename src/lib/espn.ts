@@ -37,7 +37,12 @@ const ESPN_REQUEST_BUDGET_MS = 3_000;
 async function espnFetch<T>(
   url: string,
   cacheTtlMs = 60_000,
-  opts?: { retries?: number; timeoutMs?: number; totalTimeoutMs?: number },
+  opts?: {
+    retries?: number;
+    timeoutMs?: number;
+    totalTimeoutMs?: number;
+    bypassHostBreaker?: boolean;
+  },
   status?: ScoreboardStatusTracker,
 ): Promise<T | null> {
   if (status) status.attempts++;
@@ -321,7 +326,12 @@ export async function fetchAllScoreboard(
   status?: ScoreboardStatusTracker,
 ): Promise<FixtureLite[] | null> {
   const url = `${BASE}/all/scoreboard?dates=${dates}&limit=1000`;
-  const data = await espnFetch<EspnScoreboard>(url, 12_000, undefined, status);
+  // The shared HTTP client's host breakers can keep returning null after ESPN
+  // has recovered. This feed is bounded to one request per date and each probe
+  // still has the normal 3-second deadline, so let it make a recovery attempt.
+  const data = await espnFetch<EspnScoreboard>(url, 12_000, {
+    bypassHostBreaker: true,
+  }, status);
   if (!Array.isArray(data?.events)) {
     // A parsed JSON object without the scoreboard event list is not a valid
     // successful-empty response; do not let it mask a feed outage.

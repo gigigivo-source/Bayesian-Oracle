@@ -208,6 +208,68 @@ describe("host circuit breaker", () => {
     expect(dials).toBe(before);
   });
 
+  it("allows explicit recovery probes through host cooldowns and closes them on success", async () => {
+    process.env.HTTP_LATENCY_BUDGET_MS = "50";
+    process.env.HTTP_LATENCY_SAMPLES = "2";
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+    let dials = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      dials++;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    await resilientJson("https://slow.example/a", { retries: 0 });
+    await resilientJson("https://slow.example/b", { retries: 0 });
+    expect(hostBreakerSnapshot()).toMatchObject([
+      { host: "slow.example", reason: "too-slow" },
+    ]);
+
+    const beforeSkippedCall = dials;
+    await expect(resilientJson("https://slow.example/c", { retries: 0 })).resolves.toBeNull();
+    expect(dials).toBe(beforeSkippedCall);
+
+    fetchSpy.mockImplementationOnce(async () => {
+      dials++;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    await expect(resilientJson("https://slow.example/d", {
+      retries: 0,
+      bypassHostBreaker: true,
+    })).resolves.toEqual({ ok: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(beforeSkippedCall + 1);
+    expect(hostBreakerSnapshot()).toEqual([]);
+
+    fetchSpy.mockImplementation(async (input) => {
+      if (String(input).includes("dead.example")) throw new Error("ENOTFOUND");
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    await resilientJson("https://dead.example/a", { retries: 0 });
+    await resilientJson("https://dead.example/b", { retries: 0 });
+    const beforeDeadHostProbe = fetchSpy.mock.calls.length;
+    fetchSpy.mockImplementationOnce(async () => {
+      return new Response(JSON.stringify({ recovered: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    await expect(resilientJson("https://dead.example/c", {
+      retries: 0,
+      bypassHostBreaker: true,
+    })).resolves.toEqual({ recovered: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(beforeDeadHostProbe + 1);
+    expect(hostBreakerSnapshot()).toEqual([]);
+  });
+
   it("does not demote a host that answers within budget", async () => {
     // Constants are captured at module load, so env must be set first.
     process.env.HTTP_LATENCY_BUDGET_MS = "5000";
