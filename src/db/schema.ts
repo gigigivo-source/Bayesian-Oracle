@@ -529,6 +529,8 @@ export const marketStats = pgTable("market_stats", {
   marketKey:   text("market_key").primaryKey(),
   family:      text("family").notNull(),
   n:           integer("n").notNull(),
+  /** Only validated pre-kickoff prediction snapshots may influence live corrections. */
+  isPreMatch:  boolean("is_pre_match").notNull().default(false),
   claimedSum:  numeric("claimed_sum").notNull(),
   realisedSum: numeric("realised_sum").notNull(),
   lastUpdated: timestamp("last_updated").defaultNow().notNull(),

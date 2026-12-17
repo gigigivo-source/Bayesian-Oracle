@@ -329,11 +329,29 @@ describe("optional source environment gates", () => {
 // ─── SportScore: declared capability aliases ────────────────────────────────
 
 describe("SportScore", () => {
-  it("maps the provider's normalized 'Aerials Won' label to aerial duels", async () => {
-    stubFetch([
+  it("fails closed when matching teams have a different or missing kickoff date", async () => {
+    const { calls } = stubFetch([
       {
         match: /\/api\/widget\/matches\/\?sport=football/,
-        body: { matches: [{ home: "Arsenal", away: "Chelsea", slug: "arsenal-chelsea" }] },
+        body: { matches: [
+          { home: "Arsenal", away: "Chelsea", slug: "old-fixture", date: "2026-08-20T19:00:00Z" },
+          { home: "Arsenal", away: "Chelsea", slug: "undated-fixture" },
+        ] },
+      },
+    ]);
+
+    await expect(sportscoreSource.fetch(MATCH, makeCtx())).resolves.toBeNull();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("maps the provider's normalized 'Aerials Won' label to aerial duels", async () => {
+    const { calls } = stubFetch([
+      {
+        match: /\/api\/widget\/matches\/\?sport=football/,
+        body: { matches: [
+          { home: "Arsenal", away: "Chelsea", slug: "arsenal-chelsea-old", date: "2026-08-20T19:00:00Z" },
+          { home: "Arsenal", away: "Chelsea", slug: "arsenal-chelsea", date: "2026-08-21T19:00:00Z" },
+        ] },
       },
       {
         match: /\/api\/widget\/match\/\?sport=football/,
@@ -352,6 +370,8 @@ describe("SportScore", () => {
     expect(payload?.away.interceptions).toBe(7);
     expect(payload?.home.xgPerShot).toBe(0.15);
     expect(payload?.away.xgPerShot).toBe(0.16);
+    expect(calls[1]).toContain("slug=arsenal-chelsea");
+    expect(calls[1]).not.toContain("old");
     expect(SPORTSCORE_CAPABILITIES).toContain("xgPerShot");
   });
 });

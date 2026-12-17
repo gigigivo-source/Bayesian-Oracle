@@ -140,7 +140,7 @@ async function trustedQuoteForMarket(
 
   try {
     const rows = await fetchLeagueRealOdds(fixture.leagueSlug, new Date(fixture.date));
-    const quote = bestPriceFor(rows, fixture.home.name, fixture.away.name, market.name, market.selection);
+    const quote = bestPriceFor(rows, fixture.home.name, fixture.away.name, market.name, market.selection, fixture.date);
     if (quote && commonBookmakerName([quote.bookmaker]) !== null) {
       candidates.push({ decimalOdds: quote.odds, provider: quote.bookmaker });
     }

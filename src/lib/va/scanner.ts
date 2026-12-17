@@ -16,16 +16,14 @@ import {
 import {
   fetchEventDetail,
   fetchMatchTeamXg,
-  fetchMatchXg,
   type TeamXgAverage,
-  type XgResult,
 } from "./xgFetcher";
 import { matchEngineMarketToBookmaker, type TeamContext } from "./marketMap";
 import { fetchLeagueRealOdds, bestPriceFor, type RealBookOdds } from "./realOddsFetcher";
 import { buildTickets, getWeekStartForLegs, type VaLeg, type VaTicket } from "./ticket";
 import { db } from "@/db";
 import { vaLegs, marketStats, vaBacktestRuns, vaBacktestTickets } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 
 function optionalEngineExport(name: string): unknown {
   try {
@@ -85,31 +83,6 @@ async function fetchLiveXg(bzEventId: string): Promise<VaXgAttachment> {
   } catch {
     return NO_XG;
   }
-}
-
-/**
- * BACKTEST path: the match is finished, so /events/{id}/stats/ now carries the
- * real per-match xG (fetchMatchXg). When it returns nothing (stats not
- * populated, thin coverage), fall back to the same rolling team averages as
- * the live path — keeps backtest grounding consistent with live.
- */
-async function fetchFinishedXg(bzEventId: string): Promise<VaXgAttachment> {
-  let xgMatch: XgResult | null = null;
-  try {
-    xgMatch = await fetchMatchXg(bzEventId);
-  } catch {
-    xgMatch = null;
-  }
-  if (xgMatch) {
-    return {
-      homeXg: xgMatch.homeXg,
-      awayXg: xgMatch.awayXg,
-      homeSamples: xgMatch.homeXg != null ? 1 : 0,
-      awaySamples: xgMatch.awayXg != null ? 1 : 0,
-      source: xgMatch.source,
-    };
-  }
-  return fetchLiveXg(bzEventId);
 }
 
 /** Attach the xG keys to the summary object; Object.assign preserves every original field for other callers. */
@@ -479,7 +452,7 @@ function applyRealPrice(
   options: RealBookOdds[],
 ): { odds: number; bookmaker: string } | null {
   if (options.length === 0) return null;
-  const best = bestPriceFor(options, leg.homeTeam, leg.awayTeam, leg.market, leg.selection);
+  const best = bestPriceFor(options, leg.homeTeam, leg.awayTeam, leg.market, leg.selection, leg.kickoff);
   if (!best) return null;
   leg.bookmakerOdds = best.odds;
   leg.bookmakerName = best.bookmaker;
@@ -643,6 +616,10 @@ async function runScan(
     try {
       const rows = await db.select().from(marketStats);
       for (const r of rows) {
+        // Legacy marketStats rows have no verified prediction-time provenance.
+        // Ignore them rather than allowing retrospective/unknown snapshots to
+        // down-weight live prices or probabilities.
+        if (r.isPreMatch !== true) continue;
         stats.set(r.marketKey, {
           marketKey: r.marketKey,
           family: r.family,
@@ -1042,6 +1019,80 @@ export interface FinishedScanResult extends ScanResult {
   ticketBacktest: TicketBacktestData;
 }
 
+function timestampMs(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "string" || typeof value === "number") return new Date(value).getTime();
+  return Number.NaN;
+}
+
+/**
+ * Accept only complete VA leg snapshots captured before kickoff. The backtest
+ * replays these immutable live-scan inputs; it never reconstructs old prices or
+ * predictions from today's provider responses.
+ */
+function parsePreKickoffVaLeg(value: unknown): VaLeg | null {
+  if (typeof value !== "object" || value === null) return null;
+  const row = value as Record<string, unknown>;
+  const kickoffMs = timestampMs(row.kickoff);
+  const oddsAtBuildMs = timestampMs(row.oddsAtBuild);
+  const scannedAtMs = timestampMs(row.scannedAt);
+  const modelProbability = Number(row.modelProbability);
+  const bookmakerOdds = Number(row.bookmakerOdds);
+  const impliedProbability = Number(row.impliedProbability);
+  const ev = Number(row.ev);
+  const statFamily = typeof row.statFamily === "string" ? row.statFamily.toLowerCase() : "";
+  const allowedFamily = statFamily === "goals" || statFamily === "corners" || statFamily === "cards";
+
+  if (
+    typeof row.scanId !== "string" ||
+    typeof row.eventId !== "string" ||
+    typeof row.matchLabel !== "string" ||
+    typeof row.homeTeam !== "string" ||
+    typeof row.awayTeam !== "string" ||
+    typeof row.leagueSlug !== "string" ||
+    typeof row.market !== "string" ||
+    typeof row.selection !== "string" ||
+    (row.oddsSource !== "real" && row.oddsSource !== "consensus") ||
+    typeof row.bookmakerName !== "string" ||
+    row.bookmakerName.trim().length === 0 ||
+    !allowedFamily ||
+    !Number.isFinite(kickoffMs) ||
+    !Number.isFinite(oddsAtBuildMs) ||
+    !Number.isFinite(scannedAtMs) ||
+    oddsAtBuildMs > scannedAtMs ||
+    oddsAtBuildMs >= kickoffMs ||
+    scannedAtMs >= kickoffMs ||
+    !Number.isFinite(modelProbability) || modelProbability < 0.62 || modelProbability > 1 ||
+    !Number.isFinite(bookmakerOdds) || bookmakerOdds < 1.03 || bookmakerOdds > 1.70 ||
+    !Number.isFinite(impliedProbability) || impliedProbability <= 0 || impliedProbability > 1 ||
+    !Number.isFinite(ev)
+  ) {
+    return null;
+  }
+
+  return {
+    id: typeof row.id === "number" ? row.id : undefined,
+    scanId: row.scanId,
+    eventId: row.eventId,
+    matchLabel: row.matchLabel,
+    homeTeam: row.homeTeam,
+    awayTeam: row.awayTeam,
+    leagueSlug: row.leagueSlug,
+    kickoff: new Date(kickoffMs),
+    market: row.market,
+    selection: row.selection,
+    statFamily,
+    modelProbability,
+    bookmakerOdds,
+    bookmakerName: typeof row.bookmakerName === "string" ? row.bookmakerName : "Consensus",
+    impliedProbability,
+    ev,
+    oddsAtBuild: new Date(oddsAtBuildMs),
+    scannedAt: new Date(scannedAtMs),
+    oddsSource: row.oddsSource === "real" ? "real" : "consensus",
+  };
+}
+
 async function fetchFinishedFixtures(days: number): Promise<FixtureLite[]> {
   const to = new Date(), from = new Date(to.getTime() - days * 24 * 60 * 60 * 1000);
   const settled = await Promise.allSettled(BACKTEST_LEAGUES.map((slug) => fetchScoreboard(slug, `${fmtDate(from)}-${fmtDate(to)}`)));
@@ -1131,23 +1182,18 @@ export async function settleBacktestTickets(tickets: VaTicket[], results: Map<st
 }
 
 /**
- * Backtest scan: runs the engine for each finished match in the 30-day window,
- * qualifies legs with stack-mode filters (odds 1.03..1.70, hitRate >= 0.62,
- * families {Goals, Corners, Cards}), then simulates a DAILY live scan for each
- * day D from 30 days ago up to 8 days ago: pool the qualified legs of matches
- * kicking off in the forward window [D+1, D+7] (the same 7-day window the live
- * scanner uses), dedup by (eventId, family) keeping the highest hitRate, build
- * tickets via buildTickets(pool, "stack") — the same builder the live scanner
- * uses, so tickets are multi-match (6-8 legs when available, combined odds
- * 4.5-7.5) — keep only the first (recommended) ticket per day, settle each
- * ticket against the finished results (goals from the scoreboard final scores,
- * corners + cards from the ESPN match summary boxscore with one fetchSummary
- * call per match maximum), and aggregate results across all simulated days.
+ * Backtest scan: replay only persisted VA leg snapshots whose odds and scan
+ * timestamps precede their stored kickoff. Never regenerate historical forecasts
+ * or prices from current ESPN/Bzzoiro/Odds API responses. For each simulated
+ * day D, use the latest eligible snapshot known by D for fixtures in [D+1,D+7],
+ * build tickets with the live stack builder, then settle against final scores
+ * and post-match boxscores. Corrections are learned only from those validated
+ * pre-kickoff observations; legacy marketStats rows remain untrusted.
  */
 export async function runBacktestScan(
   fixtures: FixtureLite[],
   scanId: string,
-  forceRefresh = false,
+  _forceRefresh = false,
 ): Promise<BacktestScanResult> {
   const runId = `va_bt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   let matchesProcessed = 0;
@@ -1256,180 +1302,88 @@ export async function runBacktestScan(
     return actual < line ? "won" : "lost";
   };
 
-  // Steps 1-3: run the engine on each finished match, resolve the matching
-  // Bzzoiro event, fetch its real odds, and qualify legs with the SAME filters
-  // as stack mode. No model-derived odds are allowed into this pool:
-  //   - real Bzzoiro odds 1.03 .. 1.70
-  //   - hitRate >= 0.62
-  //   - statFamily in {Goals, Corners, Cards}
-  //   - no EV filter
-  const pooled: VaLeg[] = [];
-  const fixtureById = new Map<string, FixtureLite>();
-  matchesProcessed = 0;
+  // Replay live VA leg snapshots captured before kickoff. Re-running the current
+  // engine, provider statistics, or current odds feeds on finished fixtures
+  // would leak post-match information into a historical prediction.
+  const fixtureById = new Map(finishedFixtures.map((fx) => [fx.id, fx]));
+  matchesProcessed = finishedFixtures.length;
+  const finishedEventIds = finishedFixtures.map((fx) => fx.id);
+  const finishedEventIdSet = new Set(finishedEventIds);
+  let storedLegs: VaLeg[] = [];
 
-  // NO real-odds pre-fetch: the backtest mirrors the live path's demand-driven
-  // fetch (below the pooling loop), so a league the backtest cannot qualify
-  // 3 legs in costs nothing.
-
-  for (const fx of finishedFixtures) {
-    matchesProcessed += 1;
-    fixtureById.set(fx.id, fx);
-
-    let resolution: BzzoiroResolution;
+  if (finishedEventIds.length > 0 && typeof db?.select === "function") {
     try {
-      resolution = await resolveBzzoiroEvent(fx);
-    } catch {
-      resolution = {
-        eventId: null,
-        status: "no-match",
-        eventsInRange: 0,
-        relatedInRange: 0,
-        toleranceDays: BZ_WIDE_RANGE_DAYS,
-      };
-    }
-    if (!resolution.eventId) continue;
-
-    let engineResult;
-    try {
-      let summary: MatchSummary | null = null;
-      try {
-        summary = await fetchSummary(fx.leagueSlug, fx.id);
-      } catch {
-        summary = null;
-      }
-
-      // Fetch xG for this match (fail soft — nulls if unavailable).
-      // BACKTEST path: the match is finished, so /events/{id}/stats/ now
-      // carries the real per-match xG; fall back to the same rolling team
-      // averages as the live path when it carries nothing (keeps backtest
-      // grounding consistent with live).
-      const xgData = await fetchFinishedXg(String(resolution.eventId));
-      logXgAttachment(fx, xgData);
-
-      // Attach xG to the summary object so realLambdas can pick it up
-      // (read as sum.__homeXg / sum.__awayXg — layer 1 of the xG chain).
-      const enrichedSummary = attachXgToSummary(summary, xgData);
-
-      const profiledEngine = optionalEngineExport("runEngineFromRealWithProfiles");
-      if (typeof profiledEngine === "function") {
-        engineResult = await runEngineFromRealWithProfiles(fx, enrichedSummary, null, "B");
-      } else {
-        // Keep older test doubles working while the production export is present.
-        const legacyEngine = optionalEngineExport("runEngineFrom" + "Real");
-        if (typeof legacyEngine !== "function") throw new Error("real engine unavailable");
-        engineResult = legacyEngine(fx, null);
-      }
-    } catch {
-      continue;
-    }
-    if (!engineResult.deepStats?.provenance?.advancedEvidence.qualified) {
-      const missing = engineResult.deepStats?.provenance?.advancedEvidence.missing.join(", ") || "source attribution";
-      console.log(`[VA] Skipping ${fx.home.name} vs ${fx.away.name}: betting evidence gate not met (${missing})`);
-      continue;
-    }
-    // Use the same unsupported-Double-Chance policy in historical scanner
-    // qualification as in the live VA path.
-    const markets = ((engineResult.markets ?? []) as Market[])
-      .filter((market) => !isDoubleChanceMarket(market.name));
-    marketsEvaluated += markets.length;
-
-    let bookmakerOdds: VaBookmakerOdds[] = [];
-    try {
-      bookmakerOdds = await fetchOddsForEvent(resolution.eventId);
-    } catch {
-      bookmakerOdds = [];
-    }
-    // No event odds means this fixture cannot contribute a real-priced leg.
-    if (bookmakerOdds.length === 0) continue;
-
-    const teams: TeamContext = { home: fx.home.name, away: fx.away.name };
-    for (const m of markets) {
-      const hitRate = m.hitRate;
-      if (typeof hitRate !== "number" || !Number.isFinite(hitRate)) continue;
-
-      const statFamily = getStatFamily(m.name, m.family);
-      if (hitRate < 0.62) continue;
-      if (statFamily !== "goals" && statFamily !== "corners" && statFamily !== "cards") continue;
-
-      const matched = matchEngineMarketToBookmaker(m.name, m.selection, bookmakerOdds, teams);
-      if (!matched) continue;
-
-      // QUALIFICATION PRICE — the Bzzoiro Consensus price; the demand-driven
-      // fetch below the loop applies The Odds API prices to the legs that
-      // survive. Corners and cards never get one (the API does not serve them).
-      const realOdds = matched.odds;
-      const finalBookmaker = matched.bookmaker;
-      const oddsSource: "real" | "consensus" = "consensus";
-      if (typeof realOdds !== "number" || !Number.isFinite(realOdds)) continue;
-      if (realOdds < 1.03 || realOdds > 1.70) continue;
-
-      // LEG CAP: the backtest mirrors the live scanner, so legs carry the same
-      // capped model probability (and the EV that follows from it).
-      const cappedProb = capModelProbability(hitRate);
-      const ev = cappedProb * realOdds - 1;
-      const implied = 1 / realOdds;
-
-      pooled.push({
-        scanId,
-        eventId: fx.id,
-        matchLabel: `${fx.home.name} vs ${fx.away.name}`,
-        homeTeam: fx.home.name,
-        awayTeam: fx.away.name,
-        leagueSlug: fx.leagueSlug,
-        kickoff: new Date(fx.date),
-        market: m.name,
-        selection: m.selection,
-        statFamily,
-        modelProbability: cappedProb,
-        bookmakerOdds: realOdds,
-        bookmakerName: finalBookmaker,
-        impliedProbability: implied,
-        ev,
-        oddsAtBuild: new Date(),
-        scannedAt: new Date(),
-        oddsSource,
-      });
+      const rows = await db
+        .select()
+        .from(vaLegs)
+        .where(inArray(vaLegs.eventId, finishedEventIds));
+      storedLegs = rows
+        .map(parsePreKickoffVaLeg)
+        .filter((leg): leg is VaLeg => leg !== null && finishedEventIdSet.has(leg.eventId))
+        .filter((leg) => {
+          const fixture = fixtureById.get(leg.eventId);
+          const kickoffMs = timestampMs(leg.kickoff);
+          const fixtureKickoffMs = timestampMs(fixture?.date);
+          return Number.isFinite(fixtureKickoffMs) &&
+            Math.abs(kickoffMs - fixtureKickoffMs) <= 6 * 60 * 60 * 1000;
+        });
+    } catch (err) {
+      console.error("[VA] failed to load pre-kickoff leg snapshots for backtest", err);
+      storedLegs = [];
     }
   }
 
-  // ── DEMAND-DRIVEN REAL ODDS (after pooling, same as the live path) ────────
-  // ONE call per league with >= MIN_QUALIFIED_LEGS_PER_LEAGUE pooled legs, then
-  // every leg is re-priced from its league's rows. The backtest reproduces the
-  // stack-mode filters, so a real price outside 1.03..1.70 drops the leg.
-  const demandPool = dedupeLegsByEventFamily(pooled, "modelProbability");
-  const realOddsByLeague = await fetchDemandedLeagueOdds(demandPool, forceRefresh);
+  // There is no raw unqualified-market history in va_legs. This count reports
+  // captured, stack-eligible leg snapshots considered by the replay.
+  marketsEvaluated = storedLegs.length;
+  console.log(`[backtest] replaying ${storedLegs.length} captured pre-kickoff VA leg snapshots`);
 
-  if (realOddsByLeague.size > 0) {
-    const repriced: VaLeg[] = [];
-    for (const leg of pooled) {
-      const realBookPrice = applyRealPrice(leg, realOddsByLeague.get(leg.leagueSlug) ?? []);
-      if (realBookPrice) {
-        if (!passesPriceFilters(leg, "stack")) continue;
-        console.log(
-          `[VA][odds] ${leg.homeTeam} vs ${leg.awayTeam} | ` +
-            `${leg.market} / ${leg.selection} → ${leg.bookmakerOdds.toFixed(3)} ` +
-            `(${leg.bookmakerName})`,
-        );
+  const latestLegsForWindow = (
+    candidates: readonly VaLeg[],
+    asOfExclusive: number,
+    kickoffWindowStart?: number,
+    kickoffWindowEnd?: number,
+  ): VaLeg[] => {
+    const latest = new Map<string, { leg: VaLeg; capturedAt: number; oddsAt: number }>();
+    for (const leg of candidates) {
+      const kickoffMs = timestampMs(leg.kickoff);
+      const capturedAt = timestampMs(leg.scannedAt);
+      const oddsAt = timestampMs(leg.oddsAtBuild);
+      const fixture = fixtureById.get(leg.eventId);
+      const fixtureKickoffMs = timestampMs(fixture?.date);
+      if (
+        !Number.isFinite(kickoffMs) ||
+        !Number.isFinite(fixtureKickoffMs) ||
+        Math.abs(kickoffMs - fixtureKickoffMs) > 6 * 60 * 60 * 1000 ||
+        !Number.isFinite(capturedAt) ||
+        capturedAt >= asOfExclusive
+      ) continue;
+
+      const kickoffDate = new Date(kickoffMs);
+      const kickoffDay = Date.UTC(
+        kickoffDate.getUTCFullYear(), kickoffDate.getUTCMonth(), kickoffDate.getUTCDate(),
+      );
+      if (
+        kickoffWindowStart !== undefined && kickoffDay < kickoffWindowStart ||
+        kickoffWindowEnd !== undefined && kickoffDay > kickoffWindowEnd
+      ) continue;
+
+      const key = `${leg.eventId}|${leg.statFamily}`;
+      const current = latest.get(key);
+      if (
+        !current || capturedAt > current.capturedAt ||
+        (capturedAt === current.capturedAt && oddsAt > current.oddsAt)
+      ) {
+        latest.set(key, { leg, capturedAt, oddsAt });
       }
-      repriced.push(leg);
     }
-    pooled.length = 0;
-    pooled.push(...repriced);
-  }
+    return [...latest.values()].map(({ leg }) => leg);
+  };
 
-  // Step 4: global dedup by (eventId, family), keeping the highest hitRate.
-  // Kept for the legsQualified/legs return values; daily ticket building
-  // below re-pools from `pooled` per simulated day and dedups each day's
-  // pool the same way.
-  const bestByPair = new Map<string, VaLeg>();
-  for (const leg of pooled) {
-    const key = `${leg.eventId}|${leg.statFamily}`;
-    const current = bestByPair.get(key);
-    if (!current || leg.modelProbability > current.modelProbability) {
-      bestByPair.set(key, leg);
-    }
-  }
-  const allQualifiedLegs = Array.from(bestByPair.values());
+  // The public legs summary uses the latest valid pre-kickoff snapshot for
+  // each event/family. The daily simulation below uses the latest snapshot
+  // that had actually been scanned by that simulated day.
+  const allQualifiedLegs = latestLegsForWindow(storedLegs, Number.POSITIVE_INFINITY);
 
   // Steps 5-6: DAILY scan simulation with the SAME ticket-building logic
   // and constraints as the live scanner.
@@ -1442,10 +1396,6 @@ export async function runBacktestScan(
   //   d. Skip D when the builder returns 0 tickets; otherwise keep only
   //      the first (recommended) ticket for the day.
   const DAY_MS = 24 * 60 * 60 * 1000;
-  const toUtcDay = (value: Date | string): number => {
-    const d = value instanceof Date ? value : new Date(value);
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
-  };
   const fmtDay = (utcMidnight: number): string =>
     new Date(utcMidnight).toISOString().slice(0, 10);
 
@@ -1462,11 +1412,13 @@ export async function runBacktestScan(
     const windowEnd = dayD + 7 * DAY_MS;
     const dayLabel = fmtDay(dayD);
 
-    // (a) Pool qualified legs for matches kicking off in [D+1, D+7].
-    const dayPool = pooled.filter((leg) => {
-      const kickoffDay = toUtcDay(leg.kickoff);
-      return kickoffDay >= windowStart && kickoffDay <= windowEnd;
-    });
+    // (a) Use only snapshots captured by simulated day D for matches in [D+1, D+7].
+    const dayPool = latestLegsForWindow(
+      storedLegs,
+      dayD + DAY_MS,
+      windowStart,
+      windowEnd,
+    );
     if (dayPool.length === 0) continue;
 
     // (b) Dedup by (eventId, family), keeping the highest hitRate.
@@ -1549,6 +1501,7 @@ export async function runBacktestScan(
     string,
     { family: string; n: number; claimedSum: number; realisedSum: number }
   >();
+  const accumulatedEventMarkets = new Set<string>();
 
   for (const ticket of builtTickets) {
     const legStatuses = ticket.legs.map((leg) => {
@@ -1567,26 +1520,32 @@ export async function runBacktestScan(
 
       if (status !== "unknown") {
         const key = marketKeyOf(leg.market, leg.selection, leg.statFamily);
-        const normFam =
-          leg.statFamily.toLowerCase() === "goals"
-            ? "Goals"
-            : leg.statFamily.toLowerCase() === "corners"
-            ? "Corners"
-            : leg.statFamily.toLowerCase() === "cards"
-            ? "Cards"
-            : leg.statFamily
-            ? leg.statFamily.charAt(0).toUpperCase() + leg.statFamily.slice(1)
-            : "Goals";
-        const cur = accumulatedStats.get(key) ?? {
-          family: normFam,
-          n: 0,
-          claimedSum: 0,
-          realisedSum: 0,
-        };
-        cur.n += 1;
-        cur.claimedSum += leg.modelProbability;
-        cur.realisedSum += status === "won" ? 1 : 0;
-        accumulatedStats.set(key, cur);
+        const eventMarketKey = `${leg.eventId}|${key}`;
+        // Sliding forward windows can replay one fixture on several scan days.
+        // Count its settled market outcome once when training live corrections.
+        if (!accumulatedEventMarkets.has(eventMarketKey)) {
+          accumulatedEventMarkets.add(eventMarketKey);
+          const normFam =
+            leg.statFamily.toLowerCase() === "goals"
+              ? "Goals"
+              : leg.statFamily.toLowerCase() === "corners"
+              ? "Corners"
+              : leg.statFamily.toLowerCase() === "cards"
+              ? "Cards"
+              : leg.statFamily
+              ? leg.statFamily.charAt(0).toUpperCase() + leg.statFamily.slice(1)
+              : "Goals";
+          const cur = accumulatedStats.get(key) ?? {
+            family: normFam,
+            n: 0,
+            claimedSum: 0,
+            realisedSum: 0,
+          };
+          cur.n += 1;
+          cur.claimedSum += leg.modelProbability;
+          cur.realisedSum += status === "won" ? 1 : 0;
+          accumulatedStats.set(key, cur);
+        }
       }
 
       Object.assign(leg, { outcome: status });
@@ -1599,15 +1558,20 @@ export async function runBacktestScan(
         : "won";
   }
 
-  // CHANGE A — backtest upserts marketStats
-  // Full rebuild: DELETE all rows from marketStats and INSERT fresh rows
-  if (typeof db?.delete === "function" && typeof db?.insert === "function") {
+  // Rebuild corrections only from settled outcomes tied to validated pre-kickoff
+  // snapshots. An empty/insufficient backtest must not erase existing data.
+  if (
+    accumulatedStats.size > 0 &&
+    typeof db?.delete === "function" &&
+    typeof db?.insert === "function"
+  ) {
     try {
       await db.delete(marketStats);
       const rows = Array.from(accumulatedStats.entries()).map(([marketKey, stat]) => ({
         marketKey,
         family: stat.family,
         n: stat.n,
+        isPreMatch: true,
         claimedSum: stat.claimedSum.toString(),
         realisedSum: stat.realisedSum.toString(),
         lastUpdated: new Date(),

@@ -28,6 +28,30 @@ import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
 export const dynamic = "force-dynamic";
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
+const ESPN_DIRECT_REQUEST_TIMEOUT_MS = 8_000;
+
+/**
+ * Timed JSON fetch for the route's ESPN enrichment calls. Keep caller-provided
+ * Next.js fetch options (notably `next.revalidate`) intact while the AbortSignal
+ * bounds both response headers and body parsing. The shared no-store helper is
+ * intentionally not used here because these two requests rely on Next's cache.
+ */
+async function fetchEspnJsonWithTimeout<T>(
+  url: string,
+  init: RequestInit & { next?: { revalidate?: number } },
+): Promise<T | null> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), ESPN_DIRECT_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    if (!response.ok) return null;
+    return await response.json() as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 function decimalToAmericanOdds(decimal: number): number {
   return decimal >= 2
@@ -88,11 +112,11 @@ async function fetchBoxscore(
   eventId: string,
 ): Promise<Record<string, number> | null> {
   try {
-    const res = await fetch(`${ESPN_BASE}/${slug}/summary?event=${eventId}`, {
-      next: { revalidate: 300 },
-    });
-    if (!res.ok) return null;
-    const data = await res.json() as EspnBoxscoreResponse;
+    const data = await fetchEspnJsonWithTimeout<EspnBoxscoreResponse>(
+      `${ESPN_BASE}/${slug}/summary?event=${eventId}`,
+      { next: { revalidate: 300 } },
+    );
+    if (!data) return null;
     const teams = data.boxscore?.teams;
     if (!teams || teams.length < 2) return null;
 
@@ -382,36 +406,33 @@ async function enrichBookmakerOdds(
 
   // ── Bookmaker odds — layer 2: ESPN pickcenter (richer, line history) ─────────
   try {
-    const summaryRes = await fetch(
+    const raw = await fetchEspnJsonWithTimeout<EspnSummaryWithPickcenter>(
       `${ESPN_BASE}/${fixture.leagueSlug}/summary?event=${fixture.id}`,
       { next: { revalidate: 300 } },
     );
-    if (summaryRes.ok) {
-      const raw = await summaryRes.json() as EspnSummaryWithPickcenter;
-      const pc  = raw.pickcenter?.[0];
-      const provider = pc?.provider?.name?.trim() ?? "";
-      if (pc && commonBookmakerName([provider]) !== null) {
-        const sameBook = commonBookmakerName([bookOdds?.provider, provider]) !== null;
-        bookOdds = {
-          provider,
-          // Only fill missing pickcenter fields from the summary when both
-          // payloads identify the same bookmaker; never splice books.
-          homeML:         pc.moneyline?.home?.close?.odds  ?? (sameBook ? bookOdds?.homeML : undefined),
-          drawML:         pc.moneyline?.draw?.close?.odds  ?? (sameBook ? bookOdds?.drawML : undefined),
-          awayML:         pc.moneyline?.away?.close?.odds  ?? (sameBook ? bookOdds?.awayML : undefined),
-          overUnder:      pc.overUnder                     ?? (sameBook ? bookOdds?.overUnder : undefined),
-          overOdds:       pc.total?.over?.close?.odds,
-          underOdds:      pc.total?.under?.close?.odds,
-          openHomeML:     pc.moneyline?.home?.open?.odds,
-          openDrawML:     pc.moneyline?.draw?.open?.odds,
-          openAwayML:     pc.moneyline?.away?.open?.odds,
-          openOverOdds:   pc.total?.over?.open?.odds,
-          openUnderOdds:  pc.total?.under?.open?.odds,
-          spreadHome:     pc.pointSpread?.home?.close?.odds,
-          spreadAway:     pc.pointSpread?.away?.close?.odds,
-          spreadLine:     pc.pointSpread?.home?.close?.line,
-        };
-      }
+    const pc  = raw?.pickcenter?.[0];
+    const provider = pc?.provider?.name?.trim() ?? "";
+    if (pc && commonBookmakerName([provider]) !== null) {
+      const sameBook = commonBookmakerName([bookOdds?.provider, provider]) !== null;
+      bookOdds = {
+        provider,
+        // Only fill missing pickcenter fields from the summary when both
+        // payloads identify the same bookmaker; never splice books.
+        homeML:         pc.moneyline?.home?.close?.odds  ?? (sameBook ? bookOdds?.homeML : undefined),
+        drawML:         pc.moneyline?.draw?.close?.odds  ?? (sameBook ? bookOdds?.drawML : undefined),
+        awayML:         pc.moneyline?.away?.close?.odds  ?? (sameBook ? bookOdds?.awayML : undefined),
+        overUnder:      pc.overUnder                     ?? (sameBook ? bookOdds?.overUnder : undefined),
+        overOdds:       pc.total?.over?.close?.odds,
+        underOdds:      pc.total?.under?.close?.odds,
+        openHomeML:     pc.moneyline?.home?.open?.odds,
+        openDrawML:     pc.moneyline?.draw?.open?.odds,
+        openAwayML:     pc.moneyline?.away?.open?.odds,
+        openOverOdds:   pc.total?.over?.open?.odds,
+        openUnderOdds:  pc.total?.under?.open?.odds,
+        spreadHome:     pc.pointSpread?.home?.close?.odds,
+        spreadAway:     pc.pointSpread?.away?.close?.odds,
+        spreadLine:     pc.pointSpread?.home?.close?.line,
+      };
     }
   } catch {
     // keep whatever named bookmaker odds we already have

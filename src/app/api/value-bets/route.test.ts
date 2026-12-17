@@ -92,10 +92,11 @@ function prediction(markets = [{
   };
 }
 
-function namedOddsRows(bookmaker = "Bet365", odds = 2) {
+function namedOddsRows(bookmaker = "Bet365", odds = 2, fixtureKickoff?: string) {
   return [{
     fixtureHome: "Arsenal",
     fixtureAway: "Chelsea",
+    fixtureKickoff,
     bookmaker,
     marketLabel: "totals",
     line: 2.5,
@@ -115,7 +116,9 @@ beforeEach(() => {
     },
   });
   mocks.runEngineFromRealWithProfiles.mockReset().mockResolvedValue(prediction());
-  mocks.fetchLeagueRealOdds.mockReset().mockResolvedValue(namedOddsRows());
+  mocks.fetchLeagueRealOdds.mockReset().mockImplementation((_league, kickoff) =>
+    Promise.resolve(namedOddsRows("Bet365", 2, kickoff instanceof Date ? kickoff.toISOString() : undefined)),
+  );
   mocks.insertValues.mockReset();
   mocks.rows = [];
 });
@@ -218,7 +221,7 @@ describe("POST /api/value-bets trusted quote provenance", () => {
     const kickoff = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString();
     const matchDate = kickoff.slice(0, 10);
     mocks.fetchScoreboard.mockResolvedValue([fixture("pre", kickoff)]);
-    mocks.fetchLeagueRealOdds.mockResolvedValue(namedOddsRows("Consensus", 2.2));
+    mocks.fetchLeagueRealOdds.mockResolvedValue(namedOddsRows("Consensus", 2.2, kickoff));
 
     const response = await POST(new Request("https://app.test/api/value-bets", {
       method: "POST",
@@ -234,7 +237,7 @@ describe("POST /api/value-bets trusted quote provenance", () => {
     const kickoff = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString();
     const matchDate = kickoff.slice(0, 10);
     mocks.fetchScoreboard.mockResolvedValue([fixture("pre", kickoff)]);
-    mocks.fetchLeagueRealOdds.mockResolvedValue(namedOddsRows("Bet365", 1.4));
+    mocks.fetchLeagueRealOdds.mockResolvedValue(namedOddsRows("Bet365", 1.4, kickoff));
 
     const response = await POST(new Request("https://app.test/api/value-bets", {
       method: "POST",

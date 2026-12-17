@@ -17,7 +17,7 @@
 //     worse than leaving a fixture unpriced, so an unknown name yields
 //     `null` and the engine keeps its pick.
 
-import type { RealBookOdds } from "./va/realOddsFetcher";
+import { fixtureKickoffsMatch, type RealBookOdds } from "./va/realOddsFetcher";
 
 /** Shape the market overlay consumes: decimal odds, one triple per fixture. */
 export interface MarketPrice {
@@ -98,16 +98,19 @@ export interface MarketBookPrice extends MarketPrice {
 
 /**
  * Return complete, internally consistent 1X2 prices from each bookmaker for a
- * fixture. Unknown club names and incomplete or malformed lines are skipped.
+ * fixture. Both teams and kickoff must match; unknown dates, club names,
+ * incomplete or malformed lines fail closed.
  */
 export function pricesForFixture(
   rows: readonly RealBookOdds[],
   home: string,
   away: string,
+  kickoffAt?: Date | string,
 ): MarketBookPrice[] {
   const books = new Map<string, { home?: number; draw?: number; away?: number }>();
 
   for (const row of rows) {
+    if (!fixtureKickoffsMatch(kickoffAt, row.fixtureKickoff)) continue;
     if (row.marketLabel !== "h2h") continue;
     if (!sameTeam(row.fixtureHome, home)) continue;
     if (!sameTeam(row.fixtureAway, away)) continue;
@@ -139,8 +142,9 @@ export function bestPriceForFixture(
   rows: readonly RealBookOdds[],
   home: string,
   away: string,
+  kickoffAt?: Date | string,
 ): MarketBookPrice | null {
-  const prices = pricesForFixture(rows, home, away);
+  const prices = pricesForFixture(rows, home, away, kickoffAt);
   let best: MarketBookPrice | null = null;
   let bestSum = 0;
   for (const price of prices) {
@@ -158,8 +162,9 @@ export function priceForFixture(
   rows: readonly RealBookOdds[],
   home: string,
   away: string,
+  kickoffAt?: Date | string,
 ): MarketPrice | null {
-  const best = bestPriceForFixture(rows, home, away);
+  const best = bestPriceForFixture(rows, home, away, kickoffAt);
   return best ? { home: best.home, draw: best.draw, away: best.away } : null;
 }
 
@@ -169,7 +174,7 @@ export function priceForFixture(
  */
 export function buildSlatePrices(
   rows: readonly RealBookOdds[],
-  fixtures: readonly { home: string; away: string }[],
+  fixtures: readonly { home: string; away: string; kickoffAt: Date | string }[],
 ): (MarketPrice | null)[] {
-  return fixtures.map((fx) => priceForFixture(rows, fx.home, fx.away));
+  return fixtures.map((fx) => priceForFixture(rows, fx.home, fx.away, fx.kickoffAt));
 }
