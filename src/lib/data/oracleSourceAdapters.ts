@@ -71,9 +71,8 @@ interface ProviderRegistration {
 
 /**
  * The registry's default order remains the compatibility merge priority.
- * Explicit source profiles determine wave order; the orchestrator bounds each
- * adapter and each individual HTTP request (history adapters have a separate
- * aggregate ceiling).
+ * Batches of four keep a fixture's outbound fan-out bounded; the orchestrator
+ * still applies its 3-second cap to every adapter and source HTTP call.
  */
 const DEFAULT_PROVIDER_PROFILE: Partial<Record<OracleProviderSourceName, {
   speed_tier: SourceSpeedTier;
@@ -230,15 +229,13 @@ function providerOrder(priority?: readonly string[]): OracleProviderSourceName[]
 
 function providerRegistrations(priority?: readonly string[]): ProviderRegistration[] {
   const ordered = providerOrder(priority);
-  return ordered.flatMap((source_name) => {
+  return ordered.flatMap((source_name, index) => {
     const handler = SOURCE_HANDLERS[source_name];
     const profile = DEFAULT_PROVIDER_PROFILE[source_name];
     if (!handler || !profile) return [];
-    // Priority affects the compatibility merge order. Wave speed comes from
-    // the source profile, not its position in that order: otherwise late-listed
-    // standard providers (notably StrikerAPI and PitchAPI) are silently demoted
-    // to the slowest wave and can miss the engine's response budget.
-    const speed_tier: SourceSpeedTier = profile.speed_tier;
+    // Priority affects the compatibility merge order. Speed tiers also keep
+    // the provider batches bounded while preserving the requested first wave.
+    const speed_tier: SourceSpeedTier = index < 4 ? "fast" : index < 8 ? "standard" : "slow";
     return [{
       source_name,
       handler,
@@ -322,7 +319,6 @@ function createProviderAdapter(
         },
         env: context.env,
         timeoutMs,
-        forceRefresh: context.forceRefresh,
         now: context.now,
         log: context.log,
         reportRateLimit: (reason) => {

@@ -15,12 +15,7 @@ import {
   type RankingMode,
 } from "./selector";
 import { round } from "./stats";
-import {
-  fetchOracleStats,
-  peekOracleStats,
-  ORACLE_TEAM_METRIC_FIELDS,
-  type OracleStatsFetchResult,
-} from "../data/oracleStatsService";
+import { fetchOracleStats, ORACLE_TEAM_METRIC_FIELDS, type OracleStatsFetchResult } from "../data/oracleStatsService";
 import type { CanonicalMatchStats, MatchStatsQuery } from "../data/types";
 import type {
   AgentSignal,
@@ -326,48 +321,6 @@ async function fetchTeamProfilesWithBudget(
   };
 }
 
-const NON_SOURCE_CANONICAL_LABELS = new Set([
-  "unknown",
-  "synthetic",
-  "model",
-  "model estimate",
-  "league average",
-  "anchor",
-]);
-
-function canonicalStatsSourceNames(stats: CanonicalMatchStats | null): string[] {
-  if (!stats) return [];
-  return [...new Set([
-    ...(stats.metadata.sources ?? []),
-    stats.metadata.source,
-    ...Object.values(stats.metadata.fieldSources?.home ?? {}),
-    ...Object.values(stats.metadata.fieldSources?.away ?? {}),
-  ].filter((source): source is string => {
-    if (typeof source !== "string" || !source.trim()) return false;
-    const normalized = source.trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
-    return !NON_SOURCE_CANONICAL_LABELS.has(normalized);
-  }))];
-}
-
-function hasSourcedCanonicalObservations(result: OracleStatsFetchResult | null | undefined): result is OracleStatsFetchResult {
-  const stats = result?.stats;
-  if (!stats || canonicalStatsSourceNames(stats).length === 0) return false;
-  return ([stats.home, stats.away] as const).some((side) =>
-    Object.values(side).some((value) =>
-      (typeof value === "number" && Number.isFinite(value) && value >= 0) || typeof value === "boolean",
-    ),
-  );
-}
-
-function cachedStatsDescription(result: OracleStatsFetchResult): string {
-  const fetchedAt = result.stats?.metadata.fetchedAt;
-  const parsed = fetchedAt ? Date.parse(fetchedAt) : Number.NaN;
-  const timestamp = Number.isFinite(parsed) ? new Date(parsed).toISOString() : "the previous lookup";
-  const sources = canonicalStatsSourceNames(result.stats);
-  const sourceLabel = sources.length ? ` from ${sources.join(", ")}` : "";
-  return `Displaying the previously cached source-backed stats snapshot${sourceLabel}, retrieved ${timestamp}; these values are not fresh results from this refresh.`;
-}
-
 async function fetchCanonicalStatsWithBudget(
   fixture: FixtureLite,
   forceRefresh = false,
@@ -392,43 +345,27 @@ async function fetchCanonicalStatsWithBudget(
   if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
 
   if (outcome.kind === "deferred") {
-    const cached = forceRefresh ? peekOracleStats(query) : null;
-    const cachedFallback = hasSourcedCanonicalObservations(cached) ? cached : null;
-    const pendingReason = `Canonical source lookup exceeded the ${REAL_STATS_LOOKUP_BUDGET_MS} ms response budget; eligible providers may still be running. This response has no completed source trace; use Refresh All to start or join another lookup.`;
     return {
-      stats: cachedFallback?.stats ?? null,
+      stats: null,
       lookup: {
         status: "deferred",
-        reason: cachedFallback
-          ? `${pendingReason} ${cachedStatsDescription(cachedFallback)}`
-          : pendingReason,
+        reason: `Canonical source lookup exceeded the ${REAL_STATS_LOOKUP_BUDGET_MS} ms response budget; eligible providers may still be running. This response has no completed source trace; use Refresh All to start or join another lookup.`,
         sourcesAttempted: [],
-        sourcesContributed: canonicalStatsSourceNames(cachedFallback?.stats ?? null),
+        sourcesContributed: [],
         fieldStatuses: {},
-        ...(cachedFallback ? { fieldLifecycle: cachedFallback.lifecycle } : {}),
-        fromCache: Boolean(cachedFallback),
-        ...(cachedFallback ? { fallbackFromCache: true } : {}),
       },
     };
   }
   if (outcome.kind === "failed") {
     const detail = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
-    const cached = forceRefresh ? peekOracleStats(query) : null;
-    const cachedFallback = hasSourcedCanonicalObservations(cached) ? cached : null;
-    const failureReason = `Canonical stats orchestration failed before source exhaustion could be verified: ${detail}`;
     return {
-      stats: cachedFallback?.stats ?? null,
+      stats: null,
       lookup: {
         status: "deferred",
-        reason: cachedFallback
-          ? `${failureReason} ${cachedStatsDescription(cachedFallback)}`
-          : failureReason,
+        reason: `Canonical stats orchestration failed before source exhaustion could be verified: ${detail}`,
         sourcesAttempted: [],
-        sourcesContributed: canonicalStatsSourceNames(cachedFallback?.stats ?? null),
+        sourcesContributed: [],
         fieldStatuses: {},
-        ...(cachedFallback ? { fieldLifecycle: cachedFallback.lifecycle } : {}),
-        fromCache: Boolean(cachedFallback),
-        ...(cachedFallback ? { fallbackFromCache: true } : {}),
       },
     };
   }
@@ -466,13 +403,8 @@ async function fetchCanonicalStatsWithBudget(
       : ORACLE_TEAM_METRIC_FIELDS.every((field) => fieldStatuses[field] === "exhausted")
         ? "exhausted"
         : observed ? "partial" : "deferred";
-  const cached = forceRefresh && !hasSourcedCanonicalObservations(result)
-    ? peekOracleStats(query)
-    : null;
-  const cachedFallback = hasSourcedCanonicalObservations(cached) ? cached : null;
-  const displayedResult = cachedFallback ?? result;
-  const sourcesContributed = canonicalStatsSourceNames(displayedResult.stats);
-  const baseLookupReason = lookupStatus === "complete"
+  const sourcesContributed = result.stats?.metadata.sources ?? [];
+  const lookupReason = lookupStatus === "complete"
     ? null
     : lookupStatus === "partial"
       ? "Some canonical fields were sourced, but other requested metrics were missing after eligible provider attempts completed."
@@ -481,23 +413,18 @@ async function fetchCanonicalStatsWithBudget(
           ? "The canonical stats orchestrator failed or returned incomplete lifecycle state; source exhaustion could not be verified."
           : "Some canonical metrics still have unresolved, pending, or deadline-deferred provider attempts."
         : "All eligible canonical-stat source attempts completed; no usable canonical stats were returned.";
-  const lookupReason = cachedFallback
-    ? [baseLookupReason, cachedStatsDescription(cachedFallback)].filter(Boolean).join(" ")
-    : baseLookupReason;
 
   return {
-    stats: displayedResult.stats,
+    stats: result.stats,
     lookup: {
       status: lookupStatus,
       reason: lookupReason,
       sourcesAttempted: [...new Set(result.attempts.map((attempt) => attempt.source))],
-      sourcesContributed,
+      sourcesContributed: [...sourcesContributed],
       fieldStatuses,
       fieldPendingSources,
       fieldReasons,
-      fieldLifecycle: displayedResult.lifecycle,
-      fromCache: Boolean(cachedFallback) || result.from_cache,
-      ...(cachedFallback ? { fallbackFromCache: true } : {}),
+      fromCache: result.from_cache,
     },
   };
 }
@@ -548,8 +475,11 @@ export async function loadRealEngineInputs(
   };
 }
 
-/** Real-data + mesh profiles (async — used by live single-match route). */
-function withholdUnusablePrediction(result: EngineResult): EngineResult {
+/** Strip betting tiers while keeping an explicitly separate partial-evidence ranking, when permitted. */
+function withholdUnavailablePrediction(
+  result: EngineResult,
+  rankOnlyMarkets: Market[] = [],
+): EngineResult {
   const reason = result.deepStats?.provenance?.reason ??
     "No usable source-backed evidence remains; model-only predictions are withheld.";
   return {
@@ -561,6 +491,7 @@ function withholdUnusablePrediction(result: EngineResult): EngineResult {
     top3: [],
     top5: [],
     top10: [],
+    rankOnlyMarkets,
     safeMode: [],
     ultraSafe: [],
     rejected: [],
@@ -592,46 +523,38 @@ export async function runEngineFromRealWithProfiles(
   if (result.deepStats?.provenance) {
     result.deepStats.provenance.statsLookup = inputs.statsLookup;
     result.deepStats.provenance.teamProfileLookup = inputs.teamProfileLookup;
-
-    const provenance = result.deepStats.provenance;
-    const advanced = provenance.advancedEvidence;
-    const missingShotsSides = (["home", "away"] as const).filter((side) => !advanced[side].shots);
-    const profileShotsPending = missingShotsSides.some((side) =>
-      inputs.teamProfileLookup.totalShots[side] === "deferred",
-    );
-    // A partial source such as ESPN form can still support rank-only output,
-    // but it must not make missing xG/xGA/shots look final while the canonical
-    // provider walk (or a team-shot lookup) is still running. Keep the result
-    // explicitly pending until every lookup relevant to the missing advanced
-    // evidence has completed.
-    const advancedEvidencePending = !advanced.qualified && (
-      inputs.statsLookup.status === "deferred" || profileShotsPending
-    );
     const pendingReasons = [
-      advancedEvidencePending && inputs.statsLookup.status === "deferred"
-        ? inputs.statsLookup.reason
-        : null,
-      advancedEvidencePending && profileShotsPending
-        ? inputs.teamProfileLookup.reason
-        : null,
-      !provenance.hasUsableEvidence && inputs.statsLookup.status === "deferred"
-        ? inputs.statsLookup.reason
-        : null,
-      !provenance.hasUsableEvidence && inputs.teamProfileLookup.status === "deferred"
-        ? inputs.teamProfileLookup.reason
-        : null,
+      inputs.statsLookup.status === "deferred" ? inputs.statsLookup.reason : null,
+      inputs.teamProfileLookup.status === "deferred" ? inputs.teamProfileLookup.reason : null,
     ].filter((reason): reason is string => Boolean(reason));
-    const distinctPendingReasons = [...new Set(pendingReasons)];
-    if (advancedEvidencePending && distinctPendingReasons.length === 0) {
-      distinctPendingReasons.push("Provider-backed advanced evidence is still being checked; absent xG, xGA, or total-shots fields are not final yet.");
-    }
-    if ((advancedEvidencePending || !provenance.hasUsableEvidence) && distinctPendingReasons.length > 0) {
+    const provenance = result.deepStats.provenance;
+    const pendingLookup = pendingReasons.length > 0;
+
+    if (pendingLookup) {
+      // Lookup lifecycle is an overall prediction state, independent of whether
+      // partial or already-qualified evidence can support a separate display.
       provenance.status = "pending";
-      provenance.reason = distinctPendingReasons.join(" ");
+      provenance.reason = [
+        ...pendingReasons,
+        provenance.advancedEvidence.qualified
+          ? "Advanced evidence already meets the betting threshold; qualified picks remain available while eligible provider lookups are pending."
+          : provenance.hasUsableEvidence
+            ? "Partial source-backed evidence is available; only a separate Rank-Only display is permitted until eligible provider lookups complete."
+            : "Predictions are withheld until eligible provider lookups complete.",
+      ].join(" ");
+
+      if (!provenance.advancedEvidence.qualified) {
+        const rankOnlyMarkets = provenance.hasUsableEvidence
+          ? result.top10.length > 0
+            ? result.top10.slice()
+            : rankByHit(result.markets.filter((market) => !market.rejected), 10)
+          : [];
+        return withholdUnavailablePrediction(result, rankOnlyMarkets);
+      }
     }
   }
   if (!result.deepStats?.provenance?.hasUsableEvidence) {
-    return withholdUnusablePrediction(result);
+    return withholdUnavailablePrediction(result);
   }
 
   // In-play re-calibration — lock markets already decided mid-match

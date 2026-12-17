@@ -7,7 +7,6 @@ import type { PartialTeamStats } from "./types";
 
 const harness = vi.hoisted(() => ({
   calls: [] as string[],
-  forceRefreshFlags: [] as boolean[],
   failAll: false,
   failWith403: false,
   payloads: {
@@ -52,7 +51,6 @@ vi.mock("./sources", () => {
     available: () => true,
     fetch: async (_match, context: SourceContext) => {
       harness.calls.push(sourceName);
-      harness.forceRefreshFlags.push(context.forceRefresh === true);
       const response = await context.http(`https://mock-provider.invalid/${sourceName}`);
       if (response.status !== "ok" || harness.failAll) return null;
       const payload = harness.payloads[sourceName];
@@ -74,6 +72,7 @@ vi.mock("./sources", () => {
 import {
   canonicalIdentityForStatsQuery,
   fetchOracleStats,
+  hasIncompleteOracleStatsLifecycle,
   ORACLE_TEAM_METRIC_FIELDS,
   oracleOrchestrator,
   oracleSourcePriority,
@@ -83,6 +82,7 @@ import {
   type OracleStatsProviderAdapter,
 } from "./oracleStatsService";
 import type { OracleVersionedResult } from "./oracleOrchestrator";
+import type { CanonicalFixtureFieldStates } from "./oracleContract";
 import type { MatchStatsQuery } from "./types";
 
 const QUERY: MatchStatsQuery = {
@@ -97,7 +97,6 @@ const QUERY: MatchStatsQuery = {
 beforeEach(() => {
   resetOracleStatsServiceForTests();
   harness.calls.length = 0;
-  harness.forceRefreshFlags.length = 0;
   harness.failAll = false;
   harness.failWith403 = false;
   historyMocks.loadHistoricalMatches.mockReset().mockResolvedValue({ matches: [] });
@@ -113,6 +112,50 @@ afterEach(() => {
   resetOracleStatsServiceForTests();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+});
+
+function settledOracleLifecycle(): CanonicalFixtureFieldStates {
+  return Object.fromEntries(ORACLE_TEAM_METRIC_FIELDS.map((metric) => [metric, {
+    status: "exhausted",
+    metric,
+    n_a_reason: "all-eligible-sources-exhausted",
+    failures: [],
+  }])) as unknown as CanonicalFixtureFieldStates;
+}
+
+describe("oracle stats cache lifecycle eligibility", () => {
+  it("caches only after every requested field is terminal", () => {
+    const settled = settledOracleLifecycle();
+    expect(hasIncompleteOracleStatsLifecycle(settled)).toBe(false);
+
+    const withDeferredField = {
+      ...settled,
+      team_xG: {
+        status: "deferred",
+        metric: "team_xG",
+        reason: "global-deadline-expired",
+        pending_source_names: ["StatsBomb"],
+        failures: [],
+      },
+    } as unknown as CanonicalFixtureFieldStates;
+    expect(hasIncompleteOracleStatsLifecycle(withDeferredField)).toBe(true);
+
+    const observedButStillPending = {
+      ...settled,
+      team_xG: {
+        status: "observed",
+        metric: "team_xG",
+        observations: [{}],
+        failures: [],
+        pending_source_names: ["Understat"],
+      },
+    } as unknown as CanonicalFixtureFieldStates;
+    expect(hasIncompleteOracleStatsLifecycle(observedButStillPending)).toBe(true);
+
+    const missingField = { ...settled };
+    delete (missingField as Partial<CanonicalFixtureFieldStates>).goals_scored;
+    expect(hasIncompleteOracleStatsLifecycle(missingField)).toBe(true);
+  });
 });
 
 describe("oracleStatsService production compatibility path", () => {
@@ -200,7 +243,6 @@ describe("oracleStatsService production compatibility path", () => {
     expect(refreshed.from_cache).toBe(false);
     expect(refreshed.stats?.metadata.sources).toEqual(["Understat"]);
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(requestsAfterFetch + 2);
-    expect(harness.forceRefreshFlags).toEqual([false, false, true, true]);
 
     if (cached?.stats) cached.stats.home.xg = 999;
     expect(peekOracleStats(QUERY, { priority: ["Understat"] })?.stats?.home.xg).toBe(1.8);

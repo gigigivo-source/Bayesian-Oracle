@@ -1,5 +1,4 @@
 import type { CanonicalMatchStats } from "../data/types";
-import type { CanonicalFixtureFieldStates } from "../data/oracleContract";
 import type { CorrectScoreGrid } from "./markets";
 
 // ĞIGI GIVØ — Shared types
@@ -247,12 +246,7 @@ export interface OracleStatsLookupProvenance {
   fieldStatuses: Partial<Record<string, OracleStatsFieldStatus>>;
   fieldPendingSources?: Partial<Record<string, string[]>>;
   fieldReasons?: Partial<Record<string, string>>;
-  /** Raw canonical observations and per-field lifecycle for the UI evidence panel. */
-  /** Lifecycle attached to the stats snapshot currently displayed (may itself be cached). */
-  fieldLifecycle?: CanonicalFixtureFieldStates;
   fromCache?: boolean;
-  /** True only when Refresh All is displaying a prior cache while its own lookup is deferred or empty. */
-  fallbackFromCache?: boolean;
 }
 
 export interface TeamProfileLookupProvenance {
@@ -352,6 +346,8 @@ export interface EngineResult {
   top3:              Market[];
   top5:              Market[];
   top10:             Market[];
+  /** Informational candidates from partial evidence; never a betting-qualified Top Pick tier. */
+  rankOnlyMarkets?:  Market[];
   safeMode:          Market[];
   ultraSafe:         Market[];
   rejected:          Market[];
