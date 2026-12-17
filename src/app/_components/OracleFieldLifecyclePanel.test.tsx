@@ -68,6 +68,19 @@ describe("OracleFieldLifecyclePanel", () => {
     expect(text).not.toContain("NaN");
   });
 
+  it("labels the field lifecycle as a cached snapshot when a refresh is still pending", () => {
+    act(() => {
+      root?.render(createElement(OracleFieldLifecyclePanel, {
+        fields: MOCK_ORACLE_FIELD_LIFECYCLE,
+        cachedSnapshot: true,
+        refreshStatus: "deferred",
+      }));
+    });
+
+    expect(container?.textContent).toContain("Canonical stats source lifecycle · cached snapshot");
+    expect(container?.textContent).toContain("Cached field trace · latest refresh deferred");
+  });
+
   it("shows an explicit unknown-state message rather than an empty panel", () => {
     act(() => {
       root?.render(createElement(OracleFieldLifecyclePanel, { fields: {} }));
