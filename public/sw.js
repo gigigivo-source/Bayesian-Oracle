@@ -36,7 +36,10 @@
  * Overrides live in localStorage and are untouched by any of this.
  */
 
-const VERSION = "oracle-pwa-v3";
+// Bump this when a deploy changes the client shell or page assets. The next
+// worker activation deletes both the previous static bundle and cached HTML,
+// preventing a new server render from hydrating against an older client bundle.
+const VERSION = "oracle-pwa-v4";
 const STATIC_CACHE = `${VERSION}-static`;
 const PAGE_CACHE = `${VERSION}-pages`;
 

@@ -1,9 +1,18 @@
 // @vitest-environment happy-dom
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
+import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Home from "./page";
+
+const HOME_TOP_FIVE = [
+  ["eng.1", "Premier League"],
+  ["esp.1", "LaLiga"],
+  ["ger.1", "Bundesliga"],
+  ["ita.1", "Serie A"],
+  ["fra.1", "Ligue 1"],
+] as const;
 
 const { push } = vi.hoisted(() => ({ push: vi.fn() }));
 
@@ -371,6 +380,54 @@ describe("home feed hook order", () => {
 
     await act(async () => {
       root.unmount();
+    });
+  });
+});
+
+describe("home page server-to-client hydration", () => {
+  afterEach(() => {
+    document.body.innerHTML = "";
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("hydrates the server-rendered European league pills in the same top-five order", async () => {
+    vi.resetModules();
+    const { default: FreshHome } = await import("./page");
+    vi.stubGlobal("fetch", vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ featured: [], extra: [], live: [], liveCount: 0 }),
+    } as Response)));
+
+    // Render actual Home markup as the server would, then hydrate that exact DOM
+    // with the client component. A createRoot-only test cannot catch this class
+    // of server/client first-render mismatch.
+    const serverMarkup = renderToString(<FreshHome />);
+    const container = document.createElement("div");
+    container.innerHTML = serverMarkup;
+    document.body.appendChild(container);
+
+    const readTopFive = () =>
+      [...container.querySelectorAll<HTMLButtonElement>("[data-home-league-pill]")]
+        .slice(0, HOME_TOP_FIVE.length)
+        .map((button) => [button.dataset.leagueSlug, button.textContent?.trim()]);
+
+    expect(readTopFive()).toEqual(HOME_TOP_FIVE);
+
+    const recoverableErrors: unknown[] = [];
+    let root: ReturnType<typeof hydrateRoot> | undefined;
+    await act(async () => {
+      root = hydrateRoot(container, <FreshHome />, {
+        onRecoverableError: (error) => recoverableErrors.push(error),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(readTopFive()).toEqual(HOME_TOP_FIVE);
+    expect(recoverableErrors).toEqual([]);
+
+    await act(async () => {
+      root?.unmount();
     });
   });
 });
