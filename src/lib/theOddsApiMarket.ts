@@ -14,18 +14,14 @@ export async function fetchTheOddsApiBookPrices(
   away: string,
   kickoffAt?: string | null,
 ): Promise<MarketBookPrice[]> {
-  if (!leagueSlug.trim() || !home.trim() || !away.trim()) return [];
+  if (!leagueSlug.trim() || !home.trim() || !away.trim() || !kickoffAt) return [];
 
-  let kickoff: Date | null = null;
-  if (kickoffAt) {
-    const parsed = new Date(kickoffAt);
-    if (!Number.isFinite(parsed.getTime())) return [];
-    kickoff = parsed;
-  }
+  const kickoff = new Date(kickoffAt);
+  if (!Number.isFinite(kickoff.getTime())) return [];
 
   try {
     const rows = await fetchLeagueRealOdds(leagueSlug, kickoff, false);
-    return pricesForFixture(rows, home, away);
+    return pricesForFixture(rows, home, away, kickoff);
   } catch {
     return [];
   }

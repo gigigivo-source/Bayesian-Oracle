@@ -18,7 +18,18 @@ import type { StatDistribution, TeamStatProfile } from "@/lib/engine/sofascore";
 // The chain is shaped so both scanner.ts (`insert().values()`, `select().from()`,
 // `delete()`) and performScan.ts (`select().from().orderBy().limit()`,
 // `insert().values().returning()`, `delete().where()`) resolve to empty arrays.
-const { dbInsertValues, dbDelete, dbSelectFrom, dbUpdateSet, keepDbAlive, fetchScoreboard } = vi.hoisted(() => {
+const {
+  dbInsertValues,
+  dbDelete,
+  dbSelectFrom,
+  dbUpdateSet,
+  dbVaLegRows,
+  dbMarketStatsRows,
+  vaLegsTable,
+  marketStatsTable,
+  keepDbAlive,
+  fetchScoreboard,
+} = vi.hoisted(() => {
   const dbInsertValues = vi.fn((..._args: unknown[]) => {
     const p = Promise.resolve([]) as Promise<never[]> & { returning: () => Promise<never[]> };
     p.returning = () => Promise.resolve([]);
@@ -29,19 +40,43 @@ const { dbInsertValues, dbDelete, dbSelectFrom, dbUpdateSet, keepDbAlive, fetchS
     p.where = () => Promise.resolve([]);
     return p;
   });
-  const dbSelectFrom = vi.fn(() => {
-    const p = Promise.resolve([]) as Promise<never[]> & {
+  const dbVaLegRows: Array<Record<string, unknown>> = [];
+  const dbMarketStatsRows: Array<Record<string, unknown>> = [];
+  const vaLegsTable = { eventId: "event_id" };
+  const marketStatsTable = { marketKey: "market_key" };
+  const dbSelectFrom = vi.fn((table?: unknown) => {
+    const rows = (table === vaLegsTable
+      ? dbVaLegRows
+      : table === marketStatsTable
+        ? dbMarketStatsRows
+        : []) as never[];
+    const p = Promise.resolve(rows) as Promise<never[]> & {
       orderBy: () => { limit: () => Promise<never[]> };
-      where: () => { limit: () => Promise<never[]> };
+      where: () => Promise<never[]> & { limit: () => Promise<never[]> };
     };
-    p.orderBy = () => ({ limit: () => Promise.resolve([]) });
-    p.where = () => ({ limit: () => Promise.resolve([]) });
+    p.orderBy = () => ({ limit: () => Promise.resolve(rows) });
+    p.where = () => {
+      const filtered = Promise.resolve(rows) as Promise<never[]> & { limit: () => Promise<never[]> };
+      filtered.limit = () => Promise.resolve(rows);
+      return filtered;
+    };
     return p;
   });
   const dbUpdateSet = vi.fn((..._args: unknown[]) => ({ where: () => Promise.resolve([]) }));
   const keepDbAlive = vi.fn(async () => undefined);
   const fetchScoreboard = vi.fn(async (_slug?: string, _range?: string): Promise<FixtureLite[]> => []);
-  return { dbInsertValues, dbDelete, dbSelectFrom, dbUpdateSet, keepDbAlive, fetchScoreboard };
+  return {
+    dbInsertValues,
+    dbDelete,
+    dbSelectFrom,
+    dbUpdateSet,
+    dbVaLegRows,
+    dbMarketStatsRows,
+    vaLegsTable,
+    marketStatsTable,
+    keepDbAlive,
+    fetchScoreboard,
+  };
 });
 vi.mock("@/db", () => ({
   db: {
@@ -53,8 +88,8 @@ vi.mock("@/db", () => ({
   keepDbAlive: () => keepDbAlive(),
 }));
 vi.mock("@/db/schema", () => ({
-  vaLegs: { runId: "runId" },
-  marketStats: {},
+  vaLegs: vaLegsTable,
+  marketStats: marketStatsTable,
   vaScanLock: {},
   vaTickets: {},
   leagueOddsCache: {},
@@ -1554,8 +1589,8 @@ describe("Value Accumulator — real bookmaker odds in the scan", () => {
   // (Newcastle is deliberately absent: the API carries the league but not that
   // fixture, so that leg must keep its Consensus price).
   const realEngOdds: RealBookOdds[] = [
-    { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.5 },
-    { fixtureHome: "Liverpool", fixtureAway: "Everton", bookmaker: "Pinnacle", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.55 },
+    { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-15T19:00:00.000Z", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.5 },
+    { fixtureHome: "Liverpool", fixtureAway: "Everton", fixtureKickoff: "2026-09-15T20:00:00.000Z", bookmaker: "Pinnacle", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.55 },
   ];
 
   const stackMarket = [
@@ -1566,6 +1601,8 @@ describe("Value Accumulator — real bookmaker odds in the scan", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    dbMarketStatsRows.length = 0;
+    dbVaLegRows.length = 0;
     logs = [];
     vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
       logs.push(args.map(String).join(" "));
@@ -1657,6 +1694,27 @@ describe("Value Accumulator — real bookmaker odds in the scan", () => {
     // One log line per real price found (not per evaluated market).
     expect(logs.filter((l) => l.startsWith("[VA][odds]"))).toHaveLength(2);
     expect(logs).toContain("[VA][odds] Arsenal vs Chelsea | Total Goals O/U 2.5 / Over 2.5 → 1.500 (Bet365)");
+  });
+
+  it("ignores legacy marketStats rows without validated pre-match provenance", async () => {
+    dbMarketStatsRows.push({
+      marketKey: "Goals:TotalO/U:2.5:Over",
+      family: "Goals",
+      n: 100,
+      claimedSum: "70",
+      realisedSum: "50",
+      isPreMatch: false,
+    });
+    const { scanValueLegs } = await import("./scanner");
+
+    const result = await scanValueLegs("scan_ignore_legacy_stats", 7, "stack");
+
+    // This retrospective correction would filter the Over 2.5 legs if used.
+    // With no verified pre-match provenance, it is ignored and live scanning
+    // remains on the uncorrected (current) Consensus-first path.
+    expect(result.learning?.keysLoaded).toBe(0);
+    expect(result.legs).toHaveLength(6);
+    expect(logs).toContain("[VA] loaded marketStats: 0 keys");
   });
 
   it("withholds Double Chance instead of qualifying its aggregate Consensus quote", async () => {
@@ -1816,6 +1874,8 @@ describe("Value Accumulator — realOddsCount on the ticket output", () => {
 describe("Value Accumulator — persist backtest runs and tickets", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    dbVaLegRows.length = 0;
+    dbMarketStatsRows.length = 0;
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
   });
@@ -1831,6 +1891,7 @@ describe("Value Accumulator — persist backtest runs and tickets", () => {
     expect(firstInsert).toEqual(expect.objectContaining({ status: "running", runId: expect.stringMatching(/^va_bt_/) }));
     const doneUpdate = dbUpdateSet.mock.calls.find((c) => (c[0] as { status?: string })?.status === "done");
     expect(doneUpdate?.[0]).toEqual(expect.objectContaining({ status: "done", completedAt: expect.any(Date) }));
+    expect(dbDelete).not.toHaveBeenCalled();
   });
 
   it("inserts every ticket buildTickets returns, all sharing one runId", async () => {
@@ -1883,21 +1944,27 @@ describe("Value Accumulator — persist backtest runs and tickets", () => {
       neutralSite: false,
     } as unknown as FixtureLite;
 
-    const odds = await import("./oddsFetcher");
-    vi.mocked(odds.resolveBzzoiroEvent).mockResolvedValue({
-      eventId: "99",
-      status: "resolved",
-      eventsInRange: 1,
-      relatedInRange: 1,
-      toleranceDays: 2,
-    });
-    vi.mocked(odds.fetchOddsForEvent).mockResolvedValue([
-      { bookmaker: "Consensus", marketLabel: "Goals Over/Under", line: 0.5, selection: "Over 0.5", odds: 1.2 },
-    ]);
-    runEngineFromRealWithProfiles.mockReturnValue({
-      match: { dataCompletenessScore: 80 },
-      deepStats: { provenance: { advancedEvidence: { qualified: true } } },
-      markets: [{ name: "Total Goals O/U 0.5", selection: "Over 0.5", family: "goals", hitRate: 0.7 }],
+    const scannedAt = new Date(kickoff.getTime() - 3 * 24 * 60 * 60 * 1000);
+    dbVaLegRows.push({
+      id: 1,
+      scanId: "live-scan",
+      eventId: fx.id,
+      matchLabel: "A vs B",
+      homeTeam: "A",
+      awayTeam: "B",
+      leagueSlug: "eng.1",
+      kickoff,
+      market: "Total Goals O/U 0.5",
+      selection: "Over 0.5",
+      statFamily: "goals",
+      modelProbability: 0.7,
+      bookmakerOdds: 1.2,
+      bookmakerName: "Consensus",
+      impliedProbability: 1 / 1.2,
+      ev: -0.16,
+      oddsAtBuild: new Date(scannedAt.getTime() - 1_000),
+      scannedAt,
+      oddsSource: "consensus",
     });
 
     await runBacktestScan([fx], "scan_bt_all");
@@ -1909,6 +1976,82 @@ describe("Value Accumulator — persist backtest runs and tickets", () => {
     const runIds = new Set(ticketInserts.map((c) => (c[0] as { runId: string }).runId));
     expect(runIds.size).toBe(1);
     expect(Array.from(runIds)[0]).toMatch(/^va_bt_/);
+  });
+
+  it("replays only captured pre-kickoff legs and never rebuilds forecasts or prices", async () => {
+    const { runBacktestScan } = await import("./scanner");
+    const kickoff = new Date();
+    kickoff.setUTCDate(kickoff.getUTCDate() - 12);
+    kickoff.setUTCHours(15, 0, 0, 0);
+    const fx = {
+      id: "fx_temporal",
+      leagueSlug: "eng.1",
+      leagueName: "EPL",
+      date: kickoff.toISOString(),
+      state: "post" as const,
+      statusDetail: "FT",
+      venue: null,
+      home: { id: "h", name: "Home", abbrev: "HOM", logo: null, score: "2", record: null },
+      away: { id: "a", name: "Away", abbrev: "AWA", logo: null, score: "1", record: null },
+      neutralSite: false,
+    } as unknown as FixtureLite;
+    const capturedAt = new Date(kickoff.getTime() - 3 * 24 * 60 * 60 * 1000);
+    const baseLeg = {
+      scanId: "live-scan",
+      eventId: fx.id,
+      matchLabel: "Home vs Away",
+      homeTeam: "Home",
+      awayTeam: "Away",
+      leagueSlug: "eng.1",
+      kickoff,
+      market: "Total Goals O/U 2.5",
+      selection: "Over 2.5",
+      statFamily: "goals",
+      modelProbability: 0.68,
+      bookmakerOdds: 1.5,
+      bookmakerName: "Consensus",
+      impliedProbability: 1 / 1.5,
+      ev: 0.02,
+      oddsAtBuild: new Date(capturedAt.getTime() - 1_000),
+      scannedAt: capturedAt,
+      oddsSource: "consensus",
+    };
+    dbVaLegRows.push(
+      { ...baseLeg, id: 1 },
+      {
+        ...baseLeg,
+        id: 2,
+        modelProbability: 0.99,
+        oddsAtBuild: new Date(kickoff.getTime() + 60_000),
+        scannedAt: new Date(kickoff.getTime() + 60_000),
+      },
+      {
+        ...baseLeg,
+        id: 3,
+        kickoff: new Date(kickoff.getTime() + 24 * 60 * 60 * 1000),
+        modelProbability: 0.95,
+      },
+    );
+    const result = await runBacktestScan([fx], "scan_bt_temporal");
+    const odds = await import("./oddsFetcher");
+
+    expect(result.legsQualified).toBe(1);
+    expect(result.legs[0]).toEqual(expect.objectContaining({
+      id: 1,
+      modelProbability: 0.68,
+      bookmakerOdds: 1.5,
+      kickoff,
+    }));
+    expect(runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    expect(vi.mocked(odds.resolveBzzoiroEvent)).not.toHaveBeenCalled();
+    expect(vi.mocked(odds.fetchOddsForEvent)).not.toHaveBeenCalled();
+    expect(fetchLeagueRealOdds).not.toHaveBeenCalled();
+    expect(dbDelete).toHaveBeenCalledTimes(1);
+    expect(dbInsertValues.mock.calls.some(([value]) =>
+      Array.isArray(value) && value.some((row) =>
+        typeof row === "object" && row !== null && "isPreMatch" in row && row.isPreMatch === true,
+      ),
+    )).toBe(true);
   });
 
   it("different runs get different runId values", async () => {

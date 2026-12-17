@@ -1,0 +1,1 @@
+ALTER TABLE "market_stats" ADD COLUMN "is_pre_match" boolean DEFAULT false NOT NULL;

@@ -199,26 +199,31 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
   it("4. bestPriceFor picks the highest-odds bookmaker for the market", async () => {
     const { bestPriceFor } = await import("./realOddsFetcher");
     const options = [
-      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.8 },
-      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Pinnacle", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.95 },
-      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "1xBet", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.88 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-20T14:00:00.000Z", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.8 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-20T14:00:00.000Z", bookmaker: "Pinnacle", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.95 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-20T14:00:00.000Z", bookmaker: "1xBet", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.88 },
       // Different line and different market must not win.
-      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Unibet", marketLabel: "totals", line: 3.5, selection: "Over", odds: 2.6 },
-      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Unibet", marketLabel: "totals", line: 2.5, selection: "Under", odds: 3.1 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-20T14:00:00.000Z", bookmaker: "Unibet", marketLabel: "totals", line: 3.5, selection: "Over", odds: 2.6 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-20T14:00:00.000Z", bookmaker: "Unibet", marketLabel: "totals", line: 2.5, selection: "Under", odds: 3.1 },
+      // Same teams and market in a later round must never price this fixture.
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-27T14:00:00.000Z", bookmaker: "Unibet", marketLabel: "totals", line: 2.5, selection: "Over", odds: 9.9 },
     ];
 
-    const best = bestPriceFor(options, "Arsenal", "Chelsea", "Total Goals O/U 2.5", "Over 2.5");
+    const kickoff = "2026-09-20T14:00:00.000Z";
+    const best = bestPriceFor(options, "Arsenal", "Chelsea", "Total Goals O/U 2.5", "Over 2.5", kickoff);
     expect(best).toEqual({ odds: 1.95, bookmaker: "Pinnacle" });
+    expect(bestPriceFor(options, "Arsenal", "Chelsea", "Total Goals O/U 2.5", "Over 2.5")).toBeNull();
   });
 
   it("5. bestPriceFor returns null for a corners market (not served by The Odds API)", async () => {
     const { bestPriceFor } = await import("./realOddsFetcher");
     const options = [
-      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Bet365", marketLabel: "totals", line: 9.5, selection: "Over", odds: 1.9 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-20T14:00:00.000Z", bookmaker: "Bet365", marketLabel: "totals", line: 9.5, selection: "Over", odds: 1.9 },
     ];
 
-    expect(bestPriceFor(options, "Arsenal", "Chelsea", "Total Corners O/U 9.5", "Over 9.5")).toBeNull();
-    expect(bestPriceFor(options, "Arsenal", "Chelsea", "Total Cards O/U 3.5", "Over 3.5")).toBeNull();
+    const kickoff = "2026-09-20T14:00:00.000Z";
+    expect(bestPriceFor(options, "Arsenal", "Chelsea", "Total Corners O/U 9.5", "Over 9.5", kickoff)).toBeNull();
+    expect(bestPriceFor(options, "Arsenal", "Chelsea", "Total Cards O/U 3.5", "Over 3.5", kickoff)).toBeNull();
   });
 
   it("6. team names normalise: 'Manchester United FC' matches 'Manchester United'", async () => {
@@ -226,7 +231,7 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
     const options = [
       {
         fixtureHome: "Manchester United FC",
-        fixtureAway: "Leeds United AFC",
+        fixtureAway: "Leeds United AFC", fixtureKickoff: "2026-09-20T14:00:00.000Z",
         bookmaker: "Bet365",
         marketLabel: "h2h",
         line: null,
@@ -236,7 +241,14 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
     ];
 
     // The app's fixture names drop the club suffix; the row must still match.
-    expect(bestPriceFor(options, "Manchester United", "Leeds United", "Match Result", "Manchester United Win")).toEqual({
+    expect(bestPriceFor(
+      options,
+      "Manchester United",
+      "Leeds United",
+      "Match Result",
+      "Manchester United Win",
+      "2026-09-20T14:00:00.000Z",
+    )).toEqual({
       odds: 2.05,
       bookmaker: "Bet365",
     });
@@ -259,7 +271,7 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
   it("8. CACHE HIT: a valid row is served with ZERO HTTP calls", async () => {
     process.env.ODDS_API_KEY = "test-key";
     const cached: RealBookOdds[] = [
-      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.9 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-20T14:00:00.000Z", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.9 },
     ];
     dbState.cacheRows.set("eng.1", {
       leagueSlug: "eng.1",
@@ -276,6 +288,26 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
     expect(rows).toEqual(cached);
     expect(logs.some((l) => l.includes("CACHE HIT") && l.includes("eng.1"))).toBe(true);
     expect(dbState.writes).toHaveLength(0);
+  });
+
+  it("drops cached legacy odds without a kickoff instead of matching by team names alone", async () => {
+    process.env.ODDS_API_KEY = "test-key";
+    dbState.cacheRows.set("eng.1", {
+      leagueSlug: "eng.1",
+      sportKey: "soccer_epl",
+      responseJson: [
+        { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 9.9 },
+      ],
+      fetchedAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
+    });
+    const { fetchLeagueRealOdds, bestPriceFor } = await import("./realOddsFetcher");
+
+    const rows = await fetchLeagueRealOdds("eng.1");
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(rows).toEqual([]);
+    expect(bestPriceFor(rows, "Arsenal", "Chelsea", "Total Goals O/U 2.5", "Over 2.5", "2026-09-20T14:00:00Z")).toBeNull();
   });
 
   it("9. CACHE MISS (expired row): the HTTP call fires and a fresh row is written", async () => {
@@ -418,7 +450,7 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
   it("18. forceRefresh=true skips the cache READ (?freshOdds=true)", async () => {
     process.env.ODDS_API_KEY = "test-key";
     const cached: RealBookOdds[] = [
-      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.9 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-20T14:00:00.000Z", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 1.9 },
     ];
     dbState.cacheRows.set("eng.1", {
       leagueSlug: "eng.1",
@@ -439,8 +471,8 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
     // returned rows are the freshly fetched ones.
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(rows).toEqual([
-      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 2.4 },
-      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Under", odds: 1.62 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-20T14:00:00.000Z", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Over", odds: 2.4 },
+      { fixtureHome: "Arsenal", fixtureAway: "Chelsea", fixtureKickoff: "2026-09-20T14:00:00.000Z", bookmaker: "Bet365", marketLabel: "totals", line: 2.5, selection: "Under", odds: 1.62 },
     ]);
     expect(rows).not.toEqual(cached);
     expect(logs.some((l) => l.includes("FORCE REFRESH") && l.includes("eng.1"))).toBe(true);

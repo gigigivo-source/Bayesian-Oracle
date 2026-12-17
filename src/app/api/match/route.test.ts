@@ -210,8 +210,40 @@ describe("POST /api/match ranking mode isolation", () => {
   afterEach(() => {
     if (previousRankingMode === undefined) delete process.env.RANKING_MODE;
     else process.env.RANKING_MODE = previousRankingMode;
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("bounds the ESPN boxscore fetch while retaining Next.js revalidation", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T12:00:00.000Z"));
+    const fetchMock = vi.fn()
+      .mockImplementationOnce((_input: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("request aborted")), { once: true });
+        }),
+      )
+      .mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(noEvidencePrediction());
+
+    const liveFixture = { ...fixture(), state: "in" as const };
+    const pending = POST(new Request("http://localhost/api/match?ranking=A", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fixture: liveFixture }),
+    }));
+    for (let i = 0; i < 40 && fetchMock.mock.calls.length === 0; i++) await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(8_001);
+    const response = await pending;
+    const init = fetchMock.mock.calls[0]?.[1] as (RequestInit & { next?: { revalidate?: number } }) | undefined;
+
+    expect(response.status).toBe(200);
+    expect(init?.signal?.aborted).toBe(true);
+    expect(init?.next).toEqual({ revalidate: 300 });
   });
 
   it("keeps concurrent A/B requests isolated from the process-wide fallback mode", async () => {
