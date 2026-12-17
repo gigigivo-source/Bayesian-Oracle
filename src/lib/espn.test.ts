@@ -12,12 +12,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
+  fetchAllScoreboard as FetchAllScoreboard,
   fetchOpenfootballFixturesInRange as FetchOpenfootballFixturesInRange,
   fetchScoreboard as FetchScoreboard,
   fetchScoreboardWithStatus as FetchScoreboardWithStatus,
   getCurrentMatchweek as GetCurrentMatchweek,
 } from "./espn";
 
+let fetchAllScoreboard: typeof FetchAllScoreboard;
 let fetchOpenfootballFixturesInRange: typeof FetchOpenfootballFixturesInRange;
 let fetchScoreboard: typeof FetchScoreboard;
 let fetchScoreboardWithStatus: typeof FetchScoreboardWithStatus;
@@ -75,7 +77,7 @@ beforeEach(async () => {
   vi.resetModules();
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
-  ({ fetchOpenfootballFixturesInRange, fetchScoreboard, fetchScoreboardWithStatus, getCurrentMatchweek } = await import("./espn"));
+  ({ fetchAllScoreboard, fetchOpenfootballFixturesInRange, fetchScoreboard, fetchScoreboardWithStatus, getCurrentMatchweek } = await import("./espn"));
 });
 
 afterEach(() => {
@@ -383,6 +385,24 @@ describe("fetchOpenfootballFixturesInRange", () => {
   });
 });
 
+describe("fetchAllScoreboard global competition identity", () => {
+  it("retains the global request slug and exposes the canonical season competition slug", async () => {
+    const event = {
+      ...espnEvent("global-100", "2026-09-16T18:30:00Z"),
+      season: { slug: "2026-27-eng.1" },
+    };
+    fetchMock.mockImplementation(async () => scoreboard([event]));
+
+    const fixtures = await fetchAllScoreboard("20260916");
+    expect(fixtures).toHaveLength(1);
+    expect(fixtures?.[0]).toMatchObject({
+      leagueSlug: "all",
+      competitionSlug: "eng.1",
+      leagueName: "Premier League",
+    });
+  });
+});
+
 describe("fetchScoreboardWithStatus", () => {
   it("tracks successful empty responses from the global scoreboard", async () => {
     fetchMock.mockImplementation(async () => scoreboard([]));
@@ -390,6 +410,9 @@ describe("fetchScoreboardWithStatus", () => {
     await expect(fetchScoreboardWithStatus("all", "20260916")).resolves.toEqual({
       fixtures: [],
       available: true,
+      attempts: 1,
+      successfulResponses: 1,
+      complete: true,
     });
     expect(String(fetchMock.mock.calls[0][0])).toContain("/all/scoreboard?dates=20260916");
   });
@@ -405,6 +428,9 @@ describe("fetchScoreboardWithStatus", () => {
     await expect(fetchScoreboardWithStatus("all", "20260918")).resolves.toEqual({
       fixtures: [],
       available: false,
+      attempts: 1,
+      successfulResponses: 0,
+      complete: false,
     });
   });
 
@@ -413,6 +439,9 @@ describe("fetchScoreboardWithStatus", () => {
     await expect(fetchScoreboardWithStatus("eng.1", "20260916")).resolves.toEqual({
       fixtures: [],
       available: true,
+      attempts: 1,
+      successfulResponses: 1,
+      complete: true,
     });
 
     vi.resetModules();
@@ -422,6 +451,9 @@ describe("fetchScoreboardWithStatus", () => {
     await expect(fetchScoreboardWithStatus("eng.1", "20260917")).resolves.toEqual({
       fixtures: [],
       available: false,
+      attempts: 1,
+      successfulResponses: 0,
+      complete: false,
     });
   });
 });

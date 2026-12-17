@@ -90,6 +90,27 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
     expect(mocks.fetchOracleStats).toHaveBeenCalledWith(expect.any(Object), {});
   });
 
+  it("allows a bounded pre-match history source to finish beyond the old 4s cutoff", async () => {
+    vi.useFakeTimers();
+    mocks.fetchOracleStats.mockImplementation(() => new Promise((resolve) => {
+      setTimeout(() => resolve(exhaustedResult()), 10_000);
+    }));
+
+    try {
+      const pending = loadRealEngineInputs(fixture);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await pending;
+
+      expect(result.statsLookup.status).toBe("exhausted");
+      expect(result.statsLookup.reason).toBe(
+        "All eligible canonical-stat source attempts completed; no usable canonical stats were returned.",
+      );
+      expect(result.statsLookup.reason).not.toContain("response budget");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("marks profile total shots available only with exact field-level provider attribution", async () => {
     mocks.getCachedMeshProfileWithStatus
       .mockResolvedValueOnce({

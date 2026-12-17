@@ -20,7 +20,7 @@
 // Per-competition fixture lists are cached for 1 hour. Empty catalogue
 // entries are logged and retried against fallback sources.
 
-import { fetchAllScoreboard, fetchScoreboard, type FixtureLite } from "@/lib/espn";
+import { fetchAllScoreboard, fetchScoreboardWithStatus, type FixtureLite } from "@/lib/espn";
 import { LEAGUE_MAP, type LeagueDef } from "@/lib/leagues";
 import {
   canonicalLeagueSlug,
@@ -135,7 +135,9 @@ const APIF_HEADERS = () => {
   return { "x-rapidapi-key": APIF_KEY(), "x-rapidapi-host": host };
 };
 
-const COMP_CACHE_TTL_MS = 60 * 60_000; // 1 hour per competition
+const COMP_CACHE_TTL_MS = 60 * 60_000; // 1 hour for a complete non-empty competition response
+const EMPTY_COMP_CACHE_TTL_MS = 5 * 60_000;
+const PARTIAL_COMP_CACHE_TTL_MS = 30_000;
 const CATALOGUE_TTL_MS = 6 * 60 * 60_000;
 const FEED_TTL_MS = 60 * 60_000;
 const SWEEP_BUDGET_MS = Number(process.env.FIXTURES_SWEEP_BUDGET_MS ?? 90_000);
@@ -190,6 +192,7 @@ const REQUIRED_UEFA_COMPETITIONS: readonly CatalogueCompetition[] = [
 
 interface CompCacheEntry {
   at: number;
+  expiresAt: number;
   fixtures: FixtureLite[];
   source: FixtureSource;
 }
@@ -541,17 +544,29 @@ async function fetchCompetitionCatalogue(): Promise<CatalogueCompetition[]> {
 
 // ─── Per-competition ESPN fetch (1-hour cache + alias retry) ─────────────────
 
-async function fetchEspnCompetition(
+export async function fetchEspnCompetition(
   slug: string,
   window: string,
 ): Promise<FixtureLite[]> {
   const key = `espn:${canonicalLeagueSlug(slug)}|${window}`;
   const hit = compCache().get(key);
-  if (hit && Date.now() - hit.at < COMP_CACHE_TTL_MS) return hit.fixtures;
+  if (hit && Date.now() < hit.expiresAt) return hit.fixtures;
+  if (hit) compCache().delete(key);
 
   let fixtures: FixtureLite[] = [];
+  let attempts = 0;
+  let successfulResponses = 0;
   for (const candidate of espnSlugCandidates(slug)) {
-    fixtures = await fetchScoreboard(candidate, window).catch(() => [] as FixtureLite[]);
+    const result = await fetchScoreboardWithStatus(candidate, window).catch(() => ({
+      fixtures: [],
+      available: false,
+      attempts: 0,
+      successfulResponses: 0,
+      complete: false,
+    }));
+    attempts += result.attempts;
+    successfulResponses += result.successfulResponses;
+    fixtures = result.fixtures;
     if (fixtures.length > 0) {
       const canonical = canonicalLeagueSlug(slug);
       if (canonical !== candidate) {
@@ -561,7 +576,24 @@ async function fetchEspnCompetition(
     }
   }
 
-  compCache().set(key, { at: Date.now(), fixtures, source: "ESPN" });
+  // A transport outage is not a successful empty scoreboard. Long-caching the
+  // fail-soft [] result hid a recovered ESPN feed for an hour. Cache complete
+  // empties briefly, partial data for only one poll window, and never cache a
+  // total failure so the next request can re-probe.
+  const complete = attempts > 0 && successfulResponses === attempts;
+  const cacheTtlMs = complete
+    ? fixtures.length > 0 ? COMP_CACHE_TTL_MS : EMPTY_COMP_CACHE_TTL_MS
+    : successfulResponses > 0 ? PARTIAL_COMP_CACHE_TTL_MS : 0;
+  if (cacheTtlMs > 0) {
+    compCache().set(key, {
+      at: Date.now(),
+      expiresAt: Date.now() + cacheTtlMs,
+      fixtures,
+      source: "ESPN",
+    });
+  } else {
+    compCache().delete(key);
+  }
   return fixtures;
 }
 
