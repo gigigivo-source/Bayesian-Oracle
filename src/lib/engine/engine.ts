@@ -199,7 +199,7 @@ export interface RealEngineInputs {
   statsLookup: OracleStatsLookupProvenance;
 }
 
-const REAL_STATS_LOOKUP_BUDGET_MS = 20_000;
+const REAL_STATS_LOOKUP_BUDGET_MS = 30_000;
 
 export interface LoadRealEngineInputsOptions {
   /** Re-query canonical provider statistics instead of using the result cache. */
