@@ -125,8 +125,10 @@ beforeEach(() => {
 describe("PitchAPI native match-stat handler", () => {
   it("resolves a unique provider fixture and maps only its verified full-match stats", async () => {
     const reports = { basis: vi.fn(), failure: vi.fn(), rateLimit: vi.fn() };
+    const log = vi.fn();
     const { context, calls } = makeContext("test-key", async (url) =>
       url.includes("/date/") ? ok(DATE_FIXTURES) : ok(MATCH_STATS), {
+        log,
         reportMeasurementBasis: reports.basis,
         reportFailure: reports.failure,
         reportRateLimit: reports.rateLimit,
@@ -178,6 +180,13 @@ describe("PitchAPI native match-stat handler", () => {
       options?.headers?.["X-API-KEY"] === "test-key" &&
       (options.timeoutMs ?? 4_000) <= 3_000,
     )).toBe(true);
+    const rawKeysLog = log.mock.calls
+      .map(([message]) => message)
+      .find((message) => message.startsWith("[PitchAPI] Match-stat raw response top-level keys:"));
+    expect(rawKeysLog).toBe(
+      "[PitchAPI] Match-stat raw response top-level keys: data; data payload top-level keys: away_team, home_team, match_id, periods.",
+    );
+    expect(rawKeysLog).not.toMatch(/Arsenal|Chelsea|m_pitch_42|1\.35/);
   });
 
   it("does not make requests for missing keys, pre-match fixtures, or invalid dates", async () => {

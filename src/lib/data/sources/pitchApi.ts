@@ -846,6 +846,18 @@ export const pitchApiSource: SourceHandler = {
         return null;
       }
 
+      const rawResponseObject = asRecord(statsResult.data);
+      const rawResponseKeys = rawResponseObject ? Object.keys(rawResponseObject).sort() : [];
+      const dataPayloadObject = asRecord(rawResponseObject?.data);
+      const dataPayloadKeys = dataPayloadObject ? Object.keys(dataPayloadObject).sort() : [];
+      ctx.log(
+        `[PitchAPI] Match-stat raw response top-level keys: ${rawResponseKeys.join(", ") || "(none)"}` +
+        (dataPayloadObject
+          ? `; data payload top-level keys: ${dataPayloadKeys.join(", ") || "(none)"}`
+          : "") +
+        ".",
+      );
+
       const fixture = matchRows(dateResult.data).rows
         .map(asRecord)
         .find((row) => asString(row?.id ?? row?.match_id) === providerMatch.id);
