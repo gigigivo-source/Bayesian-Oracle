@@ -10,17 +10,26 @@
 
 const MAX_CONCURRENT = Number(process.env.HTTP_MAX_CONCURRENT ?? 12);
 const MAX_EXTERNAL_CALL_MS = 3_000;
+/** ESPN's public APIs need a longer response window; all other hosts keep the 3s cap. */
+export const ESPN_REQUEST_TIMEOUT_MS = 30_000;
+const ESPN_HOSTS = new Set(["sports.core.api.espn.com", "site.api.espn.com"]);
 
-function configuredTimeoutMs(raw: string | undefined, fallback: number): number {
-  const parsed = Number(raw ?? fallback);
-  return Number.isFinite(parsed)
-    ? Math.max(1, Math.min(parsed, MAX_EXTERNAL_CALL_MS))
-    : fallback;
+function isEspnHost(host: string): boolean {
+  return ESPN_HOSTS.has(host.toLowerCase());
 }
 
-// Hard ceilings on one external call and on each attempt. Environment values
-// may lower these budgets for a deployment, but cannot raise the Constitution's
-// 3-second maximum.
+function configuredTimeoutMs(
+  raw: string | undefined,
+  fallback: number,
+  ceiling = MAX_EXTERNAL_CALL_MS,
+): number {
+  const parsed = Number(raw ?? fallback);
+  const requested = Number.isFinite(parsed) ? parsed : fallback;
+  return Math.max(1, Math.min(requested, ceiling));
+}
+
+// Generic providers remain capped at 3 seconds. ESPN's two public API hosts
+// use the explicit 30-second exception below; this does not widen other sources.
 const ATTEMPT_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_TIMEOUT_MS, MAX_EXTERNAL_CALL_MS);
 const TOTAL_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_TOTAL_TIMEOUT_MS, MAX_EXTERNAL_CALL_MS);
 
@@ -33,16 +42,17 @@ const TOTAL_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_TOTAL_TIMEOUT_MS, 
 // seconds. The latency budget was descriptive, not enforcing. A host that was
 // slow enough to hurt could never trip anything.
 //
-// Two rules now enforce it:
-//   1. No single HTTP request may run longer than HARD_REQUEST_TIMEOUT_MS.
+// Two rules enforce the effective host-specific ceiling:
+//   1. No single HTTP request may run longer than its host's hard timeout.
 //      Not the connect, not the headers, not the body.
 //   2. A response that somehow completes slower than the ceiling is recorded
 //      as a FAILURE and discarded, so it trips the breaker instead of being
-//      treated as a win.
-//
-// 3000ms: past that a mobile user has noticed. Callers and environment
-// settings may lower the cap, but no configuration can raise it.
+//      treated as a win. Generic hosts remain capped at 3 seconds.
 const HARD_REQUEST_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_HARD_TIMEOUT_MS, MAX_EXTERNAL_CALL_MS);
+
+function requestTimeoutLimitMs(host: string): number {
+  return isEspnHost(host) ? ESPN_REQUEST_TIMEOUT_MS : HARD_REQUEST_TIMEOUT_MS;
+}
 
 /**
  * The timeout actually applied to one fetch attempt.
@@ -55,10 +65,12 @@ function backoffFor(attempt: number): number {
   return Math.min(2000, 250 * 2 ** attempt) + Math.random() * 150;
 }
 
-function attemptTimeoutMs(opts: FetchOpts, deadline: number): number {
+function attemptTimeoutMs(opts: FetchOpts, deadline: number, host: string): number {
   const remaining = deadline - Date.now();
-  const requested = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs! : ATTEMPT_TIMEOUT_MS;
-  const bounded = Math.min(requested, HARD_REQUEST_TIMEOUT_MS, remaining);
+  const hostLimit = requestTimeoutLimitMs(host);
+  const hostDefault = isEspnHost(host) ? ESPN_REQUEST_TIMEOUT_MS : ATTEMPT_TIMEOUT_MS;
+  const requested = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs! : hostDefault;
+  const bounded = Math.min(requested, hostLimit, remaining);
   return Math.max(1, bounded);
 }
 
@@ -96,11 +108,16 @@ const HOST_OPEN_MS = Number(process.env.HTTP_HOST_OPEN_MS ?? 60_000);
 // the developer machine (host blocked -> trips in 2 calls) and a phone on a
 // congested link (host alive at 4s/call -> never trips, everything times out).
 //
-// So we also record how long a host actually took. Once it is consistently over
-// LATENCY_BUDGET_MS it is treated exactly like a dead host: skipped for
-// HOST_OPEN_MS. It is a budget, not a ban — it re-probes and recovers.
+// So we also record how long a host actually took. Generic hosts are skipped
+// after repeated responses over LATENCY_BUDGET_MS; ESPN's 30s request allowance
+// has a matching latency budget so a valid slow response doesn't immediately
+// reopen its circuit. Both budgets re-probe and recover rather than banning.
 const LATENCY_BUDGET_MS = Number(process.env.HTTP_LATENCY_BUDGET_MS ?? 2_500);
 const LATENCY_SAMPLES = Number(process.env.HTTP_LATENCY_SAMPLES ?? 3);
+
+function latencyBudgetForHost(host: string): number {
+  return isEspnHost(host) ? ESPN_REQUEST_TIMEOUT_MS : LATENCY_BUDGET_MS;
+}
 
 interface HostLatency {
   /** Recent successful call durations (ms), newest last. */
@@ -113,17 +130,18 @@ const hostLatency = new Map<string, HostLatency>();
 
 /** Record a successful call's duration and demote the host if it is too slow. */
 function recordLatency(host: string, ms: number): void {
+  const latencyBudgetMs = latencyBudgetForHost(host);
   const entry = hostLatency.get(host) ?? { samples: [], slowUntil: 0 };
   entry.samples.push(ms);
   if (entry.samples.length > LATENCY_SAMPLES) entry.samples.shift();
 
   if (entry.samples.length >= LATENCY_SAMPLES) {
     const median = [...entry.samples].sort((a, b) => a - b)[Math.floor(entry.samples.length / 2)];
-    if (median > LATENCY_BUDGET_MS) {
+    if (median > latencyBudgetMs) {
       entry.slowUntil = Date.now() + HOST_OPEN_MS;
       entry.samples = [];
       console.warn(
-        `[http] ${host} is alive but slow (median ${Math.round(median)}ms > ${LATENCY_BUDGET_MS}ms budget) — skipping it for ${Math.round(HOST_OPEN_MS / 1000)}s`,
+        `[http] ${host} is alive but slow (median ${Math.round(median)}ms > ${latencyBudgetMs}ms budget) — skipping it for ${Math.round(HOST_OPEN_MS / 1000)}s`,
       );
     }
   }
@@ -131,7 +149,7 @@ function recordLatency(host: string, ms: number): void {
   // A caller that explicitly probes a host during its cooldown has fresh
   // evidence. One response back inside budget is enough to close the slow
   // circuit; a successful but still-slow response continues to honor it.
-  if (ms <= LATENCY_BUDGET_MS && entry.slowUntil > Date.now()) {
+  if (ms <= latencyBudgetMs && entry.slowUntil > Date.now()) {
     entry.slowUntil = 0;
     entry.samples = [];
     console.info(`[http] ${host} answered within the latency budget — slow circuit closed`);
@@ -337,9 +355,9 @@ export interface ResilientJsonOptions {
   cacheTtlMs?:    number;
   /** Bypass the in-memory and framework fetch caches for an explicit refresh. */
   forceRefresh?:  boolean;
-  /** Per-attempt network timeout override (ms). */
+  /** Per-attempt network timeout override (ms); generic hosts cap at 3s, ESPN at 30s. */
   timeoutMs?:     number;
-  /** Whole-call timeout override (ms), capped by the repository-wide 3-second limit. */
+  /** Whole-call timeout override (ms), capped at 3s for generic hosts and 30s for ESPN. */
   totalTimeoutMs?: number;
   /** Cancel this caller's request without cancelling unrelated shared requests. */
   signal?: AbortSignal;
@@ -380,9 +398,17 @@ function pruneCache(): void {
 
 async function performRequest<T>(url: string, opts: FetchOpts): Promise<ResilientJsonOutcome<T>> {
   const retries = Math.max(0, Math.floor(opts.retries ?? 2));
-  const totalMs = configuredTimeoutMs(opts.totalTimeoutMs?.toString(), TOTAL_TIMEOUT_MS);
-  const deadline = Date.now() + totalMs;
   const host = hostOf(url);
+  const espnHost = isEspnHost(host);
+  const totalTimeoutCeilingMs = espnHost ? ESPN_REQUEST_TIMEOUT_MS : MAX_EXTERNAL_CALL_MS;
+  const totalTimeoutFallbackMs = espnHost ? ESPN_REQUEST_TIMEOUT_MS : TOTAL_TIMEOUT_MS;
+  const totalMs = configuredTimeoutMs(
+    opts.totalTimeoutMs?.toString(),
+    totalTimeoutFallbackMs,
+    totalTimeoutCeilingMs,
+  );
+  const requestTimeoutLimit = requestTimeoutLimitMs(host);
+  const deadline = Date.now() + totalMs;
 
   if (opts.signal?.aborted) return { kind: "cancelled", data: null };
   // A breaker-open host is not exhausted. It was skipped because prior
@@ -425,7 +451,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
       }
 
       const attemptStartedAt = Date.now();
-      const attemptMs = attemptTimeoutMs(opts, deadline);
+      const attemptMs = attemptTimeoutMs(opts, deadline, host);
       const controller = new AbortController();
       const abortFromCall = () => controller.abort(requestSignal.reason);
       requestSignal.addEventListener("abort", abortFromCall, { once: true });
@@ -477,10 +503,10 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
         }
         const elapsed = Date.now() - attemptStartedAt;
 
-        if (elapsed > HARD_REQUEST_TIMEOUT_MS) {
+        if (elapsed > requestTimeoutLimit) {
           recordTransportFailure(host);
           console.warn(
-            `[http] ${host} answered in ${elapsed}ms (> ${HARD_REQUEST_TIMEOUT_MS}ms ceiling) — counted as a failure`,
+            `[http] ${host} answered in ${elapsed}ms (> ${requestTimeoutLimit}ms ceiling) — counted as a failure`,
           );
           return { kind: "transport-error", data: null };
         }

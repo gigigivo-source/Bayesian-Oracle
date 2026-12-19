@@ -173,6 +173,22 @@ async function fetchBoxscore(
  */
 type RankingRequest = RankingMode | "all";
 
+/**
+ * Encode the match payload to JSON text before constructing the Response.
+ * Model/provider objects contain optional fields; JSON.stringify applies the
+ * standard omission rules before the runtime handles the response body.
+ */
+function matchJsonResponse(body: unknown, status = 200): Response {
+  const serialized = JSON.stringify(body);
+  if (serialized === undefined) {
+    throw new TypeError("Match API response could not be serialized as JSON.");
+  }
+  return new Response(serialized, {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
 function parseRankingMode(req: Request): RankingRequest | null {
   try {
     const url = new URL(req.url);
@@ -1029,7 +1045,7 @@ async function handlePost(req: Request): Promise<Response> {
   // C = Hybrid (A+B averaged), D = Consensus, "all" returns every mode in a single response.
   const rankingRequest = parseRankingMode(req);
   if (!rankingRequest) {
-    return Response.json({ error: "Unknown ranking mode; expected A, B, C, D, or all." }, { status: 400 });
+    return matchJsonResponse({ error: "Unknown ranking mode; expected A, B, C, D, or all." }, 400);
   }
   const isAll = rankingRequest === "all";
   const rankingMode: RankingMode = isAll ? "B" : rankingRequest;
@@ -1040,11 +1056,11 @@ async function handlePost(req: Request): Promise<Response> {
     const body = await req.json() as { fixture?: FixtureLite };
     fixture = body.fixture as FixtureLite;
   } catch {
-    return Response.json({ error: "Invalid JSON body." }, { status: 400 });
+    return matchJsonResponse({ error: "Invalid JSON body." }, 400);
   }
 
   if (!fixture?.id || !fixture?.leagueSlug || !fixture?.home || !fixture?.away) {
-    return Response.json({ error: "Missing fixture data." }, { status: 400 });
+    return matchJsonResponse({ error: "Missing fixture data." }, 400);
   }
   // Oracle Search discovers fixtures through ESPN's global `all` scoreboard.
   // Keep that slug for ESPN event-summary/boxscore lookups, but use the known
@@ -1059,7 +1075,7 @@ async function handlePost(req: Request): Promise<Response> {
   // Fixtures with an unresolved `all` slug are still valid ESPN events; retain
   // the existing ESPN fallback rather than rejecting a match we can identify.
   if (fixture.leagueSlug !== "all" && !LEAGUE_MAP[fixture.leagueSlug]) {
-    return Response.json({ error: "Unknown league." }, { status: 400 });
+    return matchJsonResponse({ error: "Unknown league." }, 400);
   }
 
   // The request fixture is client-supplied, so do not trust its `state` for
@@ -1171,7 +1187,7 @@ async function handlePost(req: Request): Promise<Response> {
       };
     }
     const defaultPrediction = enrichedByMode.get(rankingMode) ?? predictions.get(rankingMode);
-    return Response.json({
+    return matchJsonResponse({
       fixture,
       summary,
       bookOdds,
@@ -1191,7 +1207,7 @@ async function handlePost(req: Request): Promise<Response> {
   // ── Single-mode response (legacy shape + additive Monte Carlo extras) ───────
   const singleMode = modes[0];
   const singlePrediction = enrichedByMode.get(singleMode) ?? predictions.get(singleMode);
-  return Response.json({
+  return matchJsonResponse({
     fixture,
     summary,
     prediction: singlePrediction,

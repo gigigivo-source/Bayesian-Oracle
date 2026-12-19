@@ -22,7 +22,10 @@ const espnJson = vi.hoisted(() =>
   vi.fn(async (_url?: string, _options?: { forceRefresh?: boolean }): Promise<unknown> => null),
 );
 const espnOutcome = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/httpClient", () => ({ resilientJsonWithOutcome: espnOutcome }));
+vi.mock("@/lib/httpClient", () => ({
+  ESPN_REQUEST_TIMEOUT_MS: 30_000,
+  resilientJsonWithOutcome: espnOutcome,
+}));
 
 const { buildTeamStatProfile, buildHistoricalTeamForm, findTeamId } = await import("./sofascore");
 
@@ -136,6 +139,21 @@ describe("buildTeamStatProfile — minimum-sample & look-back policy", () => {
     expect(profile!.samples).toBe(1);
     expect(profile!.corners).toEqual({ mean: 6, std: 0, n: 1 });
     expect(profile!.cards).toEqual({ mean: 3, std: 0, n: 1 }); // 2 yellow + 1 red
+  });
+
+  it("uses a 30s request and total budget for ESPN profile fetches", async () => {
+    stubEspn({
+      "ev-1": boxscoreResponse([{ name: "wonCorners", displayValue: "6" }]),
+    });
+
+    const profile = await buildTeamStatProfile("Arsenal", "eng.1");
+
+    expect(profile).not.toBeNull();
+    const espnCalls = espnOutcome.mock.calls.filter(([url]) =>
+      String(url).includes("site.api.espn.com"),
+    );
+    expect(espnCalls.length).toBeGreaterThan(0);
+    expect(espnCalls[0]?.[1]).toMatchObject({ timeoutMs: 30_000, totalTimeoutMs: 30_000 });
   });
 
   it("passes an explicit refresh through team lookup, schedules, and boxscores", async () => {

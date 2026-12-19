@@ -13,6 +13,7 @@ vi.mock("./sofascore", () => ({
 }));
 
 vi.mock("./httpClient", () => ({
+  ESPN_REQUEST_TIMEOUT_MS: 30_000,
   resilientJsonWithOutcome: mocks.resilientJsonWithOutcome,
 }));
 
@@ -95,7 +96,7 @@ describe("getCachedMeshProfile", () => {
     expect(result.reason).toContain("some profile fields may be incomplete");
   });
 
-  it("passes request cancellation through the profile mesh to ESPN fetches", async () => {
+  it("passes request cancellation through the profile mesh to ESPN fetches with a 30s budget", async () => {
     const controller = new AbortController();
     await getCachedMeshProfile("Arsenal", "eng.1", undefined, true, controller.signal);
 
@@ -105,7 +106,22 @@ describe("getCachedMeshProfile", () => {
     );
     expect(mocks.resilientJsonWithOutcome).toHaveBeenCalledWith(
       expect.stringContaining("sports.core.api.espn.com"),
-      expect.objectContaining({ signal: controller.signal, totalTimeoutMs: 3_000 }),
+      expect.objectContaining({
+        signal: controller.signal,
+        timeoutMs: 30_000,
+        totalTimeoutMs: 30_000,
+      }),
+    );
+  });
+
+  it("keeps TheSportsDB identity lookups on the generic 3s budget", async () => {
+    mocks.buildTeamStatProfile.mockResolvedValue(null);
+
+    await getCachedMeshProfileWithStatus("Unknown Club", "eng.1");
+
+    expect(mocks.resilientJsonWithOutcome).toHaveBeenCalledWith(
+      expect.stringContaining("thesportsdb.com"),
+      expect.objectContaining({ timeoutMs: 3_000, totalTimeoutMs: 3_000 }),
     );
   });
 

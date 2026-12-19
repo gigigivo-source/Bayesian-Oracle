@@ -303,10 +303,10 @@ describe("host circuit breaker", () => {
       });
     });
 
-    await resilientJson("https://site.api.espn.com/apis/a", { retries: 0 });
-    await resilientJson("https://site.api.espn.com/apis/b", { retries: 0 });
+    await resilientJson("https://slow-provider.example/apis/a", { retries: 0 });
+    await resilientJson("https://slow-provider.example/apis/b", { retries: 0 });
 
-    expect(isHostSkippedForLatency("https://site.api.espn.com/apis/c")).toBe(true);
+    expect(isHostSkippedForLatency("https://slow-provider.example/apis/c")).toBe(true);
     expect(isHostSkippedForLatency("https://other.example/x")).toBe(false);
   });
 
@@ -394,6 +394,57 @@ describe("host circuit breaker", () => {
     await expect(request).resolves.toBeNull();
     expect(requestState.signal?.aborted).toBe(true);
     expect(hostBreakerSnapshot()).toHaveLength(0); // only one failure
+  });
+
+  it("allows 30 seconds for ESPN API hosts while enforcing that deadline", async () => {
+    process.env.HTTP_HARD_TIMEOUT_MS = "9000";
+    process.env.HTTP_TIMEOUT_MS = "9000";
+    process.env.HTTP_TOTAL_TIMEOUT_MS = "9000";
+    vi.useFakeTimers();
+    const { resilientJson } = await loadClient();
+    const requestState: { signal?: AbortSignal } = {};
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_input, init) => new Promise((_resolve, reject) => {
+        requestState.signal = (init as RequestInit | undefined)?.signal as AbortSignal;
+        requestState.signal.addEventListener("abort", () =>
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+        );
+      }),
+    );
+
+    const request = resilientJson("https://sports.core.api.espn.com/v2/test", {
+      timeoutMs: 30_000,
+      totalTimeoutMs: 30_000,
+      retries: 0,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requestState.signal).toBeDefined();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(requestState.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(request).resolves.toBeNull();
+    expect(requestState.signal?.aborted).toBe(true);
+  });
+
+  it("does not demote a slow-but-successful ESPN host under a shorter generic latency budget", async () => {
+    process.env.HTTP_LATENCY_BUDGET_MS = "50";
+    process.env.HTTP_LATENCY_SAMPLES = "2";
+    const { resilientJson, hostBreakerSnapshot, isHostSkippedForLatency } = await loadClient();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    await resilientJson("https://sports.core.api.espn.com/v2/a", { retries: 0 });
+    await resilientJson("https://sports.core.api.espn.com/v2/b", { retries: 0 });
+
+    expect(isHostSkippedForLatency("https://sports.core.api.espn.com/v2/c")).toBe(false);
+    expect(hostBreakerSnapshot()).toEqual([]);
   });
 
   it("cancels a signal-bound request without poisoning caches or the host breaker", async () => {
