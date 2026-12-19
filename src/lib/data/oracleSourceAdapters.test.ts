@@ -19,6 +19,14 @@ import {
 } from "./sources/apiFootball";
 import type { SourceContext } from "./sources/context";
 import type { MatchStatsQuery } from "./types";
+import { buildRealLambdas, type RealProfiles } from "../engine/realLambdas";
+import type { FixtureLite } from "../espn";
+import {
+  canonicalIdentityForStatsQuery,
+  fetchOracleStats,
+  resetOracleStatsServiceForTests,
+} from "./oracleStatsService";
+import { clearPitchApiCachesForTests } from "./sources/pitchApi";
 import {
   createOracleSourceAdapters,
   getOracleSourceNames,
@@ -90,9 +98,10 @@ function adapterFor(
   match: MatchStatsQuery,
   context: SourceContext,
   timeoutMs = 500,
+  fixture: CanonicalFixtureIdentity = FIXTURE,
 ): MockSourceAdapter {
   const adapter = createOracleSourceAdapters({
-    fixture: FIXTURE,
+    fixture,
     match,
     context_for_source: () => context,
     now: () => NOW,
@@ -131,9 +140,63 @@ function failureReasons(
   return result.fields[metric]?.failures.map(({ reason }) => reason) ?? [];
 }
 
+function espnShotProfile(teamId: string): NonNullable<RealProfiles["home"]> {
+  const distribution = (mean: number) => ({ mean, std: 1.2, n: 5 });
+  return {
+    teamId,
+    samples: 5,
+    shots: distribution(13),
+    sot: distribution(5),
+    corners: distribution(5),
+    cards: distribution(2),
+    fouls: distribution(11),
+    offsides: distribution(2),
+    saves: distribution(3),
+    possession: distribution(52),
+    passes: distribution(480),
+    passAccuracy: distribution(82),
+    crosses: distribution(18),
+    longBalls: distribution(55),
+    tackles: distribution(16),
+    clearances: distribution(20),
+    interceptions: distribution(10),
+    blockedShots: distribution(4),
+    providers: ["ESPN"],
+    fieldSources: { shots: ["ESPN"], sot: ["ESPN"] },
+  };
+}
+
+function engineFixtureForMatch(match: MatchStatsQuery): FixtureLite {
+  const team = (side: "home" | "away", name: string, abbrev: string) => ({
+    id: `${side}-${name.toLowerCase()}`,
+    name,
+    shortName: name,
+    abbrev,
+    logo: null,
+    color: null,
+    score: null,
+    homeAway: side,
+  });
+  return {
+    id: match.eventId,
+    leagueSlug: match.leagueSlug,
+    leagueName: "Premier League",
+    date: match.date,
+    state: match.state ?? "pre",
+    statusDetail: "Scheduled",
+    venue: null,
+    home: team("home", match.homeTeam, "ARS"),
+    away: team("away", match.awayTeam, "CHE"),
+    neutralSite: false,
+    odds: null,
+  };
+}
+
 beforeEach(() => {
   clearFixtureIdCache();
   clearTeamIdCache();
+  clearPitchApiCachesForTests();
+  resetOracleStatsServiceForTests();
   vi.stubGlobal("fetch", vi.fn(async () => {
     throw new Error("Live fetch is forbidden in oracle source adapter tests");
   }));
@@ -520,8 +583,12 @@ describe("real provider adapters through Universal Ask", () => {
       "pitch-adapter-chelsea-prev": { home: 0.7, away: 1.1, homeCorners: 8, awayCorners: 4 },
     };
     const { context, calls } = makeContext({
+      apiKey: "mock-api-football-key",
       pitchApiKey: "mock-pitch-key",
       http: async (url) => {
+        if (url.includes("api-football-v1.p.rapidapi.com")) {
+          return { status: "http-error", httpStatus: 401, body: "Invalid API key" };
+        }
         if (url.includes("/date/")) {
           return {
             status: "ok",
@@ -614,6 +681,73 @@ describe("real provider adapters through Universal Ask", () => {
     expect(calls.every(({ options }) =>
       (options?.timeoutMs ?? MAX_SOURCE_TIMEOUT_MS) <= MAX_SOURCE_TIMEOUT_MS,
     )).toBe(true);
+
+    // Put a 401-rejected provider ahead of PitchAPI, then run the successful
+    // PitchAPI response through the production merger and the ESPN shot gate.
+    clearPitchApiCachesForTests();
+    resetOracleStatsServiceForTests();
+    const identity = canonicalIdentityForStatsQuery(preMatch);
+    const rejectedAdapter = adapterFor(
+      "API-Football",
+      preMatch,
+      context,
+      MAX_SOURCE_TIMEOUT_MS,
+      identity,
+    );
+    const pipelineAdapter = adapterFor(
+      "PitchAPI",
+      preMatch,
+      context,
+      MAX_HISTORY_SOURCE_TIMEOUT_MS,
+      identity,
+    );
+    const pipelineResult = await fetchOracleStats(preMatch, {
+      provider_adapters: [rejectedAdapter, pipelineAdapter],
+      force: true,
+      global_deadline_ms: 1_000,
+    });
+
+    expect(pipelineResult.stats?.home.xg).toBe(1.25);
+    expect(pipelineResult.stats?.away.xg).toBe(1.1);
+    expect(pipelineResult.lifecycle.team_xG).toMatchObject({ status: "observed" });
+    expect(pipelineResult.lifecycle.team_xG?.failures).toContainEqual({
+      source_name: "API-Football",
+      reason: "provider-access-denied",
+    });
+    expect(pipelineResult.attempts).toContainEqual(expect.objectContaining({
+      source: "API-Football",
+      status: "error",
+      reason: "provider-access-denied",
+    }));
+    expect(pipelineResult.stats?.metadata.fieldSources).toMatchObject({
+      home: { xg: "PitchAPI", xga: "PitchAPI" },
+      away: { xg: "PitchAPI", xga: "PitchAPI" },
+    });
+    expect(pipelineResult.stats?.metadata.fieldMeasurementBasis).toMatchObject({
+      home: { xg: "season_average", xga: "season_average" },
+      away: { xg: "season_average", xga: "season_average" },
+    });
+
+    const { deepStats } = buildRealLambdas(
+      engineFixtureForMatch(preMatch),
+      null,
+      {
+        home: espnShotProfile(identity.canonical_home_team_id),
+        away: espnShotProfile(identity.canonical_away_team_id),
+      },
+      pipelineResult.stats,
+    );
+    expect(deepStats.provenance?.advancedEvidence).toMatchObject({
+      minimumPerTeam: 2,
+      requiredTotal: 4,
+      observedTotal: 6,
+      qualified: true,
+      home: { xg: true, xga: true, shots: true },
+      away: { xg: true, xga: true, shots: true },
+    });
+    expect(deepStats.provenance?.fields.home.xg?.sourceNames).toEqual(["PitchAPI"]);
+    expect(deepStats.provenance?.fields.home.xga?.sourceNames).toEqual(["PitchAPI"]);
+    expect(deepStats.provenance?.fields.home.shots?.sourceNames).toEqual(["ESPN"]);
   });
 
   it("does not create canonical stats adapters for deregistered providers", () => {
@@ -716,6 +850,30 @@ describe("real provider adapters through Universal Ask", () => {
     expect(result.fields.team_xG?.status).toBe("exhausted");
     expect(failureReasons(result, "team_xG")).toContain("identity-mismatch");
   });
+
+  it.each([401, 402] as const)(
+    "marks API-Football HTTP %i as provider-access-denied and exhausts only that source attempt",
+    async (httpStatus) => {
+      const { context, calls } = makeContext({
+        apiKey: "mock-api-key",
+        http: async () => ({
+          status: "http-error",
+          httpStatus,
+          body: httpStatus === 401 ? "Invalid API key" : "Plan access required",
+        }),
+      });
+      const result = await ask(adapterFor("API-Football", API_MATCH, context), ["team_xG"]);
+
+      expect(result.fields.team_xG?.status).toBe("exhausted");
+      expect(failureReasons(result, "team_xG")).toContain("provider-access-denied");
+      expect(result.fields.team_xG?.failures).toContainEqual({
+        source_name: "API-Football",
+        reason: "provider-access-denied",
+      });
+      expect(calls).toHaveLength(1);
+      expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+    },
+  );
 
   it("classifies API-Football 403 as an eligible attempt without a diagnostic retry", async () => {
     const { context, calls } = makeContext({

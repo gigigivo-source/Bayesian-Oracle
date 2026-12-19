@@ -187,14 +187,19 @@ function classifyHttpResult(result: Awaited<ReturnType<SourceContext["http"]>>):
     case "not-found":
     case "empty":
       return "provider-no-data";
-    case "rate-limited":
-    case "server-error":
     case "http-error":
-    case "network-error":
-    case "invalid-json":
+      if (result.httpStatus === 401 || result.httpStatus === 402) return "provider-access-denied";
       // The provider answered or the network failed, so this is an attempted
       // source failure—not missing credentials and never a reason to evade a
       // 403/429. The orchestrator's circuit breaker bounds repeat attempts.
+      return "environment-unreachable";
+    case "rate-limited":
+    case "server-error":
+    case "network-error":
+    case "invalid-json":
+      // The provider answered or the network failed, so this is an attempted
+      // source failure—not missing credentials. The orchestrator's circuit
+      // breaker bounds repeat attempts.
       return "environment-unreachable";
   }
 }
@@ -280,6 +285,7 @@ function createProviderAdapter(
       let explicitFailure: SourceFailureReason | undefined;
       let measurementBasis: MeasurementBasis | undefined;
       let fieldSampleSizes: StatsFieldSampleSizes = { home: {}, away: {} };
+      let providerAccessDeniedStatus: 401 | 402 | undefined;
       let lastHttpStatus: number | undefined;
       const noteHttpFailure = (reason: SourceFailureReason) => {
         const priority: Record<SourceFailureReason, number> = {
@@ -288,6 +294,7 @@ function createProviderAdapter(
           "identity-mismatch": 2,
           "environment-unreachable": 3,
           timeout: 4,
+          "provider-access-denied": 5,
         };
         if (httpFailure === undefined || priority[reason] > priority[httpFailure]) {
           httpFailure = reason;
@@ -300,6 +307,12 @@ function createProviderAdapter(
             noteHttpFailure("timeout");
             return { status: "timeout", httpStatus: null };
           }
+          // 401/402 is terminal for this provider pass: don't spend more quota
+          // on its remaining endpoints after its credentials or plan were denied.
+          if (providerAccessDeniedStatus !== undefined) {
+            noteHttpFailure("provider-access-denied");
+            return { status: "http-error", httpStatus: providerAccessDeniedStatus };
+          }
           try {
             const result = await context.http(url, {
               ...requestOptions,
@@ -307,7 +320,12 @@ function createProviderAdapter(
               signal,
             });
             if (result.status !== "ok" && typeof result.httpStatus === "number" && Number.isInteger(result.httpStatus)) {
-              lastHttpStatus = result.httpStatus;
+              if (result.status === "http-error" && result.httpStatus === 401) {
+                providerAccessDeniedStatus = 401;
+              } else if (result.status === "http-error" && result.httpStatus === 402) {
+                providerAccessDeniedStatus = 402;
+              }
+              lastHttpStatus = providerAccessDeniedStatus ?? result.httpStatus;
             }
             const failure = classifyHttpResult(result);
             if (failure) noteHttpFailure(failure);
@@ -345,24 +363,30 @@ function createProviderAdapter(
           context.reportFieldSampleSizes?.(fieldSampleSizes);
         },
       };
-      const getFailure = (): SourceFailureReason | undefined => explicitFailure ?? httpFailure;
+      const getFailure = (): SourceFailureReason | undefined =>
+        providerAccessDeniedStatus !== undefined
+          ? "provider-access-denied"
+          : explicitFailure ?? httpFailure;
+      const getLastHttpStatus = (): number | undefined => providerAccessDeniedStatus ?? lastHttpStatus;
 
       let payload: Awaited<ReturnType<SourceHandler["fetch"]>>;
       try {
         payload = await provider.handler.fetch(options.match, sourceContext);
       } catch {
+        const httpStatus = getLastHttpStatus();
         return {
           kind: "failure",
           reason: getFailure() ?? "environment-unreachable",
-          ...(lastHttpStatus !== undefined ? { http_status: lastHttpStatus } : {}),
+          ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
         };
       }
 
       if (!payload) {
+        const httpStatus = getLastHttpStatus();
         return {
           kind: "failure",
           reason: getFailure() ?? "provider-no-data",
-          ...(lastHttpStatus !== undefined ? { http_status: lastHttpStatus } : {}),
+          ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
         };
       }
 
@@ -422,10 +446,12 @@ function createProviderAdapter(
         }
       }
 
+      const httpStatus = getLastHttpStatus();
       return {
         kind: "observations",
         observations,
         ...(Object.keys(fieldFailures).length > 0 ? { field_failures: fieldFailures } : {}),
+        ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
       };
     },
   };
