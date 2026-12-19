@@ -191,6 +191,7 @@ interface SourceEventTrace {
 const resultCache = new Map<string, CachedResult>();
 const inFlight = new Map<string, Promise<OracleStatsFetchResult>>();
 const sourceHealth = new Map<string, SourceHealthState>();
+const optionalProviderCredentialWarnings = new Set<string>();
 
 export const oracleOrchestrator = createUniversalAskOrchestrator({
   cooldown_ms: 30_000,
@@ -929,6 +930,20 @@ async function runOracleStatsAsk(
         global_deadline_ms: Math.max(1, options.global_deadline_ms ?? DEFAULT_INITIAL_DEADLINE_MS),
         on_event: (event) => {
           events.push(event);
+          if (
+            event.type === "source-skipped" &&
+            event.reason === "credential-unavailable" &&
+            (event.source_name === "StrikerAPI" || event.source_name === "PitchAPI") &&
+            !optionalProviderCredentialWarnings.has(event.source_name)
+          ) {
+            optionalProviderCredentialWarnings.add(event.source_name);
+            const requiredKey = event.source_name === "StrikerAPI"
+              ? "STRIKER_API_KEY (or STRIKERAPI_API_KEY, STRIKERAPI_KEY, STRIKER_API_TOKEN)"
+              : "PITCH_API_KEY";
+            console.warn(
+              `[oracle] ${event.source_name} skipped: configure ${requiredKey} in the server environment to enable it.`,
+            );
+          }
           if (event.type === "fallback-triggered") {
             console.info(
               `[oracle][bypass] HTTP ${event.http_status} from ${event.trigger_sources.join(", ") || "primary REST source"}; ` +
@@ -1027,6 +1042,7 @@ export function resetOracleStatsServiceForTests(): void {
   resultCache.clear();
   inFlight.clear();
   sourceHealth.clear();
+  optionalProviderCredentialWarnings.clear();
   lastWalk = null;
   oracleOrchestrator.circuit_breakers.reset();
 }
