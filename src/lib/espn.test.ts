@@ -101,6 +101,28 @@ describe("fetchScoreboard — dates handling", () => {
     expect(fixtures.map((f) => f.id)).toEqual(["100"]);
   });
 
+  it("allows site.api.espn.com the full 30-second request budget", async () => {
+    vi.useFakeTimers();
+    const requestState: { signal?: AbortSignal } = {};
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      requestState.signal = init?.signal as AbortSignal | undefined;
+      requestState.signal?.addEventListener("abort", () => {
+        reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      }, { once: true });
+    }));
+
+    const request = fetchScoreboard("eng.1", "20260916");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("https://site.api.espn.com/");
+    expect(requestState.signal).toBeDefined();
+
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(requestState.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(request).resolves.toEqual([]);
+    expect(requestState.signal?.aborted).toBe(true);
+  });
+
   it("fetches a 3-day range day-by-day and deduplicates the merged union", async () => {
     const byDay: Record<string, unknown[]> = {
       "20260916": [espnEvent("100", "2026-09-16T18:30:00Z")],

@@ -2,7 +2,7 @@
 import type { InjuryContext, WeatherContext } from "./engine/selector";
 import { LEAGUE_MAP } from "./leagues";
 import { canonicalLeagueSlug } from "./leaguePriority";
-import { resilientJson } from "./httpClient";
+import { ESPN_REQUEST_TIMEOUT_MS, resilientJson } from "./httpClient";
 import { deriveWeek } from "./matchweek";
 import { parseNonNegativeIntegerScore } from "./performance/resultState";
 import {
@@ -32,7 +32,7 @@ interface ScoreboardStatusTracker {
   successfulResponses: number;
 }
 
-const ESPN_REQUEST_BUDGET_MS = 3_000;
+const ESPN_REQUEST_BUDGET_MS = ESPN_REQUEST_TIMEOUT_MS;
 
 async function espnFetch<T>(
   url: string,
@@ -328,7 +328,7 @@ export async function fetchAllScoreboard(
   const url = `${BASE}/all/scoreboard?dates=${dates}&limit=1000`;
   // The shared HTTP client's host breakers can keep returning null after ESPN
   // has recovered. This feed is bounded to one request per date and each probe
-  // still has the normal 3-second deadline, so let it make a recovery attempt.
+  // still has the normal 30-second ESPN deadline, so let it make a recovery attempt.
   const data = await espnFetch<EspnScoreboard>(url, 12_000, {
     bypassHostBreaker: true,
   }, status);
@@ -415,8 +415,6 @@ async function fetchOpenfootballSeasonRows(
     headers: { Accept: "application/vnd.github.raw+json" },
     revalidate: 1800,
     cacheTtlMs: OPENFOOTBALL_TTL_MS,
-    timeoutMs: ESPN_REQUEST_BUDGET_MS,
-    totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
   });
   if (!data) return null;
   return Array.isArray(data) ? data : (data.matches ?? []);
@@ -601,8 +599,8 @@ async function fetchMatchweekFixtures(
     // (negative-cached in httpClient) before concluding ESPN is unreachable.
     espnData = await espnFetch<EspnScoreboard>(`${BASE}/${slug}/scoreboard?limit=1`, 60_000, {
       retries: 0,
-      timeoutMs: 3000,
-      totalTimeoutMs: 3500,
+      timeoutMs: ESPN_REQUEST_BUDGET_MS,
+      totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
     }, status);
   }
 
@@ -788,8 +786,8 @@ async function fetchScoreboardUnsafe(
     const probeUrl = `${BASE}/${slug}/scoreboard?week=${week}&limit=50`;
     const probeData = await espnFetch<EspnScoreboard>(probeUrl, 60_000, {
       retries: 1,
-      timeoutMs: 4000,
-      totalTimeoutMs: 6000,
+      timeoutMs: ESPN_REQUEST_BUDGET_MS,
+      totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
     }, status);
 
     const hasExplicitWeek =
