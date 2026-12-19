@@ -38,7 +38,7 @@ export type MockSourceAdapterResponse =
       observations: readonly unknown[];
       /** Optional per-field error context for partial provider responses. */
       field_failures?: Partial<Record<CanonicalMetricKey, SourceFailureReason>>;
-      /** HTTP status retained internally for explicit fallback routing (for example, public-source 403). */
+      /** HTTP status retained for provider failure classification and explicit fallback routing. */
       http_status?: number;
     }
   | { kind: "failure"; reason: MockAdapterFailureReason; http_status?: number };
@@ -415,8 +415,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isSourceFailureReason(value: unknown): value is SourceFailureReason {
   return value === "timeout" || value === "provider-no-data" ||
-    value === "credential-unavailable" || value === "environment-unreachable" ||
-    value === "identity-mismatch";
+    value === "credential-unavailable" || value === "provider-access-denied" ||
+    value === "environment-unreachable" || value === "identity-mismatch";
+}
+
+function isAccessDeniedHttpStatus(status: unknown): status is 401 | 402 {
+  return status === 401 || status === 402;
+}
+
+function isProviderFallbackHttpStatus(status: unknown): status is 401 | 402 | 403 {
+  return isAccessDeniedHttpStatus(status) || status === 403;
 }
 
 function timeoutFor(source: MockSourceAdapter): number {
@@ -626,26 +634,31 @@ export function createUniversalAskOrchestrator(
           ]);
 
           if (response.kind === "failure") {
-            if (response.http_status === 403 && !adapter.fallback_only) {
-              for (const field of fields) recordHttpTrigger(field, 403, adapter.source_name);
+            const failureReason = isAccessDeniedHttpStatus(response.http_status)
+              ? "provider-access-denied"
+              : response.reason;
+            if (isProviderFallbackHttpStatus(response.http_status) && !adapter.fallback_only) {
+              for (const field of fields) {
+                recordHttpTrigger(field, response.http_status, adapter.source_name);
+              }
             }
             for (const field of fields) {
-              addAdapterFailureAttempt(attemptsByField, field, adapter.source_name, response.reason);
+              addAdapterFailureAttempt(attemptsByField, field, adapter.source_name, failureReason);
               safeEmit(askOptions, {
                 type: "field-failed",
                 source_name: adapter.source_name,
                 field,
-                reason: response.reason,
+                reason: failureReason,
               });
             }
-            const circuitState = response.reason === "credential-unavailable" || adapter.fallback_only
+            const circuitState = failureReason === "credential-unavailable" || adapter.fallback_only
               ? circuitBreakers.getState(adapter.source_name)
               : circuitBreakers.recordFailure(adapter.source_name);
             safeEmit(askOptions, {
               type: "source-failed",
               source_name: adapter.source_name,
               fields,
-              reason: response.reason,
+              reason: failureReason,
               circuit_state: circuitState,
               ...(response.http_status !== undefined ? { http_status: response.http_status } : {}),
             });
@@ -669,6 +682,12 @@ export function createUniversalAskOrchestrator(
           const responseHttpStatus = isRecord(response) && Number.isInteger(response.http_status)
             ? response.http_status as number
             : undefined;
+          const accessDenied = isAccessDeniedHttpStatus(responseHttpStatus);
+          if (isProviderFallbackHttpStatus(responseHttpStatus) && !adapter.fallback_only) {
+            for (const field of fields) {
+              recordHttpTrigger(field, responseHttpStatus, adapter.source_name);
+            }
+          }
           const validFields: CanonicalMetricKey[] = [];
           const fieldFailureReasons = new Map<CanonicalMetricKey, SourceFailureReason>();
 
@@ -679,15 +698,16 @@ export function createUniversalAskOrchestrator(
             const declaredFailure = isSourceFailureReason(declaredFieldFailures[field])
               ? declaredFieldFailures[field]
               : undefined;
+            const failureForMissingField = accessDenied
+              ? "provider-access-denied"
+              : declaredFailure;
             if (matching.length === 0) {
-              fieldFailureReasons.set(field, declaredFailure ?? "provider-no-data");
-              if (responseHttpStatus === 403 && !adapter.fallback_only) {
-                recordHttpTrigger(field, 403, adapter.source_name);
-              }
+              fieldFailureReasons.set(field, failureForMissingField ?? "provider-no-data");
               continue;
             }
 
             let validCount = 0;
+            const validTeamIds = new Set<string>();
             let identityMismatch = false;
             for (const candidate of matching) {
               const parsed = parseCanonicalMetricObservation(candidate, field);
@@ -712,16 +732,19 @@ export function createUniversalAskOrchestrator(
                 observation: parsed.data,
               });
               validCount += 1;
+              validTeamIds.add(parsed.data.subject.canonical_team_id);
             }
 
             if (validCount > 0) {
               validFields.push(field);
               if (identityMismatch) fieldFailureReasons.set(field, "identity-mismatch");
-              else if (declaredFailure) fieldFailureReasons.set(field, declaredFailure);
+              else if (accessDenied && validTeamIds.size < 2) {
+                fieldFailureReasons.set(field, "provider-access-denied");
+              } else if (declaredFailure) fieldFailureReasons.set(field, declaredFailure);
             } else {
               fieldFailureReasons.set(field, identityMismatch
                 ? "identity-mismatch"
-                : declaredFailure ?? "provider-no-data");
+                : failureForMissingField ?? "provider-no-data");
             }
           }
 

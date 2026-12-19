@@ -23,6 +23,7 @@ const NO_DATA_REASON_LABELS: Record<NoDataReason, string> = {
   timeout: "An eligible source timed out",
   "provider-no-data": "Eligible sources returned no data",
   "credential-unavailable": "Required provider credentials were unavailable",
+  "provider-access-denied": "Provider rejected access or plan entitlement (HTTP 401/402)",
   "environment-unreachable": "The provider environment was unreachable",
   "identity-mismatch": "Source data did not match this fixture",
   "no-eligible-sources": "No eligible sources were available",

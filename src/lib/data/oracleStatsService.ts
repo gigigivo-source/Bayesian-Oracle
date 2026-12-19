@@ -555,6 +555,7 @@ function reasonShort(reason: string): string {
     case "not-applicable": return "not covered";
     case "timeout": return "timeout";
     case "provider-no-data": return "no data";
+    case "provider-access-denied": return "provider access denied";
     case "no-historical-baseline": return "no historical baseline";
     case "identity-mismatch": return "identity mismatch";
     case "environment-unreachable": return "network error";
@@ -574,6 +575,7 @@ function legacyAttemptReason(
   if (reason === "provider-no-data") {
     return sourceName === ORACLE_ACADEMY_SOURCE ? "no-historical-baseline" : "empty-payload";
   }
+  if (reason === "provider-access-denied") return "provider-access-denied";
   if (reason === "identity-mismatch") return "identity-mismatch";
   if (reason === "environment-unreachable") return runtime.rateLimited ? "rate-limited" : "network-error";
   return undefined;
@@ -594,7 +596,8 @@ function statusForAttempt(
   // A partial normalized payload must not mask a failure when no field was
   // accepted into the canonical/compatibility merge (for example, a history
   // request timed out before it produced a usable canonical observation).
-  if (reason === "network-error" || reason === "timeout" || reason === "identity-mismatch") return "error";
+  if (reason === "network-error" || reason === "timeout" || reason === "identity-mismatch" ||
+    reason === "provider-access-denied") return "error";
   if (hasPayload) return "ok";
   return "empty";
 }

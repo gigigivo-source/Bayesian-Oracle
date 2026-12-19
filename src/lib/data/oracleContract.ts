@@ -550,6 +550,7 @@ export const SOURCE_FAILURE_REASONS = [
   "timeout",
   "provider-no-data",
   "credential-unavailable",
+  "provider-access-denied", // Provider returned HTTP 401/402 for this source turn.
   "environment-unreachable",
   "identity-mismatch",
 ] as const;

@@ -129,6 +129,53 @@ describe("Universal Ask orchestration", () => {
     expect(failureReasonOf(result, "team_xGA")).toContain("environment-unreachable");
   });
 
+  it.each([401, 402] as const)(
+    "exhausts a provider-scoped HTTP %i failure and continues with remaining sources",
+    async (httpStatus) => {
+      const events: OracleOrchestratorEvent[] = [];
+      const calls: string[] = [];
+      const denied = mockSource({
+        source_name: `AccessDenied${httpStatus}`,
+        supports: ["team_xG", "team_xGA"],
+        fetch: async () => ({
+          kind: "failure",
+          reason: "environment-unreachable",
+          http_status: httpStatus,
+        }),
+      });
+      const remaining = mockSource({
+        source_name: "RemainingProvider",
+        supports: ["team_xG"],
+        speed_tier: "slow",
+        fetch: async (request) => {
+          calls.push("RemainingProvider");
+          return observationsFor(request, "RemainingProvider");
+        },
+      });
+      const orchestrator = createUniversalAskOrchestrator();
+      const result = await orchestrator.ask(REQUEST, [denied, remaining], {
+        global_deadline_ms: 100,
+        on_event: (event) => events.push(event),
+      }).completion;
+
+      expect(calls).toEqual(["RemainingProvider"]);
+      expect(statusOf(result, "team_xG")).toBe("observed");
+      expect(failureReasonOf(result, "team_xG")).toContain("provider-access-denied");
+      expect(statusOf(result, "team_xGA")).toBe("exhausted");
+      expect(failureReasonOf(result, "team_xGA")).toContain("provider-access-denied");
+      expect(events).toContainEqual(expect.objectContaining({
+        type: "source-failed",
+        source_name: denied.source_name,
+        reason: "provider-access-denied",
+        http_status: httpStatus,
+      }));
+      expect(result.circuit_breakers[denied.source_name]).toMatchObject({
+        status: "closed",
+        consecutive_failures: 1,
+      });
+    },
+  );
+
   it("dispatches only supported fields in bounded speed/reliability waves", async () => {
     const events: OracleOrchestratorEvent[] = [];
     const calls: Array<{ source_name: string; fields: readonly string[] }> = [];
@@ -489,7 +536,7 @@ function sourceForFailure(
       fetch: async () => ({ kind: "observations", observations: [] }),
     });
   }
-  if (reason === "environment-unreachable") {
+  if (reason === "environment-unreachable" || reason === "provider-access-denied") {
     return mockSource({
       source_name: sourceName,
       supports: ["team_xG"],
