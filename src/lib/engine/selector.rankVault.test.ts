@@ -1,10 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { resolveRankingMode, selectTopPicks } from "./selector";
+import {
+  resolveRankingMode,
+  scoreMarket,
+  scoreMarketClassic,
+  selectTopPicks,
+  type SelectionResult,
+} from "./selector";
 import type { Market } from "./types";
 import type { LambdaSet } from "./lambdas";
 
 const HOME = "Home United";
 const AWAY = "Away City";
+const TEST_OPTIONS = { confidence: { policy: "flag" as const } };
+const BASE_MODES = ["A", "B", "C", "D"] as const;
+type BaseMode = (typeof BASE_MODES)[number];
+type BaseResults = Record<BaseMode, SelectionResult>;
 
 function market(overrides: Partial<Market> = {}): Market {
   return {
@@ -26,6 +36,52 @@ function market(overrides: Partial<Market> = {}): Market {
     niche: false,
     ...overrides,
   };
+}
+
+function marketsForConsensus(): Market[] {
+  return [
+    market({ id: "home-win", hitRate: 0.82 }),
+    market({
+      id: "draw",
+      name: "Match Result: Draw",
+      selection: "Draw",
+      hitRate: 0.29,
+    }),
+    market({
+      id: "away-win",
+      name: `Match Result: ${AWAY} Win`,
+      selection: `${AWAY} Win`,
+      hitRate: 0.16,
+    }),
+    market({
+      id: "over-1.5",
+      name: "Total Goals O/U 1.5",
+      family: "Total Goals",
+      selection: "Over 1.5",
+      hitRate: 0.77,
+    }),
+    market({
+      id: "under-3.5",
+      name: "Total Goals O/U 3.5",
+      family: "Total Goals",
+      selection: "Under 3.5",
+      hitRate: 0.83,
+    }),
+    market({
+      id: "btts-yes",
+      name: "Both Teams To Score",
+      family: "Both Teams To Score",
+      selection: "Yes",
+      hitRate: 0.58,
+    }),
+  ];
+}
+
+function cloneMarkets(markets: Market[]): Market[] {
+  return markets.map((source) => ({
+    ...source,
+    factors: source.factors ? { ...source.factors } : undefined,
+  }));
 }
 
 function lambdas(homeGoals = 2.6, awayGoals = 0.7): LambdaSet {
@@ -62,17 +118,66 @@ function lambdas(homeGoals = 2.6, awayGoals = 0.7): LambdaSet {
   };
 }
 
-const favorableContext = {
-  odds: { homeML: 400 }, // +400 American odds => 20% raw implied probability
-  marketVolatility: {
-    dataAvailable: true,
-    stable: false,
-    direction: "shortening" as const,
-    maxMovePctLast6h: 8,
-  },
-};
+function rankBaseModes(markets: Market[], lambda = lambdas()): BaseResults {
+  const rank = (rankingMode: BaseMode) => selectTopPicks(
+    cloneMarkets(markets),
+    lambda,
+    HOME,
+    AWAY,
+    undefined,
+    { ...TEST_OPTIONS, rankingMode },
+  );
 
-describe("Rank E / Nuclear Protocol", () => {
+  return { A: rank("A"), B: rank("B"), C: rank("C"), D: rank("D") };
+}
+
+function frequencyCounts(results: BaseResults): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const mode of BASE_MODES) {
+    const seenInMode = new Set<string>();
+    for (const pick of results[mode].top3) {
+      if (seenInMode.has(pick.id)) continue;
+      seenInMode.add(pick.id);
+      counts.set(pick.id, (counts.get(pick.id) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+function compositeTieBreakScore(
+  id: string,
+  source: Market,
+  lambda: LambdaSet,
+  ranks: BaseResults,
+): number {
+  const scoreA = scoreMarketClassic(cloneMarkets([source])[0], lambda, HOME, AWAY, undefined, TEST_OPTIONS).composite;
+  const scoreB = scoreMarket(cloneMarkets([source])[0], lambda, HOME, AWAY, undefined, TEST_OPTIONS).composite;
+  const scoreC = (scoreA + scoreB) / 2;
+  const rankIn = (result: SelectionResult) => {
+    const index = result.top10.findIndex((pick) => pick.id === id);
+    return index < 0 ? 11 : index + 1;
+  };
+  const averageRankD = (rankIn(ranks.A) + rankIn(ranks.B) + rankIn(ranks.C)) / 3;
+  // Rank D's own score is an average rank (lower is better); normalize and
+  // invert it so it can participate in the same higher-is-better mean.
+  const scoreD = (11 - averageRankD) / 10;
+  return (scoreA + scoreB + scoreC + scoreD) / 4;
+}
+
+function expectedConsensusOrder(markets: Market[], lambda: LambdaSet, ranks: BaseResults): string[] {
+  const sourceById = new Map(markets.map((source) => [source.id, source]));
+  return [...frequencyCounts(ranks).entries()]
+    .map(([id, frequency]) => ({
+      id,
+      frequency,
+      score: compositeTieBreakScore(id, sourceById.get(id)!, lambda, ranks),
+    }))
+    .sort((a, b) => b.frequency - a.frequency || b.score - a.score || a.id.localeCompare(b.id))
+    .slice(0, 3)
+    .map(({ id }) => id);
+}
+
+describe("Rank E / A–D Top-3 consensus", () => {
   it("resolves explicit and environment-selected E mode", () => {
     expect(resolveRankingMode({ rankingMode: "E" })).toBe("E");
 
@@ -86,209 +191,88 @@ describe("Rank E / Nuclear Protocol", () => {
     }
   });
 
-  it("returns the unanimously selected market when all four gates pass", () => {
+  it("returns a pick when the base modes fire, regardless of the removed Vault gates", () => {
     const source = market();
     const result = selectTopPicks(
       [source],
-      lambdas(),
+      lambdas(2.5, 0.8), // Old strict λ thresholds would reject equality.
       HOME,
       AWAY,
       undefined,
-      { rankingMode: "E", context: favorableContext, confidence: { policy: "flag" } },
+      { rankingMode: "E", confidence: { policy: "flag" } }, // No quote or movement supplied.
     );
 
     expect(result.top1.map((pick) => pick.id)).toEqual([source.id]);
-    expect(result.top3).toHaveLength(1);
+    expect(result.top3.map((pick) => pick.id)).toEqual([source.id]);
     expect(result.top5).toHaveLength(1);
     expect(result.top10).toHaveLength(1);
-    expect(result.top10.length).toBeLessThanOrEqual(3);
-    expect(result.top10[0].factors).toEqual({
-      "Unanimous Rank A-D Top 1": 1,
-      "Extreme λ divergence": 1,
-      "Model edge ≥20 percentage points": 1,
-      "Odds not drifting against selection": 1,
-    });
-    // The upstream scoring passes work on clones and do not decorate the input.
+    expect(result.skipped).toBeUndefined();
+    // Upstream passes work on clones and do not decorate the caller's markets.
     expect(source.factors).toBeUndefined();
     expect(source.compositeScore).toBeUndefined();
   });
 
-  it("fails the 20-percentage-point edge gate (85% model vs 80% implied)", () => {
+  it("ranks candidates by Top-3 frequency before applying the composite tie-break", () => {
+    const markets = marketsForConsensus();
+    const lambda = lambdas();
+    const ranks = rankBaseModes(markets, lambda);
+    const counts = frequencyCounts(ranks);
+    const expected = expectedConsensusOrder(markets, lambda, ranks);
     const result = selectTopPicks(
-      [market({ marketOdds: 1.25 })], // decimal odds => 80% implied
-      lambdas(),
+      cloneMarkets(markets),
+      lambda,
       HOME,
       AWAY,
       undefined,
-      {
-        rankingMode: "E",
-        context: { marketVolatility: { dataAvailable: true, direction: "stable", stable: true, maxMovePctLast6h: 0 } },
-        confidence: { policy: "flag" },
-      },
+      { ...TEST_OPTIONS, rankingMode: "E" },
     );
 
-    expect(result.top10).toEqual([]);
-    expect(result.skipped).toContain("model hit rate must be at least 20 percentage points above implied probability");
+    expect(counts.size).toBeGreaterThan(0);
+    expect(result.top1.map((pick) => pick.id)).toEqual(expected.slice(0, 1));
+    expect(result.top3.map((pick) => pick.id)).toEqual(expected);
+    expect(result.top10).toHaveLength(Math.min(3, counts.size));
+    const maxFrequency = Math.max(...counts.values());
+    expect(counts.get(result.top1[0].id)).toBe(maxFrequency);
+    expect(result.top10.length).toBeLessThanOrEqual(3);
   });
 
-  it("accepts an edge exactly 20 percentage points above implied probability", () => {
+  it("uses the combined average A–D score to break equal-frequency ties", () => {
+    const markets = [
+      market({ id: "home-win", hitRate: 0.86 }),
+      market({
+        id: "draw",
+        name: "Match Result: Draw",
+        selection: "Draw",
+        hitRate: 0.72,
+      }),
+      market({
+        id: "away-win",
+        name: `Match Result: ${AWAY} Win`,
+        selection: `${AWAY} Win`,
+        hitRate: 0.62,
+      }),
+    ];
+    const lambda = lambdas();
+    const ranks = rankBaseModes(markets, lambda);
+    const counts = frequencyCounts(ranks);
+    const expected = expectedConsensusOrder(markets, lambda, ranks);
     const result = selectTopPicks(
-      [market({ hitRate: 0.9, marketOdds: 10 / 7 })], // 70% implied; model is exactly 20 percentage points higher
-      lambdas(),
+      cloneMarkets(markets),
+      lambda,
       HOME,
       AWAY,
       undefined,
-      {
-        rankingMode: "E",
-        context: { marketVolatility: { dataAvailable: true, direction: "stable", stable: true, maxMovePctLast6h: 0 } },
-        confidence: { policy: "flag" },
-      },
+      { ...TEST_OPTIONS, rankingMode: "E" },
     );
 
-    expect(result.top1.map((pick) => pick.id)).toEqual(["home-win"]);
-  });
-
-  it("rejects an edge just below 20 percentage points", () => {
-    const result = selectTopPicks(
-      [market({ hitRate: 0.899, marketOdds: 10 / 7 })], // 70% implied; 19.9 percentage points higher
-      lambdas(),
-      HOME,
-      AWAY,
-      undefined,
-      {
-        rankingMode: "E",
-        context: { marketVolatility: { dataAvailable: true, direction: "stable", stable: true, maxMovePctLast6h: 0 } },
-        confidence: { policy: "flag" },
-      },
+    expect([...counts.values()]).toEqual([4, 4, 4]);
+    expect(result.top3.map((pick) => pick.id)).toEqual(expected);
+    expect(result.top3.map((pick) => pick.compositeScore)).toEqual(
+      expected.map((id) => {
+        const source = markets.find((candidate) => candidate.id === id)!;
+        const score = compositeTieBreakScore(id, source, lambda, ranks);
+        return Math.round(score * 1000) / 1000;
+      }),
     );
-
-    expect(result.top10).toEqual([]);
-    expect(result.skipped).toContain("model hit rate must be at least 20 percentage points above implied probability");
-  });
-
-  it("fails closed without a directly matched current quote", () => {
-    const noQuote = selectTopPicks(
-      [market()],
-      lambdas(),
-      HOME,
-      AWAY,
-      undefined,
-      {
-        rankingMode: "E",
-        context: { marketVolatility: { dataAvailable: true, direction: "stable", stable: true, maxMovePctLast6h: 0 } },
-        confidence: { policy: "flag" },
-      },
-    );
-    const otherOutcomeQuote = selectTopPicks(
-      [market()],
-      lambdas(),
-      HOME,
-      AWAY,
-      undefined,
-      {
-        rankingMode: "E",
-        context: {
-          odds: { awayML: 400 }, // available, but not the Home Win quote
-          marketVolatility: { dataAvailable: true, direction: "stable", stable: true, maxMovePctLast6h: 0 },
-        },
-        confidence: { policy: "flag" },
-      },
-    );
-
-    expect(noQuote.top10).toEqual([]);
-    expect(otherOutcomeQuote.top10).toEqual([]);
-    expect(noQuote.skipped).toContain("no directly matched current bookmaker odds");
-    expect(otherOutcomeQuote.skipped).toContain("no directly matched current bookmaker odds");
-  });
-
-  it("fails closed for missing or adverse six-hour movement", () => {
-    const missingMovement = selectTopPicks(
-      [market({ marketOdds: 5 })],
-      lambdas(),
-      HOME,
-      AWAY,
-      undefined,
-      { rankingMode: "E", confidence: { policy: "flag" } },
-    );
-    const directionOnlyMovement = selectTopPicks(
-      [market()],
-      lambdas(),
-      HOME,
-      AWAY,
-      undefined,
-      {
-        rankingMode: "E",
-        context: {
-          odds: { homeML: 400 },
-          marketVolatility: { dataAvailable: true, stable: true, direction: "stable" },
-        },
-        confidence: { policy: "flag" },
-      },
-    );
-    const unrelatedMarketMovement = selectTopPicks(
-      [market()],
-      lambdas(),
-      HOME,
-      AWAY,
-      undefined,
-      {
-        rankingMode: "E",
-        context: {
-          odds: { homeML: 400 },
-          marketVolatility: {
-            dataAvailable: true,
-            direction: "shortening",
-            maxMovePctLast6h: 0,
-            marketMovePctLast6h: { "different-market": 0 },
-          },
-        },
-        confidence: { policy: "flag" },
-      },
-    );
-    const adverseMovement = selectTopPicks(
-      [market()],
-      lambdas(),
-      HOME,
-      AWAY,
-      undefined,
-      {
-        rankingMode: "E",
-        context: {
-          odds: { homeML: 400 },
-          marketVolatility: {
-            dataAvailable: true,
-            stable: false,
-            direction: "drifting",
-            maxMovePctLast6h: 8,
-          },
-        },
-        confidence: { policy: "flag" },
-      },
-    );
-
-    expect(missingMovement.top10).toEqual([]);
-    expect(directionOnlyMovement.top10).toEqual([]);
-    expect(unrelatedMarketMovement.top10).toEqual([]);
-    expect(adverseMovement.top10).toEqual([]);
-    expect(directionOnlyMovement.skipped).toContain("six-hour odds movement is missing or indicates drift");
-    expect(unrelatedMarketMovement.skipped).toContain("six-hour odds movement is missing or indicates drift");
-    expect(adverseMovement.skipped).toContain("six-hour odds movement is missing or indicates drift");
-  });
-
-  it.each([
-    [2.5, 0.7],
-    [2.6, 0.8],
-  ])("requires strict λ thresholds (home=%s, away=%s)", (homeGoals, awayGoals) => {
-    const result = selectTopPicks(
-      [market()],
-      lambdas(homeGoals, awayGoals),
-      HOME,
-      AWAY,
-      undefined,
-      { rankingMode: "E", context: favorableContext, confidence: { policy: "flag" } },
-    );
-
-    expect(result.top10).toEqual([]);
-    expect(result.skipped).toContain("goal λ divergence failed");
   });
 });

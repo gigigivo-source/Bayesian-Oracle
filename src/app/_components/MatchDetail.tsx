@@ -680,7 +680,7 @@ function setCachedRankings(entry: CachedRankings): void {
 }
 
 export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClose: () => void }) {
-  // Selected ranking mode — A–D are the base scores; E is the strict Vault filter.
+  // Selected ranking mode — E synthesizes the Top-3 consensus across A–D.
   // The default is deterministic for SSR/first paint; localStorage is read only
   // after mount so it can never change the hydrating markup.
   const [selectedMode, setSelectedMode] = useState<RankingMode>("B");
@@ -899,7 +899,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           <RankingChip
             mode="E"
             label="Vault E"
-            description="Strict Nuclear Protocol — unanimous A–D top pick, extreme λ divergence, direct quote, +20pp edge, and confirmed six-hour movement"
+            description="Consensus synthesis — up to three picks ranked by Top-3 agreement across A–D, with combined composite scores as the tiebreaker"
             active={selectedMode === 'E'}
             onSelect={setSelectedMode}
           />
@@ -1151,15 +1151,15 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             {selectedMode === "E" && result.top10.length === 0 ? (
               <Section
                 id="sec-rank-e-empty"
-                title="RANK E · NUCLEAR PROTOCOL"
-                subtitle="The selector fails closed; it never backfills a weaker candidate."
+                title="RANK E · A–D CONSENSUS"
+                subtitle="No Top-3 candidates were returned by the base rankings for Rank E to synthesize."
               >
                 <div role="status" className="rounded-lg border border-emerald-400/30 bg-emerald-400/5 p-5 text-center">
                   <p className="font-mono text-lg font-black tracking-[0.18em] text-emerald-300">
-                    NO TARGETS ACQUIRED
+                    NO CONSENSUS INPUTS
                   </p>
                   <p className="mt-2 text-sm text-slate-400">
-                    No candidate passed every Rank E requirement. Missing or unverified odds and movement evidence do not produce a pick.
+                    Ranks A–D returned no Top-3 candidates to synthesize for this match.
                   </p>
                 </div>
               </Section>
