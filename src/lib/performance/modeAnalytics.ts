@@ -51,8 +51,8 @@ export const MODE_META: Record<
   E: {
     key: "E",
     short: "Vault E",
-    label: "Rank E · A–D Synthesis",
-    description: "Consensus synthesis of A–D Top-3 picks, ranked by frequency and combined average composite score.",
+    label: "Rank E · Vault Shortlist",
+    description: "Vault shortlist of up to three. All four original gates define qualification; provisional candidates disclose any gates they miss.",
   },
 };
 

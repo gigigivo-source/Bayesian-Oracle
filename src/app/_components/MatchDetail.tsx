@@ -84,6 +84,34 @@ function factorBarColor(v: number): string {
   return "bg-rose-400";
 }
 
+function RankEVaultStatusView({ market }: { market: Market }) {
+  const status = market.rankEStatus;
+  if (!status) return null;
+
+  return (
+    <div
+      role="status"
+      className={`rounded-md border p-2 text-[11px] font-mono ${status.qualified
+        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+        : "border-amber-500/40 bg-amber-500/10 text-amber-200"}`}
+    >
+      <div className="font-bold">
+        {status.qualified
+          ? `VAULT QUALIFIED · ${status.passedGates}/${status.totalGates} GATES`
+          : `PROVISIONAL VAULT CANDIDATE · ${status.passedGates}/${status.totalGates} GATES`}
+      </div>
+      {status.failedGates.length > 0 ? (
+        <>
+          <div className="mt-1 text-slate-300">Not passed: {status.failedGates.join(" · ")}</div>
+          <div className="mt-1 text-slate-400">Informational only—not a Vault-qualified bet; outcomes are not guaranteed.</div>
+        </>
+      ) : (
+        <div className="mt-1 text-slate-300">Passed the Vault rules; this is not a guarantee of a winning outcome.</div>
+      )}
+    </div>
+  );
+}
+
 function RankingFactorsToggle({ market }: { market: Market }) {
   const [open, setOpen] = useState(false);
   const factors = market.factors;
@@ -106,7 +134,11 @@ function RankingFactorsToggle({ market }: { market: Market }) {
       {open && (
         <div className="mt-3 rounded-lg border border-slate-700 bg-[#0F1117] p-3">
           <div className="mb-2 flex items-center justify-between font-mono text-[11px] uppercase tracking-wider text-slate-400">
-            <span>{Object.keys(factors).length === 11 ? '11-Factor Classic Breakdown' : '12-Factor Ranking Breakdown'}</span>
+            <span>{"Unanimous Rank A-D Top 1" in factors
+              ? "Rank E Vault Gate Status"
+              : Object.keys(factors).length === 11
+                ? "11-Factor Classic Breakdown"
+                : "12-Factor Ranking Breakdown"}</span>
             {composite !== undefined && (
               <span className="text-amber-300 font-bold">
                 Composite: {(composite * 100).toFixed(0)}%
@@ -130,7 +162,9 @@ function RankingFactorsToggle({ market }: { market: Market }) {
             ))}
           </ul>
           <p className="mt-2 text-[10px] text-slate-500 font-mono">
-            Unavailable factors are excluded and their weight redistributed — real data only.
+            {"Unanimous Rank A-D Top 1" in factors
+              ? "Every gate is shown separately. Provisional candidates have not passed all Vault qualification rules."
+              : "Unavailable factors are excluded and their weight redistributed — real data only."}
           </p>
         </div>
       )}
@@ -560,6 +594,9 @@ function RankOnlyMarketsPanel({
                 <div className="min-w-0">
                   <div className="font-semibold text-slate-100">{market.name}</div>
                   <div className="text-xs text-slate-400">{market.family} · {market.selection}</div>
+                  {market.rankEStatus ? (
+                    <div className="mt-2"><RankEVaultStatusView market={market} /></div>
+                  ) : null}
                 </div>
               </div>
               <div className="text-right font-mono text-xs text-slate-300">
@@ -680,7 +717,7 @@ function setCachedRankings(entry: CachedRankings): void {
 }
 
 export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClose: () => void }) {
-  // Selected ranking mode — E synthesizes the Top-3 consensus across A–D.
+  // Selected ranking mode — A–D are the base scores; E is the Vault candidate shortlist.
   // The default is deterministic for SSR/first paint; localStorage is read only
   // after mount so it can never change the hydrating markup.
   const [selectedMode, setSelectedMode] = useState<RankingMode>("B");
@@ -899,7 +936,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           <RankingChip
             mode="E"
             label="Vault E"
-            description="Consensus synthesis — up to three picks ranked by Top-3 agreement across A–D, with combined composite scores as the tiebreaker"
+            description="Vault shortlist of up to three; original qualification gates are preserved and provisional picks disclose failures"
             active={selectedMode === 'E'}
             onSelect={setSelectedMode}
           />
@@ -1105,8 +1142,12 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             {result.top1[0] ? (
               <Section
                 id="sec-top-pick"
-                title="HIGH-LIKELIHOOD TOP PICK"
-                subtitle={`Data Completeness ${result.match.dataCompletenessScore}% · ${result.qualifiedMarkets}/${result.totalMarkets} Markets Scanned`}
+                title={selectedMode === "E"
+                  ? result.top1[0].rankEStatus?.qualified ? "VAULT-QUALIFIED TOP PICK" : "PROVISIONAL VAULT TOP PICK"
+                  : "HIGH-LIKELIHOOD TOP PICK"}
+                subtitle={selectedMode === "E"
+                  ? `Rank E shortlist · ${result.top10.filter((pick) => pick.rankEStatus?.qualified).length} of ${result.top10.length} passed all Vault gates`
+                  : `Data Completeness ${result.match.dataCompletenessScore}% · ${result.qualifiedMarkets}/${result.totalMarkets} Markets Scanned`}
               >
                 <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 p-5 shadow-inner">
                   <div className="flex flex-wrap items-center gap-3">
@@ -1116,6 +1157,9 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                       {result.top1[0].selection}
                     </span>
                   </div>
+                  {selectedMode === "E" ? (
+                    <div className="mt-3"><RankEVaultStatusView market={result.top1[0]} /></div>
+                  ) : null}
                   <div className="mt-3">
                     <ConfidenceBar value={result.top1[0].hitRate} lower={result.top1[0].ciLower} upper={result.top1[0].ciUpper} />
                   </div>
@@ -1148,18 +1192,18 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               dataSource={dataSource}
             />
 
-            {selectedMode === "E" && result.top10.length === 0 ? (
+            {selectedMode === "E" && result.top10.length === 0 && !result.rankOnlyMarkets?.length ? (
               <Section
                 id="sec-rank-e-empty"
-                title="RANK E · A–D CONSENSUS"
-                subtitle="No Top-3 candidates were returned by the base rankings for Rank E to synthesize."
+                title="RANK E · VAULT SHORTLIST"
+                subtitle="This empty state is reserved for cases where no eligible, verifiable market remains to screen."
               >
-                <div role="status" className="rounded-lg border border-emerald-400/30 bg-emerald-400/5 p-5 text-center">
-                  <p className="font-mono text-lg font-black tracking-[0.18em] text-emerald-300">
-                    NO CONSENSUS INPUTS
+                <div role="status" className="rounded-lg border border-amber-400/30 bg-amber-400/5 p-5 text-center">
+                  <p className="font-mono text-lg font-black tracking-[0.18em] text-amber-200">
+                    NO ELIGIBLE CANDIDATES
                   </p>
                   <p className="mt-2 text-sm text-slate-400">
-                    Ranks A–D returned no Top-3 candidates to synthesize for this match.
+                    Rank E found no non-rejected, verifiable market above its shared calibration floor after safety filters. When candidates exist, it shows up to three and reports which Vault gates each passed.
                   </p>
                 </div>
               </Section>
@@ -1179,11 +1223,17 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               /* Top 10 — or the chip-only Consecutive Goals view (never ranked) */
               <Section
                 id="sec-top-10"
-                title={consecutiveView ? "🎯 CONSECUTIVE GOALS MARKETS" : "TOP 10 HIGHEST HIT RATE MARKETS"}
+                title={consecutiveView
+                  ? "🎯 CONSECUTIVE GOALS MARKETS"
+                  : selectedMode === "E"
+                    ? "RANK E · VAULT SHORTLIST (UP TO 3)"
+                    : "TOP 10 HIGHEST HIT RATE MARKETS"}
                 subtitle={
                   consecutiveView
                     ? "3 goals in a row without opponent scoring in between — scored by every engine factor, but never ranked into the Top 10"
-                    : "Every pick contains rationale: Why Qualified · Why Selected · Why Outcome is Possible"
+                    : selectedMode === "E"
+                      ? "Original Vault gates still define qualification. If fewer than three pass, provisional candidates are shown with each failed gate disclosed."
+                      : "Every pick contains rationale: Why Qualified · Why Selected · Why Outcome is Possible"
                 }
               >
                 {!consecutiveView ? (
@@ -1192,7 +1242,14 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                 <MarketTable
                   markets={consecutiveView ? consecutiveMarkets : result.top10}
                   showDeepExplanation={true}
-                  renderPickFooter={(m) => <RankingFactorsToggle market={m} />}
+                  renderPickFooter={(m) => (
+                    <>
+                      {selectedMode === "E" ? <RankEVaultStatusView market={m} /> : null}
+                      <div className={selectedMode === "E" ? "mt-2" : undefined}>
+                        <RankingFactorsToggle market={m} />
+                      </div>
+                    </>
+                  )}
                 />
               </Section>
             )}

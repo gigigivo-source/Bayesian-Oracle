@@ -3,7 +3,7 @@
 // ĞIGI GIVØ — Ranking Mode Performance Dashboard.
 //
 // Complete, comprehensive dashboard for all five ranking modes:
-// Classic A, 12-Factor B, Hybrid C, Consensus D, and Top-3 synthesis E.
+// Classic A, 12-Factor B, Hybrid C, Consensus D, and Vault shortlist E.
 // Includes Ranking Leaderboard, Comprehensive Summary Cards, Mode Comparison Table,
 // Consistency Analysis, Tier Breakdowns (Top 1/3/10), Factor Accuracy & Heatmaps,
 // Interactive Trends, Granular Breakdowns, Detailed Bet Log, and Automated Insights.

@@ -261,7 +261,7 @@ export interface ExternalMatchData {
   awayFormation:           string | null;
 }
 
-/** Optional odds-movement block. Keep the provider's observation-window provenance for ranking context; Rank E does not use it as an admission gate. */
+/** Optional odds-movement block. The provider must identify the observation window before it can qualify for Rank E. */
 export interface OddsMovement {
   opening:             number | null;
   current:             number | null;

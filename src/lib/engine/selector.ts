@@ -105,7 +105,7 @@
 
 import { poissonPmf, clamp } from "./stats";
 import { marketReliability, type MatchVolatility } from "./calibration";
-import type { Market } from "./types";
+import type { Market, RankEVaultStatus } from "./types";
 import type { LambdaSet } from "./lambdas";
 import { LEAGUE_ANCHORS, getAnchors } from "./statisticalAnchors";
 import { analyseFormationMismatch } from "./players";
@@ -121,7 +121,7 @@ import {
 // ─── Ranking mode (A = Classic, B = 12-factor, C = Hybrid, D = Consensus, E = Vault) ─
 export type RankingMode = 'A' | 'B' | 'C' | 'D' | 'E';
 
-/** The four scored base modes used by the all-mode comparison and Rank E synthesis. */
+/** The four base scoring modes. Rank E runs as a separate Vault shortlist over the eligible market pool. */
 export const ALL_RANKING_MODES: Exclude<RankingMode, 'E'>[] = ['A', 'B', 'C', 'D'];
 
 export function resolveRankingMode(opts?: SelectOptions): RankingMode {
@@ -3753,19 +3753,149 @@ export function rankConsensus(
 }
 
 // ─── Vault selection (Rank E) ────────────────────────────────────────────────
-// Rank E synthesizes the Top-3 outputs from A, B, C and D. A market can earn
-// at most one vote from each mode; frequency is primary, then the average of
-// the A/B/C composites and a normalized (higher-is-better) D consensus score.
-// Any available base Top-3 candidate is returned—Rank E adds no quote, edge,
-// λ, movement, or confidence rejection gate of its own.
+// Rank E is a three-pick Vault shortlist over the full eligible market pool,
+// not a weighted A–D Top-3 union. Its original four gates remain the definition
+// of a Vault-qualified pick:
+//   1. the exact market is final Top-1 in A, B, C and D;
+//   2. dominant-side goal λ > 2.5 and opposing-side λ < 0.8;
+//   3. directly matched current price with model hitRate >= implied + 0.20;
+//   4. six-hour odds movement is stable/shortening (never drifting/unknown).
+// Qualified picks rank first. If fewer than three markets pass all four gates,
+// E fills remaining slots with eligible candidates by passed-gate count, direct
+// edge, then model hitRate. Each fallback is explicitly marked provisional and
+// lists its failed gates; it is never presented as having passed Vault protocol.
 const VAULT_MAX_PICKS = 3;
+const VAULT_DOMINANT_LAMBDA_MIN = 2.5;
+const VAULT_OPPOSING_LAMBDA_MAX = 0.8;
+const VAULT_MIN_VALUE_EDGE = 0.2;
 
-interface VaultConsensusCandidate {
-  id: string;
+function impliedProbabilityFromDecimalOdds(decimalOdds: number | null | undefined): number | null {
+  if (typeof decimalOdds !== "number" || !Number.isFinite(decimalOdds) || decimalOdds <= 1) return null;
+  const implied = 1 / decimalOdds;
+  return implied > 0 && implied < 1 ? implied : null;
+}
+
+function impliedProbabilityFromAmericanOdds(americanOdds: number | null | undefined): number | null {
+  if (typeof americanOdds !== "number" || !Number.isFinite(americanOdds) || americanOdds === 0) return null;
+  const implied = americanOdds > 0
+    ? 100 / (americanOdds + 100)
+    : Math.abs(americanOdds) / (Math.abs(americanOdds) + 100);
+  return implied > 0 && implied < 1 ? implied : null;
+}
+
+function matchResultSideForVault(
+  m: Market,
+  homeName: string,
+  awayName: string,
+): "home" | "draw" | "away" | null {
+  const selection = m.selection.trim().toLowerCase();
+  if (selection === "draw" || selection.includes("draw")) return "draw";
+  if (/\bhome\b/.test(selection)) return "home";
+  if (/\baway\b/.test(selection)) return "away";
+
+  const selectionAndName = normalizeClubName(`${m.selection} ${m.name}`);
+  const home = normalizeClubName(homeName);
+  const away = normalizeClubName(awayName);
+  const mentionsHome = !!home && selectionAndName.includes(home);
+  const mentionsAway = !!away && selectionAndName.includes(away);
+  if (mentionsHome === mentionsAway) return null;
+  return mentionsHome ? "home" : "away";
+}
+
+/** Current, market-matched bookmaker implied probability; never uses fairOdds or a neighboring market. */
+function vaultMarketImpliedProbability(
+  m: Market,
+  homeName: string,
+  awayName: string,
+  context: RankingContext | null,
+): number | null {
+  const odds = context?.odds;
+  if (odds) {
+    if (m.name.startsWith("Match Result")) {
+      const side = matchResultSideForVault(m, homeName, awayName);
+      const americanOdds = side === "home" ? odds.homeML
+        : side === "draw" ? odds.drawML
+          : side === "away" ? odds.awayML : undefined;
+      const implied = impliedProbabilityFromAmericanOdds(americanOdds);
+      if (implied !== null) return implied;
+    }
+
+    if (/Double Chance/i.test(m.name)) {
+      const key = /\b1X\b/i.test(m.name) ? "1X"
+        : /\b12\b/i.test(m.name) ? "12"
+          : /\bX2\b/i.test(m.name) ? "X2" : null;
+      const implied = key ? impliedProbabilityFromDecimalOdds(odds.doubleChance?.[key]) : null;
+      if (implied !== null) return implied;
+    }
+
+    const line = lineOf(m);
+    if (
+      /Total Goals O\/U/i.test(m.name) &&
+      line !== null &&
+      typeof odds.overUnder === "number" &&
+      Math.abs(line - odds.overUnder) < 0.01
+    ) {
+      const americanOdds = isOverSelection(m) ? odds.overOdds
+        : isUnderSelection(m) ? odds.underOdds : undefined;
+      const implied = impliedProbabilityFromAmericanOdds(americanOdds);
+      if (implied !== null) return implied;
+    }
+  }
+
+  // Market.marketOdds is a direct decimal quote when populated. Do not fall
+  // back to fairOdds: that would compare the model to itself, not the market.
+  return impliedProbabilityFromDecimalOdds(m.marketOdds);
+}
+
+function marketMoveForVault(m: Market, volatility: MarketVolatilityContext): number | null {
+  const movementByMarket = volatility.marketMovePctLast6h ?? {};
+  const marketEntries = Object.entries(movementByMarket);
+  if (marketEntries.length > 0) {
+    const lowerId = m.id.toLowerCase();
+    const lowerName = m.name.toLowerCase();
+    const matched = marketEntries.find(([key]) =>
+      key.toLowerCase() === lowerId || key.toLowerCase() === lowerName,
+    );
+    const move = matched?.[1];
+    return typeof move === "number" && Number.isFinite(move) && move >= 0 ? move : null;
+  }
+
+  const overall = volatility.maxMovePctLast6h;
+  return typeof overall === "number" && Number.isFinite(overall) && overall >= 0 ? overall : null;
+}
+
+/** True only when source-confirmed six-hour movement does not indicate adverse drift. */
+function vaultOddsDidNotDriftAgainstSelection(
+  m: Market,
+  context: RankingContext | null,
+): boolean {
+  const volatility = context?.marketVolatility;
+  if (!volatility || volatility.dataAvailable !== true) return false;
+
+  // A direction without a measured six-hour move (or a move belonging to a
+  // different market) is not enough evidence to admit a pick.
+  const move = marketMoveForVault(m, volatility);
+  if (move === null) return false;
+
+  // Direction, when supplied, is authoritative: a shorter price is favorable;
+  // a drifting (longer) price is explicitly against the selected outcome.
+  if (volatility.direction === "drifting") return false;
+  if (volatility.direction === "shortening" || volatility.direction === "stable") return true;
+  if (volatility.stable === true) return true;
+
+  // A zero move is sufficient even when the feed did not label its direction.
+  return move === 0;
+}
+
+function vaultRejected(reason: string, upstreamGaps: string[]): SelectionResult {
+  return EMPTY_SELECTION(`Rank E has no eligible candidates: ${reason}`, [
+    ...new Set([...upstreamGaps, `Rank E could not build a shortlist: ${reason}`]),
+  ]);
+}
+
+interface VaultCandidateAssessment {
   market: Market;
-  frequency: number;
-  compositeScores: { A: number; B: number; C: number; D: number };
-  averageComposite: number;
+  status: RankEVaultStatus;
 }
 
 export function rankVault(
@@ -3776,9 +3906,9 @@ export function rankVault(
   confidenceMap?: Record<string, number>,
   opts?:          SelectOptions,
 ): SelectionResult {
-  // Run the established modes independently on clones. They mutate factor
-  // metadata while ranking, so E must not let one pass contaminate another or
-  // alter the caller's market objects.
+  // Run the established modes independently on clones. Their final Top-1
+  // agreement remains one of Vault's original qualification gates, but it is
+  // not used as the candidate-pool boundary: doing so caps Rank E at one pick.
   const resultA = rankClassic(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts);
   const resultB = rankNew(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts);
   const resultC = rankHybrid(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts);
@@ -3790,137 +3920,182 @@ export function rankVault(
     ...(resultD.gaps ?? []),
   ])];
 
-  const sourceMarkets = new Map(markets.map((market) => [market.id, market]));
-  const candidates = new Map<string, { market: Market; frequency: number }>();
-  const rankings = [resultA, resultB, resultC, resultD];
-  for (const ranking of rankings) {
-    const countedInThisMode = new Set<string>();
-    for (const market of ranking.top3) {
-      if (countedInThisMode.has(market.id)) continue;
-      countedInThisMode.add(market.id);
+  const leaders = [
+    { mode: "A", market: resultA.top1[0] },
+    { mode: "B", market: resultB.top1[0] },
+    { mode: "C", market: resultC.top1[0] },
+    { mode: "D", market: resultD.top1[0] },
+  ] as const;
+  const unanimousId = leaders[0].market?.id;
+  const hasUnanimousTop1 = Boolean(
+    unanimousId && leaders.every(({ market }) => market?.id === unanimousId),
+  );
 
-      const existing = candidates.get(market.id);
-      if (existing) {
-        existing.frequency += 1;
-      } else {
-        candidates.set(market.id, {
-          market: sourceMarkets.get(market.id) ?? market,
-          frequency: 1,
-        });
-      }
+  const effectiveLam = effectiveLambdas(lam, opts?.stats);
+  const highLambda = Math.max(effectiveLam.homeGoals, effectiveLam.awayGoals);
+  const lowLambda = Math.min(effectiveLam.homeGoals, effectiveLam.awayGoals);
+  const lambdaDivergence =
+    Number.isFinite(effectiveLam.homeGoals) &&
+    Number.isFinite(effectiveLam.awayGoals) &&
+    effectiveLam.homeGoals >= 0 &&
+    effectiveLam.awayGoals >= 0 &&
+    highLambda > VAULT_DOMINANT_LAMBDA_MIN &&
+    lowLambda < VAULT_OPPOSING_LAMBDA_MAX;
+
+  const context = opts?.context ?? null;
+  const eligibleMarkets = markets.filter((candidate) =>
+    !candidate.rejected &&
+    !isRankingExcluded(candidate) &&
+    isVerifiable(candidate) &&
+    Number.isFinite(candidate.hitRate) &&
+    candidate.hitRate >= MIN_BACKFILL_CALIBRATION_HIT_RATE &&
+    candidate.hitRate <= 1 &&
+    !injurySeverityBlocksMarket(candidate, context, homeName, awayName) &&
+    !isBlockedTeamSpecificUnder35Goals(candidate, homeName, awayName),
+  );
+
+  if (eligibleMarkets.length === 0) {
+    return vaultRejected(
+      "no non-rejected, verifiable market remains after the shared safety and calibration floors",
+      upstreamGaps,
+    );
+  }
+
+  const assessed: VaultCandidateAssessment[] = eligibleMarkets.map((candidate) => {
+    const impliedProbability = vaultMarketImpliedProbability(candidate, homeName, awayName, context);
+    const validModelRate = Number.isFinite(candidate.hitRate) && candidate.hitRate >= 0 && candidate.hitRate <= 1;
+    const modelEdge = impliedProbability !== null && validModelRate
+      ? candidate.hitRate - impliedProbability
+      : null;
+    const valueEdge = modelEdge !== null && modelEdge + Number.EPSILON >= VAULT_MIN_VALUE_EDGE;
+    const unanimousTop1 = hasUnanimousTop1 && candidate.id === unanimousId;
+    const favorableMovement = vaultOddsDidNotDriftAgainstSelection(candidate, context);
+
+    const failedGates: string[] = [];
+    if (!unanimousTop1) failedGates.push("not unanimous Rank A–D final Top 1");
+    if (!lambdaDivergence) {
+      failedGates.push(
+        `goal λ divergence not met (requires max > ${VAULT_DOMINANT_LAMBDA_MIN} and min < ${VAULT_OPPOSING_LAMBDA_MAX})`,
+      );
+    }
+    if (!valueEdge) {
+      failedGates.push(impliedProbability === null
+        ? "no directly matched current bookmaker quote"
+        : validModelRate
+          ? `direct model edge is below ${(VAULT_MIN_VALUE_EDGE * 100).toFixed(0)} percentage points`
+          : "model hit rate is invalid");
+    }
+    if (!favorableMovement) {
+      failedGates.push("six-hour movement is missing or drifting against the selection");
+    }
+
+    const status: RankEVaultStatus = {
+      qualified: failedGates.length === 0,
+      passedGates: 4 - failedGates.length,
+      totalGates: 4,
+      unanimousTop1,
+      lambdaDivergence,
+      valueEdge,
+      favorableMovement,
+      failedGates,
+      impliedProbability,
+      modelEdge,
+    };
+    return { market: candidate, status };
+  });
+
+  // Rank E is driven by its own Vault evidence across the full candidate pool:
+  // strict qualifiers first, then the most original gates passed, then actual
+  // direct-book edge and model probability. It does not union A–D Top-3 lists.
+  const ranked = assessed.sort((a, b) => {
+    if (a.status.qualified !== b.status.qualified) return a.status.qualified ? -1 : 1;
+    const gateDelta = b.status.passedGates - a.status.passedGates;
+    if (gateDelta !== 0) return gateDelta;
+    const edgeA = a.status.modelEdge ?? Number.NEGATIVE_INFINITY;
+    const edgeB = b.status.modelEdge ?? Number.NEGATIVE_INFINITY;
+    const edgeDelta = edgeB - edgeA;
+    if (Math.abs(edgeDelta) > 1e-9) return edgeDelta;
+    const rateDelta = b.market.hitRate - a.market.hitRate;
+    if (Math.abs(rateDelta) > 1e-9) return rateDelta;
+    return a.market.id.localeCompare(b.market.id);
+  });
+
+  // Prefer one line per underlying stat while possible; if fewer than three
+  // distinct verifiable stats are available, use the next-best eligible lines.
+  const seenStats = new Set<string>();
+  const diverse: VaultCandidateAssessment[] = [];
+  const sameStatExtras: VaultCandidateAssessment[] = [];
+  for (const candidate of ranked) {
+    const key = statKey(candidate.market);
+    if (seenStats.has(key)) sameStatExtras.push(candidate);
+    else {
+      seenStats.add(key);
+      diverse.push(candidate);
     }
   }
-
-  const missingFactors = [...new Set([
-    ...(resultA.missingFactors ?? []),
-    ...(resultB.missingFactors ?? []),
-    ...(resultC.missingFactors ?? []),
-    ...(resultD.missingFactors ?? []),
-  ])];
-
-  if (candidates.size === 0) {
-    const reason = "No Top-3 candidates were returned by A–D, so Rank E has nothing to synthesize.";
-    return {
-      ...EMPTY_SELECTION(reason, [...new Set([...upstreamGaps, `Rank E: ${reason}`])]),
-      weightLog: [
-        "Rank E synthesizes the Top-3 outputs from A, B, C and D.",
-        "When at least one base Top-3 candidate exists, Rank E returns up to three picks and never sits out.",
-      ],
-      missingFactors,
+  const shortlist = [...diverse, ...sameStatExtras].slice(0, VAULT_MAX_PICKS);
+  const picks = shortlist.map(({ market, status }) => {
+    const pick = cloneMarketForRanking(market);
+    delete pick.compositeScore; // E is a protocol shortlist, not a weighted composite.
+    pick.rankEStatus = status;
+    pick.factors = {
+      "Unanimous Rank A-D Top 1": status.unanimousTop1 ? 1 : 0,
+      "Extreme λ divergence": status.lambdaDivergence ? 1 : 0,
+      "Model edge ≥20 percentage points": status.valueEdge ? 1 : 0,
+      "Odds not drifting against selection": status.favorableMovement ? 1 : 0,
     };
+    return pick;
+  });
+
+  const qualifiedCount = shortlist.filter(({ status }) => status.qualified).length;
+  const notes = shortlist.map(({ market, status }) => {
+    const classification = status.qualified ? "Vault-qualified" : "provisional Vault candidate";
+    const edgeText = status.modelEdge === null
+      ? "direct value edge unavailable"
+      : `direct value edge ${(status.modelEdge * 100).toFixed(1)} percentage points`;
+    const failedText = status.failedGates.length ? `; failed: ${status.failedGates.join(", ")}` : "";
+    return `${classification} ${market.id}: ${status.passedGates}/${status.totalGates} Vault gates passed; ${edgeText}; model hit rate ${(market.hitRate * 100).toFixed(1)}%${failedText}.`;
+  });
+  const provisionalGaps = shortlist.flatMap(({ market, status }) =>
+    status.failedGates.map((reason) => `Rank E ${market.id}: ${reason}`),
+  );
+  if (shortlist.length < VAULT_MAX_PICKS) {
+    provisionalGaps.push(`Rank E found only ${shortlist.length} eligible market(s); ${VAULT_MAX_PICKS} are requested.`);
   }
 
-  // D's compositeScore stores its average rank position (lower is better),
-  // rather than a 0–1 composite. Recreate that consensus rank from the same
-  // A/B/C Top-10 maps used by rankConsensus, then invert it to a 0–1 score so
-  // all four signals have the same direction and comparable range for ties.
-  const rankAById = marketRankMap(resultA);
-  const rankBById = marketRankMap(resultB);
-  const rankCById = marketRankMap(resultC);
-  const scoredCandidates: VaultConsensusCandidate[] = [...candidates.entries()].map(([id, candidate]) => {
-    const source = cloneMarketForRanking(candidate.market);
-    const scoreA = clamp(
-      scoreMarketClassic(cloneMarketForRanking(source), lam, homeName, awayName, confidenceMap, opts).composite,
-      0,
-      1,
-    );
-    const scoreB = clamp(
-      scoreMarket(cloneMarketForRanking(source), lam, homeName, awayName, confidenceMap, opts).composite,
-      0,
-      1,
-    );
-    const scoreC = clamp((scoreA + scoreB) / 2, 0, 1);
-    const averageRankD = (
-      (rankAById.get(id) ?? 11) +
-      (rankBById.get(id) ?? 11) +
-      (rankCById.get(id) ?? 11)
-    ) / 3;
-    const scoreD = clamp((11 - averageRankD) / 10, 0, 1);
-    const averageComposite = clamp((scoreA + scoreB + scoreC + scoreD) / 4, 0, 1);
-    const pick = cloneMarketForRanking(source);
-    pick.compositeScore = Math.round(averageComposite * 1000) / 1000;
-    pick.factors = {
-      "A–D Top-3 Frequency": candidate.frequency,
-      "Rank A Composite": scoreA,
-      "Rank B Composite": scoreB,
-      "Rank C Composite": scoreC,
-      "Rank D Consensus Score": scoreD,
-      "Combined A–D Average": averageComposite,
-    };
-
-    return {
-      id,
-      market: pick,
-      frequency: candidate.frequency,
-      compositeScores: { A: scoreA, B: scoreB, C: scoreC, D: scoreD },
-      averageComposite,
-    };
-  });
-
-  scoredCandidates.sort((a, b) => {
-    const frequencyDifference = b.frequency - a.frequency;
-    if (frequencyDifference !== 0) return frequencyDifference;
-    const compositeDifference = b.averageComposite - a.averageComposite;
-    if (Math.abs(compositeDifference) > 1e-9) return compositeDifference;
-    return a.id.localeCompare(b.id);
-  });
-
-  const acceptedPicks = scoredCandidates.slice(0, VAULT_MAX_PICKS).map(({ market }) => market);
   const confidence = resultD.confidence
     ? {
         ...resultD.confidence,
         action: "full" as const,
-        picksReturned: acceptedPicks.length,
-        summary: `Rank E synthesized ${acceptedPicks.length} pick(s) from A–D Top-3 consensus; inherited Rank D confidence ${(resultD.confidence.score * 100).toFixed(1)}%.`,
+        picksReturned: picks.length,
+        summary: `Rank E returned ${picks.length} Vault shortlist candidate(s); ${qualifiedCount} passed all four Vault gates.`,
       }
     : undefined;
-  const confidenceLog = confidence
-    ? [confidence.summary, ...confidence.reasons.map((reason) => `· ${reason}`)]
-    : undefined;
-
-  const rankingNotes = scoredCandidates.slice(0, VAULT_MAX_PICKS).map((candidate, index) => {
-    const scores = candidate.compositeScores;
-    return `Rank E #${index + 1} ${candidate.id}: ${candidate.frequency}/4 Top-3 appearances; ` +
-      `combined average ${candidate.averageComposite.toFixed(3)} ` +
-      `(A=${scores.A.toFixed(3)}, B=${scores.B.toFixed(3)}, C=${scores.C.toFixed(3)}, D=${scores.D.toFixed(3)}).`;
-  });
 
   return {
-    top1: acceptedPicks.slice(0, 1),
-    top3: acceptedPicks.slice(),
-    top5: acceptedPicks.slice(),
-    top10: acceptedPicks.slice(),
-    gaps: upstreamGaps,
-    rankingNotes,
+    top1: picks.slice(0, 1),
+    top3: picks.slice(0, VAULT_MAX_PICKS),
+    top5: picks.slice(0, VAULT_MAX_PICKS),
+    top10: picks,
+    gaps: [...new Set([...upstreamGaps, ...provisionalGaps])],
+    rankingNotes: notes,
     weightLog: [
-      "Rank E is the mandatory Top-3 consensus synthesis of A, B, C and D; it adds no independent eligibility gates.",
-      "Primary ranking: count each market ID at most once in each base mode's Top-3; highest frequency wins.",
-      "Tie-break: highest average of the Rank A, B and C composites and the normalized Rank D consensus score.",
-      "Final deterministic tie-break: market ID ascending.",
-      `Output cap: ${VAULT_MAX_PICKS} picks; any available A–D Top-3 candidate produces at least one Rank E pick.`,
+      "Rank E is a Vault shortlist over all eligible markets, not a weighted composite or an A–D Top-3 union.",
+      "The original four gates remain the strict qualification test; a pick is Vault-qualified only when all four pass.",
+      `Gate 1: require this market to be the same final Top-1 in A, B, C and D.`,
+      `Gate 2: max(home λ, away λ) > ${VAULT_DOMINANT_LAMBDA_MIN} and min(home λ, away λ) < ${VAULT_OPPOSING_LAMBDA_MAX}.`,
+      `Gate 3: raw model hit rate >= directly matched bookmaker implied probability + ${VAULT_MIN_VALUE_EDGE.toFixed(2)} (20 percentage points; no fair-odds fallback).`,
+      "Gate 4: require six-hour movement data showing stable/shortening odds, or an explicitly zero move.",
+      "When fewer than three candidates pass every gate, fill remaining slots by passed-gate count, direct odds edge, then model hit rate; mark each as provisional and show failed gates.",
+      `Output cap: ${VAULT_MAX_PICKS} candidates.`,
     ],
-    missingFactors,
+    missingFactors: [...new Set([
+      ...(resultA.missingFactors ?? []),
+      ...(resultB.missingFactors ?? []),
+      ...(resultC.missingFactors ?? []),
+      ...(resultD.missingFactors ?? []),
+    ])],
     confidence,
-    confidenceLog,
+    confidenceLog: confidence ? [confidence.summary, ...confidence.reasons.map((reason) => `· ${reason}`)] : undefined,
   };
 }
