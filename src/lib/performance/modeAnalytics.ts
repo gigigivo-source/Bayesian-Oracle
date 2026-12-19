@@ -51,8 +51,8 @@ export const MODE_META: Record<
   E: {
     key: "E",
     short: "Vault E",
-    label: "Rank E · Nuclear Protocol",
-    description: "Strict fail-closed filter: unanimous A–D Top-1 plus extreme λ, direct odds, a 20-percentage-point edge, and verified six-hour movement.",
+    label: "Rank E · A–D Synthesis",
+    description: "Consensus synthesis of A–D Top-3 picks, ranked by frequency and combined average composite score.",
   },
 };
 

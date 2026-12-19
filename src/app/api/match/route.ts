@@ -1041,8 +1041,8 @@ function enrichPredictionWithMonteCarlo(
 }
 
 async function handlePost(req: Request): Promise<Response> {
-  // Ranking mode: ?ranking=A|B|C|D|E|all. Rank E is the strict Vault
-  // protocol; "all" returns the four base modes and E in one response.
+  // Ranking mode: ?ranking=A|B|C|D|E|all. Rank E synthesizes the base
+  // modes' Top-3 picks; "all" returns A–D and E in one response.
   const rankingRequest = parseRankingMode(req);
   if (!rankingRequest) {
     return matchJsonResponse({ error: "Unknown ranking mode; expected A, B, C, D, E, or all." }, 400);
