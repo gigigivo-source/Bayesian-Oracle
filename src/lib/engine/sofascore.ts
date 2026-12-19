@@ -8,12 +8,12 @@
 //  equivalent real-data source. Interface is source-agnostic.)
 
 import { LEAGUES } from "../leagues";
-import { resilientJsonWithOutcome } from "../httpClient";
+import { ESPN_REQUEST_TIMEOUT_MS, resilientJsonWithOutcome } from "../httpClient";
 import type { FormGame, TeamForm } from "../espn";
 
 const ESPN = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 const CORE = "https://sports.core.api.espn.com/v2/sports/soccer";
-const ESPN_PROFILE_REQUEST_BUDGET_MS = 3_000;
+const ESPN_PROFILE_REQUEST_BUDGET_MS = ESPN_REQUEST_TIMEOUT_MS;
 
 /** Mutable lookup diagnostics shared across the mesh's bounded provider calls. */
 export interface ProfileBuildDiagnostics {

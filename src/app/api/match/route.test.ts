@@ -246,6 +246,23 @@ describe("POST /api/match ranking mode isolation", () => {
     expect(init?.next).toEqual({ revalidate: 300 });
   });
 
+  it("serializes the all-ranking response as explicit JSON text", async () => {
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(noEvidencePrediction());
+
+    const response = await POST(new Request("http://localhost/api/match?ranking=all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fixture: fixture() }),
+    }));
+    const body = await response.json() as {
+      rankings: Record<string, { prediction: EngineResult }>;
+    };
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("application/json");
+    expect(Object.keys(body.rankings).sort()).toEqual(["A", "B", "C", "D"]);
+  });
+
   it("returns Odds API prices for the selected match so the UI can render them", async () => {
     const preFixture = {
       ...fixture(),

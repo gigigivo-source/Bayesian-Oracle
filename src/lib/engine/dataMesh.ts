@@ -18,14 +18,14 @@ import {
   type TeamStatProfile,
   type StatDistribution,
 } from "./sofascore";
-import { resilientJsonWithOutcome } from "./httpClient";
+import { ESPN_REQUEST_TIMEOUT_MS, resilientJsonWithOutcome } from "./httpClient";
 import { db } from "@/db";
 import { teamProfiles } from "@/db/schema";
 import { eq, desc } from "drizzle-orm";
 
 const ESPN_CORE = "https://sports.core.api.espn.com/v2/sports/soccer";
 const TSDB      = "https://www.thesportsdb.com/api/v1/json/3";
-const PROFILE_REQUEST_BUDGET_MS = 3_000;
+const OTHER_PROFILE_REQUEST_BUDGET_MS = 3_000;
 
 function fdKey(): string {
   return process.env.FOOTBALL_DATA_KEY ?? "";
@@ -40,13 +40,16 @@ async function j<T>(
   provider = "ESPN Core",
 ): Promise<T | null> {
   if (signal?.aborted) return null;
+  const requestBudgetMs = provider === "ESPN Core"
+    ? ESPN_REQUEST_TIMEOUT_MS
+    : OTHER_PROFILE_REQUEST_BUDGET_MS;
   const outcome = await resilientJsonWithOutcome<T>(url, {
     headers,
     revalidate: 3600,
     cacheTtlMs: 3600 * 1000,
     forceRefresh,
-    timeoutMs: PROFILE_REQUEST_BUDGET_MS,
-    totalTimeoutMs: PROFILE_REQUEST_BUDGET_MS,
+    timeoutMs: requestBudgetMs,
+    totalTimeoutMs: requestBudgetMs,
     ...(signal ? { signal } : {}),
   });
   if (outcome.kind === "transport-error") diagnostics?.failedProviders.add(provider);
