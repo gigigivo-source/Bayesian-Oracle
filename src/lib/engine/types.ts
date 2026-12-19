@@ -91,6 +91,27 @@ export interface Market {
   factors?:          Record<string, number>;
   /** NEW (additive) — weighted 0..1 composite of the available factors. */
   compositeScore?:   number;
+  /** Rank E's Vault qualification status; absent on A–D and non-E markets. */
+  rankEStatus?:      RankEVaultStatus;
+}
+
+/**
+ * Rank E's per-market Vault assessment. `qualified` means all four original
+ * Vault gates passed; provisional shortlist entries remain visibly unqualified.
+ */
+export interface RankEVaultStatus {
+  qualified: boolean;
+  passedGates: number;
+  totalGates: number;
+  unanimousTop1: boolean;
+  lambdaDivergence: boolean;
+  valueEdge: boolean;
+  favorableMovement: boolean;
+  failedGates: string[];
+  /** Direct bookmaker implied probability, or null when no market-matched quote exists. */
+  impliedProbability: number | null;
+  /** Model hit rate minus directly matched implied probability, or null without a quote. */
+  modelEdge: number | null;
 }
 
 /** @alias kept for backward compatibility */

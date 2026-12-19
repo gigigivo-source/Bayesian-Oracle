@@ -72,7 +72,7 @@ const favorableContext = {
   },
 };
 
-describe("Rank E / Nuclear Protocol", () => {
+describe("Rank E / Vault shortlist", () => {
   it("resolves explicit and environment-selected E mode", () => {
     expect(resolveRankingMode({ rankingMode: "E" })).toBe("E");
 
@@ -102,6 +102,11 @@ describe("Rank E / Nuclear Protocol", () => {
     expect(result.top5).toHaveLength(1);
     expect(result.top10).toHaveLength(1);
     expect(result.top10.length).toBeLessThanOrEqual(3);
+    expect(result.top10[0].rankEStatus).toMatchObject({
+      qualified: true,
+      passedGates: 4,
+      totalGates: 4,
+    });
     expect(result.top10[0].factors).toEqual({
       "Unanimous Rank A-D Top 1": 1,
       "Extreme λ divergence": 1,
@@ -127,8 +132,9 @@ describe("Rank E / Nuclear Protocol", () => {
       },
     );
 
-    expect(result.top10).toEqual([]);
-    expect(result.skipped).toContain("model hit rate must be at least 20 percentage points above implied probability");
+    expect(result.top10).toHaveLength(1);
+    expect(result.top10[0].rankEStatus).toMatchObject({ qualified: false, valueEdge: false });
+    expect(result.top10[0].rankEStatus?.failedGates).toContain("direct model edge is below 20 percentage points");
   });
 
   it("accepts an edge exactly 20 percentage points above implied probability", () => {
@@ -146,6 +152,7 @@ describe("Rank E / Nuclear Protocol", () => {
     );
 
     expect(result.top1.map((pick) => pick.id)).toEqual(["home-win"]);
+    expect(result.top1[0].rankEStatus).toMatchObject({ qualified: true, valueEdge: true });
   });
 
   it("rejects an edge just below 20 percentage points", () => {
@@ -162,11 +169,12 @@ describe("Rank E / Nuclear Protocol", () => {
       },
     );
 
-    expect(result.top10).toEqual([]);
-    expect(result.skipped).toContain("model hit rate must be at least 20 percentage points above implied probability");
+    expect(result.top10).toHaveLength(1);
+    expect(result.top10[0].rankEStatus).toMatchObject({ qualified: false, valueEdge: false });
+    expect(result.top10[0].rankEStatus?.failedGates).toContain("direct model edge is below 20 percentage points");
   });
 
-  it("fails closed without a directly matched current quote", () => {
+  it("shows provisional candidates when a directly matched current quote is missing", () => {
     const noQuote = selectTopPicks(
       [market()],
       lambdas(),
@@ -195,13 +203,13 @@ describe("Rank E / Nuclear Protocol", () => {
       },
     );
 
-    expect(noQuote.top10).toEqual([]);
-    expect(otherOutcomeQuote.top10).toEqual([]);
-    expect(noQuote.skipped).toContain("no directly matched current bookmaker odds");
-    expect(otherOutcomeQuote.skipped).toContain("no directly matched current bookmaker odds");
+    expect(noQuote.top10).toHaveLength(1);
+    expect(otherOutcomeQuote.top10).toHaveLength(1);
+    expect(noQuote.top10[0].rankEStatus?.failedGates).toContain("no directly matched current bookmaker quote");
+    expect(otherOutcomeQuote.top10[0].rankEStatus?.failedGates).toContain("no directly matched current bookmaker quote");
   });
 
-  it("fails closed for missing or adverse six-hour movement", () => {
+  it("shows provisional candidates and reports missing or adverse six-hour movement", () => {
     const missingMovement = selectTopPicks(
       [market({ marketOdds: 5 })],
       lambdas(),
@@ -266,13 +274,37 @@ describe("Rank E / Nuclear Protocol", () => {
       },
     );
 
-    expect(missingMovement.top10).toEqual([]);
-    expect(directionOnlyMovement.top10).toEqual([]);
-    expect(unrelatedMarketMovement.top10).toEqual([]);
-    expect(adverseMovement.top10).toEqual([]);
-    expect(directionOnlyMovement.skipped).toContain("six-hour odds movement is missing or indicates drift");
-    expect(unrelatedMarketMovement.skipped).toContain("six-hour odds movement is missing or indicates drift");
-    expect(adverseMovement.skipped).toContain("six-hour odds movement is missing or indicates drift");
+    for (const result of [missingMovement, directionOnlyMovement, unrelatedMarketMovement, adverseMovement]) {
+      expect(result.top10).toHaveLength(1);
+      expect(result.top10[0].rankEStatus?.favorableMovement).toBe(false);
+      expect(result.top10[0].rankEStatus?.failedGates).toContain("six-hour movement is missing or drifting against the selection");
+    }
+  });
+
+  it("returns a three-pick provisional shortlist from a larger eligible pool", () => {
+    const pool = [
+      market({ id: "goals-over", name: "Total Goals O/U 2.5", family: "goals", selection: "Over 2.5", hitRate: 0.76 }),
+      market({ id: "corners-over", name: "Total Corners O/U 9.5", family: "corners", selection: "Over 9.5", hitRate: 0.74 }),
+      market({ id: "cards-over", name: "Total Cards O/U 3.5", family: "cards", selection: "Over 3.5", hitRate: 0.72 }),
+      market({ id: "shots-over", name: "Total Shots O/U 23.5", family: "shots", selection: "Over 23.5", hitRate: 0.70 }),
+      market({ id: "offsides-over", name: "Total Offsides O/U 3.5", family: "offsides", selection: "Over 3.5", hitRate: 0.68 }),
+    ];
+    const result = selectTopPicks(
+      pool,
+      lambdas(),
+      HOME,
+      AWAY,
+      undefined,
+      { rankingMode: "E", confidence: { policy: "flag" } },
+    );
+
+    expect(result.top1).toHaveLength(1);
+    expect(result.top3).toHaveLength(3);
+    expect(result.top5).toHaveLength(3);
+    expect(result.top10).toHaveLength(3);
+    expect(result.top10.every((pick) => pick.rankEStatus !== undefined)).toBe(true);
+    expect(result.top10.some((pick) => pick.rankEStatus?.qualified === false)).toBe(true);
+    expect(result.rankingNotes?.every((note) => note.includes("Vault candidate"))).toBe(true);
   });
 
   it.each([
@@ -288,7 +320,8 @@ describe("Rank E / Nuclear Protocol", () => {
       { rankingMode: "E", context: favorableContext, confidence: { policy: "flag" } },
     );
 
-    expect(result.top10).toEqual([]);
-    expect(result.skipped).toContain("goal λ divergence failed");
+    expect(result.top10).toHaveLength(1);
+    expect(result.top10[0].rankEStatus?.lambdaDivergence).toBe(false);
+    expect(result.top10[0].rankEStatus?.failedGates[0]).toContain("goal λ divergence not met");
   });
 });

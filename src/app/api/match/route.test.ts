@@ -277,6 +277,61 @@ describe("POST /api/match ranking mode isolation", () => {
     expect(mocks.runEngineFromRealWithProfiles.mock.calls[0]?.[3]).toBe("E");
   });
 
+  it("keeps Rank E's three provisional candidates visible when model-only picks are withheld", async () => {
+    const prediction = noEvidencePrediction();
+    const candidates = ["goals", "corners", "cards"].map((family, index) => ({
+      id: `vault-candidate-${family}`,
+      name: `Total ${family} O/U ${index + 2}.5`,
+      family,
+      selection: `Over ${index + 2}.5`,
+      hitRate: 0.72 - index * 0.02,
+      ciLower: null,
+      ciUpper: null,
+      ciWidth: null,
+      fairOddsBest: null,
+      fairOddsWorst: null,
+      mqs: null,
+      grade: "B" as const,
+      confidence: "MEDIUM" as const,
+      disagreementIndex: null,
+      rejected: false,
+      niche: false,
+      rankEStatus: {
+        qualified: false,
+        passedGates: 2,
+        totalGates: 4,
+        unanimousTop1: false,
+        lambdaDivergence: true,
+        valueEdge: false,
+        favorableMovement: true,
+        failedGates: ["not unanimous Rank A–D final Top 1", "no directly matched current bookmaker quote"],
+        impliedProbability: null,
+        modelEdge: null,
+      },
+    }));
+    prediction.markets = candidates as unknown as EngineResult["markets"];
+    prediction.top1 = [candidates[0]] as unknown as EngineResult["top1"];
+    prediction.top3 = candidates as unknown as EngineResult["top3"];
+    prediction.top5 = candidates as unknown as EngineResult["top5"];
+    prediction.top10 = candidates as unknown as EngineResult["top10"];
+    prediction.totalMarkets = 237;
+    prediction.qualifiedMarkets = 237;
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(prediction);
+
+    const response = await POST(requestForMode("E"));
+    const body = await response.json() as { prediction: EngineResult; valueBets: unknown[] };
+
+    expect(response.status).toBe(200);
+    expect(body.prediction.top1).toEqual([]);
+    expect(body.prediction.top10).toEqual([]);
+    expect(body.prediction.rankOnlyMarkets).toHaveLength(3);
+    expect(body.prediction.rankOnlyMarkets?.every((market) => market.rankEStatus?.qualified === false)).toBe(true);
+    expect(body.prediction.rankOnlyMarkets?.every((market) =>
+      market.rankEStatus !== undefined && market.rankEStatus.failedGates.length > 0,
+    )).toBe(true);
+    expect(body.valueBets).toEqual([]);
+  });
+
   it("returns Odds API prices for the selected match so the UI can render them", async () => {
     const preFixture = {
       ...fixture(),

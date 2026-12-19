@@ -161,6 +161,7 @@ function top10ForecastDetail(markets: Market[]): Array<Record<string, unknown>> 
     oddsSource: null,
     ev: null,
     factors: market.factors ?? null,
+    rankEStatus: market.rankEStatus ?? null,
   }));
 }
 

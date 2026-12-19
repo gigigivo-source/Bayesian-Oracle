@@ -180,7 +180,7 @@ async function mountMatchDetail(): Promise<void> {
 }
 
 describe("MatchDetail Rank E empty state", () => {
-  it("shows NO TARGETS ACQUIRED for an empty Vault result without crashing", async () => {
+  it("shows the no-eligible-candidates state when no market survives basic screening", async () => {
     await mountMatchDetail();
     const vaultChip = [...(container?.querySelectorAll("button") ?? [])]
       .find((button) => button.textContent?.trim() === "Vault E");
@@ -191,9 +191,65 @@ describe("MatchDetail Rank E empty state", () => {
       await flushPromises();
     });
 
-    expect(container?.textContent).toContain("RANK E · NUCLEAR PROTOCOL");
-    expect(container?.textContent).toContain("NO TARGETS ACQUIRED");
-    expect(container?.textContent).toContain("Missing or unverified odds and movement evidence do not produce a pick.");
+    expect(container?.textContent).toContain("RANK E · VAULT SHORTLIST");
+    expect(container?.textContent).toContain("NO ELIGIBLE CANDIDATES");
+    expect(container?.textContent).toContain("no non-rejected, verifiable market above its shared calibration floor");
+  });
+
+  it("shows Rank E's provisional shortlist in the rank-only surface with failed gates", async () => {
+    const response = pendingResponse("rank-only");
+    const candidate = {
+      id: "vault-provisional",
+      name: "Total Goals O/U 2.5",
+      family: "goals",
+      selection: "Over 2.5",
+      hitRate: 0.72,
+      ciLower: null,
+      ciUpper: null,
+      ciWidth: null,
+      fairOddsBest: null,
+      fairOddsWorst: null,
+      mqs: null,
+      grade: "B",
+      confidence: "MEDIUM",
+      disagreementIndex: null,
+      rejected: false,
+      niche: false,
+      factors: {
+        "Unanimous Rank A-D Top 1": 1,
+        "Extreme λ divergence": 1,
+        "Model edge ≥20 percentage points": 0,
+        "Odds not drifting against selection": 1,
+      },
+      rankEStatus: {
+        qualified: false,
+        passedGates: 3,
+        totalGates: 4,
+        unanimousTop1: true,
+        lambdaDivergence: true,
+        valueEdge: false,
+        favorableMovement: true,
+        failedGates: ["direct model edge is below 20 percentage points"],
+        impliedProbability: 0.6,
+        modelEdge: 0.12,
+      },
+    } satisfies EngineResult["markets"][number];
+    response.rankings.E.prediction.rankOnlyMarkets = [candidate];
+    vi.stubGlobal("fetch", vi.fn(async () => ({ json: async () => response })));
+
+    await mountMatchDetail();
+    const vaultChip = [...(container?.querySelectorAll("button") ?? [])]
+      .find((button) => button.textContent?.trim() === "Vault E");
+    await act(async () => {
+      vaultChip?.click();
+      await flushPromises();
+    });
+
+    expect(container?.textContent).toContain("RANK-ONLY CANDIDATES");
+    expect(container?.textContent).toContain("PROVISIONAL VAULT CANDIDATE · 3/4 GATES");
+    expect(container?.textContent).toContain("direct model edge is below 20 percentage points");
+    expect(container?.textContent).toContain("Informational only—not a Vault-qualified bet; outcomes are not guaranteed.");
+    expect(container?.textContent).not.toContain("NO ELIGIBLE CANDIDATES");
   });
 });
 

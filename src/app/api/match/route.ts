@@ -222,26 +222,29 @@ function runEngineForMode(
   return runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode, undefined, inputs);
 }
 
-function withholdModelOnlyPicks(prediction: EngineResult): EngineResult {
+function withholdModelOnlyPicks(prediction: EngineResult, rankingMode: RankingMode): EngineResult {
   const provenance = prediction.deepStats?.provenance;
   // Advanced-source evidence is the only gate for betting-qualified Top Picks.
   // A pending lookup may coexist with qualified evidence; keep those picks, but
-  // leave overall status pending. Partial evidence gets a separate rank-only
-  // display and is never passed through the Top Pick tiers.
+  // leave overall status pending. Partial/model-only results stay in the
+  // informational rank-only surface. Rank E's up-to-three Vault candidates
+  // remain visible there, with per-gate qualification status, never as bets.
   if (provenance?.hasUsableEvidence && provenance.advancedEvidence.qualified) return prediction;
 
   const reason = provenance?.reason ??
     "No usable source-backed inputs were available; model-only picks are withheld.";
-  const rankOnlyMarkets = provenance?.hasUsableEvidence
-    ? prediction.rankOnlyMarkets?.length
-      ? prediction.rankOnlyMarkets
-      : prediction.top10.length > 0
-        ? prediction.top10
-        : [...prediction.markets]
-            .filter((market) => !market.rejected && Number.isFinite(market.hitRate))
-            .sort((a, b) => b.hitRate - a.hitRate || a.name.localeCompare(b.name))
-            .slice(0, 10)
-    : [];
+  const rankOnlyMarkets = rankingMode === "E" && prediction.top10.length > 0
+    ? prediction.top10.slice(0, 3)
+    : provenance?.hasUsableEvidence
+      ? prediction.rankOnlyMarkets?.length
+        ? prediction.rankOnlyMarkets
+        : prediction.top10.length > 0
+          ? prediction.top10
+          : [...prediction.markets]
+              .filter((market) => !market.rejected && Number.isFinite(market.hitRate))
+              .sort((a, b) => b.hitRate - a.hitRate || a.name.localeCompare(b.name))
+              .slice(0, 10)
+      : [];
   return {
     ...prediction,
     lambdas: provenance?.status === "pending" || !provenance?.hasUsableEvidence ? {} : prediction.lambdas,
@@ -1041,8 +1044,8 @@ function enrichPredictionWithMonteCarlo(
 }
 
 async function handlePost(req: Request): Promise<Response> {
-  // Ranking mode: ?ranking=A|B|C|D|E|all. Rank E is the strict Vault
-  // protocol; "all" returns the four base modes and E in one response.
+  // Ranking mode: ?ranking=A|B|C|D|E|all. Rank E is the Vault shortlist;
+  // "all" returns the four base modes and E in one response.
   const rankingRequest = parseRankingMode(req);
   if (!rankingRequest) {
     return matchJsonResponse({ error: "Unknown ranking mode; expected A, B, C, D, E, or all." }, 400);
@@ -1105,9 +1108,9 @@ async function handlePost(req: Request): Promise<Response> {
   // keeps the global slug; the Odds API receives the canonical competition.
   const { bookOdds, multiBookOdds } = await enrichBookmakerOdds(fixture, summary, espnLeagueSlug);
 
-  // ── Run one selected mode, or A–D plus the strict E filter for `all` ───────
-  // ALL_RANKING_MODES intentionally remains the four scored base passes; E is
-  // appended here because its selector is a hard-gated filter over A–D.
+  // ── Run one selected mode, or A–D plus the Vault shortlist for `all` ───────
+  // ALL_RANKING_MODES remains the four base scorecards; E is appended here as
+  // a separate three-candidate shortlist over the same eligible market pool.
   const modes: RankingMode[] = isAll ? [...ALL_RANKING_MODES, "E"] : [rankingMode];
   // Share one bounded, field-aware source walk across all ranking variants.
   // The profile cache and canonical provider lifecycle are each consulted once
@@ -1120,7 +1123,7 @@ async function handlePost(req: Request): Promise<Response> {
   const predictions = new Map<RankingMode, EngineResult>();
   for (const mode of modes) {
     const prediction = await runEngineForMode(fixture, summary, liveStats, mode, engineInputs);
-    predictions.set(mode, withoutUnsupportedDoubleChance(withholdModelOnlyPicks(prediction)));
+    predictions.set(mode, withoutUnsupportedDoubleChance(withholdModelOnlyPicks(prediction, mode)));
   }
 
   // The Deep Statistics dashboard renders `prediction.deepStats` directly.
@@ -1141,7 +1144,12 @@ async function handlePost(req: Request): Promise<Response> {
     valueBetsByMode.set(
       mode,
       evidenceQualified
-        ? computeValueBets(pred, bookOdds, fixture, mode === "E" ? pred.top10 : pred.markets)
+        ? computeValueBets(
+            pred,
+            bookOdds,
+            fixture,
+            mode === "E" ? pred.top10.filter((market) => market.rankEStatus?.qualified) : pred.markets,
+          )
         : [],
     );
   }
