@@ -1,6 +1,6 @@
 // ĞIGI GIVØ — Ranking-mode performance API.
 //
-// Returns a per-mode performance report (Ranks A–D plus Rank E synthesis).
+// Returns a per-mode performance report (Ranks A–D plus strict Rank E Vault).
 // The default comparison is the pre-kickoff ranked snapshots in performance_log;
 // value bets and slips can be included
 // explicitly with source=all.

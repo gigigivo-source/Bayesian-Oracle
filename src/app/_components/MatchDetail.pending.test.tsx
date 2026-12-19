@@ -180,7 +180,7 @@ async function mountMatchDetail(): Promise<void> {
 }
 
 describe("MatchDetail Rank E empty state", () => {
-  it("explains when no base Top-3 candidates are available without crashing", async () => {
+  it("shows NO TARGETS ACQUIRED for an empty Vault result without crashing", async () => {
     await mountMatchDetail();
     const vaultChip = [...(container?.querySelectorAll("button") ?? [])]
       .find((button) => button.textContent?.trim() === "Vault E");
@@ -191,9 +191,9 @@ describe("MatchDetail Rank E empty state", () => {
       await flushPromises();
     });
 
-    expect(container?.textContent).toContain("RANK E · A–D CONSENSUS");
-    expect(container?.textContent).toContain("NO CONSENSUS INPUTS");
-    expect(container?.textContent).toContain("Ranks A–D returned no Top-3 candidates to synthesize for this match.");
+    expect(container?.textContent).toContain("RANK E · NUCLEAR PROTOCOL");
+    expect(container?.textContent).toContain("NO TARGETS ACQUIRED");
+    expect(container?.textContent).toContain("Missing or unverified odds and movement evidence do not produce a pick.");
   });
 });
 
