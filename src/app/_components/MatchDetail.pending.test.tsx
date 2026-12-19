@@ -117,7 +117,7 @@ function pendingResponse(status: "pending" | "rank-only") {
     summary: null,
     bookOdds: null,
     multiBookOdds: [],
-    rankings: { A: ranking, B: ranking, C: ranking, D: ranking },
+    rankings: { A: ranking, B: ranking, C: ranking, D: ranking, E: ranking },
   };
 }
 
@@ -178,6 +178,24 @@ async function mountMatchDetail(): Promise<void> {
     await flushPromises();
   });
 }
+
+describe("MatchDetail Rank E empty state", () => {
+  it("shows NO TARGETS ACQUIRED for an empty Vault result without crashing", async () => {
+    await mountMatchDetail();
+    const vaultChip = [...(container?.querySelectorAll("button") ?? [])]
+      .find((button) => button.textContent?.trim() === "Vault E");
+
+    expect(vaultChip).toBeDefined();
+    await act(async () => {
+      vaultChip?.click();
+      await flushPromises();
+    });
+
+    expect(container?.textContent).toContain("RANK E · NUCLEAR PROTOCOL");
+    expect(container?.textContent).toContain("NO TARGETS ACQUIRED");
+    expect(container?.textContent).toContain("Missing or unverified odds and movement evidence do not produce a pick.");
+  });
+});
 
 describe("MatchDetail bookmaker odds rendering", () => {
   it("states explicitly when no odds source returned a quote", async () => {

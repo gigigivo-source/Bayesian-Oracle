@@ -184,7 +184,7 @@ async function loadWindow(since: Date) {
   const rawPerf = mergePerformanceSnapshotRows(joinedPerf);
 
   // Each finished match carries up to one performance row PER ranking mode
-  // (A/B/C/D), and each value bet is logged once per mode too. League-level
+  // (A–E), and each value bet is logged once per mode too. League-level
   // aggregates describe the physical bets, so collapse to one row per
   // match / per (match, market, selection) — canonical mode B first, else the
   // most recent — so a match's 10 picks (and a bet's stake) count exactly once.

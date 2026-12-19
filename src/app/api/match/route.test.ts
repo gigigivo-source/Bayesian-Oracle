@@ -173,7 +173,7 @@ function pendingPredictionWithMarkets(): EngineResult {
   return prediction;
 }
 
-function requestForMode(mode: "A" | "B"): Request {
+function requestForMode(mode: "A" | "B" | "E"): Request {
   return new Request(`http://localhost/api/match?ranking=${mode}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -260,7 +260,21 @@ describe("POST /api/match ranking mode isolation", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toContain("application/json");
-    expect(Object.keys(body.rankings).sort()).toEqual(["A", "B", "C", "D"]);
+    expect(Object.keys(body.rankings).sort()).toEqual(["A", "B", "C", "D", "E"]);
+    expect(mocks.runEngineFromRealWithProfiles.mock.calls.map((call) => call[3])).toEqual([
+      "A", "B", "C", "D", "E",
+    ]);
+  });
+
+  it("accepts a direct Rank E request without using the environment fallback", async () => {
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(noEvidencePrediction());
+
+    const response = await POST(requestForMode("E"));
+    const body = await response.json() as { rankingMode: string };
+
+    expect(response.status).toBe(200);
+    expect(body.rankingMode).toBe("E");
+    expect(mocks.runEngineFromRealWithProfiles.mock.calls[0]?.[3]).toBe("E");
   });
 
   it("returns Odds API prices for the selected match so the UI can render them", async () => {

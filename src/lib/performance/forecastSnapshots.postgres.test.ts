@@ -7,8 +7,9 @@ const databaseUrl = process.env.TEST_DATABASE_URL;
 const dbSuite = describe.skipIf(!databaseUrl);
 
 // Opt-in PostgreSQL coverage. Each run creates an isolated scratch schema,
-// builds the pre-migration tables needed by migration 0011, applies that real
-// migration, and drops the schema afterward. No application tables are changed.
+// builds the pre-migration tables needed by migration 0011, applies that
+// migration plus the Rank E constraint extension, and drops the schema afterward.
+// No application tables are changed.
 dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
   let client: Client;
   let schemaName: string | null = null;
@@ -48,13 +49,18 @@ dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
     `);
     await client.query("CREATE TABLE predictions (id serial PRIMARY KEY)");
 
-    const migration = readFileSync(
-      new URL("../../../drizzle/0011_immutable_ranking_forecast_snapshots.sql", import.meta.url),
-      "utf8",
-    );
-    for (const statement of migration.split("--> statement-breakpoint")) {
-      const sql = statement.trim();
-      if (sql) await client.query(sql);
+    for (const migrationName of [
+      "0011_immutable_ranking_forecast_snapshots.sql",
+      "0016_rank_e_performance_support.sql",
+    ]) {
+      const migration = readFileSync(
+        new URL(`../../../drizzle/${migrationName}`, import.meta.url),
+        "utf8",
+      );
+      for (const statement of migration.split("--> statement-breakpoint")) {
+        const sql = statement.trim();
+        if (sql) await client.query(sql);
+      }
     }
   }, 30_000);
 
@@ -66,7 +72,7 @@ dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
     }
   }, 30_000);
 
-  async function insertSnapshot(eventId: string, mode: "A" | "B" | "C" | "D") {
+  async function insertSnapshot(eventId: string, mode: "A" | "B" | "C" | "D" | "E") {
     const kickoffAt = new Date(Date.now() + 60 * 60_000);
     const capturedAt = new Date();
     const payload = { top10Detail: [{ name: "Total Goals O/U 2.5", selection: "Over 2.5", hitRate: 0.8 }] };
@@ -81,24 +87,28 @@ dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
     return { result, kickoffAt, capturedAt, payload };
   }
 
-  it("keeps A/B/C/D snapshots distinct and duplicate inserts idempotent", async () => {
+  it("keeps A–E snapshots distinct, idempotent, and permits Rank E prediction rows", async () => {
     await client.query("BEGIN");
     try {
       const eventId = `forecast-test-${randomUUID()}`;
       const ids: number[] = [];
-      for (const mode of ["A", "B", "C", "D"] as const) {
+      for (const mode of ["A", "B", "C", "D", "E"] as const) {
         const first = await insertSnapshot(eventId, mode);
         const replay = await insertSnapshot(eventId, mode);
         expect(first.result.rows).toHaveLength(1);
         expect(replay.result.rows).toHaveLength(0);
         ids.push(first.result.rows[0].id as number);
       }
-      expect(new Set(ids).size).toBe(4);
+      expect(new Set(ids).size).toBe(5);
       const count = await client.query(
         "SELECT count(*)::int AS count FROM ranking_forecast_snapshots WHERE event_id = $1",
         [eventId],
       );
-      expect(count.rows[0].count).toBe(4);
+      expect(count.rows[0].count).toBe(5);
+      const prediction = await client.query(
+        "INSERT INTO predictions (ranking_mode) VALUES ('E') RETURNING ranking_mode",
+      );
+      expect(prediction.rows[0].ranking_mode).toBe("E");
     } finally {
       await client.query("ROLLBACK");
     }

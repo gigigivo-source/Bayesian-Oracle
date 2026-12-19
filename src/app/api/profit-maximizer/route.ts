@@ -107,7 +107,7 @@ export type OddsSourceKind = "bookmaker" | "fair";
 const RANKING_SOURCES: ProfitSource[] = ["Rank A", "Rank B", "Rank C", "Rank D"];
 const ALL_SOURCES: ProfitSource[] = [...RANKING_SOURCES, "Sure Bet Corners", "First 5 Minutes"];
 
-const SOURCE_LABEL: Record<RankingMode, ProfitSource> = {
+const SOURCE_LABEL: Record<Exclude<RankingMode, "E">, ProfitSource> = {
   A: "Rank A",
   B: "Rank B",
   C: "Rank C",

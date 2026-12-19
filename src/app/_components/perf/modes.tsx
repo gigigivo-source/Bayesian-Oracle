@@ -152,6 +152,17 @@ export const MODE_STYLES: Record<
     badge: "bg-yellow-400/15 text-yellow-200 border-yellow-300/40",
     borderLight: "border-yellow-300/30",
   },
+  E: {
+    on: "bg-gradient-to-r from-emerald-400 to-lime-400 text-slate-950 border-emerald-200/60 shadow-[0_0_22px_-6px_rgba(52,211,153,0.65)]",
+    off: "text-emerald-200/80 hover:text-emerald-100",
+    text: "text-emerald-300",
+    border: "border-emerald-400/40",
+    bar: "bg-gradient-to-r from-emerald-400 to-lime-400",
+    glow: "shadow-[0_0_28px_-12px_rgba(52,211,153,0.8)]",
+    dot: "bg-gradient-to-r from-emerald-400 to-lime-400",
+    badge: "bg-emerald-400/15 text-emerald-300 border-emerald-400/40",
+    borderLight: "border-emerald-400/30",
+  },
 };
 
 // ─── 1. Ranking Leaderboard (Top of Page) ─────────────────────────────────────
@@ -1455,7 +1466,7 @@ export function ExpandedTrendPanels({
     : tab;
   const allTabs: Array<{ key: TrendTabKey; label: string }> = [
     { key: "cumulative", label: "Cumulative P&L" },
-    { key: "multi", label: "All 4 Modes Comparison" },
+    { key: "multi", label: "All 5 Modes Comparison" },
     { key: "daily", label: "Daily Hit Rate & P&L" },
     { key: "rolling", label: "Rolling 7-Day Momentum" },
     { key: "distribution", label: "W/L Distribution" },

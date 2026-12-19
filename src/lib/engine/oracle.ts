@@ -150,16 +150,29 @@ function injuriesToContext(
   return null;
 }
 
-/** Normalise the aggregator's odds movement into the selector's volatility context. */
-function oddsMovementToContext(
+/**
+ * Normalise only source-reported six-hour odds movement. An opening-to-current
+ * price delta without a verified window must not be mislabeled as six hours.
+ */
+export function oddsMovementToContext(
   movement: OddsMovement | null | undefined,
 ): MarketVolatilityContext | null {
-  if (!movement || movement.opening == null || movement.current == null) return null;
+  if (
+    !movement ||
+    movement.movementWindowHours !== 6 ||
+    movement.opening == null ||
+    movement.current == null
+  ) return null;
   const opening = movement.opening, current = movement.current;
-  if (opening <= 0 || current <= 0) return null;
-  const movePct = Math.abs(current - opening) / opening * 100;   // opening→now move, real data
+  if (!Number.isFinite(opening) || !Number.isFinite(current) || opening <= 0 || current <= 0) return null;
+  const movePct = Math.abs(current - opening) / opening * 100;
   const direction = movePct <= 2 ? "stable" : current < opening ? "shortening" : "drifting";
-  return { dataAvailable: true, stable: direction === "stable", maxMovePctLast6h: movePct };
+  return {
+    dataAvailable: true,
+    stable: direction === "stable",
+    direction,
+    maxMovePctLast6h: movePct,
+  };
 }
 
 /** Build the ranking context for a fixture (everything the selector can use).
@@ -239,7 +252,7 @@ export interface ExternalMatchData {
   injuriesHome:            string[] | number | null;
   /** Key absentees for the away team — player names, or a count. */
   injuriesAway:            string[] | number | null;
-  /** Odds movement (optional) — opening vs current, when a source exposes both. */
+  /** Odds movement (optional) — opening/current prices plus their source-reported observation window. */
   oddsMovement:            OddsMovement | null;
   // Optional extras beyond the required contract — still real-or-null:
   /** Confirmed formation of the home team (e.g. "4-3-3"). */
@@ -248,11 +261,12 @@ export interface ExternalMatchData {
   awayFormation:           string | null;
 }
 
-/** Optional odds-movement block. */
+/** Optional odds-movement block. The provider must identify the observation window before it can qualify for Rank E. */
 export interface OddsMovement {
-  opening:    number | null;
-  current:    number | null;
-  direction:  "shortening" | "drifting" | "stable" | null;
+  opening:             number | null;
+  current:             number | null;
+  direction:           "shortening" | "drifting" | "stable" | null;
+  movementWindowHours?: number | null;
 }
 
 /** All registered source ids, in the fixed PRIORITY order. */

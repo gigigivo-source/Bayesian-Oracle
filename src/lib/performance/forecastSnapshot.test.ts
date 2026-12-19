@@ -81,18 +81,28 @@ function forecastInput(rankingMode: ForecastSnapshotInput["rankingMode"] = "A"):
 }
 
 describe("immutable ranking forecast candidate", () => {
-  it("creates distinct mode keys for A/B/C/D and stable idempotency hashes", () => {
-    const modes = ["A", "B", "C", "D"] as const;
+  it("creates distinct mode keys for A–E and stable idempotency hashes", () => {
+    const modes = ["A", "B", "C", "D", "E"] as const;
     const candidates = modes.map((mode) => buildForecastSnapshotCandidate(forecastInput(mode), NOW));
     expect(candidates.every(Boolean)).toBe(true);
     expect(candidates.map((candidate) => `${candidate!.eventId}:${candidate!.rankingMode}`)).toEqual([
-      "event-123:A", "event-123:B", "event-123:C", "event-123:D",
+      "event-123:A", "event-123:B", "event-123:C", "event-123:D", "event-123:E",
     ]);
-    expect(new Set(candidates.map((candidate) => candidate!.snapshotHash)).size).toBe(4);
+    expect(new Set(candidates.map((candidate) => candidate!.snapshotHash)).size).toBe(5);
 
     const replay = buildForecastSnapshotCandidate(forecastInput("A"), new Date(NOW.getTime() + 1_000));
     expect(replay?.snapshotHash).toBe(candidates[0]?.snapshotHash);
     expect(replay?.capturedAt).not.toEqual(candidates[0]?.capturedAt);
+  });
+
+  it("does not capture an empty Rank E result as a pick or a miss", () => {
+    const input = forecastInput("E");
+    input.prediction.top1 = [];
+    input.prediction.top3 = [];
+    input.prediction.top5 = [];
+    input.prediction.top10 = [];
+
+    expect(buildForecastSnapshotCandidate(input, NOW)).toBeNull();
   });
 
   it("strips unsupported Double Chance from the frozen prediction and display rows", () => {
