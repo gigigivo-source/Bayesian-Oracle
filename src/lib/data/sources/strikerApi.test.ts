@@ -20,7 +20,7 @@ const MATCH: MatchStatsQuery = {
 
 const PRE_MATCH: MatchStatsQuery = {
   ...MATCH,
-  date: "2026-09-02T19:00:00.000Z",
+  date: "2026-09-02T19:00Z",
   state: "pre",
 };
 
@@ -353,6 +353,7 @@ describe("StrikerAPI native match-stat handler", () => {
       reportFailure: reports.failure,
     });
 
+    expect(strikerApiSource.available(PRE_MATCH, context)).toBe(true);
     const result = await strikerApiSource.fetch(PRE_MATCH, context);
 
     expect(result).toEqual({

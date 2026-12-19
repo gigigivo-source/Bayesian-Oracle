@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  allowedDevOrigins: ["10.62.138.92"],
   outputFileTracingIncludes: {
     "/*": [
       "./scripts/_bypass_json.py",

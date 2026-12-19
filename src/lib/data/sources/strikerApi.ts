@@ -181,7 +181,8 @@ function utcDay(value: unknown): string | null {
 
 function utcTimestampMs(value: unknown): number | null {
   const text = asString(value);
-  if (!text || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(text)) {
+  // ESPN scoreboards also emit minute-precision instants, e.g. `2026-09-02T19:00Z`.
+  if (!text || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(text)) {
     return null;
   }
   const milliseconds = Date.parse(text);

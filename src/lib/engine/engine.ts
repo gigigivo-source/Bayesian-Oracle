@@ -204,9 +204,10 @@ export interface RealEngineInputs {
 // The canonical orchestrator has three ordered source waves. A pre-match
 // PitchAPI/StrikerAPI history adapter may use up to 10s after earlier 3s waves;
 // an outer 4s race returned before either history source could contribute and
-// made the UI look like its rankings were empty. Keep a 20s ceiling that covers
-// the declared provider budgets while still returning a bounded response.
-const REAL_STATS_LOOKUP_BUDGET_MS = 20_000;
+// made the UI look like its rankings were empty. Keep a 30s ceiling to cover
+// declared provider budgets with additional time for slower responses, while
+// still returning a bounded result.
+const REAL_STATS_LOOKUP_BUDGET_MS = 30_000;
 // An ESPN team profile is a multi-step walk: team resolution, schedule lookup,
 // then up to 20 match boxscores in bounded batches. Every HTTP call still keeps
 // the repository's 3s cap; a 3s aggregate race aborted this walk at its first

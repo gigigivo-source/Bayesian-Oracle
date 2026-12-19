@@ -241,6 +241,31 @@ describe("real provider adapters through Universal Ask", () => {
     expect(keyedBzzoiro?.supports).toContain("team_xGA");
   });
 
+  it("keeps StrikerAPI and PitchAPI eligible for ESPN minute-precision future kickoffs", () => {
+    const match: MatchStatsQuery = {
+      ...API_MATCH,
+      date: "2026-09-02T19:00Z",
+      state: "pre",
+    };
+    const { context } = makeContext({
+      strikerApiKey: "mock-striker-key",
+      pitchApiKey: "mock-pitch-key",
+      http: vi.fn(async () => ({ status: "empty" as const, httpStatus: 200 })),
+    });
+    const adapters = createOracleSourceAdapters({
+      fixture: FIXTURE,
+      match,
+      context_for_source: () => context,
+      now: () => NOW,
+    });
+    const byName = new Map(adapters.map((adapter) => [adapter.source_name, adapter]));
+
+    expect(byName.get("StrikerAPI")?.credentials_available).toBe(true);
+    expect(byName.get("StrikerAPI")?.supports).toContain("team_xG");
+    expect(byName.get("PitchAPI")?.credentials_available).toBe(true);
+    expect(byName.get("PitchAPI")?.supports).toContain("team_xG");
+  });
+
   it("passes Bzzoiro match xG and xGA through a fully mocked HTTP boundary", async () => {
     const { context, calls } = makeContext({
       bzzoiroKey: "mock-bzzoiro-key",
