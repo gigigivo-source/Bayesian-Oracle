@@ -70,7 +70,7 @@ export interface Market {
   fairOddsBest:      number | null;
   fairOddsWorst:     number | null;
   fairOdds?:         number;   // 1 / hitRate point estimate
-  marketOdds?:       number;   // bookmaker odds if available
+  marketOdds?:       number;   // direct decimal bookmaker odds if available
   valueEdge?:        number;   // oracle prob − book implied prob
   kelly?:            number;   // fractional Kelly stake
   mqs:               number | null;
