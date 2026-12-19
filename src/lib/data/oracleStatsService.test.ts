@@ -72,6 +72,7 @@ vi.mock("./sources", () => {
 import {
   canonicalIdentityForStatsQuery,
   fetchOracleStats,
+  hasIncompleteOracleStatsLifecycle,
   ORACLE_TEAM_METRIC_FIELDS,
   oracleOrchestrator,
   oracleSourcePriority,
@@ -81,6 +82,7 @@ import {
   type OracleStatsProviderAdapter,
 } from "./oracleStatsService";
 import type { OracleVersionedResult } from "./oracleOrchestrator";
+import type { CanonicalFixtureFieldStates } from "./oracleContract";
 import type { MatchStatsQuery } from "./types";
 
 const QUERY: MatchStatsQuery = {
@@ -110,6 +112,50 @@ afterEach(() => {
   resetOracleStatsServiceForTests();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+});
+
+function settledOracleLifecycle(): CanonicalFixtureFieldStates {
+  return Object.fromEntries(ORACLE_TEAM_METRIC_FIELDS.map((metric) => [metric, {
+    status: "exhausted",
+    metric,
+    n_a_reason: "all-eligible-sources-exhausted",
+    failures: [],
+  }])) as unknown as CanonicalFixtureFieldStates;
+}
+
+describe("oracle stats cache lifecycle eligibility", () => {
+  it("caches only after every requested field is terminal", () => {
+    const settled = settledOracleLifecycle();
+    expect(hasIncompleteOracleStatsLifecycle(settled)).toBe(false);
+
+    const withDeferredField = {
+      ...settled,
+      team_xG: {
+        status: "deferred",
+        metric: "team_xG",
+        reason: "global-deadline-expired",
+        pending_source_names: ["StatsBomb"],
+        failures: [],
+      },
+    } as unknown as CanonicalFixtureFieldStates;
+    expect(hasIncompleteOracleStatsLifecycle(withDeferredField)).toBe(true);
+
+    const observedButStillPending = {
+      ...settled,
+      team_xG: {
+        status: "observed",
+        metric: "team_xG",
+        observations: [{}],
+        failures: [],
+        pending_source_names: ["Understat"],
+      },
+    } as unknown as CanonicalFixtureFieldStates;
+    expect(hasIncompleteOracleStatsLifecycle(observedButStillPending)).toBe(true);
+
+    const missingField = { ...settled };
+    delete (missingField as Partial<CanonicalFixtureFieldStates>).goals_scored;
+    expect(hasIncompleteOracleStatsLifecycle(missingField)).toBe(true);
+  });
 });
 
 describe("oracleStatsService production compatibility path", () => {

@@ -10,7 +10,10 @@ import {
   type First5MinutesResponse,
 } from "./core";
 import * as espn from "@/lib/espn";
-import { getCachedMeshProfile } from "@/lib/engine/dataMesh";
+import {
+  getCachedMeshProfile,
+  getCachedMeshProfileWithStatus,
+} from "@/lib/engine/dataMesh";
 import type { MeshProfile } from "@/lib/engine/dataMesh";
 import { fetchEventDetail, fetchTeamXgAverage } from "@/lib/va/xgFetcher";
 import { resolveBzzoiroEvent } from "@/lib/va/oddsFetcher";
@@ -27,6 +30,7 @@ vi.mock("@/lib/espn", async () => {
 
 vi.mock("@/lib/engine/dataMesh", () => ({
   getCachedMeshProfile: vi.fn(),
+  getCachedMeshProfileWithStatus: vi.fn(),
 }));
 
 vi.mock("@/lib/va/xgFetcher", () => ({
@@ -77,6 +81,9 @@ const dbState = vi.hoisted(() => {
   return {
     cacheRows: new Map<string, Record<string, unknown>>(),
     writes: [] as Array<Record<string, unknown>>,
+    featureWrites: [] as Array<Record<string, unknown>>,
+    featureConflictOptions: [] as unknown[],
+    featureInsertResults: [] as Array<Array<{ id: number }>>,
     readError: null as Error | null,
     writeError: null as Error | null,
     /** team_xg_cache rows, keyed by team id. */
@@ -119,6 +126,18 @@ vi.mock("@/db", () => ({
             return Promise.resolve([]);
           };
           return result;
+        }
+        if (table?.__table === "performance_log") {
+          dbState.featureWrites.push(row);
+          return {
+            onConflictDoNothing: (options: unknown) => {
+              dbState.featureConflictOptions.push(options);
+              return {
+                returning: async () =>
+                  dbState.featureInsertResults.shift() ?? [{ id: dbState.featureWrites.length }],
+              };
+            },
+          };
         }
         dbState.writes.push(row);
         result.onConflictDoUpdate = () => {
@@ -321,6 +340,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   dbState.cacheRows.clear();
   dbState.writes.length = 0;
+  dbState.featureWrites.length = 0;
+  dbState.featureConflictOptions.length = 0;
+  dbState.featureInsertResults.length = 0;
   dbState.readError = null;
   dbState.writeError = null;
   dbState.teamXgRows.clear();
@@ -349,6 +371,15 @@ beforeEach(() => {
   vi.mocked(fetchEventDetail).mockResolvedValue(null);
   vi.mocked(fetchTeamXgAverage).mockResolvedValue(null);
   vi.mocked(getCachedMeshProfile).mockResolvedValue(null);
+  vi.mocked(getCachedMeshProfileWithStatus).mockImplementation(async (...args) => {
+    const profile = await getCachedMeshProfile(...args);
+    return {
+      profile,
+      status: profile ? "available" : "exhausted",
+      reason: profile ? null : "Eligible profile providers completed without source-backed data.",
+      failedProviders: [],
+    };
+  });
   vi.mocked(espn.fetchSummary).mockResolvedValue(null);
 });
 
@@ -475,6 +506,11 @@ describe("First 5 Minutes API (real-data-only)", () => {
       expect(market.isHighProbability).toBe(market.hitRate >= HIGH_PROBABILITY_HIT_RATE);
       expect(market).not.toHaveProperty("isGuaranteed");
     }
+    expect(dbState.featureWrites).toHaveLength(3);
+    expect(dbState.featureWrites.every((row) =>
+      row.eventId === "fx-1" && row.feature === "first5" && row.market && row.selection,
+    )).toBe(true);
+    expect(dbState.featureConflictOptions).toHaveLength(3);
   });
 
   it("omits corner/card when home mesh is null but still publishes goal from xG", async () => {

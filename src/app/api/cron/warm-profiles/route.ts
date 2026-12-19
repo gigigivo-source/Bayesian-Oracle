@@ -6,11 +6,15 @@
 import { fetchScoreboard } from "@/lib/espn";
 import { getCachedMeshProfile } from "@/lib/engine/dataMesh";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
+import { requireCronAuth } from "@/lib/apiAuth";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-export async function GET() {
+export async function GET(req: Request) {
+  const denied = requireCronAuth(req);
+  if (denied) return denied;
+
   const now  = new Date();
   const from = new Date(now); from.setDate(now.getDate() - 1);
   const to   = new Date(now); to.setDate(now.getDate() + 3);

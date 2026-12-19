@@ -113,6 +113,36 @@ describe("host circuit breaker", () => {
     expect(hostBreakerSnapshot()).toHaveLength(0);
   });
 
+  it("distinguishes successful JSON null from transport and permanent HTTP errors", async () => {
+    const { resilientJsonWithOutcome } = await loadClient();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("transport.example")) throw new Error("ENOTFOUND");
+      if (url.includes("missing.example")) {
+        return new Response("not found", { status: 404 });
+      }
+      return new Response("null", { status: 200, headers: { "content-type": "application/json" } });
+    });
+
+    await expect(resilientJsonWithOutcome("https://empty-body.example/null", { retries: 0 }))
+      .resolves.toEqual({ kind: "response", data: null });
+    await expect(resilientJsonWithOutcome("https://missing.example/profile", { retries: 0 }))
+      .resolves.toEqual({ kind: "http-error", data: null });
+    await expect(resilientJsonWithOutcome("https://transport.example/profile", { retries: 0 }))
+      .resolves.toEqual({ kind: "transport-error", data: null });
+  });
+
+  it("preserves transport-failure provenance when serving a negative-cache hit", async () => {
+    const { resilientJsonWithOutcome } = await loadClient();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ENOTFOUND"));
+
+    await expect(resilientJsonWithOutcome("https://cached-failure.example/profile", { retries: 0 }))
+      .resolves.toMatchObject({ kind: "transport-error" });
+    await expect(resilientJsonWithOutcome("https://cached-failure.example/profile", { retries: 0 }))
+      .resolves.toMatchObject({ kind: "transport-error" });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("closes again once the host answers", async () => {
     const { resilientJson, hostBreakerSnapshot } = await loadClient();
     let dead = true;
@@ -176,6 +206,68 @@ describe("host circuit breaker", () => {
     const before = dials;
     expect(await resilientJson("https://slow.example/c", { retries: 0 })).toBeNull();
     expect(dials).toBe(before);
+  });
+
+  it("allows explicit recovery probes through host cooldowns and closes them on success", async () => {
+    process.env.HTTP_LATENCY_BUDGET_MS = "50";
+    process.env.HTTP_LATENCY_SAMPLES = "2";
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+    let dials = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      dials++;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    await resilientJson("https://slow.example/a", { retries: 0 });
+    await resilientJson("https://slow.example/b", { retries: 0 });
+    expect(hostBreakerSnapshot()).toMatchObject([
+      { host: "slow.example", reason: "too-slow" },
+    ]);
+
+    const beforeSkippedCall = dials;
+    await expect(resilientJson("https://slow.example/c", { retries: 0 })).resolves.toBeNull();
+    expect(dials).toBe(beforeSkippedCall);
+
+    fetchSpy.mockImplementationOnce(async () => {
+      dials++;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    await expect(resilientJson("https://slow.example/d", {
+      retries: 0,
+      bypassHostBreaker: true,
+    })).resolves.toEqual({ ok: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(beforeSkippedCall + 1);
+    expect(hostBreakerSnapshot()).toEqual([]);
+
+    fetchSpy.mockImplementation(async (input) => {
+      if (String(input).includes("dead.example")) throw new Error("ENOTFOUND");
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    await resilientJson("https://dead.example/a", { retries: 0 });
+    await resilientJson("https://dead.example/b", { retries: 0 });
+    const beforeDeadHostProbe = fetchSpy.mock.calls.length;
+    fetchSpy.mockImplementationOnce(async () => {
+      return new Response(JSON.stringify({ recovered: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    await expect(resilientJson("https://dead.example/c", {
+      retries: 0,
+      bypassHostBreaker: true,
+    })).resolves.toEqual({ recovered: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(beforeDeadHostProbe + 1);
+    expect(hostBreakerSnapshot()).toEqual([]);
   });
 
   it("does not demote a host that answers within budget", async () => {
@@ -270,6 +362,89 @@ describe("host circuit breaker", () => {
     await resilientJson("https://expired.example/b", { retries: 0, totalTimeoutMs: 1 });
 
     expect(hostBreakerSnapshot().length).toBeGreaterThan(0);
+  });
+
+  it("caps environment and per-call timeout overrides at 3 seconds", async () => {
+    process.env.HTTP_HARD_TIMEOUT_MS = "9000";
+    process.env.HTTP_TIMEOUT_MS = "9000";
+    process.env.HTTP_TOTAL_TIMEOUT_MS = "9000";
+    vi.useFakeTimers();
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+    const requestState: { signal?: AbortSignal } = {};
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_input, init) => new Promise((_resolve, reject) => {
+        requestState.signal = (init as RequestInit | undefined)?.signal as AbortSignal;
+        requestState.signal.addEventListener("abort", () =>
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+        );
+      }),
+    );
+
+    const request = resilientJson("https://capped.example/slow", {
+      timeoutMs: 9_000,
+      totalTimeoutMs: 9_000,
+      retries: 0,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requestState.signal).toBeDefined();
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(requestState.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(request).resolves.toBeNull();
+    expect(requestState.signal?.aborted).toBe(true);
+    expect(hostBreakerSnapshot()).toHaveLength(0); // only one failure
+  });
+
+  it("cancels a signal-bound request without poisoning caches or the host breaker", async () => {
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementationOnce(
+      (_input, init) => new Promise((_resolve, reject) => {
+        const signal = (init as RequestInit | undefined)?.signal;
+        signal?.addEventListener("abort", () =>
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+        );
+      }),
+    ).mockResolvedValueOnce(new Response(JSON.stringify({ fresh: true }), { status: 200 }));
+    const controller = new AbortController();
+    const request = resilientJson("https://cancel.example/profile", {
+      signal: controller.signal,
+      retries: 0,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await expect(request).resolves.toBeNull();
+    expect(hostBreakerSnapshot()).toHaveLength(0);
+
+    await expect(resilientJson("https://cancel.example/profile", { retries: 0 }))
+      .resolves.toEqual({ fresh: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces signal-bound requests only within the same cancellation scope", async () => {
+    const { resilientJson, hostBreakerSnapshot } = await loadClient();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_input, init) => new Promise((_resolve, reject) => {
+        const signal = (init as RequestInit | undefined)?.signal;
+        signal?.addEventListener("abort", () =>
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+        );
+      }),
+    );
+    const controller = new AbortController();
+    const options = { signal: controller.signal, retries: 0 };
+    const first = resilientJson("https://scoped.example/profile", options);
+    const second = resilientJson("https://scoped.example/profile", options);
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await expect(Promise.all([first, second])).resolves.toEqual([null, null]);
+    expect(hostBreakerSnapshot()).toHaveLength(0);
   });
 
   it("forceRefresh bypasses response caches and replaces the cached result", async () => {

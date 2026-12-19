@@ -1,4 +1,7 @@
 import { fetchAllScoreboard } from "@/lib/espn";
+import { LEAGUE_MAP } from "@/lib/leagues";
+import { canonicalLeagueSlug } from "@/lib/leaguePriority";
+import { compareHomeFeedFixtures } from "@/lib/homeFeedPriority";
 import { liveScoreboardDates, selectLiveFixtures } from "@/lib/liveFixtures";
 
 export const dynamic = "force-dynamic";
@@ -24,7 +27,17 @@ export async function GET() {
     );
   }
 
-  const live = selectLiveFixtures(fixtures);
+  // Canonicalize global-search fixtures before the final sort; otherwise every
+  // row retains the shared `all` slug and the pinned league ranking is lost.
+  const competitionFixtures = fixtures.map((fixture) => {
+    const seasonSlug = fixture.competitionSlug
+      ? canonicalLeagueSlug(fixture.competitionSlug)
+      : "";
+    return seasonSlug && LEAGUE_MAP[seasonSlug]
+      ? { ...fixture, leagueSlug: seasonSlug }
+      : fixture;
+  });
+  const live = selectLiveFixtures(competitionFixtures).sort(compareHomeFeedFixtures);
   return Response.json(
     {
       live,

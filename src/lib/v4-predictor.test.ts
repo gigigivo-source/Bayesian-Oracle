@@ -610,6 +610,12 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
     }));
     vi.doMock("@/lib/va/realOddsFetcher", () => ({
       fetchLeagueRealOdds: fetchLeagueRealOddsMock,
+      fixtureKickoffsMatch: (requested: Date | string, quoted: Date | string) => {
+        const requestedMs = new Date(requested).getTime();
+        const quotedMs = new Date(quoted).getTime();
+        return Number.isFinite(requestedMs) && Number.isFinite(quotedMs) &&
+          Math.abs(requestedMs - quotedMs) <= 6 * 60 * 60 * 1000;
+      },
     }));
     vi.doMock("@/lib/data/historical", () => ({
       loadMatchesFromOpenfootball: loadOpenfootballMock,
@@ -653,9 +659,9 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
 
       // A complete same-book API line outranks both Bzzoiro and ESPN.
       fetchLeagueRealOddsMock.mockResolvedValue([
-        { fixtureHome: "Arsenal FC", fixtureAway: "Coventry City FC", bookmaker: "Book A", marketLabel: "h2h", line: null, selection: "Home", odds: 1.9 },
-        { fixtureHome: "Arsenal FC", fixtureAway: "Coventry City FC", bookmaker: "Book A", marketLabel: "h2h", line: null, selection: "Draw", odds: 3.2 },
-        { fixtureHome: "Arsenal FC", fixtureAway: "Coventry City FC", bookmaker: "Book A", marketLabel: "h2h", line: null, selection: "Away", odds: 4.1 },
+        { fixtureHome: "Arsenal FC", fixtureAway: "Coventry City FC", fixtureKickoff: fixture.date, bookmaker: "Book A", marketLabel: "h2h", line: null, selection: "Home", odds: 1.9 },
+        { fixtureHome: "Arsenal FC", fixtureAway: "Coventry City FC", fixtureKickoff: fixture.date, bookmaker: "Book A", marketLabel: "h2h", line: null, selection: "Draw", odds: 3.2 },
+        { fixtureHome: "Arsenal FC", fixtureAway: "Coventry City FC", fixtureKickoff: fixture.date, bookmaker: "Book A", marketLabel: "h2h", line: null, selection: "Away", odds: 4.1 },
       ]);
       priceFromBzzoiroMock.mockClear();
       applyMarketBlendMock.mockClear();

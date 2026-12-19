@@ -99,6 +99,20 @@
       "when": 1797276459116,
       "tag": "0013_repair_slip_provenance_columns",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1797339815495,
+      "tag": "0014_idempotent_pick_writes",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1797498251034,
+      "tag": "0015_market_stats_pre_match_provenance",
+      "breakpoints": true
     }
   ]
 }

@@ -1,9 +1,18 @@
 // @vitest-environment happy-dom
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
+import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Home from "./page";
+
+const HOME_TOP_FIVE = [
+  ["eng.1", "Premier League"],
+  ["esp.1", "LaLiga"],
+  ["ger.1", "Bundesliga"],
+  ["ita.1", "Serie A"],
+  ["fra.1", "Ligue 1"],
+] as const;
 
 const { push } = vi.hoisted(() => ({ push: vi.fn() }));
 
@@ -237,7 +246,7 @@ describe("home feed hook order", () => {
     });
   });
 
-  it("renders Home league sections by tier, then earliest kickoff", async () => {
+  it("renders the European top five sections and league filters in the requested order", async () => {
     vi.resetModules();
     const { default: FreshHome } = await import("./page");
     const team = (name: string, side: "home" | "away") => ({
@@ -271,6 +280,9 @@ describe("home feed hook order", () => {
       block("uefa.europa", "Europa League", "2026-12-05T22:00:00Z"),
       block("eng.1", "Premier League", "2026-12-05T20:00:00Z"),
       block("esp.1", "LaLiga", "2026-12-05T18:00:00Z"),
+      block("ita.1", "Serie A", "2026-12-05T08:00:00Z"),
+      block("fra.1", "Ligue 1", "2026-12-05T06:00:00Z"),
+      block("ger.1", "Bundesliga", "2026-12-05T04:00:00Z"),
       block("eng.2", "Championship", "2026-12-05T10:00:00Z"),
       block("ned.1", "Eredivisie", "2026-12-05T12:00:00Z"),
       block("uefa.champions", "Champions League", "2026-12-05T09:00:00Z"),
@@ -290,8 +302,11 @@ describe("home feed hook order", () => {
     const sectionOrder = [...container.querySelectorAll<HTMLElement>('section[id^="league-sec-"]')]
       .map((section) => section.id.replace("league-sec-", ""));
     expect(sectionOrder).toEqual([
-      "esp.1",
       "eng.1",
+      "esp.1",
+      "ger.1",
+      "ita.1",
+      "fra.1",
       "uefa.champions",
       "eng.2",
       "uefa.europa.conf",
@@ -300,6 +315,11 @@ describe("home feed hook order", () => {
       "ned.1",
       "unknown.99",
     ]);
+    const topFiveLabels = ["Premier League", "LaLiga", "Bundesliga", "Serie A", "Ligue 1"];
+    const pillOrder = [...container.querySelectorAll("button")]
+      .map((button) => button.textContent?.trim() ?? "")
+      .filter((label) => topFiveLabels.includes(label));
+    expect(pillOrder.slice(0, 5)).toEqual(topFiveLabels);
 
     await act(async () => {
       root.unmount();
@@ -360,6 +380,54 @@ describe("home feed hook order", () => {
 
     await act(async () => {
       root.unmount();
+    });
+  });
+});
+
+describe("home page server-to-client hydration", () => {
+  afterEach(() => {
+    document.body.innerHTML = "";
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("hydrates the server-rendered European league pills in the same top-five order", async () => {
+    vi.resetModules();
+    const { default: FreshHome } = await import("./page");
+    vi.stubGlobal("fetch", vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ featured: [], extra: [], live: [], liveCount: 0 }),
+    } as Response)));
+
+    // Render actual Home markup as the server would, then hydrate that exact DOM
+    // with the client component. A createRoot-only test cannot catch this class
+    // of server/client first-render mismatch.
+    const serverMarkup = renderToString(<FreshHome />);
+    const container = document.createElement("div");
+    container.innerHTML = serverMarkup;
+    document.body.appendChild(container);
+
+    const readTopFive = () =>
+      [...container.querySelectorAll<HTMLButtonElement>("[data-home-league-pill]")]
+        .slice(0, HOME_TOP_FIVE.length)
+        .map((button) => [button.dataset.leagueSlug, button.textContent?.trim()]);
+
+    expect(readTopFive()).toEqual(HOME_TOP_FIVE);
+
+    const recoverableErrors: unknown[] = [];
+    let root: ReturnType<typeof hydrateRoot> | undefined;
+    await act(async () => {
+      root = hydrateRoot(container, <FreshHome />, {
+        onRecoverableError: (error) => recoverableErrors.push(error),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(readTopFive()).toEqual(HOME_TOP_FIVE);
+    expect(recoverableErrors).toEqual([]);
+
+    await act(async () => {
+      root?.unmount();
     });
   });
 });

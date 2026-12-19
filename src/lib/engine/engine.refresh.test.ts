@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   fetchOracleStats: vi.fn(),
-  getCachedMeshProfile: vi.fn(),
+  getCachedMeshProfileWithStatus: vi.fn(),
 }));
 
 vi.mock("@/db", () => ({ db: {}, pool: {} }));
@@ -17,7 +17,7 @@ vi.mock("../data/oracleStatsService", () => ({
   ],
   fetchOracleStats: mocks.fetchOracleStats,
 }));
-vi.mock("./dataMesh", () => ({ getCachedMeshProfile: mocks.getCachedMeshProfile }));
+vi.mock("./dataMesh", () => ({ getCachedMeshProfileWithStatus: mocks.getCachedMeshProfileWithStatus }));
 
 import { loadRealEngineInputs } from "./engine";
 import type { FixtureLite } from "../espn";
@@ -55,16 +55,25 @@ function exhaustedResult() {
 
 beforeEach(() => {
   mocks.fetchOracleStats.mockReset().mockResolvedValue(exhaustedResult());
-  mocks.getCachedMeshProfile.mockReset().mockResolvedValue(null);
+  mocks.getCachedMeshProfileWithStatus.mockReset().mockResolvedValue({
+    profile: null,
+    status: "exhausted",
+    reason: "Eligible profile providers completed without source-backed data.",
+    failedProviders: [],
+  });
 });
 
 describe("loadRealEngineInputs — explicit provider refresh", () => {
   it("bypasses both team-profile caches and the canonical stats result cache", async () => {
     await loadRealEngineInputs(fixture, undefined, { forceRefresh: true });
 
-    expect(mocks.getCachedMeshProfile).toHaveBeenCalledTimes(2);
-    expect(mocks.getCachedMeshProfile).toHaveBeenCalledWith("Crystal Palace", "eng.1", undefined, true);
-    expect(mocks.getCachedMeshProfile).toHaveBeenCalledWith("Manchester United", "eng.1", undefined, true);
+    expect(mocks.getCachedMeshProfileWithStatus).toHaveBeenCalledTimes(2);
+    expect(mocks.getCachedMeshProfileWithStatus).toHaveBeenCalledWith(
+      "Crystal Palace", "eng.1", undefined, true, expect.any(AbortSignal),
+    );
+    expect(mocks.getCachedMeshProfileWithStatus).toHaveBeenCalledWith(
+      "Manchester United", "eng.1", undefined, true, expect.any(AbortSignal),
+    );
     expect(mocks.fetchOracleStats).toHaveBeenCalledWith(
       expect.objectContaining({ eventId: "refresh-event", homeTeam: "Crystal Palace", awayTeam: "Manchester United" }),
       { force: true },
@@ -74,8 +83,175 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
   it("does not force provider calls during an ordinary ranking request", async () => {
     await loadRealEngineInputs(fixture);
 
-    expect(mocks.getCachedMeshProfile).toHaveBeenCalledTimes(2);
-    expect(mocks.getCachedMeshProfile).toHaveBeenCalledWith("Crystal Palace", "eng.1", undefined, false);
+    expect(mocks.getCachedMeshProfileWithStatus).toHaveBeenCalledTimes(2);
+    expect(mocks.getCachedMeshProfileWithStatus).toHaveBeenCalledWith(
+      "Crystal Palace", "eng.1", undefined, false, expect.any(AbortSignal),
+    );
     expect(mocks.fetchOracleStats).toHaveBeenCalledWith(expect.any(Object), {});
+  });
+
+  it("allows a bounded pre-match history source to finish beyond the old 4s cutoff", async () => {
+    vi.useFakeTimers();
+    mocks.fetchOracleStats.mockImplementation(() => new Promise((resolve) => {
+      setTimeout(() => resolve(exhaustedResult()), 10_000);
+    }));
+
+    try {
+      const pending = loadRealEngineInputs(fixture);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await pending;
+
+      expect(result.statsLookup.status).toBe("exhausted");
+      expect(result.statsLookup.reason).toBe(
+        "All eligible canonical-stat source attempts completed; no usable canonical stats were returned.",
+      );
+      expect(result.statsLookup.reason).not.toContain("response budget");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("marks profile total shots available only with exact field-level provider attribution", async () => {
+    mocks.getCachedMeshProfileWithStatus
+      .mockResolvedValueOnce({
+        profile: {
+          teamId: "home-id",
+          samples: 5,
+          shots: { mean: 12, std: 2, n: 5 },
+          providers: ["ESPN Boxscore"],
+          fieldSources: { shots: ["ESPN Boxscore"] },
+        },
+        status: "available",
+        reason: null,
+        failedProviders: [],
+      })
+      .mockResolvedValueOnce({
+        profile: null,
+        status: "exhausted",
+        reason: "Eligible profile providers completed without source-backed data.",
+        failedProviders: [],
+      });
+
+    const result = await loadRealEngineInputs(fixture);
+
+    expect(result.teamProfileLookup.totalShots).toEqual({ home: "available", away: "exhausted" });
+    expect(result.teamProfileLookup.teams).toEqual({ home: "available", away: "exhausted" });
+  });
+
+  it("preserves a soft-failed profile provider as deferred rather than exhausted", async () => {
+    mocks.getCachedMeshProfileWithStatus
+      .mockResolvedValueOnce({
+        profile: null,
+        status: "deferred",
+        reason: "ESPN profile request failed; source exhaustion could not be verified.",
+        failedProviders: ["ESPN"],
+      })
+      .mockResolvedValueOnce({
+        profile: null,
+        status: "exhausted",
+        reason: "Eligible profile providers completed without source-backed data.",
+        failedProviders: [],
+      });
+
+    const result = await loadRealEngineInputs(fixture);
+
+    expect(result.teamProfileLookup.status).toBe("deferred");
+    expect(result.teamProfileLookup.teams).toEqual({ home: "deferred", away: "exhausted" });
+    expect(result.teamProfileLookup.totalShots).toEqual({ home: "deferred", away: "exhausted" });
+    expect(result.teamProfileLookup.reason).toContain("ESPN profile request failed");
+  });
+
+  it("keeps total shots deferred when a partial profile hides a failed provider response", async () => {
+    mocks.getCachedMeshProfileWithStatus
+      .mockResolvedValueOnce({
+        profile: {
+          teamId: "home-id",
+          samples: 1,
+          shots: { mean: 0, std: 0, n: 0 },
+          corners: { mean: 5, std: 0, n: 1 },
+          providers: ["ESPN Boxscore"],
+          fieldSources: { corners: ["ESPN Boxscore"] },
+        },
+        status: "available",
+        reason: "ESPN Core failed; some profile fields may be incomplete.",
+        failedProviders: ["ESPN Core"],
+      })
+      .mockResolvedValueOnce({
+        profile: null,
+        status: "exhausted",
+        reason: "Eligible profile providers completed without source-backed data.",
+        failedProviders: [],
+      });
+
+    const result = await loadRealEngineInputs(fixture);
+
+    expect(result.teamProfileLookup.teams).toEqual({ home: "available", away: "exhausted" });
+    expect(result.teamProfileLookup.totalShots).toEqual({ home: "deferred", away: "exhausted" });
+    expect(result.teamProfileLookup.status).toBe("deferred");
+    expect(result.teamProfileLookup.reason).toContain("ESPN Core failed");
+  });
+
+  it("lets a multi-request ESPN profile walk finish within its aggregate budget", async () => {
+    vi.useFakeTimers();
+    mocks.getCachedMeshProfileWithStatus.mockImplementation(
+      () => new Promise((resolve) => {
+        setTimeout(() => resolve({
+          profile: {
+            teamId: "espn-team-id",
+            samples: 1,
+            shots: { mean: 12, std: 0, n: 1 },
+            providers: ["ESPN Boxscore"],
+            fieldSources: { shots: ["ESPN Boxscore"] },
+          },
+          status: "available",
+          reason: null,
+          failedProviders: [],
+        }), 20_000);
+      }),
+    );
+
+    try {
+      const load = loadRealEngineInputs(fixture);
+      await vi.advanceTimersByTimeAsync(20_000);
+      const result = await load;
+
+      expect(result.teamProfileLookup).toMatchObject({
+        status: "complete",
+        teams: { home: "available", away: "available" },
+        totalShots: { home: "available", away: "available" },
+      });
+      expect(result.profiles?.home?.fieldSources?.shots).toEqual(["ESPN Boxscore"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns within the profile budget, cancels outstanding provider calls, and reports pending teams", async () => {
+    vi.useFakeTimers();
+    const signals: AbortSignal[] = [];
+    mocks.getCachedMeshProfileWithStatus.mockImplementation(
+      (_team: string, _league: string, _before: string | undefined, _refresh: boolean, signal: AbortSignal) => {
+        signals.push(signal);
+        return new Promise(() => undefined);
+      },
+    );
+
+    try {
+      const load = loadRealEngineInputs(fixture);
+      await vi.advanceTimersByTimeAsync(25_000);
+      const result = await load;
+
+      expect(result.profiles).toBeUndefined();
+      expect(result.teamProfileLookup).toMatchObject({
+        status: "deferred",
+        teams: { home: "deferred", away: "deferred" },
+      });
+      expect(result.teamProfileLookup.reason).toContain("25000 ms response budget");
+      expect(result.statsLookup.status).toBe("exhausted");
+      expect(signals).toHaveLength(2);
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

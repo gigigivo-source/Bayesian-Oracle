@@ -20,7 +20,7 @@
 // Per-competition fixture lists are cached for 1 hour. Empty catalogue
 // entries are logged and retried against fallback sources.
 
-import { fetchAllScoreboard, fetchScoreboard, type FixtureLite } from "@/lib/espn";
+import { fetchAllScoreboard, fetchScoreboardWithStatus, type FixtureLite } from "@/lib/espn";
 import { LEAGUE_MAP, type LeagueDef } from "@/lib/leagues";
 import {
   canonicalLeagueSlug,
@@ -45,7 +45,7 @@ import type { CanonicalFixtureFieldStates } from "@/lib/data/oracleContract";
 import { resilientJson, isHostSkippedForLatency } from "@/lib/httpClient";
 import { rankProviders, recordProviderFailure, recordProviderSuccess } from "@/lib/providerScore";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
-import { resolveCrests } from "@/lib/crests";
+import { attachFixtureCrests as attachCrests } from "@/lib/crests";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -135,7 +135,9 @@ const APIF_HEADERS = () => {
   return { "x-rapidapi-key": APIF_KEY(), "x-rapidapi-host": host };
 };
 
-const COMP_CACHE_TTL_MS = 60 * 60_000; // 1 hour per competition
+const COMP_CACHE_TTL_MS = 60 * 60_000; // 1 hour for a complete non-empty competition response
+const EMPTY_COMP_CACHE_TTL_MS = 5 * 60_000;
+const PARTIAL_COMP_CACHE_TTL_MS = 30_000;
 const CATALOGUE_TTL_MS = 6 * 60 * 60_000;
 const FEED_TTL_MS = 60 * 60_000;
 const SWEEP_BUDGET_MS = Number(process.env.FIXTURES_SWEEP_BUDGET_MS ?? 90_000);
@@ -190,6 +192,7 @@ const REQUIRED_UEFA_COMPETITIONS: readonly CatalogueCompetition[] = [
 
 interface CompCacheEntry {
   at: number;
+  expiresAt: number;
   fixtures: FixtureLite[];
   source: FixtureSource;
 }
@@ -541,17 +544,29 @@ async function fetchCompetitionCatalogue(): Promise<CatalogueCompetition[]> {
 
 // ─── Per-competition ESPN fetch (1-hour cache + alias retry) ─────────────────
 
-async function fetchEspnCompetition(
+export async function fetchEspnCompetition(
   slug: string,
   window: string,
 ): Promise<FixtureLite[]> {
   const key = `espn:${canonicalLeagueSlug(slug)}|${window}`;
   const hit = compCache().get(key);
-  if (hit && Date.now() - hit.at < COMP_CACHE_TTL_MS) return hit.fixtures;
+  if (hit && Date.now() < hit.expiresAt) return hit.fixtures;
+  if (hit) compCache().delete(key);
 
   let fixtures: FixtureLite[] = [];
+  let attempts = 0;
+  let successfulResponses = 0;
   for (const candidate of espnSlugCandidates(slug)) {
-    fixtures = await fetchScoreboard(candidate, window).catch(() => [] as FixtureLite[]);
+    const result = await fetchScoreboardWithStatus(candidate, window).catch(() => ({
+      fixtures: [],
+      available: false,
+      attempts: 0,
+      successfulResponses: 0,
+      complete: false,
+    }));
+    attempts += result.attempts;
+    successfulResponses += result.successfulResponses;
+    fixtures = result.fixtures;
     if (fixtures.length > 0) {
       const canonical = canonicalLeagueSlug(slug);
       if (canonical !== candidate) {
@@ -561,7 +576,24 @@ async function fetchEspnCompetition(
     }
   }
 
-  compCache().set(key, { at: Date.now(), fixtures, source: "ESPN" });
+  // A transport outage is not a successful empty scoreboard. Long-caching the
+  // fail-soft [] result hid a recovered ESPN feed for an hour. Cache complete
+  // empties briefly, partial data for only one poll window, and never cache a
+  // total failure so the next request can re-probe.
+  const complete = attempts > 0 && successfulResponses === attempts;
+  const cacheTtlMs = complete
+    ? fixtures.length > 0 ? COMP_CACHE_TTL_MS : EMPTY_COMP_CACHE_TTL_MS
+    : successfulResponses > 0 ? PARTIAL_COMP_CACHE_TTL_MS : 0;
+  if (cacheTtlMs > 0) {
+    compCache().set(key, {
+      at: Date.now(),
+      expiresAt: Date.now() + cacheTtlMs,
+      fixtures,
+      source: "ESPN",
+    });
+  } else {
+    compCache().delete(key);
+  }
   return fixtures;
 }
 
@@ -1512,67 +1544,6 @@ async function attachStatsToFixtures(
   });
 }
 
-/**
- * Fill in `home.logo` / `away.logo` for fixtures whose source supplied none.
- *
- * openfootball — the source that keeps this feed alive when ESPN is blocked or
- * slow — carries no imagery at all, so every one of its fixtures rendered with
- * a null crest. This resolves them through src/lib/crests.ts, which prefers
- * sources that cost nothing per team.
- *
- * Bounded twice on purpose: a wall-clock ceiling and a cap on TheSportsDB
- * lookups. A slow crest lookup must degrade to "some crests missing", never to
- * "the fixtures page took 101 seconds". The caches make each later request more
- * complete without ever making one request slower.
- */
-const CREST_BUDGET_MS = Number(process.env.FIXTURES_CREST_BUDGET_MS ?? 4_000);
-const CREST_MAX_LOOKUPS = Number(process.env.FIXTURES_CREST_MAX_LOOKUPS ?? 6);
-
-async function attachCrests(fixtures: FixtureLite[]): Promise<FixtureLite[]> {
-  const missing = fixtures.filter((fx) => !fx.home.logo || !fx.away.logo);
-  if (missing.length === 0) return fixtures;
-
-  const teams: Array<{ name: string; leagueSlug: string | null }> = [];
-  for (const fx of missing) {
-    if (!fx.home.logo) teams.push({ name: fx.home.name, leagueSlug: fx.leagueSlug });
-    if (!fx.away.logo) teams.push({ name: fx.away.name, leagueSlug: fx.leagueSlug });
-  }
-
-  const startedAt = Date.now();
-  let crests: Map<string, { url: string | null; source: string }>;
-  try {
-    crests = await Promise.race([
-      resolveCrests(teams, { maxLookups: CREST_MAX_LOOKUPS }),
-      new Promise<Map<string, { url: string | null; source: string }>>((resolve) =>
-        setTimeout(() => resolve(new Map()), CREST_BUDGET_MS),
-      ),
-    ]);
-  } catch {
-    return fixtures;
-  }
-
-  if (crests.size === 0) return fixtures;
-
-  let filled = 0;
-  const out = fixtures.map((fx) => {
-    const homeUrl = fx.home.logo ?? crests.get(fx.home.name)?.url ?? null;
-    const awayUrl = fx.away.logo ?? crests.get(fx.away.name)?.url ?? null;
-    if ((!fx.home.logo && homeUrl) || (!fx.away.logo && awayUrl)) filled++;
-    if (homeUrl === fx.home.logo && awayUrl === fx.away.logo) return fx;
-    return {
-      ...fx,
-      home: { ...fx.home, logo: homeUrl },
-      away: { ...fx.away, logo: awayUrl },
-    };
-  });
-
-  console.log(
-    `[Fixtures] Crests: filled ${filled}/${missing.length} fixture(s) in ${Date.now() - startedAt}ms ` +
-      `(${teams.length} team slot(s), ${crests.size} resolved)`,
-  );
-  return out;
-}
-
 // ─── Stats diagnostics ───────────────────────────────────────────────────────
 
 /**
@@ -1717,13 +1688,14 @@ export async function GET(req: Request) {
   if (!leagueParam || leagueParam === "all") {
     const feed = await collectAllCompetitionFixtures({ days, attachStats });
     const split = partitionAndSort(feed.fixtures);
-    // Crests are filled after partitioning so only fixtures we actually return
-    // are looked up — not the whole history window.
-    const [upcoming, results, fixtures] = await Promise.all([
-      attachCrests(split.upcoming),
-      attachCrests(split.results),
-      attachCrests(split.fixtures),
-    ]);
+    // Resolve the visible fixture union once. Calling the resolver separately
+    // for upcoming/results/fixtures tripled the same team lookups and exhausted
+    // the small TheSportsDB budget before any response could use the results.
+    const fixtures = await attachCrests(split.fixtures);
+    const byFixtureId = new Map(fixtures.map((fixture) => [fixture.id, fixture]));
+    const withCrest = (fixture: FixtureLite) => byFixtureId.get(fixture.id) ?? fixture;
+    const upcoming = split.upcoming.map(withCrest);
+    const results = split.results.map(withCrest);
     return jsonResponse(
       {
         league: { slug: "all", name: "All Competitions", region: "Worldwide", tier: 1 },

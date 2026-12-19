@@ -98,9 +98,61 @@ function collectStats(node: unknown, out: PartialTeamStats, depth = 0): void {
   }
 }
 
+const MATCH_DATE_KEYS = new Set([
+  "date", "dateutc", "eventdate", "eventdateutc", "matchdate", "matchdateutc",
+  "datetime", "datestart", "startdate", "starttime", "startat", "scheduledat",
+  "kickoff", "kickoffat", "timestamp",
+]);
+
+function utcCalendarDate(value: unknown): string | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const milliseconds = Math.abs(value) < 1_000_000_000_000 ? value * 1000 : value;
+    const date = new Date(milliseconds);
+    return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : null;
+  }
+  if (typeof value !== "string") return null;
+  const raw = value.trim();
+  if (!raw) return null;
+  const isoDate = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoDate) {
+    const date = new Date(`${raw}T00:00:00.000Z`);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === raw ? raw : null;
+  }
+  const dmy = raw.match(/^(\d{1,2})[./](\d{1,2})[./](\d{4})(?:\b|$)/);
+  if (dmy) {
+    const first = Number(dmy[1]);
+    const second = Number(dmy[2]);
+    const year = Number(dmy[3]);
+    // Accept only unambiguous day-first/month-first dates; do not guess when
+    // both leading components could be either month or day.
+    const day = first > 12 ? first : second > 12 ? second : null;
+    const month = first > 12 ? second : second > 12 ? first : null;
+    if (day === null || month === null || day > 31 || month > 12) return null;
+    const date = new Date(Date.UTC(year, month - 1, day));
+    return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+      ? date.toISOString().slice(0, 10)
+      : null;
+  }
+  const milliseconds = Date.parse(raw);
+  return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString().slice(0, 10) : null;
+}
+
+function eventCalendarDate(record: Record<string, unknown>): string | null {
+  for (const [key, value] of Object.entries(record)) {
+    const normalized = normKey(key);
+    if (!MATCH_DATE_KEYS.has(normalized)) continue;
+    const date = utcCalendarDate(value);
+    if (date) return date;
+  }
+  return null;
+}
+
 async function findSlug(match: MatchStatsQuery, ctx: SourceContext): Promise<string | null> {
   const namespaced = match.eventId.match(/^sportscore:(.+)$/i);
   if (namespaced) return namespaced[1];
+
+  const targetDate = utcCalendarDate(match.date);
+  if (!targetDate) return null;
 
   const res = await ctx.http(`${BASE}/api/widget/matches/?sport=football&limit=50`, {
     timeoutMs: ctx.timeoutMs,
@@ -115,7 +167,11 @@ async function findSlug(match: MatchStatsQuery, ctx: SourceContext): Promise<str
         const home = asString(rec?.home ?? rec?.home_name ?? rec?.homeName);
         const away = asString(rec?.away ?? rec?.away_name ?? rec?.awayName);
         const slug = asString(rec?.slug);
-        if (home && away && slug && namesMatch(home, match.homeTeam) && namesMatch(away, match.awayTeam)) {
+        const eventDate = rec ? eventCalendarDate(rec) : null;
+        if (
+          home && away && slug && eventDate === targetDate &&
+          namesMatch(home, match.homeTeam) && namesMatch(away, match.awayTeam)
+        ) {
           return slug;
         }
         const found = walk(item, depth + 1);

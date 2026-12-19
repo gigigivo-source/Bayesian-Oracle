@@ -32,7 +32,8 @@ import { runEngineFromReal, runEngineFromRealWithProfiles, type RealEngineInputs
 import { buildRealLambdas } from "./realLambdas";
 import { MarketEngine } from "./markets";
 import { calibrateAgainstBacktest } from "./calibration";
-import type { FixtureLite } from "../espn";
+import { emptyCanonicalMatchStats } from "../data/types";
+import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
 import type { LockedMatchObject, Market } from "./types";
 
 // Minimal synthetic fixture — esp.1 (La Liga), pre-match, no summary,
@@ -61,6 +62,63 @@ function espn1Fixture(): FixtureLite {
     away:         team("away", "Real Madrid"),
     neutralSite:  false,
   };
+}
+
+function formBackedSummary(): MatchSummary {
+  const form = (teamId: string, teamName: string): TeamForm => ({
+    teamId,
+    teamName,
+    games: [{
+      date: "2026-09-01",
+      opponent: "Opponent FC",
+      opponentLogo: null,
+      result: "D",
+      scoreFor: 1,
+      scoreAgainst: 1,
+      atVs: "vs",
+      competition: "La Liga",
+    }],
+    gfAvg: 1,
+    gaAvg: 1,
+    points: 1,
+  });
+  return {
+    odds: null,
+    homeForm: form("home-id", "FC Barcelona"),
+    awayForm: form("away-id", "Real Madrid"),
+    h2h: [],
+    homeLineup: [],
+    awayLineup: [],
+    lineupAvailable: false,
+    homeFormation: null,
+    awayFormation: null,
+    venue: null,
+    boxscore: null,
+  } as unknown as MatchSummary;
+}
+
+function attributedAdvancedStats() {
+  const fx = espn1Fixture();
+  const stats = emptyCanonicalMatchStats({
+    leagueSlug: fx.leagueSlug,
+    eventId: fx.id,
+    homeTeam: fx.home.name,
+    awayTeam: fx.away.name,
+    date: fx.date,
+    state: fx.state,
+  });
+  for (const side of ["home", "away"] as const) {
+    stats[side].xg = 1.4;
+    stats[side].xga = 1.1;
+    stats[side].shots = 13;
+  }
+  stats.metadata.source = "StatsBomb";
+  stats.metadata.sources = ["StatsBomb"];
+  stats.metadata.fieldSources = {
+    home: { xg: "StatsBomb", xga: "StatsBomb", shots: "StatsBomb" },
+    away: { xg: "StatsBomb", xga: "StatsBomb", shots: "StatsBomb" },
+  };
+  return stats;
 }
 
 /** The raw (uncalibrated) market pipeline for a fixture, paired by id. */
@@ -177,6 +235,13 @@ describe("runEngineFromRealWithProfiles — source lifecycle availability", () =
           ? { team_xG: "deferred" }
           : { team_xG: "exhausted", team_xGA: "exhausted" },
       },
+      teamProfileLookup: {
+        status: "exhausted",
+        reason: "Both team profile lookups completed without usable profiles.",
+        teams: { home: "exhausted", away: "exhausted" },
+        totalShots: { home: "exhausted", away: "exhausted" },
+        sourcesContributed: [],
+      },
     };
   }
 
@@ -189,6 +254,84 @@ describe("runEngineFromRealWithProfiles — source lifecycle availability", () =
     expect(result.deepStats?.provenance?.statsLookup?.status).toBe("deferred");
     expect(result.markets).toEqual([]);
     expect(result.lambdas).toEqual({});
+  });
+
+  it("keeps a separate rank-only display while canonical stats are still deferred despite usable form evidence", async () => {
+    const result = await runEngineFromRealWithProfiles(
+      espn1Fixture(), formBackedSummary(), null, undefined, undefined, preloaded("deferred"),
+    );
+
+    expect(result.deepStats?.provenance?.hasUsableEvidence).toBe(true);
+    expect(result.deepStats?.provenance?.advancedEvidence.qualified).toBe(false);
+    expect(result.deepStats?.provenance?.status).toBe("pending");
+    expect(result.deepStats?.provenance?.statsLookup?.status).toBe("deferred");
+    expect(result.deepStats?.provenance?.reason).toContain("Partial source-backed evidence is available");
+    expect(result.markets).toEqual([]);
+    expect(result.top1).toEqual([]);
+    expect(result.top10).toEqual([]);
+    expect(result.rankOnlyMarkets?.length).toBeGreaterThan(0);
+    expect(result.rankOnlyMarkets?.length).toBeLessThanOrEqual(10);
+    expect(result.lambdas).toEqual({});
+  });
+
+  it("keeps partial form evidence in a separate Rank-Only display while team profiles are deferred", async () => {
+    const inputs = preloaded("exhausted");
+    inputs.teamProfileLookup = {
+      status: "deferred",
+      reason: "ESPN team-profile requests are still running for Barcelona and Real Madrid.",
+      teams: { home: "deferred", away: "deferred" },
+      totalShots: { home: "deferred", away: "deferred" },
+      sourcesContributed: [],
+    };
+
+    const result = await runEngineFromRealWithProfiles(
+      espn1Fixture(), formBackedSummary(), null, undefined, undefined, inputs,
+    );
+
+    expect(result.deepStats?.provenance?.hasUsableEvidence).toBe(true);
+    expect(result.deepStats?.provenance?.advancedEvidence.qualified).toBe(false);
+    expect(result.deepStats?.provenance?.status).toBe("pending");
+    expect(result.deepStats?.provenance?.teamProfileLookup?.status).toBe("deferred");
+    expect(result.deepStats?.provenance?.reason).toContain("separate Rank-Only display");
+    expect(result.markets).toEqual([]);
+    expect(result.top1).toEqual([]);
+    expect(result.top10).toEqual([]);
+    expect(result.rankOnlyMarkets?.length).toBeGreaterThan(0);
+  });
+
+  it("marks overall status pending while preserving already-qualified evidence", async () => {
+    const inputs = preloaded("deferred");
+    inputs.stats = attributedAdvancedStats();
+
+    const result = await runEngineFromRealWithProfiles(
+      espn1Fixture(), null, null, undefined, undefined, inputs,
+    );
+
+    expect(result.deepStats?.provenance?.advancedEvidence.qualified).toBe(true);
+    expect(result.deepStats?.provenance?.status).toBe("pending");
+    expect(result.deepStats?.provenance?.statsLookup?.status).toBe("deferred");
+    expect(result.markets.length).toBeGreaterThan(0);
+    expect(result.rankOnlyMarkets).toBeUndefined();
+  });
+
+  it("keeps a timed-out team-profile lookup pending even when canonical stats are exhausted", async () => {
+    const inputs = preloaded("exhausted");
+    inputs.teamProfileLookup = {
+      status: "deferred",
+      reason: "ESPN team-profile requests are still running for Barcelona and Real Madrid.",
+      teams: { home: "deferred", away: "deferred" },
+      totalShots: { home: "deferred", away: "deferred" },
+      sourcesContributed: [],
+    };
+
+    const result = await runEngineFromRealWithProfiles(
+      espn1Fixture(), null, null, undefined, undefined, inputs,
+    );
+
+    expect(result.deepStats?.provenance?.hasUsableEvidence).toBe(false);
+    expect(result.deepStats?.provenance?.status).toBe("pending");
+    expect(result.deepStats?.provenance?.reason).toContain("team-profile requests are still running");
+    expect(result.markets).toEqual([]);
   });
 
   it("keeps no-data after eligible source exhaustion as N/A, not pending", async () => {

@@ -2,7 +2,7 @@
 import { buildMatchContext } from "./context";
 import { buildLambdas, type LambdaSet } from "./lambdas";
 import { buildRealLambdas, type RealProfiles } from "./realLambdas";
-import { getCachedMeshProfile } from "./dataMesh";
+import { getCachedMeshProfileWithStatus } from "./dataMesh";
 import { MarketEngine } from "./markets";
 import {
   selectTopPicks,
@@ -25,6 +25,7 @@ import type {
   Market,
   OracleStatsLookupProvenance,
   PredictInput,
+  TeamProfileLookupProvenance,
 } from "./types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
 import { parseNonNegativeIntegerScore } from "../performance/resultState";
@@ -197,13 +198,139 @@ export interface RealEngineInputs {
   profiles: RealProfiles | undefined;
   stats: CanonicalMatchStats | null;
   statsLookup: OracleStatsLookupProvenance;
+  teamProfileLookup: TeamProfileLookupProvenance;
 }
 
+// The canonical orchestrator has three ordered source waves. A pre-match
+// PitchAPI/StrikerAPI history adapter may use up to 10s after earlier 3s waves;
+// an outer 4s race returned before either history source could contribute and
+// made the UI look like its rankings were empty. Keep a 30s ceiling to cover
+// declared provider budgets with additional time for slower responses, while
+// still returning a bounded result.
 const REAL_STATS_LOOKUP_BUDGET_MS = 30_000;
+// An ESPN team profile is a multi-step walk: team resolution, schedule lookup,
+// then up to 20 match boxscores in bounded batches. Every HTTP call still keeps
+// the repository's 3s cap; a 3s aggregate race aborted this walk at its first
+// timeout and prevented later eligible ESPN data from being tried. Leave enough
+// time for the sequential stages without allowing this branch to exceed the
+// match route's 60s maxDuration (profile work runs alongside canonical stats).
+const TEAM_PROFILE_LOOKUP_BUDGET_MS = 25_000;
 
 export interface LoadRealEngineInputsOptions {
   /** Re-query canonical provider statistics instead of using the result cache. */
   forceRefresh?: boolean;
+}
+
+interface TeamProfileLookupResult {
+  profiles: RealProfiles | undefined;
+  lookup: TeamProfileLookupProvenance;
+}
+
+async function fetchTeamProfilesWithBudget(
+  fx: FixtureLite,
+  beforeDate: string | undefined,
+  forceRefresh: boolean,
+): Promise<TeamProfileLookupResult> {
+  const profiles: RealProfiles = { home: null, away: null };
+  const teams: TeamProfileLookupProvenance["teams"] = {
+    home: "deferred",
+    away: "deferred",
+  };
+  const totalShots: TeamProfileLookupProvenance["totalShots"] = {
+    home: "deferred",
+    away: "deferred",
+  };
+  const failures: string[] = [];
+  const controller = new AbortController();
+
+  const loadTeam = async (side: "home" | "away"): Promise<void> => {
+    const name = fx[side].name;
+    try {
+      const result = await getCachedMeshProfileWithStatus(
+        name,
+        fx.leagueSlug,
+        beforeDate,
+        forceRefresh,
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      const profile = result.profile;
+      profiles[side] = profile;
+      teams[side] = result.status;
+      const hasAttributedShots = Boolean(
+        profile?.shots && Number.isFinite(profile.shots.n) && profile.shots.n > 0 &&
+        profile.fieldSources?.shots?.some((source) => typeof source === "string" && source.trim().length > 0),
+      );
+      const shotsMayStillBeAvailable =
+        result.status === "deferred" || result.failedProviders.length > 0;
+      totalShots[side] = hasAttributedShots
+        ? "available"
+        : shotsMayStillBeAvailable ? "deferred" : "exhausted";
+      if ((result.status === "deferred" || result.failedProviders.length > 0) && result.reason) {
+        failures.push(`${name}: ${result.reason}`);
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      teams[side] = "deferred";
+      totalShots[side] = "deferred";
+      const detail = error instanceof Error ? error.message : String(error);
+      failures.push(`${name}: ${detail}`);
+    }
+  };
+
+  const work = Promise.all([loadTeam("home"), loadTeam("away")]);
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"deferred">((resolve) => {
+    timeoutHandle = setTimeout(() => {
+      const reason = new Error(`Team profile lookup exceeded ${TEAM_PROFILE_LOOKUP_BUDGET_MS} ms.`);
+      reason.name = "TimeoutError";
+      controller.abort(reason);
+      resolve("deferred");
+    }, TEAM_PROFILE_LOOKUP_BUDGET_MS);
+  });
+  await Promise.race([work, deadline]);
+  if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+
+  const pendingTeams = (["home", "away"] as const)
+    .filter((side) => teams[side] === "deferred")
+    .map((side) => fx[side].name);
+  const hasHome = profiles.home !== null;
+  const hasAway = profiles.away !== null;
+  const sourcesContributed = [...new Set([
+    ...(profiles.home?.providers ?? []),
+    ...(profiles.away?.providers ?? []),
+  ].filter((source) => typeof source === "string" && source.trim().length > 0))];
+
+  const shotsPending = totalShots.home === "deferred" || totalShots.away === "deferred";
+  const status: TeamProfileLookupProvenance["status"] = pendingTeams.length > 0 || shotsPending
+    ? "deferred"
+    : hasHome && hasAway
+      ? failures.length > 0 ? "partial" : "complete"
+      : hasHome || hasAway
+        ? "partial"
+        : "exhausted";
+  const reason = status === "deferred"
+    ? failures.length > 0
+      ? `Team profile lookup could not verify source exhaustion (${failures.join("; ")}).`
+      : `Team profile lookup exceeded the ${TEAM_PROFILE_LOOKUP_BUDGET_MS} ms response budget; eligible sources may still be running for ${pendingTeams.join(", ")}.`
+    : status === "partial"
+      ? failures.length > 0
+        ? `Team profile lookup returned partial data because provider requests failed (${failures.join("; ")}).`
+        : `Team profile lookup completed, but no usable profile was returned for ${hasHome ? fx.away.name : fx.home.name}.`
+      : status === "exhausted"
+        ? "Team profile lookups completed without usable source-backed profiles for either team."
+        : null;
+
+  return {
+    profiles: hasHome || hasAway ? { home: profiles.home, away: profiles.away } : undefined,
+    lookup: {
+      status,
+      reason,
+      teams: { ...teams },
+      totalShots: { ...totalShots },
+      sourcesContributed,
+    },
+  };
 }
 
 async function fetchCanonicalStatsWithBudget(
@@ -321,15 +448,20 @@ export async function loadRealEngineInputs(
   options: LoadRealEngineInputsOptions = {},
 ): Promise<RealEngineInputs> {
   const forceRefresh = options.forceRefresh === true;
-  const [home, away] = await Promise.all([
-    getCachedMeshProfile(fx.home.name, fx.leagueSlug, beforeDate, forceRefresh).catch(() => null),
-    getCachedMeshProfile(fx.away.name, fx.leagueSlug, beforeDate, forceRefresh).catch(() => null),
+  // Team profiles and canonical stats are independent squads. Start both at
+  // once, and give profile fan-out its own hard response budget so an ESPN
+  // schedule/boxscore walk cannot hold the match API open indefinitely.
+  const [profiles, stats] = await Promise.all([
+    fetchTeamProfilesWithBudget(fx, beforeDate, forceRefresh),
+    beforeDate === undefined
+      ? fetchCanonicalStatsWithBudget(fx, forceRefresh)
+      : Promise.resolve(null),
   ]);
-  const profiles = home || away ? { home, away } : undefined;
 
   if (beforeDate !== undefined) {
     return {
-      profiles,
+      profiles: profiles.profiles,
+      teamProfileLookup: profiles.lookup,
       stats: null,
       statsLookup: {
         status: "not-requested",
@@ -341,12 +473,25 @@ export async function loadRealEngineInputs(
     };
   }
 
-  const stats = await fetchCanonicalStatsWithBudget(fx, forceRefresh);
-  return { profiles, stats: stats.stats, statsLookup: stats.lookup };
+  return {
+    profiles: profiles.profiles,
+    teamProfileLookup: profiles.lookup,
+    stats: stats?.stats ?? null,
+    statsLookup: stats?.lookup ?? {
+      status: "deferred",
+      reason: "Canonical source lookup was not completed; source exhaustion could not be verified.",
+      sourcesAttempted: [],
+      sourcesContributed: [],
+      fieldStatuses: {},
+    },
+  };
 }
 
-/** Real-data + mesh profiles (async — used by live single-match route). */
-function withholdUnusablePrediction(result: EngineResult): EngineResult {
+/** Strip betting tiers while keeping an explicitly separate partial-evidence ranking, when permitted. */
+function withholdUnavailablePrediction(
+  result: EngineResult,
+  rankOnlyMarkets: Market[] = [],
+): EngineResult {
   const reason = result.deepStats?.provenance?.reason ??
     "No usable source-backed evidence remains; model-only predictions are withheld.";
   return {
@@ -358,6 +503,7 @@ function withholdUnusablePrediction(result: EngineResult): EngineResult {
     top3: [],
     top5: [],
     top10: [],
+    rankOnlyMarkets,
     safeMode: [],
     ultraSafe: [],
     rejected: [],
@@ -388,13 +534,39 @@ export async function runEngineFromRealWithProfiles(
   const result = runEngineFromReal(fx, sum, profiles, opts);
   if (result.deepStats?.provenance) {
     result.deepStats.provenance.statsLookup = inputs.statsLookup;
-    if (!result.deepStats.provenance.hasUsableEvidence && inputs.statsLookup.status === "deferred") {
-      result.deepStats.provenance.status = "pending";
-      result.deepStats.provenance.reason = inputs.statsLookup.reason;
+    result.deepStats.provenance.teamProfileLookup = inputs.teamProfileLookup;
+    const pendingReasons = [
+      inputs.statsLookup.status === "deferred" ? inputs.statsLookup.reason : null,
+      inputs.teamProfileLookup.status === "deferred" ? inputs.teamProfileLookup.reason : null,
+    ].filter((reason): reason is string => Boolean(reason));
+    const provenance = result.deepStats.provenance;
+    const pendingLookup = pendingReasons.length > 0;
+
+    if (pendingLookup) {
+      // Lookup lifecycle is an overall prediction state, independent of whether
+      // partial or already-qualified evidence can support a separate display.
+      provenance.status = "pending";
+      provenance.reason = [
+        ...pendingReasons,
+        provenance.advancedEvidence.qualified
+          ? "Advanced evidence already meets the betting threshold; qualified picks remain available while eligible provider lookups are pending."
+          : provenance.hasUsableEvidence
+            ? "Partial source-backed evidence is available; only a separate Rank-Only display is permitted until eligible provider lookups complete."
+            : "Predictions are withheld until eligible provider lookups complete.",
+      ].join(" ");
+
+      if (!provenance.advancedEvidence.qualified) {
+        const rankOnlyMarkets = provenance.hasUsableEvidence
+          ? result.top10.length > 0
+            ? result.top10.slice()
+            : rankByHit(result.markets.filter((market) => !market.rejected), 10)
+          : [];
+        return withholdUnavailablePrediction(result, rankOnlyMarkets);
+      }
     }
   }
   if (!result.deepStats?.provenance?.hasUsableEvidence) {
-    return withholdUnusablePrediction(result);
+    return withholdUnavailablePrediction(result);
   }
 
   // In-play re-calibration — lock markets already decided mid-match

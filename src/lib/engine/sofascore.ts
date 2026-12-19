@@ -8,18 +8,35 @@
 //  equivalent real-data source. Interface is source-agnostic.)
 
 import { LEAGUES } from "../leagues";
-import { resilientJson } from "../httpClient";
+import { resilientJsonWithOutcome } from "../httpClient";
 import type { FormGame, TeamForm } from "../espn";
 
 const ESPN = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 const CORE = "https://sports.core.api.espn.com/v2/sports/soccer";
+const ESPN_PROFILE_REQUEST_BUDGET_MS = 3_000;
 
-async function ej<T>(url: string, forceRefresh = false): Promise<T | null> {
-  return resilientJson<T>(url, {
+/** Mutable lookup diagnostics shared across the mesh's bounded provider calls. */
+export interface ProfileBuildDiagnostics {
+  failedProviders: Set<string>;
+}
+
+async function ej<T>(
+  url: string,
+  forceRefresh = false,
+  signal?: AbortSignal,
+  diagnostics?: ProfileBuildDiagnostics,
+): Promise<T | null> {
+  if (signal?.aborted) return null;
+  const outcome = await resilientJsonWithOutcome<T>(url, {
     revalidate: 3600,
     cacheTtlMs: 3600 * 1000,
     forceRefresh,
+    timeoutMs: ESPN_PROFILE_REQUEST_BUDGET_MS,
+    totalTimeoutMs: ESPN_PROFILE_REQUEST_BUDGET_MS,
+    ...(signal ? { signal } : {}),
   });
+  if (outcome.kind === "transport-error") diagnostics?.failedProviders.add("ESPN");
+  return outcome.kind === "response" ? outcome.data : null;
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -143,6 +160,8 @@ export async function findTeamId(
   teamName:    string,
   preferSlug?: string,
   forceRefresh = false,
+  signal?: AbortSignal,
+  diagnostics?: ProfileBuildDiagnostics,
 ): Promise<{ id: string; slug: string } | null> {
   const target = teamName.toLowerCase();
   const slugs  = [
@@ -153,9 +172,10 @@ export async function findTeamId(
   const tried = new Set<string>();
 
   for (const slug of slugs) {
+    if (signal?.aborted) return null;
     if (tried.has(slug)) continue;
     tried.add(slug);
-    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${slug}/teams`, forceRefresh);
+    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${slug}/teams`, forceRefresh, signal, diagnostics);
     const teams = data?.sports?.[0]?.leagues?.[0]?.teams ?? [];
     for (const t of teams) {
       const names = [t.team?.displayName, t.team?.shortDisplayName, t.team?.abbreviation]
@@ -180,9 +200,10 @@ export async function findTeamId(
 
   // Broaden across the full catalog as a last resort (capped at 20 unique leagues).
   for (const lg of LEAGUES) {
+    if (signal?.aborted) return null;
     if (tried.has(lg.slug)) continue;
     tried.add(lg.slug);
-    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${lg.slug}/teams`, forceRefresh);
+    const data  = await ej<EspnTeamsResponse>(`${ESPN}/${lg.slug}/teams`, forceRefresh, signal, diagnostics);
     const teams = data?.sports?.[0]?.leagues?.[0]?.teams ?? [];
     for (const t of teams) {
       const names = [t.team?.displayName, t.team?.shortDisplayName]
@@ -212,8 +233,10 @@ async function matchStatsForTeam(
   eventId: string,
   teamId:  string,
   forceRefresh = false,
+  signal?: AbortSignal,
+  diagnostics?: ProfileBuildDiagnostics,
 ): Promise<OneMatch | null> {
-  const data  = await ej<EspnSummaryBox>(`${ESPN}/${slug}/summary?event=${eventId}`, forceRefresh);
+  const data  = await ej<EspnSummaryBox>(`${ESPN}/${slug}/summary?event=${eventId}`, forceRefresh, signal, diagnostics);
   const teams = data?.boxscore?.teams;
   if (!teams || teams.length < 2) return null;
 
@@ -266,21 +289,26 @@ export async function buildTeamStatProfile(
   preferSlug?: string,
   beforeDate?: string,
   forceRefresh = false,
+  signal?: AbortSignal,
+  diagnostics?: ProfileBuildDiagnostics,
 ): Promise<TeamStatProfile | null> {
   const lastN = 20;
   const cutoff = beforeDate === undefined ? null : Date.parse(beforeDate);
   if (cutoff !== null && !Number.isFinite(cutoff)) return null;
-  const resolved = await findTeamId(teamName, preferSlug, forceRefresh);
-  if (!resolved) return null;
+  const resolved = await findTeamId(teamName, preferSlug, forceRefresh, signal, diagnostics);
+  if (!resolved || signal?.aborted) return null;
   const { id, slug } = resolved;
 
   // Historical requests must choose seasons relative to the fixture, not today.
   const yr = cutoff === null ? new Date().getFullYear() : new Date(cutoff).getUTCFullYear();
   let events: NonNullable<EspnScheduleResponse["events"]> = [];
   for (const season of [yr, yr - 1]) {
+    if (signal?.aborted) return null;
     const sched = await ej<EspnScheduleResponse>(
       `${ESPN}/${slug}/teams/${id}/schedule?season=${season}`,
       forceRefresh,
+      signal,
+      diagnostics,
     );
     const seasonEvents = sched?.events ?? [];
     if (cutoff === null) {
@@ -313,9 +341,13 @@ export async function buildTeamStatProfile(
   const CONCURRENCY = 8;
   const rows: OneMatch[] = [];
   for (let i = 0; i < finished.length; i += CONCURRENCY) {
+    if (signal?.aborted) return null;
     const batch = finished.slice(i, i + CONCURRENCY);
     const results = await Promise.all(
-      batch.map((e) => matchStatsForTeam(slug, e.id!, id, forceRefresh).catch(() => null)),
+      batch.map((e) => matchStatsForTeam(slug, e.id!, id, forceRefresh, signal, diagnostics).catch(() => {
+        diagnostics?.failedProviders.add("ESPN");
+        return null;
+      })),
     );
     for (const st of results) {
       // Keep an explicitly reported zero, but never turn an omitted statistic

@@ -8,12 +8,9 @@ import type { FixtureLite } from "@/lib/espn";
 import type { LeagueDef } from "@/lib/leagues";
 import { actualResultLabel, parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import {
-  compareFixturesByPriority,
-  compareLeaguePriority,
-} from "@/lib/leaguePriority";
-import {
   compareHomeFeedBlocks,
   compareHomeFeedFixtures,
+  EUROPE_TOP_FIVE_ORDER,
 } from "@/lib/homeFeedPriority";
 
 import { FixtureCard, formatUtcDate, useUtcClock, utcDateKey } from "./_components/ui";
@@ -78,11 +75,22 @@ interface FeaturedBlock {
   results: FixtureLite[];
 }
 
+interface TopFeedDiagnostics {
+  status: "available" | "partial" | "unavailable";
+  requestedDays: number;
+  successfulDays: number;
+  unavailableDays: string[];
+  fixturesReceived: number;
+  fixturesMapped: number;
+  fallbackLeagues: string[];
+}
+
 interface TopData {
   featured: FeaturedBlock[];
   extra: FeaturedBlock[];
   live: FixtureLite[];
   liveCount: number;
+  sourceDiagnostics?: TopFeedDiagnostics;
 }
 
 interface LiveData {
@@ -170,12 +178,35 @@ function normalizeBlocks(value: unknown): FeaturedBlock[] {
   });
 }
 
+function normalizeTopDiagnostics(value: unknown): TopFeedDiagnostics | undefined {
+  if (!isRecord(value) ||
+    (value.status !== "available" && value.status !== "partial" && value.status !== "unavailable")) {
+    return undefined;
+  }
+  const finiteNumber = (candidate: unknown) =>
+    typeof candidate === "number" && Number.isFinite(candidate) ? candidate : 0;
+  return {
+    status: value.status,
+    requestedDays: finiteNumber(value.requestedDays),
+    successfulDays: finiteNumber(value.successfulDays),
+    unavailableDays: Array.isArray(value.unavailableDays)
+      ? value.unavailableDays.filter((day): day is string => typeof day === "string")
+      : [],
+    fixturesReceived: finiteNumber(value.fixturesReceived),
+    fixturesMapped: finiteNumber(value.fixturesMapped),
+    fallbackLeagues: Array.isArray(value.fallbackLeagues)
+      ? value.fallbackLeagues.filter((slug): slug is string => typeof slug === "string")
+      : [],
+  };
+}
+
 function normalizeTopData(value: unknown): TopData {
   if (!isRecord(value) || !Array.isArray(value.featured) || !Array.isArray(value.extra)) {
     throw new Error("The top feed returned an invalid response.");
   }
 
   const live = normalizeFixtures(value.live);
+  const sourceDiagnostics = normalizeTopDiagnostics(value.sourceDiagnostics);
   return {
     featured: normalizeBlocks(value.featured),
     extra: normalizeBlocks(value.extra),
@@ -183,10 +214,17 @@ function normalizeTopData(value: unknown): TopData {
     liveCount: typeof value.liveCount === "number" && Number.isFinite(value.liveCount)
       ? value.liveCount
       : live.length,
+    ...(sourceDiagnostics ? { sourceDiagnostics } : {}),
   };
 }
 
-const TOP_LEAGUE_PILLS = [
+interface TopLeaguePill {
+  slug: string;
+  name: string;
+  logo: string;
+}
+
+const TOP_LEAGUE_PILL_DEFINITIONS: TopLeaguePill[] = [
   { slug: "fifa.world", name: "World Cup", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/4.png" },
   { slug: "eng.1", name: "Premier League", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/23.png" },
   { slug: "esp.1", name: "LaLiga", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/15.png" },
@@ -201,6 +239,52 @@ const TOP_LEAGUE_PILLS = [
   { slug: "mex.1", name: "Liga MX", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/22.png" },
   { slug: "arg.1", name: "Liga Pro", logo: "https://a.espncdn.com/i/leaguelogos/soccer/500/1.png" },
 ];
+
+const TOP_LEAGUE_PILL_BY_SLUG = new Map(
+  TOP_LEAGUE_PILL_DEFINITIONS.map((pill) => [pill.slug, pill]),
+);
+const EUROPE_TOP_FIVE_SLUGS = new Set<string>(EUROPE_TOP_FIVE_ORDER);
+const TOP_LEAGUE_PILLS: TopLeaguePill[] = [
+  ...EUROPE_TOP_FIVE_ORDER
+    .map((slug) => TOP_LEAGUE_PILL_BY_SLUG.get(slug))
+    .filter((pill): pill is TopLeaguePill => pill !== undefined),
+  ...TOP_LEAGUE_PILL_DEFINITIONS.filter((pill) => !EUROPE_TOP_FIVE_SLUGS.has(pill.slug)),
+];
+
+function LeagueCrest({
+  src,
+  name,
+  size,
+}: {
+  src: string;
+  name: string;
+  size: number;
+}) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (failedSrc === src) {
+    const initials = name.split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
+    return (
+      <span
+        aria-label={`${name} badge unavailable`}
+        className="inline-flex shrink-0 items-center justify-center rounded-full bg-slate-800 text-[8px] font-bold text-slate-300 ring-1 ring-white/10"
+        style={{ width: size, height: size }}
+      >
+        {initials}
+      </span>
+    );
+  }
+  return (
+    <Image
+      src={src}
+      alt={name}
+      width={size}
+      height={size}
+      className="object-contain opacity-90"
+      unoptimized
+      onError={() => setFailedSrc(src)}
+    />
+  );
+}
 
 const ALL_TABS: readonly Tab[] = ["top", "live", "accumulators", "performance", "leagues", "standings", "oracle", "chat", "bankroll", "slipbuilder", "dailypicks", "oddscalc", "verified", "results", "backtest", "valuebets"];
 
@@ -313,6 +397,8 @@ export default function Home() {
               {TOP_LEAGUE_PILLS.map((lg) => (
                 <button
                   key={lg.slug}
+                  data-home-league-pill
+                  data-league-slug={lg.slug}
                   onClick={() => {
                     setSelectedLeagueSlug(lg.slug);
                     const el = document.getElementById(`league-sec-${lg.slug}`);
@@ -322,7 +408,7 @@ export default function Home() {
                     selectedLeagueSlug === lg.slug ? CHIP_PREMIUM_ON_AMBER : "bg-white/[0.05] text-slate-300 hover:bg-white/[0.1] hover:text-white border-white/[0.08]"
                   }`}
                 >
-                  <Image src={lg.logo} alt={lg.name} width={16} height={16} className="object-contain opacity-90" unoptimized />
+                  <LeagueCrest src={lg.logo} name={lg.name} size={16} />
                   <span className="ml-1.5">{lg.name}</span>
                 </button>
               ))}
@@ -391,13 +477,9 @@ function LivePage({ onSelect }: { onSelect: (fx: FixtureLite) => void }) {
       fetchLive()
         .then((data) => {
           if (cancelled) return;
-          // The API already applies this comparator. Sorting again is a cheap
-          // client-side safety net and keeps the contract explicit here too.
-          setLive(
-            [...(data.live ?? [])].sort((a, b) =>
-              compareFixturesByPriority(a, b, (fixture) => fixture.date),
-            ),
-          );
+          // The live endpoint uses the global league priority; this second sort
+          // applies the Home feed's pinned Big Five order to the visible cards.
+          setLive([...(data.live ?? [])].sort(compareHomeFeedFixtures));
           setLiveError(false);
           setLoading(false);
         })
@@ -421,7 +503,7 @@ function LivePage({ onSelect }: { onSelect: (fx: FixtureLite) => void }) {
         const upcoming = (data.featured ?? [])
           .flatMap((block) => block.upcoming ?? [])
           .slice(0, 8);
-        setRecent([...finished, ...upcoming].sort(compareLeaguePriority));
+        setRecent([...finished, ...upcoming].sort(compareHomeFeedFixtures));
       })
       .catch(() => undefined);
 
@@ -973,8 +1055,34 @@ function TopFeed({
   if (!data) return <LoadingGrid label="Connecting to Football Data Mesh…" />;
   if (showTodayOnly && !mounted) return <LoadingGrid label="Loading today's fixtures…" />;
 
+  const sourceDiagnostics = data.sourceDiagnostics;
   return (
     <div className="space-y-10">
+      {sourceDiagnostics?.status === "unavailable" ? (
+        <div role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+          <strong>ESPN fixture feed is unavailable.</strong>{" "}
+          {sourceDiagnostics.fallbackLeagues.length > 0
+            ? `Showing OpenFootball schedule fallback for ${sourceDiagnostics.fallbackLeagues.join(", ")}.`
+            : "No fallback fixtures were available; the feed will retry after its short failure window."}
+          <span className="ml-1 text-amber-100/70">
+            ({sourceDiagnostics.successfulDays}/{sourceDiagnostics.requestedDays} daily scoreboards answered.)
+          </span>
+        </div>
+      ) : sourceDiagnostics?.status === "partial" ? (
+        <div role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+          ESPN returned {sourceDiagnostics.successfulDays} of {sourceDiagnostics.requestedDays} daily scoreboards.
+          {sourceDiagnostics.unavailableDays.length > 0
+            ? ` Missing dates: ${sourceDiagnostics.unavailableDays.slice(0, 4).join(", ")}${sourceDiagnostics.unavailableDays.length > 4 ? "…" : ""}.`
+            : " Some fixtures may be missing while the feed retries."}
+        </div>
+      ) : sourceDiagnostics?.status === "available" &&
+        sourceDiagnostics.fixturesReceived > 0 && sourceDiagnostics.fixturesMapped === 0 ? (
+        <div role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+          ESPN returned {sourceDiagnostics.fixturesReceived} event(s), but none mapped to the Top Matches competitions.
+          Check the competition slug/name mapping in the global scoreboard.
+        </div>
+      ) : null}
+
       {/* Active filter banners */}
       {showTodayOnly && (
         <div className="flex items-center justify-between rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-4 py-2 text-sm text-emerald-200">
@@ -1075,7 +1183,7 @@ function TopFeed({
           <section id={`league-sec-${block.slug}`} key={block.slug} className="scroll-mt-36 space-y-4">
             <div className="inline-flex items-center gap-2 bg-slate-900 rounded-lg px-3 py-1.5">
               {pill && (
-                <Image src={pill.logo} alt={block.label} width={20} height={20} className="object-contain" unoptimized />
+                <LeagueCrest src={pill.logo} name={block.label} size={20} />
               )}
               <h2 className="text-sm font-bold text-white">{block.label}</h2>
               {up.length > 0 && (
@@ -1829,7 +1937,7 @@ function ResultsPage({ onSelect }: { onSelect: (fx: FixtureLite) => void }) {
               activeSlug === lg.slug ? CHIP_ON_AMBER : CHIP_OFF
             }`}
           >
-            <Image src={lg.logo} alt={lg.name} width={14} height={14} className="object-contain" unoptimized />
+            <LeagueCrest src={lg.logo} name={lg.name} size={14} />
             {lg.name}
           </button>
         ))}

@@ -65,6 +65,11 @@ export const dailyPicks = pgTable("daily_picks", {
   // /api/daily-picks reads a single day by (pick_date, event_id).
   index("daily_picks_pick_date_idx").on(table.pickDate),
   index("daily_picks_event_id_idx").on(table.eventId),
+  // A fixture's event ID is the shared identity used by the web route and the
+  // cron writer; enforce one daily-pick row per event across concurrent runs.
+  uniqueIndex("daily_picks_event_id_uidx")
+    .on(table.eventId)
+    .where(sql`${table.eventId} IS NOT NULL`),
 ]);
 
 // ─── Team Profiles ────────────────────────────────────────────────────────────
@@ -210,6 +215,12 @@ export const performanceLog = pgTable("performance_log", {
   uniqueIndex("performance_log_unverified_event_mode_idx")
     .on(table.eventId, table.rankingMode)
     .where(sql`feature IS NULL AND is_pre_match = false`),
+  // Feature writers may run concurrently for the same fixture. Their immutable
+  // pick identity is event + feature + market + selection, independent of the
+  // ranking-mode sentinel used for display/settlement routing.
+  uniqueIndex("performance_log_feature_pick_uidx")
+    .on(table.eventId, table.feature, table.market, table.selection)
+    .where(sql`${table.feature} IS NOT NULL AND ${table.market} IS NOT NULL AND ${table.selection} IS NOT NULL`),
   // Every dashboard and every settlement sweep filters on these, and the table
   // had no non-unique indexes at all: /api/cron/settle scans
   // (feature, outcome) for the pending refresh while /api/cron/settle's
@@ -518,6 +529,8 @@ export const marketStats = pgTable("market_stats", {
   marketKey:   text("market_key").primaryKey(),
   family:      text("family").notNull(),
   n:           integer("n").notNull(),
+  /** Only validated pre-kickoff prediction snapshots may influence live corrections. */
+  isPreMatch:  boolean("is_pre_match").notNull().default(false),
   claimedSum:  numeric("claimed_sum").notNull(),
   realisedSum: numeric("realised_sum").notNull(),
   lastUpdated: timestamp("last_updated").defaultNow().notNull(),

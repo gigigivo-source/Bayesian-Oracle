@@ -43,6 +43,10 @@ export interface VaTicketLeg {
   modelProbability: number;
   /** Mirrors VaLeg.oddsSource so the UI can badge each leg row. */
   oddsSource: "real" | "consensus";
+  /** Original leg/consensus-price build time, when retained. */
+  oddsAtBuild?: string;
+  /** Final scan capture time, after any real-book repricing. */
+  scannedAt?: string;
 }
 
 export interface VaTicket {
@@ -70,6 +74,12 @@ export interface VaTicket {
 
 function toDate(d: Date | string): Date {
   return d instanceof Date ? d : new Date(d);
+}
+
+function optionalIso(d?: Date | string): string | undefined {
+  if (d == null) return undefined;
+  const date = toDate(d);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
 }
 
 function getMondayCat(date: Date): string {
@@ -222,6 +232,8 @@ export function buildTickets(legs: VaLeg[], mode: "value" | "stack" = "value"): 
       eventId: l.eventId,
       modelProbability: l.modelProbability,
       oddsSource: l.oddsSource,
+      oddsAtBuild: optionalIso(l.oddsAtBuild),
+      scannedAt: optionalIso(l.scannedAt),
     }));
 
     tickets.push({
@@ -462,6 +474,8 @@ function buildStackTickets(legs: VaLeg[]): VaTicket[] {
       eventId: l.eventId,
       modelProbability: l.modelProbability,
       oddsSource: l.oddsSource,
+      oddsAtBuild: optionalIso(l.oddsAtBuild),
+      scannedAt: optionalIso(l.scannedAt),
     }));
     return {
       scanId: ticketLegs[0].scanId,

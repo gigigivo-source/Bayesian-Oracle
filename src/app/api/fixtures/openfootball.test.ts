@@ -4,8 +4,9 @@
 // every stats provider (docs/NETWORK_ALLOWLIST.md) but permits api.github.com.
 // Without it the fixture feed — and therefore /api/correct-score — is empty in
 // exactly the environment the allowlist doc describes.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  fetchEspnCompetition,
   fetchOpenfootballFixtures,
   fuzzyTeamNameEq,
   hasLooseFixtureDuplicate,
@@ -19,6 +20,7 @@ import type { FixtureLite } from "@/lib/espn";
 
 const fixtureRouteMocks = vi.hoisted(() => ({
   fetchScoreboard: vi.fn(),
+  fetchScoreboardWithStatus: vi.fn(),
   fetchAllScoreboard: vi.fn(),
   fetchOracleStats: vi.fn().mockResolvedValue({ stats: null, lifecycle: {} }),
 }));
@@ -28,6 +30,7 @@ vi.mock("@/lib/espn", async () => {
   return {
     ...actual,
     fetchScoreboard: fixtureRouteMocks.fetchScoreboard,
+    fetchScoreboardWithStatus: fixtureRouteMocks.fetchScoreboardWithStatus,
     fetchAllScoreboard: fixtureRouteMocks.fetchAllScoreboard,
   };
 });
@@ -231,7 +234,68 @@ describe("fetchOpenfootballFixtures", () => {
   });
 });
 
+describe("ESPN competition cache health", () => {
+  beforeEach(() => {
+    const globals = globalThis as typeof globalThis & {
+      __gigiCompCache?: Map<string, {
+        at: number;
+        expiresAt: number;
+        fixtures: FixtureLite[];
+        source: "ESPN";
+      }>;
+    };
+    globals.__gigiCompCache = new Map();
+    fixtureRouteMocks.fetchScoreboardWithStatus.mockReset();
+  });
+
+  afterEach(() => vi.useRealTimers());
+
+  it("does not cache total ESPN failures, so a recovered feed is retried immediately", async () => {
+    fixtureRouteMocks.fetchScoreboardWithStatus.mockResolvedValue({
+      fixtures: [], available: false, attempts: 1, successfulResponses: 0, complete: false,
+    });
+
+    await fetchEspnCompetition("eng.1", "20261212-20261213");
+    await fetchEspnCompetition("eng.1", "20261212-20261213");
+
+    expect(fixtureRouteMocks.fetchScoreboardWithStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses a short cache for a valid empty scoreboard instead of the one-hour fixture TTL", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-12T12:00:00.000Z"));
+    fixtureRouteMocks.fetchScoreboardWithStatus.mockResolvedValue({
+      fixtures: [], available: true, attempts: 1, successfulResponses: 1, complete: true,
+    });
+
+    await fetchEspnCompetition("eng.1", "20261212");
+    const callsAfterFirstScan = fixtureRouteMocks.fetchScoreboardWithStatus.mock.calls.length;
+    expect(callsAfterFirstScan).toBeGreaterThan(0);
+
+    await fetchEspnCompetition("eng.1", "20261212");
+    expect(fixtureRouteMocks.fetchScoreboardWithStatus).toHaveBeenCalledTimes(callsAfterFirstScan);
+
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await fetchEspnCompetition("eng.1", "20261212");
+    expect(fixtureRouteMocks.fetchScoreboardWithStatus).toHaveBeenCalledTimes(callsAfterFirstScan * 2);
+  });
+});
+
 describe("GET /api/fixtures — canonical stats orchestration", () => {
+  beforeEach(() => {
+    fixtureRouteMocks.fetchScoreboardWithStatus.mockReset().mockImplementation(async (...args: unknown[]) => {
+      const fixtures = await fixtureRouteMocks.fetchScoreboard(...args);
+      const rows = Array.isArray(fixtures) ? fixtures as FixtureLite[] : [];
+      return {
+        fixtures: rows,
+        available: true,
+        attempts: 1,
+        successfulResponses: 1,
+        complete: true,
+      };
+    });
+  });
+
   it("calls the Oracle service, preserves deferred status, and ignores an empty lifecycle", async () => {
     const kickoff = new Date(Date.now() + 86_400_000);
     const routeFixture: FixtureLite = {

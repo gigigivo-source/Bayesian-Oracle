@@ -39,9 +39,10 @@ export function useServiceWorker(): { standalone: boolean } {
     if (process.env.NODE_ENV !== "production") return;
     if (!("serviceWorker" in navigator)) return;
 
-    // A rejected registration is not fatal — the app still works, it just
-    // won't be installable. Log rather than throw.
-    navigator.serviceWorker.register("/sw.js").catch((error) => {
+    // Do not let the HTTP cache delay discovering a new worker after deploy.
+    // The worker handles activation-time refreshes itself, so a stale client
+    // bundle cannot miss the notification.
+    navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" }).catch((error) => {
       console.warn("[pwa] service worker registration failed:", error);
     });
   }, []);

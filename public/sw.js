@@ -24,8 +24,11 @@
  *     making a decision with money at stake. Offline, those requests fail
  *     outright and the UI's existing error states show. A visible failure
  *     beats a confident wrong answer.
- *   · Only immutable build output (/_next/static/) is cache-first. Those URLs
- *     are content-hashed, so a hit can never be stale.
+ *   · Next.js build output (/_next/static/) is left to Next and the browser's
+ *     HTTP cache. The worker must not pin client chunks across deployments:
+ *     serving an old chunk with new HTML causes hydration failures.
+ *   · Small icons and the manifest can be cached by the worker; they are not
+ *     part of the React client runtime.
  *   · Nothing is pre-cached at install. The platform has 18 routes and
  *     ~9k lines behind them; pre-caching a shell would either be useless (the
  *     hub's content is all API data) or enormous. Routes are cached on first
@@ -36,7 +39,10 @@
  * Overrides live in localStorage and are untouched by any of this.
  */
 
-const VERSION = "oracle-pwa-v3";
+// Bump on deploy to evict prior pages/assets and force existing clients to
+// load a fresh document. Version 5 also stops SW cache-first serving of Next.js
+// chunks, which could pair an old client bundle with current server HTML.
+const VERSION = "oracle-pwa-v5";
 const STATIC_CACHE = `${VERSION}-static`;
 const PAGE_CACHE = `${VERSION}-pages`;
 
@@ -62,16 +68,32 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      // Drop caches from older versions so a deploy cannot serve a mix of two
-      // builds — the classic "half-updated Next.js app" white screen. This also
-      // clears cached page shells that might reference removed UI assets.
+      // A deployment can update the server HTML before an old client bundle
+      // has been replaced. Detect old caches before pruning them, then refresh
+      // every open tab after this worker takes control. This runs in the worker
+      // itself, so even a stale page bundle cannot miss the update notification.
       const keys = await caches.keys();
-      await Promise.all(
-        keys
-          .filter((k) => k.startsWith("oracle-pwa-") && !k.startsWith(VERSION))
-          .map((k) => caches.delete(k)),
+      const oldCaches = keys.filter(
+        (key) => key.startsWith("oracle-pwa-") && !key.startsWith(`${VERSION}-`),
       );
+      const clientsToRefresh = oldCaches.length > 0
+        ? await self.clients.matchAll({ type: "window", includeUncontrolled: true })
+        : [];
+
+      await Promise.all(oldCaches.map((key) => caches.delete(key)));
       await self.clients.claim();
+
+      // Start navigations after claim but don't wait for them as part of worker
+      // activation: the navigations themselves may need this worker to activate.
+      for (const client of clientsToRefresh) {
+        try {
+          void client.navigate(client.url).catch(() => {
+            // A tab may close or navigate on its own while the worker activates.
+          });
+        } catch {
+          // A client may disappear between matchAll and navigate.
+        }
+      }
     })(),
   );
 });
@@ -91,11 +113,13 @@ self.addEventListener("fetch", (event) => {
   // lying quietly.
   if (url.pathname.startsWith("/api/")) return;
 
-  // Immutable, content-hashed build output — safe to serve from cache forever.
-  if (
-    url.pathname.startsWith("/_next/static/") ||
-    url.pathname.startsWith("/icons/")
-  ) {
+  // Do not SW-cache Next.js scripts or CSS. A service-worker cache can outlive
+  // a deploy and return an old client bundle for current server-rendered HTML;
+  // let Next's versioned URLs and the browser/CDN HTTP cache handle these.
+  if (url.pathname.startsWith("/_next/static/")) return;
+
+  // A few tiny non-runtime assets are safe to cache-first.
+  if (url.pathname.startsWith("/icons/") || url.pathname === "/manifest.webmanifest") {
     event.respondWith(cacheFirst(request, STATIC_CACHE));
     return;
   }

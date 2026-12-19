@@ -1,8 +1,13 @@
-import { createElement } from "react";
+// @vitest-environment happy-dom
+
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { Market } from "@/lib/engine/types";
-import { ConfidenceBar, MarketTable } from "./ui";
+import { ConfidenceBar, MarketTable, TeamBadge } from "./ui";
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const baseMarket: Market = {
   id: "epl-goals-over-2-5",
@@ -22,6 +27,45 @@ const baseMarket: Market = {
   rejected: false,
   niche: false,
 };
+
+describe("TeamBadge image rendering", () => {
+  it("renders a resolved provider crest URL as the team's image source", () => {
+    const html = renderToStaticMarkup(createElement(TeamBadge, {
+      logo: "https://r2.thesportsdb.com/badges/arsenal.png",
+      name: "Arsenal FC",
+    }));
+
+    expect(html).toContain('src="https://r2.thesportsdb.com/badges/arsenal.png"');
+    expect(html).toContain('alt="Arsenal FC"');
+  });
+
+  it("shows team initials after a non-null crest URL fails to load", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(createElement(TeamBadge, {
+        logo: "https://images.example.test/arsenal.png",
+        name: "Arsenal FC",
+      }));
+    });
+
+    const image = container.querySelector("img");
+    expect(image).not.toBeNull();
+    await act(async () => {
+      image?.dispatchEvent(new Event("error"));
+    });
+
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toBe("AF");
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
 
 describe("null-safe numeric UI formatting", () => {
   it("renders missing probability data without leaking NaN or Infinity", () => {

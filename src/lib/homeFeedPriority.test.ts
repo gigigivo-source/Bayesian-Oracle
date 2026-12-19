@@ -40,7 +40,21 @@ describe("Home Top Feed league tiers", () => {
     expect(homeFeedTier(undefined)).toBe(4);
   });
 
-  it("orders blocks by tier, then earliest upcoming kickoff", () => {
+  it("pins Europe top five blocks in the requested league ranking", () => {
+    const blocks = [
+      { slug: "fra.1", label: "Ligue 1", upcoming: [{ date: "2026-12-05T09:00:00Z" }] },
+      { slug: "ita.1", label: "Serie A", upcoming: [{ date: "2026-12-05T10:00:00Z" }] },
+      { slug: "ger.1", label: "Bundesliga", upcoming: [{ date: "2026-12-05T11:00:00Z" }] },
+      { slug: "esp.1", label: "LaLiga", upcoming: [{ date: "2026-12-05T12:00:00Z" }] },
+      { slug: "eng.1", label: "Premier League", upcoming: [{ date: "2026-12-05T23:00:00Z" }] },
+    ];
+
+    expect([...blocks].sort(compareHomeFeedBlocks).map(({ slug }) => slug)).toEqual([
+      "eng.1", "esp.1", "ger.1", "ita.1", "fra.1",
+    ]);
+  });
+
+  it("orders other blocks by tier, then earliest upcoming kickoff", () => {
     const block = (slug: string, kickoff?: string) => ({
       slug,
       label: slug,
@@ -59,8 +73,8 @@ describe("Home Top Feed league tiers", () => {
     ];
 
     expect([...blocks].sort(compareHomeFeedBlocks).map(({ slug }) => slug)).toEqual([
-      "esp.1",
       "eng.1",
+      "esp.1",
       "uefa.champions",
       "eng.2",
       "uefa.europa.conf",
@@ -68,6 +82,21 @@ describe("Home Top Feed league tiers", () => {
       "bra.1",
       "ned.1",
       "unknown.99",
+    ]);
+  });
+
+  it("pins Big Five fixtures in league order before kickoff sorting", () => {
+    const fixtures = [
+      { id: "ligue-1", leagueSlug: "fra.1", date: "2026-12-05T01:00:00Z" },
+      { id: "serie-a", leagueSlug: "ita.1", date: "2026-12-05T02:00:00Z" },
+      { id: "bundesliga", leagueSlug: "ger.1", date: "2026-12-05T03:00:00Z" },
+      { id: "laliga", leagueSlug: "esp.1", date: "2026-12-05T04:00:00Z" },
+      { id: "premier", leagueSlug: "eng.1", date: "2026-12-05T23:00:00Z" },
+      { id: "championship", leagueSlug: "eng.2", date: "2026-12-05T00:00:00Z" },
+    ];
+
+    expect([...fixtures].sort(compareHomeFeedFixtures).map(({ id }) => id)).toEqual([
+      "premier", "laliga", "bundesliga", "serie-a", "ligue-1", "championship",
     ]);
   });
 

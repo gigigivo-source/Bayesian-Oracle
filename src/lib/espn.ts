@@ -1,6 +1,7 @@
 // ĞIGI GIVØ — Real football data layer (ESPN public API, no key required).
 import type { InjuryContext, WeatherContext } from "./engine/selector";
 import { LEAGUE_MAP } from "./leagues";
+import { canonicalLeagueSlug } from "./leaguePriority";
 import { resilientJson } from "./httpClient";
 import { deriveWeek } from "./matchweek";
 import { parseNonNegativeIntegerScore } from "./performance/resultState";
@@ -31,10 +32,17 @@ interface ScoreboardStatusTracker {
   successfulResponses: number;
 }
 
+const ESPN_REQUEST_BUDGET_MS = 3_000;
+
 async function espnFetch<T>(
   url: string,
   cacheTtlMs = 60_000,
-  opts?: { retries?: number; timeoutMs?: number; totalTimeoutMs?: number },
+  opts?: {
+    retries?: number;
+    timeoutMs?: number;
+    totalTimeoutMs?: number;
+    bypassHostBreaker?: boolean;
+  },
   status?: ScoreboardStatusTracker,
 ): Promise<T | null> {
   if (status) status.attempts++;
@@ -43,6 +51,10 @@ async function espnFetch<T>(
       revalidate: Math.max(1, Math.ceil(cacheTtlMs / 1000)),
       cacheTtlMs,
       ...opts,
+      // Call-site overrides may lower the budget but can never make an ESPN
+      // request hold a caller beyond the Constitution's 3-second ceiling.
+      timeoutMs: Math.max(1, Math.min(opts?.timeoutMs ?? ESPN_REQUEST_BUDGET_MS, ESPN_REQUEST_BUDGET_MS)),
+      totalTimeoutMs: Math.max(1, Math.min(opts?.totalTimeoutMs ?? ESPN_REQUEST_BUDGET_MS, ESPN_REQUEST_BUDGET_MS)),
     });
     if (status && data !== null) status.successfulResponses++;
     return data;
@@ -88,6 +100,8 @@ export interface OddsInfo {
 export interface FixtureLite {
   id:           string;
   leagueSlug:   string;
+  /** ESPN competition slug recovered from a global `soccer/all` event's season. */
+  competitionSlug?: string;
   leagueName:   string;
   date:         string;         // ISO
   state:        "pre" | "in" | "post";
@@ -204,6 +218,15 @@ function normalizeOdds(o: EspnOdds): OddsInfo {
   };
 }
 
+function seasonCompetitionSlug(seasonSlug: string | undefined): string | undefined {
+  if (!seasonSlug) return undefined;
+  const rawSlug = seasonSlug.replace(/^\d{4}(?:-\d{2,4})?-/, "");
+  if (!/^[a-z0-9]+(?:[._-][a-z0-9]+)+$/i.test(rawSlug) || !rawSlug.includes(".")) {
+    return undefined;
+  }
+  return canonicalLeagueSlug(rawSlug);
+}
+
 function seasonCompetitionName(seasonSlug: string | undefined): string {
   if (!seasonSlug) return "Other Competition";
   return seasonSlug
@@ -237,11 +260,14 @@ function normalizeEvent(ev: EspnEvent, slug: string, leagueName: string): Fixtur
   const venue       = comp.venue?.fullName
     ? `${comp.venue.fullName}${venueCity ? `, ${venueCity}` : ""}`
     : null;
-  // The global scoreboard has no top-level league name. It supplies the real
-  // competition name on each event instead, while the special `all` slug
-  // remains valid for ESPN summary/boxscore requests for that event.
+  // The global scoreboard has no top-level league name. Recover a canonical
+  // competition slug from the season when ESPN provides one; keep `all` as the
+  // request slug because ESPN accepts it for summary/boxscore lookups.
+  const competitionSlug = slug === "all" ? seasonCompetitionSlug(ev.season?.slug) : undefined;
   const eventLeagueName = slug === "all"
-    ? comp.altGameNote?.trim() || seasonCompetitionName(ev.season?.slug)
+    ? comp.altGameNote?.trim() ||
+      (competitionSlug ? LEAGUE_MAP[competitionSlug]?.name : undefined) ||
+      seasonCompetitionName(ev.season?.slug)
     : leagueName;
   // Some global-scoreboard payloads only put the current status on the first
   // competition. Prefer the event status, but use that competition status as
@@ -252,6 +278,7 @@ function normalizeEvent(ev: EspnEvent, slug: string, leagueName: string): Fixtur
   return {
     id:          ev.id,
     leagueSlug:  slug,
+    ...(competitionSlug ? { competitionSlug } : {}),
     leagueName:  eventLeagueName,
     date:        ev.date,
     state:       (status?.type?.state as FixtureLite["state"]) ?? "pre",
@@ -299,7 +326,12 @@ export async function fetchAllScoreboard(
   status?: ScoreboardStatusTracker,
 ): Promise<FixtureLite[] | null> {
   const url = `${BASE}/all/scoreboard?dates=${dates}&limit=1000`;
-  const data = await espnFetch<EspnScoreboard>(url, 12_000, undefined, status);
+  // The shared HTTP client's host breakers can keep returning null after ESPN
+  // has recovered. This feed is bounded to one request per date and each probe
+  // still has the normal 3-second deadline, so let it make a recovery attempt.
+  const data = await espnFetch<EspnScoreboard>(url, 12_000, {
+    bypassHostBreaker: true,
+  }, status);
   if (!Array.isArray(data?.events)) {
     // A parsed JSON object without the scoreboard event list is not a valid
     // successful-empty response; do not let it mask a feed outage.
@@ -383,6 +415,8 @@ async function fetchOpenfootballSeasonRows(
     headers: { Accept: "application/vnd.github.raw+json" },
     revalidate: 1800,
     cacheTtlMs: OPENFOOTBALL_TTL_MS,
+    timeoutMs: ESPN_REQUEST_BUDGET_MS,
+    totalTimeoutMs: ESPN_REQUEST_BUDGET_MS,
   });
   if (!data) return null;
   return Array.isArray(data) ? data : (data.matches ?? []);
@@ -708,8 +742,14 @@ export async function fetchScoreboard(
 
 export interface ScoreboardFetchResult {
   fixtures: FixtureLite[];
-  /** True when a provider returned a valid response, even if it had no events. */
+  /** True when at least one provider response was valid, even if it had no events. */
   available: boolean;
+  /** ESPN requests made while resolving this league/date window. */
+  attempts: number;
+  /** Requests returning a valid scoreboard payload. */
+  successfulResponses: number;
+  /** True only when every request needed for the requested window succeeded. */
+  complete: boolean;
 }
 
 /** Status-aware scoreboard fetch for search and feed-health consumers. */
@@ -721,10 +761,16 @@ export async function fetchScoreboardWithStatus(
   const status: ScoreboardStatusTracker = { attempts: 0, successfulResponses: 0 };
   try {
     const fixtures = await fetchScoreboardUnsafe(slug, dates, week, status);
-    return { fixtures, available: status.successfulResponses > 0 || fixtures.length > 0 };
+    return {
+      fixtures,
+      available: status.successfulResponses > 0 || fixtures.length > 0,
+      attempts: status.attempts,
+      successfulResponses: status.successfulResponses,
+      complete: status.attempts > 0 && status.successfulResponses === status.attempts,
+    };
   } catch (error) {
     console.warn(`[espn] status-aware scoreboard failed for ${slug} (${dates ?? "default window"}): ${String(error)}`);
-    return { fixtures: [], available: false };
+    return { fixtures: [], available: false, attempts: status.attempts, successfulResponses: status.successfulResponses, complete: false };
   }
 }
 
@@ -801,7 +847,10 @@ async function fetchScoreboardUnsafe(
 
   const url  = `${BASE}/${slug}/scoreboard?dates=${dates}&limit=50`;
   const data = await espnFetch<EspnScoreboard>(url, undefined, undefined, status);
-  if (!data?.events) return [];
+  if (!Array.isArray(data?.events)) {
+    if (status && data !== null) status.successfulResponses = Math.max(0, status.successfulResponses - 1);
+    return [];
+  }
   const normalized = normalizeScoreboard(data, slug, leagueName);
   if (typeof week === "number" && Number.isInteger(week) && week > 0) {
     return normalized.filter((f) => f.matchweek === week);

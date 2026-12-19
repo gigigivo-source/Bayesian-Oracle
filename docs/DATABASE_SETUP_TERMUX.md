@@ -1,9 +1,9 @@
 # Database Setup — Termux (Android)
 
-**Why this is required:** 28 API routes import `@/db`. Without `DATABASE_URL`,
-`src/db/index.ts` throws `"DATABASE_URL is required"` on the first query, which
-is why slips, bankroll, verification, settlement, performance and `/api/health`
-all fail today. This guide turns them on.
+**Why this is required:** database access is lazy, so the app can build without
+`DATABASE_URL`, but database-backed routes and `/api/health` cannot become ready
+until PostgreSQL is reachable and the required schema is present. This guide
+sets up the local Termux database.
 
 **Time:** ~10 minutes. **Data cost:** about 60 MB of packages.
 
@@ -149,23 +149,44 @@ The app runs without them; only the DB is mandatory.
 
 ---
 
-## 6. Create the tables
+## 6. Create and migrate the tables
 
-The schema lives in `src/db/schema.ts` — **23 tables** — and versioned SQL
-migrations are in `drizzle/`. For a brand-new local database, push the current
-schema:
+The current schema lives in `src/db/schema.ts` (**24 tables**) and the versioned
+SQL history is in `drizzle/`. The Drizzle CLI reads `DATABASE_URL` from the
+shell/host environment first, then `.env.local`, then `.env`; credentials are
+not stored in the Drizzle config. For non-loopback hosts (including Neon), both
+the app and CLI enforce verified TLS (`sslmode=verify-full`) and reject
+explicitly insecure TLS settings.
+
+For a brand-new local development database, the interactive schema push is a
+quick setup option:
 
 ```bash
 npm run db:push
 ```
 
-Drizzle reads `drizzle.config.json` and creates missing tables; review its
-proposed changes before confirming. For an existing database with schema drift,
-back it up and apply the applicable migration rather than assuming the full
-schema is present. In particular, the idempotent
-`drizzle/0013_repair_slip_provenance_columns.sql` repairs the saved-slip and
-value-bet provenance columns; its Termux command is documented in
-`docs/LEGACY_SLIP_RECOVERY.md`.
+Review every proposed change before confirming. For environments managed through
+the versioned migration history, generate and review migrations, then apply
+pending ones with:
+
+```bash
+npm run db:generate
+npm run db:migrate
+```
+
+Do not use `db:push` as an automatic production repair. `db:migrate` uses
+Drizzle's migration journal; only run it against a database whose recorded
+migration history matches the SQL already applied. In particular,
+`drizzle/0001_add_ranking_mode.sql` and
+`drizzle/0011_immutable_ranking_forecast_snapshots.sql` are historical,
+non-idempotent migrations—do not rerun them manually to repair an existing
+installation. The live Neon `ranking_mode` repair is an operational change,
+not a reason to replay those migrations. Back up existing databases and inspect
+migration state before applying any pending SQL.
+
+`drizzle/0013_repair_slip_provenance_columns.sql` is a separate idempotent
+repair for saved-slip and value-bet provenance columns; its Termux command is
+documented in `docs/LEGACY_SLIP_RECOVERY.md`.
 
 ### Verify
 
@@ -173,30 +194,21 @@ value-bet provenance columns; its Termux command is documented in
 psql app_db -c "\dt"
 ```
 
-You should see these 23:
-
-```
-accumulator_performance   league_odds_cache    saved_slips              va_scan_lock
-bankroll                  market_stats         team_profiles            va_tickets
-daily_pick_performance    performance_log      team_xg_cache
-daily_picks               predictions          user_settings
-error_log                 referee_stats        va_backtest_runs
-                                                    va_backtest_tickets
-value_bet_log             value_bet_performance  va_legs
-```
-
-Exact check — this should print **23**:
+The current application schema declares 24 tables. Check the database's
+actual table count and the columns required by ranking capture with:
 
 ```bash
-psql app_db -c "\dt" | grep -c "table"
+psql app_db -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';"
+psql app_db -c "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND column_name IN ('ranking_mode', 'forecast_snapshot_id') ORDER BY table_name, column_name;"
 ```
 
 ---
 
 ## 7. Optimise the connection pool for a phone (recommended)
 
-Neon-tuned defaults are too aggressive for a local phone database. Two settings
-in `.env` help when the screen sleeps and connections drop:
+The pool is bounded (maximum 5 connections by default). If you want a smaller
+pool and a shorter connection wait on a phone, set these optional values in
+`.env`:
 
 ```bash
 PGPOOL_MAX=3
@@ -223,9 +235,10 @@ npm run build:verify && npm start
 **Terminal 2** — the checks:
 
 ```bash
-# 1. The database layer is alive
-curl -s http://localhost:3000/api/health
-# expect: {"ok":true}
+# 1. Database connectivity and required schema readiness
+curl -i http://localhost:3000/api/health
+# expect HTTP 200 and {"ok":true}
+# HTTP 503 / {"ok":false} means PostgreSQL is unreachable or a required column is missing
 
 # 2. Slips (was 500 "Database request failed")
 curl -s http://localhost:3000/api/slips
@@ -240,13 +253,15 @@ curl -s http://localhost:3000/api/value-bets
 # expect: a list, NOT {"error":"Failed"}
 ```
 
-If `/api/health` returns `{"ok":false}` with HTTP 500, the app cannot reach
-Postgres. Check, in this order:
+If `/api/health` returns HTTP 503, either PostgreSQL cannot be reached or the
+ranking/snapshot schema is incomplete. Check, in this order:
 
 1. `pg_isready` → is the server up?
-2. `psql app_db -c "\dt"` → do the tables exist?
-3. `echo $DATABASE_URL` inside a shell that loaded `.env`, or confirm the file
-   is at the repo root and named exactly `.env` (not `.env.txt`).
+2. Confirm `DATABASE_URL` is set in the app process (or `.env` is at the repo
+   root and named exactly `.env`, not `.env.txt`). Do not paste the URL into
+   public logs or support messages.
+3. Run the column query from the Verify section and compare with the required
+   `ranking_mode` and `forecast_snapshot_id` columns in `src/db/schema.ts`.
 4. `pg_ctl -D $PREFIX/var/lib/postgresql status`
 
 ---
@@ -255,7 +270,7 @@ Postgres. Check, in this order:
 
 | Feature | Before | After |
 |---|---|---|
-| `/api/health` | 500 `{"ok":false}` | 200 `{"ok":true}` |
+| `/api/health` | connectivity-only ping | 200 when DB + required schema are ready; otherwise 503 |
 | Saved slips | 500 Database request failed | persists |
 | Bankroll | zeros | real ledger |
 | Value bets | 500 "Failed" | stored + verifiable |

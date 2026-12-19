@@ -20,10 +20,10 @@
 
 import { db } from "@/db";
 import {
-  dailyPicks,
   savedSlips,
   valueBetLog,
 } from "@/db/schema";
+import { insertDailyPickIfAbsent } from "@/db/queries/pickWrites";
 import { and, eq } from "drizzle-orm";
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
 import { runOracleAllModesWithStandings, type OracleResult } from "@/lib/engine/oracle";
@@ -760,19 +760,12 @@ export async function saveValueBets(
   return saved;
 }
 
-/** Track an upcoming match's picks in daily_picks (idempotent per event). */
+/** Track an upcoming match's picks in daily_picks (atomically idempotent per event). */
 export async function saveDailyPickRow(
   fx: FixtureLite,
   competitionName: string,
   pred: OracleResult,
 ): Promise<boolean> {
-  const existing = await db
-    .select({ id: dailyPicks.id })
-    .from(dailyPicks)
-    .where(eq(dailyPicks.eventId, fx.id))
-    .limit(1);
-  if (existing[0]) return false;
-
   const picks = pred.top10.filter((market) => !isDoubleChanceMarket(market)).slice(0, 10).map((m) => ({
     name:      m.name,
     selection: m.selection,
@@ -781,7 +774,7 @@ export async function saveDailyPickRow(
     family:    m.family,
   }));
 
-  await db.insert(dailyPicks).values({
+  return insertDailyPickIfAbsent({
     pickDate:   new Date().toISOString().slice(0, 10),
     match:      `${fx.home.name} vs ${fx.away.name}`,
     league:     competitionName,
@@ -793,7 +786,6 @@ export async function saveDailyPickRow(
     pending: picks.length,
     status:  picks.length === 0 ? "settled" : "pending",
   });
-  return true;
 }
 
 /** Build BookmakerOdds from a fixture's own direct odds payload. */

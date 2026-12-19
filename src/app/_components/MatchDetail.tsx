@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, useCallback } from "react";
+import { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import type {
   DeepStatsField,
   DeepStatsFieldProvenance,
@@ -402,6 +402,12 @@ function Top10PredictionBanner({
   if (!monteCarlo && !criteriaReady) {
     if (provenance?.status !== "no-data" && provenance?.status !== "pending") return null;
     const pending = provenance.status === "pending";
+    const partialRankOnly = Boolean(
+      provenance.hasUsableEvidence && !provenance.advancedEvidence.qualified,
+    );
+    const qualifiedLookupPending = Boolean(
+      pending && provenance.hasUsableEvidence && provenance.advancedEvidence.qualified,
+    );
     return (
       <div className="mb-4 overflow-hidden rounded-xl border border-amber-400/30 bg-gradient-to-r from-slate-900/90 via-slate-900/70 to-amber-950/30 shadow-lg shadow-black/30 backdrop-blur-xl">
         <div className="h-px bg-gradient-to-r from-transparent via-amber-400/60 to-transparent" />
@@ -415,7 +421,13 @@ function Top10PredictionBanner({
         </div>
         <div className="m-3 rounded-lg border border-slate-700/70 bg-slate-950/35 p-4 text-center">
           <div className="font-semibold text-slate-300">
-            {pending ? "Source-backed data is still being checked; predictions are withheld." : "No usable source-backed data; predictions are withheld."}
+            {qualifiedLookupPending
+              ? "Advanced evidence already meets the betting threshold; qualified picks remain available while providers continue checking."
+              : partialRankOnly
+                ? "Any ranking supported by partial evidence is shown separately as Rank-Only; no betting-qualified Top Picks are shown."
+                : pending
+                  ? "Source-backed data is still being checked; predictions are withheld. This view will retry automatically while open."
+                  : "No usable source-backed data; predictions are withheld."}
           </div>
           <div className="mt-1 font-mono text-[10px] leading-relaxed text-slate-500">
             {provenance.reason ?? "Refresh after the eligible data-source search completes."}
@@ -444,12 +456,19 @@ function Top10PredictionBanner({
         <span className="font-mono text-[10px] font-bold uppercase tracking-widest text-amber-300/80">
           MODEL PREDICTION
         </span>
-        <span
-          className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${dataQualityBadgeClass(badgeQuality)}`}
-          title={qualityTitle}
-        >
-          {badgeQuality}
-        </span>
+        <div className="flex items-center gap-1.5">
+          {provenance?.status === "pending" ? (
+            <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-amber-200">
+              PROVIDERS PENDING
+            </span>
+          ) : null}
+          <span
+            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${dataQualityBadgeClass(badgeQuality)}`}
+            title={qualityTitle}
+          >
+            {badgeQuality}
+          </span>
+        </div>
       </div>
 
       <section className="border-b border-amber-300/15 px-1 pb-1" aria-labelledby="top10-criteria-heading">
@@ -514,6 +533,47 @@ function Top10PredictionBanner({
   );
 }
 
+function RankOnlyMarketsPanel({
+  markets,
+  pending,
+}: {
+  markets: Market[];
+  pending: boolean;
+}) {
+  if (markets.length === 0) return null;
+
+  return (
+    <Section
+      title={pending ? "RANK-ONLY CANDIDATES — PROVIDER LOOKUP PENDING" : "RANK-ONLY CANDIDATES — LOW CONFIDENCE"}
+      subtitle="Partial source-backed evidence only. These are informational rankings, not betting-qualified Top Picks."
+    >
+      <div data-testid="rank-only-candidates" role="region" aria-label="Rank-only candidates">
+        <p className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs leading-relaxed text-amber-100/90">
+          Not betting-qualified. Excluded from Top Picks, value bets, and performance tracking.
+          {pending ? " Eligible provider lookups are still pending; this view retries automatically while open, so the order may change." : " The advanced-source evidence threshold was not met."}
+        </p>
+        <ol className="space-y-2">
+          {markets.slice(0, 10).map((market, index) => (
+            <li key={market.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5">
+              <div className="flex min-w-0 items-center gap-3">
+                <span className="font-mono text-xs font-bold text-amber-300">RANK {index + 1}</span>
+                <div className="min-w-0">
+                  <div className="font-semibold text-slate-100">{market.name}</div>
+                  <div className="text-xs text-slate-400">{market.family} · {market.selection}</div>
+                </div>
+              </div>
+              <div className="text-right font-mono text-xs text-slate-300">
+                <div>Model estimate: {Number.isFinite(market.hitRate) ? `${(market.hitRate * 100).toFixed(1)}%` : "—"}</div>
+                <div className="text-slate-500">Not an empirical hit rate</div>
+              </div>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </Section>
+  );
+}
+
 interface ValueBetData {
   market: { name: string; selection: string; hitRate: number; family: string };
   oracleProbability: number;
@@ -569,6 +629,7 @@ interface MatchAllRankingsResponse {
 // ─── In-memory cache (per-eventId, 30-minute TTL) ────────────────────────────
 
 const RANKINGS_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const PENDING_RETRY_DELAYS_MS = [5_000, 10_000, 20_000, 30_000] as const;
 
 /** One cached entry — shared fields + every mode's prediction payload. */
 interface CachedRankings {
@@ -579,6 +640,16 @@ interface CachedRankings {
   rankings: Record<RankingMode, RankingPayload>;
   /** Epoch ms when this entry was last (re)hydrated from the API. */
   timestamp: number;
+}
+
+/** A source lookup can remain pending even when a partial ranking is otherwise usable. */
+function rankingsHavePendingSources(rankings: CachedRankings["rankings"]): boolean {
+  return Object.values(rankings).some(({ prediction }) => {
+    const provenance = prediction.deepStats?.provenance;
+    return provenance?.status === "pending" ||
+      provenance?.statsLookup?.status === "deferred" ||
+      provenance?.teamProfileLookup?.status === "deferred";
+  });
 }
 
 const rankingsCache: Map<string, CachedRankings> = (typeof globalThis !== "undefined"
@@ -592,7 +663,7 @@ if (typeof globalThis !== "undefined") {
 function getCachedRankings(eventId: string): CachedRankings | null {
   const entry = rankingsCache.get(eventId);
   if (!entry) return null;
-  if (Date.now() - entry.timestamp > RANKINGS_CACHE_TTL_MS) {
+  if (rankingsHavePendingSources(entry.rankings) || Date.now() - entry.timestamp > RANKINGS_CACHE_TTL_MS) {
     rankingsCache.delete(eventId);
     return null;
   }
@@ -600,6 +671,10 @@ function getCachedRankings(eventId: string): CachedRankings | null {
 }
 
 function setCachedRankings(entry: CachedRankings): void {
+  if (rankingsHavePendingSources(entry.rankings)) {
+    rankingsCache.delete(entry.fixture.id);
+    return;
+  }
   rankingsCache.set(entry.fixture.id, entry);
 }
 
@@ -640,6 +715,8 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [dataSource, setDataSource] = useState<"cache" | "api">("api");
+  const pendingRetryAttemptRef = useRef(0);
+  const pendingRetryFixtureIdRef = useRef(fixture.id);
 
   const [familyFilter, setFamilyFilter] = useState("ALL");
   const [showJson, setShowJson] = useState(false);
@@ -658,8 +735,15 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
    * request and stores the result.
    */
   const loadRankings = useCallback((fx: FixtureLite, forceRefresh = false) => {
+    if (pendingRetryFixtureIdRef.current !== fx.id) {
+      pendingRetryFixtureIdRef.current = fx.id;
+      pendingRetryAttemptRef.current = 0;
+    }
+    if (forceRefresh) pendingRetryAttemptRef.current = 0;
+
     const existing = forceRefresh ? null : getCachedRankings(fx.id);
     if (existing) {
+      pendingRetryAttemptRef.current = 0;
       setCached(existing);
       setLoading(false);
       setError(null);
@@ -691,6 +775,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           rankings: d.rankings,
           timestamp: Date.now(),
         };
+        if (!rankingsHavePendingSources(entry.rankings)) pendingRetryAttemptRef.current = 0;
         setCachedRankings(entry);
         setCached(entry);
         setDataSource("api");
@@ -707,10 +792,31 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
     loadRankings(fixture);
   }, [fixture, loadRankings]);
 
+  useEffect(() => {
+    if (
+      loading ||
+      !cached ||
+      cached.fixture.id !== fixture.id ||
+      !rankingsHavePendingSources(cached.rankings)
+    ) {
+      return;
+    }
+
+    const retryIndex = Math.min(pendingRetryAttemptRef.current, PENDING_RETRY_DELAYS_MS.length - 1);
+    const retryTimer = setTimeout(() => {
+      pendingRetryAttemptRef.current += 1;
+      loadRankings(fixture);
+    }, PENDING_RETRY_DELAYS_MS[retryIndex]);
+
+    return () => clearTimeout(retryTimer);
+  }, [cached, fixture, loading, loadRankings]);
+
   // Derived view for the currently-selected ranking mode — purely client-side.
   const activePayload: RankingPayload | null = cached?.rankings[selectedMode] ?? null;
   const result = activePayload?.prediction ?? null;
   const summary = cached?.summary ?? null;
+  const bookmakerOdds = cached?.bookOdds ?? summary?.odds ?? fixture.odds ?? null;
+  const multiBookOdds = cached?.multiBookOdds ?? [];
   const valueBets = activePayload?.valueBets ?? [];
   const boxscore = activePayload?.boxscore ?? null;
   const hasFinalFixtureScore =
@@ -967,13 +1073,20 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
 
             {/* Odds and form panels */}
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-              <Section title="Live Bookmaker Feed" subtitle={summary?.odds?.provider ?? "Statistical Model"}>
-                {summary?.odds ? (
-                  <OddsView odds={summary.odds} home={fixture.home.abbrev} away={fixture.away.abbrev} />
-                ) : fixture.odds ? (
-                  <OddsView odds={fixture.odds} home={fixture.home.abbrev} away={fixture.away.abbrev} />
+              <Section
+                title="Live Bookmaker Feed"
+                subtitle={bookmakerOdds?.provider ?? (bookmakerOdds
+                  ? "Bookmaker odds"
+                  : multiBookOdds.length > 0
+                    ? "The Odds API · decimal prices"
+                    : "No bookmaker quote returned")}
+              >
+                {bookmakerOdds ? (
+                  <OddsView odds={bookmakerOdds} home={fixture.home.abbrev} away={fixture.away.abbrev} />
+                ) : multiBookOdds.length > 0 ? (
+                  <MultiBookOddsView quotes={multiBookOdds} home={fixture.home.abbrev} away={fixture.away.abbrev} />
                 ) : (
-                  <p className="text-sm text-slate-500">Pure statistical model mode active.</p>
+                  <p className="text-sm text-slate-500">No bookmaker odds were returned for this fixture.</p>
                 )}
               </Section>
               <FormPanel title={fixture.home.name} form={summary?.homeForm ?? null} />
@@ -1027,25 +1140,37 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               dataSource={dataSource}
             />
 
-            {/* Top 10 — or the chip-only Consecutive Goals view (never ranked) */}
-            <Section
-              id="sec-top-10"
-              title={consecutiveView ? "🎯 CONSECUTIVE GOALS MARKETS" : "TOP 10 HIGHEST HIT RATE MARKETS"}
-              subtitle={
-                consecutiveView
-                  ? "3 goals in a row without opponent scoring in between — scored by every engine factor, but never ranked into the Top 10"
-                  : "Every pick contains rationale: Why Qualified · Why Selected · Why Outcome is Possible"
-              }
-            >
-              {!consecutiveView ? (
-                <Top10PredictionBanner result={result} fixture={fixture} />
-              ) : null}
-              <MarketTable
-                markets={consecutiveView ? consecutiveMarkets : result.top10}
-                showDeepExplanation={true}
-                renderPickFooter={(m) => <RankingFactorsToggle market={m} />}
+            {/* A partial-evidence ranking is a separate informational surface, never a Top Pick tier. */}
+            {result.rankOnlyMarkets?.length ? (
+              <RankOnlyMarketsPanel
+                markets={result.rankOnlyMarkets}
+                pending={Boolean(
+                  result.deepStats?.provenance?.status === "pending" ||
+                  result.deepStats?.provenance?.statsLookup?.status === "deferred" ||
+                  result.deepStats?.provenance?.teamProfileLookup?.status === "deferred"
+                )}
               />
-            </Section>
+            ) : (
+              /* Top 10 — or the chip-only Consecutive Goals view (never ranked) */
+              <Section
+                id="sec-top-10"
+                title={consecutiveView ? "🎯 CONSECUTIVE GOALS MARKETS" : "TOP 10 HIGHEST HIT RATE MARKETS"}
+                subtitle={
+                  consecutiveView
+                    ? "3 goals in a row without opponent scoring in between — scored by every engine factor, but never ranked into the Top 10"
+                    : "Every pick contains rationale: Why Qualified · Why Selected · Why Outcome is Possible"
+                }
+              >
+                {!consecutiveView ? (
+                  <Top10PredictionBanner result={result} fixture={fixture} />
+                ) : null}
+                <MarketTable
+                  markets={consecutiveView ? consecutiveMarkets : result.top10}
+                  showDeepExplanation={true}
+                  renderPickFooter={(m) => <RankingFactorsToggle market={m} />}
+                />
+              </Section>
+            )}
 
             {/* VALUE BETS */}
             {valueBets && valueBets.length > 0 && fixture.state === "pre" && (
@@ -1463,6 +1588,8 @@ export function deepStatCellInfo(
   const provenance = stats.provenance;
   const lineage: DeepStatsFieldProvenance | undefined = provenance?.fields[side][field];
   const lookup = provenance?.statsLookup;
+  const teamProfileLookup = provenance?.teamProfileLookup;
+  const teamProfileStatus = teamProfileLookup?.totalShots[side];
   const metric = CANONICAL_STATUS_KEY[field];
   const lifecycle = metric ? lookup?.fieldStatuses[metric] : undefined;
   const pendingSources = metric ? lookup?.fieldPendingSources?.[metric] ?? [] : [];
@@ -1522,6 +1649,15 @@ export function deepStatCellInfo(
     };
   }
 
+  if (field === "shots" && teamProfileStatus === "deferred") {
+    return {
+      value: "PENDING",
+      status: "PENDING",
+      tone: "text-amber-300",
+      detail: teamProfileLookup?.reason ?? "Team profile providers have not completed; total shots are not reported as N/A yet.",
+    };
+  }
+
   if (lifecycle === "deferred" || lifecycle === "unresolved" || pendingSources.length > 0 ||
       (lookup?.status === "deferred" && lifecycle === undefined)) {
     const pending = pendingSources.length > 0 ? ` Pending source(s): ${pendingSources.join(", ")}.` : "";
@@ -1530,6 +1666,15 @@ export function deepStatCellInfo(
       status: "PENDING",
       tone: "text-amber-300",
       detail: `${lookup?.fieldReasons?.[metric ?? ""] ?? lookup?.reason ?? "Eligible providers have not completed."}${pending}`,
+    };
+  }
+
+  if (field === "shots" && teamProfileStatus === "exhausted" && !hasNumber) {
+    return {
+      value: "N/A",
+      status: "EXHAUSTED",
+      tone: "text-slate-400",
+      detail: teamProfileLookup?.reason ?? `Eligible team-profile sources completed without a total-shots value for ${side}.`,
     };
   }
 
@@ -1580,6 +1725,7 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
   const provenance = stats.provenance;
   const advanced = provenance?.advancedEvidence;
   const lookup = provenance?.statsLookup;
+  const teamProfileLookup = provenance?.teamProfileLookup;
   const lookupFields = [
     ["team_xG", "Team xG"],
     ["team_xGA", "Team xGA"],
@@ -1629,39 +1775,68 @@ function DeepStatsDashboard({ stats, homeName, awayName }: { stats: DeepStatsVec
           {rankStatus === "qualified"
             ? "Provider-attributed xG, xGA and total-shot evidence meets the configured threshold. Picks may be considered for betting, subject to the remaining market/risk checks."
             : rankStatus === "pending"
-              ? "Predictions are withheld until the eligible provider search completes."
+              ? advanced?.qualified
+                ? "The advanced evidence threshold is met; qualified picks remain available while additional eligible provider lookups are pending."
+                : provenance?.hasUsableEvidence
+                  ? "Any ranking supported by partial source evidence is separated as Rank-Only. No betting-qualified Top Picks are shown while providers remain pending."
+                  : "Predictions are withheld until the eligible provider search completes."
               : rankStatus === "no-data"
                 ? "No usable source-backed evidence remains; model-only picks are withheld."
-                : "Partial source evidence may be used for ranking display only. This match is not betting-qualified."}
+                : "Partial source evidence may be used for Rank-Only display only. This match is not betting-qualified."}
         </p>
         {provenance?.reason ? <p className="mt-1 text-[10px] leading-relaxed opacity-75">{provenance.reason}</p> : null}
         {lookup?.status === "deferred" ? (
           <p className="mt-1 text-[10px] leading-relaxed text-amber-200/90">
-            Provider status: pending — {lookup.reason ?? "eligible source attempts remain"}
+            Canonical provider status: pending — {lookup.reason ?? "eligible source attempts remain"}
           </p>
         ) : null}
-        {lookup ? (
+        {teamProfileLookup?.status === "deferred" ? (
+          <p className="mt-1 text-[10px] leading-relaxed text-amber-200/90">
+            Team profile status: pending — {teamProfileLookup.reason ?? "eligible profile sources remain in progress"}
+          </p>
+        ) : null}
+        {lookup || teamProfileLookup ? (
           <details className="mt-2 rounded-md border border-slate-700/80 bg-slate-950/25 px-2 py-1.5 text-[10px]">
             <summary className="cursor-pointer font-semibold text-slate-300">
-              Provider lookup details: {lookup.status}{lookup.fromCache === true ? " · cached" : lookup.fromCache === false ? " · fresh lookup" : ""}
+              Provider lookup details{lookup ? `: ${lookup.status}${lookup.fromCache === true ? " · cached" : lookup.fromCache === false ? " · fresh lookup" : ""}` : ""}
             </summary>
             <div className="mt-2 space-y-1 leading-relaxed text-slate-400">
-              <div>Attempted: {lookup.sourcesAttempted.length ? lookup.sourcesAttempted.join(", ") : "No completed provider attempts recorded."}</div>
-              <div>Contributed: {lookup.sourcesContributed.length ? lookup.sourcesContributed.join(", ") : "No canonical provider fields contributed."}</div>
-              <div className="grid gap-x-3 sm:grid-cols-2">
-                {lookupFields.map(([field, label]) => {
-                  const status = lookup.fieldStatuses[field] ?? "not returned";
-                  const pending = lookup.fieldPendingSources?.[field] ?? [];
-                  const reason = lookup.fieldReasons?.[field];
-                  return (
-                    <div key={field}>
-                      <span className="text-slate-300">{label}:</span> {status}
-                      {pending.length ? ` · pending ${pending.join(", ")}` : ""}
-                      {reason ? ` · ${reason}` : ""}
-                    </div>
-                  );
-                })}
-              </div>
+              {lookup ? (
+                <>
+                  <div>Canonical stats attempted: {lookup.sourcesAttempted.length ? lookup.sourcesAttempted.join(", ") : "No completed provider attempts recorded."}</div>
+                  <div>Canonical stats contributed: {lookup.sourcesContributed.length ? lookup.sourcesContributed.join(", ") : "No canonical provider fields contributed."}</div>
+                  <div className="grid gap-x-3 sm:grid-cols-2">
+                    {lookupFields.map(([field, label]) => {
+                      const status = lookup.fieldStatuses[field] ?? "not returned";
+                      const pending = lookup.fieldPendingSources?.[field] ?? [];
+                      const reason = lookup.fieldReasons?.[field];
+                      return (
+                        <div key={field}>
+                          <span className="text-slate-300">{label}:</span> {status}
+                          {pending.length ? ` · pending ${pending.join(", ")}` : ""}
+                          {reason ? ` · ${reason}` : ""}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : null}
+              {teamProfileLookup ? (
+                <>
+                  <div>
+                    Team profiles: {teamProfileLookup.status} · home {teamProfileLookup.teams.home} · away {teamProfileLookup.teams.away}
+                  </div>
+                  <div>
+                    Total shots: home {teamProfileLookup.totalShots.home} · away {teamProfileLookup.totalShots.away}
+                  </div>
+                  <div>
+                    Profile sources contributed: {teamProfileLookup.sourcesContributed.length
+                      ? teamProfileLookup.sourcesContributed.join(", ")
+                      : "No source-backed profile fields contributed."}
+                  </div>
+                  {teamProfileLookup.reason ? <div>{teamProfileLookup.reason}</div> : null}
+                </>
+              ) : null}
             </div>
           </details>
         ) : null}
@@ -1758,8 +1933,15 @@ function Empty() {
   return <p className="text-sm text-slate-500">No markets met these strict thresholds for this fixture.</p>;
 }
 
-function OddsView({ odds, home, away }: { odds: FixtureLite["odds"]; home: string; away: string }) {
-  if (!odds) return null;
+type OddsDisplay = {
+  details?: string | null;
+  overUnder?: number | null;
+  homeML?: number | null;
+  drawML?: number | null;
+  awayML?: number | null;
+};
+
+function OddsView({ odds, home, away }: { odds: OddsDisplay; home: string; away: string }) {
   return (
     <div className="space-y-2 text-sm font-mono">
       {odds.details ? (
@@ -1779,6 +1961,46 @@ function OddsView({ odds, home, away }: { odds: FixtureLite["odds"]; home: strin
         <MlBox label="Draw" ml={odds.drawML} />
         <MlBox label={away} ml={odds.awayML} />
       </div>
+    </div>
+  );
+}
+
+function MultiBookOddsView({
+  quotes,
+  home,
+  away,
+}: {
+  quotes: MatchAllRankingsResponse["multiBookOdds"];
+  home: string;
+  away: string;
+}) {
+  const formatDecimal = (value: number) =>
+    Number.isFinite(value) && value > 1 ? value.toFixed(2) : "—";
+
+  return (
+    <div className="space-y-2">
+      <div className="text-right font-mono text-[9px] uppercase tracking-wide text-slate-500">
+        Decimal odds
+      </div>
+      {quotes.map((quote) => (
+        <div key={quote.bookmaker} className="rounded-md border border-slate-700 p-2">
+          <div className="mb-2 font-mono text-xs font-bold text-slate-200">{quote.bookmaker}</div>
+          <div className="grid grid-cols-3 gap-2 text-center">
+            {[
+              [home, quote.homeOdds],
+              ["Draw", quote.drawOdds],
+              [away, quote.awayOdds],
+            ].map(([label, value]) => (
+              <div key={label} className="rounded border border-slate-700/80 px-1 py-1.5">
+                <div className="truncate font-sans text-[9px] uppercase text-slate-400">{label}</div>
+                <div className="font-mono text-sm font-bold text-slate-100">
+                  {formatDecimal(value as number)}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
     </div>
   );
 }

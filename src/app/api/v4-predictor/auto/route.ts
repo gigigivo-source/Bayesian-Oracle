@@ -184,7 +184,13 @@ async function resolveSlateOdds(
   let fromApi: (MatchOdds | null)[] = fixtures.map(() => null);
   try {
     const rows = await fetchLeagueRealOdds("eng.1", earliestKickoff);
-    if (rows.length > 0) fromApi = toMatchOdds(buildSlatePrices(rows, names));
+    if (rows.length > 0) {
+      const fixtureTargets = names.map((target, index) => ({
+        ...target,
+        kickoffAt: fixtures[index]?.date ?? "",
+      }));
+      fromApi = toMatchOdds(buildSlatePrices(rows, fixtureTargets));
+    }
   } catch (error) {
     console.log(`[v4-predictor] Odds API price lookup failed: ${String(error)}`);
   }

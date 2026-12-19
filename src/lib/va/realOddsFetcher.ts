@@ -42,11 +42,28 @@ import { leagueOddsCache } from "@/db/schema";
 export interface RealBookOdds {
   fixtureHome: string; // normalised home team name
   fixtureAway: string;
+  /** Provider event kickoff in ISO-8601; required to avoid same-team wrong-date matches. */
+  fixtureKickoff: string;
   bookmaker: string; // "Bet365", "Pinnacle", "1xBet", etc
   marketLabel: string; // "h2h" | "totals" | "btts"
   line: number | null;
   selection: string; // "Home" | "Away" | "Draw" | "Over" | "Under" | "Yes" | "No"
   odds: number; // decimal
+}
+
+const FIXTURE_KICKOFF_TOLERANCE_MS = 6 * 60 * 60 * 1000;
+
+/** Same fixture date/time, allowing minor provider schedule drift; invalid dates fail closed. */
+export function fixtureKickoffsMatch(requested: unknown, quoted: unknown): boolean {
+  const timestamp = (value: unknown): number => {
+    if (value instanceof Date) return value.getTime();
+    if (typeof value === "string" || typeof value === "number") return new Date(value).getTime();
+    return Number.NaN;
+  };
+  const requestedMs = timestamp(requested);
+  const quotedMs = timestamp(quoted);
+  return Number.isFinite(requestedMs) && Number.isFinite(quotedMs) &&
+    Math.abs(requestedMs - quotedMs) <= FIXTURE_KICKOFF_TOLERANCE_MS;
 }
 
 const ODDS_API_BASE = (() => {
@@ -180,6 +197,7 @@ interface OddsApiEvent {
   id?: unknown;
   home_team?: unknown;
   away_team?: unknown;
+  commence_time?: unknown;
   bookmakers?: OddsApiBookmaker[];
 }
 
@@ -212,7 +230,10 @@ export function parseLeagueOdds(data: unknown): RealBookOdds[] {
   for (const rawEvent of data as OddsApiEvent[]) {
     const home = str(rawEvent?.home_team);
     const away = str(rawEvent?.away_team);
-    if (!home || !away) continue;
+    const commenceTime = str(rawEvent?.commence_time);
+    const kickoffMs = Date.parse(commenceTime);
+    if (!home || !away || !Number.isFinite(kickoffMs)) continue;
+    const fixtureKickoff = new Date(kickoffMs).toISOString();
 
     for (const book of Array.isArray(rawEvent?.bookmakers) ? rawEvent.bookmakers : []) {
       const bookmaker = str(book?.title) || str(book?.key);
@@ -243,6 +264,7 @@ export function parseLeagueOdds(data: unknown): RealBookOdds[] {
           out.push({
             fixtureHome: home,
             fixtureAway: away,
+            fixtureKickoff,
             bookmaker,
             marketLabel,
             line: marketLabel === "totals" ? num(outcome?.point) : null,
@@ -308,6 +330,8 @@ function isRowShape(row: unknown): row is RealBookOdds {
   return (
     typeof r.fixtureHome === "string" &&
     typeof r.fixtureAway === "string" &&
+    typeof r.fixtureKickoff === "string" &&
+    Number.isFinite(Date.parse(r.fixtureKickoff)) &&
     typeof r.bookmaker === "string" &&
     typeof r.marketLabel === "string" &&
     typeof r.selection === "string" &&
@@ -322,6 +346,7 @@ function parseCachedRows(json: unknown): RealBookOdds[] {
   return json.filter(isRowShape).map((r) => ({
     fixtureHome: r.fixtureHome,
     fixtureAway: r.fixtureAway,
+    fixtureKickoff: new Date(r.fixtureKickoff).toISOString(),
     bookmaker: r.bookmaker,
     marketLabel: r.marketLabel,
     line: typeof r.line === "number" && Number.isFinite(r.line) ? r.line : null,
@@ -579,7 +604,9 @@ function targetOutcome(
 /**
  * Highest-odds selection across all bookmakers for this fixture + engine
  * market + selection, or null when no book prices it (corners, cards, an
- * unavailable line, a league The Odds API does not carry, …).
+ * unavailable line, a league The Odds API does not carry, …). Team names alone
+ * are not fixture identity: the event kickoff must also be within six hours of
+ * the requested kickoff. Missing dates fail closed.
  */
 export function bestPriceFor(
   options: RealBookOdds[],
@@ -587,14 +614,21 @@ export function bestPriceFor(
   fixtureAway: string,
   engineMarket: string,
   engineSelection: string,
+  fixtureKickoff?: Date | string,
 ): { odds: number; bookmaker: string } | null {
   if (!options || options.length === 0) return null;
+  if (!Number.isFinite(fixtureKickoff instanceof Date
+    ? fixtureKickoff.getTime()
+    : typeof fixtureKickoff === "string"
+      ? Date.parse(fixtureKickoff)
+      : Number.NaN)) return null;
 
   const target = targetOutcome(engineMarket, engineSelection, fixtureHome, fixtureAway);
   if (!target) return null;
 
   let best: { odds: number; bookmaker: string } | null = null;
   for (const row of options) {
+    if (!fixtureKickoffsMatch(fixtureKickoff, row.fixtureKickoff)) continue;
     if (!teamNamesMatch(row.fixtureHome, fixtureHome)) continue;
     if (!teamNamesMatch(row.fixtureAway, fixtureAway)) continue;
     if (row.marketLabel !== target.marketLabel) continue;

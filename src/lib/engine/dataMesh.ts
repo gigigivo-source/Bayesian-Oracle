@@ -12,14 +12,20 @@
 //
 // Each source is fail-soft: if one is down/missing, the mesh uses the rest.
 
-import { buildTeamStatProfile, type TeamStatProfile, type StatDistribution } from "./sofascore";
-import { resilientJson } from "./httpClient";
+import {
+  buildTeamStatProfile,
+  type ProfileBuildDiagnostics,
+  type TeamStatProfile,
+  type StatDistribution,
+} from "./sofascore";
+import { resilientJsonWithOutcome } from "./httpClient";
 import { db } from "@/db";
 import { teamProfiles } from "@/db/schema";
 import { eq, desc } from "drizzle-orm";
 
 const ESPN_CORE = "https://sports.core.api.espn.com/v2/sports/soccer";
 const TSDB      = "https://www.thesportsdb.com/api/v1/json/3";
+const PROFILE_REQUEST_BUDGET_MS = 3_000;
 
 function fdKey(): string {
   return process.env.FOOTBALL_DATA_KEY ?? "";
@@ -29,13 +35,22 @@ async function j<T>(
   url: string,
   headers: Record<string, string> = {},
   forceRefresh = false,
+  signal?: AbortSignal,
+  diagnostics?: ProfileBuildDiagnostics,
+  provider = "ESPN Core",
 ): Promise<T | null> {
-  return resilientJson<T>(url, {
+  if (signal?.aborted) return null;
+  const outcome = await resilientJsonWithOutcome<T>(url, {
     headers,
     revalidate: 3600,
     cacheTtlMs: 3600 * 1000,
     forceRefresh,
+    timeoutMs: PROFILE_REQUEST_BUDGET_MS,
+    totalTimeoutMs: PROFILE_REQUEST_BUDGET_MS,
+    ...(signal ? { signal } : {}),
   });
+  if (outcome.kind === "transport-error") diagnostics?.failedProviders.add(provider);
+  return outcome.kind === "response" ? outcome.data : null;
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -77,6 +92,32 @@ export interface MeshProfile extends TeamStatProfile {
   fieldSources:  Partial<Record<MeshProfileField, string[]>>;
 }
 
+const MESH_PROFILE_FIELDS: readonly MeshProfileField[] = [
+  "shots", "sot", "corners", "cards", "fouls", "offsides", "saves",
+  "possession", "passes", "passAccuracy", "crosses", "longBalls",
+  "tackles", "clearances", "interceptions", "blockedShots",
+];
+
+/** Old DB rows without exact per-field provenance are not valid evidence. */
+function hasExactMeshFieldSources(value: unknown): value is MeshProfile {
+  if (!value || typeof value !== "object") return false;
+  const profile = value as Partial<MeshProfile>;
+  if (
+    !Array.isArray(profile.providers) || profile.providers.length === 0 ||
+    !profile.fieldSources || typeof profile.fieldSources !== "object"
+  ) {
+    return false;
+  }
+  return MESH_PROFILE_FIELDS.every((field) => {
+    const distribution = profile[field] as StatDistribution | undefined;
+    if (!distribution || !Number.isFinite(distribution.n) || distribution.n < 0) return false;
+    if (distribution.n === 0) return true;
+    return (profile.fieldSources?.[field] ?? []).some(
+      (source) => typeof source === "string" && source.trim().length > 0,
+    );
+  });
+}
+
 // ─── Provider 2: ESPN Core season per-game aggregates ────────────────────────
 
 interface EspnCoreStats {
@@ -92,13 +133,18 @@ async function espnCoreSeasonStats(
   leagueSlug: string,
   teamId: string,
   forceRefresh = false,
+  signal?: AbortSignal,
+  diagnostics?: ProfileBuildDiagnostics,
 ): Promise<ProviderStat | null> {
   const yr = new Date().getFullYear();
   for (const season of [yr, yr - 1]) {
+    if (signal?.aborted) return null;
     const d = await j<EspnCoreStats>(
       `${ESPN_CORE}/leagues/${leagueSlug}/seasons/${season}/types/1/teams/${teamId}/statistics/0`,
       {},
       forceRefresh,
+      signal,
+      diagnostics,
     );
     const cats = d?.splits?.categories;
     if (!cats) continue;
@@ -133,11 +179,16 @@ interface TsdbTeam {
 async function tsdbResolve(
   teamName: string,
   forceRefresh = false,
+  signal?: AbortSignal,
+  diagnostics?: ProfileBuildDiagnostics,
 ): Promise<{ tsdbId?: string; espnId?: string } | null> {
   const d = await j<TsdbTeam>(
     `${TSDB}/searchteams.php?t=${encodeURIComponent(teamName)}`,
     {},
     forceRefresh,
+    signal,
+    diagnostics,
+    "TheSportsDB",
   );
   const t = d?.teams?.[0];
   if (!t) return null;
@@ -172,21 +223,42 @@ export async function buildMeshProfile(
   leagueSlug: string,
   beforeDate?: string,
   forceRefresh = false,
+  signal?: AbortSignal,
+  diagnostics?: ProfileBuildDiagnostics,
 ): Promise<MeshProfile | null> {
-  // Provider 1: ESPN per-match boxscore distributions (primary).
-  const base = await buildTeamStatProfile(teamName, leagueSlug, beforeDate, forceRefresh).catch(() => null);
+  if (signal?.aborted) return null;
 
-  // TheSportsDB may resolve an ESPN team ID, but it does not supply numeric
-  // profile statistics on this path and is not reported as a data contributor.
-  const ids = await tsdbResolve(teamName, forceRefresh).catch(() => null);
+  // Provider 1: ESPN per-match boxscore distributions (primary). Soft-fail
+  // errors are recorded separately from a successful empty response so the
+  // caller cannot mistake an outage for exhausted profile data.
+  const base = await buildTeamStatProfile(
+    teamName, leagueSlug, beforeDate, forceRefresh, signal, diagnostics,
+  ).catch(() => {
+    diagnostics?.failedProviders.add("ESPN");
+    return null;
+  });
+  if (signal?.aborted) return null;
+
+  // TheSportsDB is only an identity aid. Skip it when ESPN already resolved an
+  // ID; it has no numeric contribution to this profile.
+  const ids = base?.teamId
+    ? null
+    : await tsdbResolve(teamName, forceRefresh, signal, diagnostics).catch(() => {
+      diagnostics?.failedProviders.add("TheSportsDB");
+      return null;
+    });
 
   // Provider 2: ESPN Core season aggregates (second independent ESPN signal).
   const espnId = base?.teamId ?? ids?.espnId;
   let core: ProviderStat | null = null;
   // Current season aggregates cannot be reconstructed as of a past cutoff.
-  if (espnId && beforeDate === undefined) {
-    core = await espnCoreSeasonStats(leagueSlug, espnId, forceRefresh).catch(() => null);
+  if (espnId && beforeDate === undefined && !signal?.aborted) {
+    core = await espnCoreSeasonStats(leagueSlug, espnId, forceRefresh, signal, diagnostics).catch(() => {
+      diagnostics?.failedProviders.add("ESPN Core");
+      return null;
+    });
   }
+  if (signal?.aborted) return null;
 
   if (!base && !core) return null;
 
@@ -216,12 +288,7 @@ export async function buildMeshProfile(
     : start;
 
   const fieldSources: MeshProfile["fieldSources"] = {};
-  const baseFields: MeshProfileField[] = [
-    "shots", "sot", "corners", "cards", "fouls", "offsides", "saves",
-    "possession", "passes", "passAccuracy", "crosses", "longBalls",
-    "tackles", "clearances", "interceptions", "blockedShots",
-  ];
-  for (const field of baseFields) {
+  for (const field of MESH_PROFILE_FIELDS) {
     if ((base?.[field].n ?? 0) > 0) fieldSources[field] = ["ESPN Boxscore"];
   }
   if (core) {
@@ -246,31 +313,84 @@ export async function buildMeshProfile(
 
 const PROFILE_TTL_MS = 6 * 60 * 60 * 1000;
 
+export type MeshProfileLookupStatus = "available" | "exhausted" | "deferred";
+
+export interface MeshProfileLookupResult {
+  profile: MeshProfile | null;
+  status: MeshProfileLookupStatus;
+  reason: string | null;
+  failedProviders: string[];
+}
+
+function profileLookupResult(
+  profile: MeshProfile | null,
+  diagnostics: ProfileBuildDiagnostics,
+  signal?: AbortSignal,
+): MeshProfileLookupResult {
+  const failedProviders = [...diagnostics.failedProviders];
+  if (profile) {
+    return {
+      profile,
+      status: "available",
+      reason: failedProviders.length > 0
+        ? `Profile provider request(s) failed (${failedProviders.join(", ")}); some profile fields may be incomplete.`
+        : null,
+      failedProviders,
+    };
+  }
+  if (signal?.aborted) {
+    return {
+      profile: null,
+      status: "deferred",
+      reason: "Team profile lookup was cancelled before eligible providers were exhausted.",
+      failedProviders,
+    };
+  }
+  if (failedProviders.length > 0) {
+    return {
+      profile: null,
+      status: "deferred",
+      reason:
+        `Profile provider request(s) failed (${failedProviders.join(", ")}); ` +
+        "source exhaustion could not be verified.",
+      failedProviders,
+    };
+  }
+  return {
+    profile: null,
+    status: "exhausted",
+    reason: "Eligible profile providers completed without source-backed data.",
+    failedProviders,
+  };
+}
+
 /**
- * Cached wrapper around buildMeshProfile.
- * Reads from DB when a fresh profile exists within TTL,
- * otherwise fetches from providers and persists it.
- * Fail-soft: any DB error falls back to a direct fetch.
+ * Cached wrapper around buildMeshProfile with explicit lifecycle provenance.
+ * Reads from DB when a fresh profile exists within TTL, otherwise fetches from
+ * providers and persists it. Database-cache failures remain fail-soft and do
+ * not imply that source-backed profile providers were exhausted.
  */
-export async function getCachedMeshProfile(
+export async function getCachedMeshProfileWithStatus(
   teamName:   string,
   leagueSlug: string,
   beforeDate?: string,
   forceRefresh = false,
-): Promise<MeshProfile | null> {
-  // The persistent profile cache is optional. Without DATABASE_URL the old
-  // module-level connection throw made this whole module fail to load; keep the
-  // same fail-soft behaviour now that `@/db` is lazy, instead of starting a
-  // provider-network walk that has nowhere to cache its result.
-  if (!process.env.DATABASE_URL) return null;
+  signal?: AbortSignal,
+): Promise<MeshProfileLookupResult> {
+  const diagnostics: ProfileBuildDiagnostics = { failedProviders: new Set() };
+  if (signal?.aborted) return profileLookupResult(null, diagnostics, signal);
+  if (beforeDate !== undefined) {
+    const profile = await buildMeshProfile(
+      teamName, leagueSlug, beforeDate, forceRefresh, signal, diagnostics,
+    );
+    return profileLookupResult(profile, diagnostics, signal);
+  }
 
-  // Current cache entries are not point-in-time snapshots. Never read or
-  // overwrite them for a cutoff request.
-  if (beforeDate !== undefined) return buildMeshProfile(teamName, leagueSlug, beforeDate, forceRefresh);
   const key = `${leagueSlug}|${teamName}`.toLowerCase().trim();
+  const canUsePersistentCache = Boolean(process.env.DATABASE_URL?.trim());
 
   // 1. Try cache unless the caller explicitly requested fresh provider data.
-  if (!forceRefresh) {
+  if (canUsePersistentCache && !forceRefresh) {
     try {
       const rows = await db
         .select()
@@ -279,17 +399,28 @@ export async function getCachedMeshProfile(
         .orderBy(desc(teamProfiles.updatedAt))
         .limit(1);
       const row = rows[0];
-      if (row && Date.now() - new Date(row.updatedAt).getTime() < PROFILE_TTL_MS) {
-        return row.profile as MeshProfile;
+      if (
+        row &&
+        Date.now() - new Date(row.updatedAt).getTime() < PROFILE_TTL_MS &&
+        hasExactMeshFieldSources(row.profile)
+      ) {
+        return profileLookupResult(row.profile, diagnostics, signal);
       }
     } catch {
       // ignore cache read failure → fetch fresh
     }
   }
 
-  // 2. Fetch fresh from the provider mesh.
-  const fresh = await buildMeshProfile(teamName, leagueSlug, undefined, forceRefresh);
-  if (!fresh) return null;
+  // 2. Fetch fresh from the provider mesh even when persistent caching is not
+  // configured. The caller applies its own response budget; a source must not
+  // be silently disabled just because the optional cache is unavailable.
+  if (signal?.aborted) return profileLookupResult(null, diagnostics, signal);
+  const fresh = await buildMeshProfile(
+    teamName, leagueSlug, undefined, forceRefresh, signal, diagnostics,
+  );
+  if (!fresh || !canUsePersistentCache || signal?.aborted) {
+    return profileLookupResult(fresh, diagnostics, signal);
+  }
 
   // 3. Persist — best-effort upsert by team key.
   try {
@@ -313,7 +444,21 @@ export async function getCachedMeshProfile(
     // persistence is optional — return the fresh profile regardless
   }
 
-  return fresh;
+  return profileLookupResult(fresh, diagnostics, signal);
+}
+
+/** Backwards-compatible profile-only API for consumers that do not render lifecycle status. */
+export async function getCachedMeshProfile(
+  teamName:   string,
+  leagueSlug: string,
+  beforeDate?: string,
+  forceRefresh = false,
+  signal?: AbortSignal,
+): Promise<MeshProfile | null> {
+  const result = await getCachedMeshProfileWithStatus(
+    teamName, leagueSlug, beforeDate, forceRefresh, signal,
+  );
+  return result.profile;
 }
 
 // Suppress unused import — fdKey is reserved for Provider 3 (football-data.org)

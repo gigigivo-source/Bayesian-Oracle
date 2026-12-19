@@ -21,6 +21,10 @@ const nextConfig: NextConfig = {
       { protocol: "https", hostname: "a2.espncdn.com" },
       { protocol: "https", hostname: "a3.espncdn.com" },
       { protocol: "https", hostname: "a4.espncdn.com" },
+      // External crest sources used by the fixture resolver.
+      { protocol: "https", hostname: "r2.thesportsdb.com", pathname: "/**" },
+      { protocol: "https", hostname: "www.thesportsdb.com", pathname: "/images/**" },
+      { protocol: "https", hostname: "media.api-sports.io", pathname: "/**" },
     ],
   },
 };

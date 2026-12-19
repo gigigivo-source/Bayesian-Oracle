@@ -494,7 +494,7 @@ async function resolveMatchOdds(
     [] as RealBookOdds[],
     () => console.warn(`[Arbitrage] ${formatMatch(fx)}: The Odds API request timed out`),
   );
-  for (const price of pricesForFixture(oddsRows, fx.home.name, fx.away.name)) {
+  for (const price of pricesForFixture(oddsRows, fx.home.name, fx.away.name, fx.date)) {
     books.push({
       name: price.bookmaker,
       odds: { home: price.home, draw: price.draw, away: price.away },

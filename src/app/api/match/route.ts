@@ -15,6 +15,7 @@ import { canCapturePreMatchForecast } from "@/lib/performance/provenance";
 import { captureRankingForecast } from "@/lib/performance/forecastCapture";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { LEAGUE_MAP } from "@/lib/leagues";
+import { canonicalLeagueSlug } from "@/lib/leaguePriority";
 import { fetchTheOddsApiBookPrices } from "@/lib/theOddsApiMarket";
 import type { MarketBookPrice } from "@/lib/market-odds";
 import { withoutUnsupportedDoubleChance } from "@/lib/engine/unsupportedMarkets";
@@ -26,8 +27,36 @@ import type { DeepStatsVector } from "@/lib/engine/types";
 import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
 
 export const dynamic = "force-dynamic";
+// The canonical source walk may include 10s pre-match history adapters and
+// their preceding waves; allow the route to finish within its explicit 20s
+// stats budget instead of the platform's shorter default request window.
+export const maxDuration = 60;
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
+const ESPN_DIRECT_REQUEST_TIMEOUT_MS = 8_000;
+
+/**
+ * Timed JSON fetch for the route's ESPN enrichment calls. Keep caller-provided
+ * Next.js fetch options (notably `next.revalidate`) intact while the AbortSignal
+ * bounds both response headers and body parsing. The shared no-store helper is
+ * intentionally not used here because these two requests rely on Next's cache.
+ */
+async function fetchEspnJsonWithTimeout<T>(
+  url: string,
+  init: RequestInit & { next?: { revalidate?: number } },
+): Promise<T | null> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), ESPN_DIRECT_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    if (!response.ok) return null;
+    return await response.json() as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 function decimalToAmericanOdds(decimal: number): number {
   return decimal >= 2
@@ -88,11 +117,11 @@ async function fetchBoxscore(
   eventId: string,
 ): Promise<Record<string, number> | null> {
   try {
-    const res = await fetch(`${ESPN_BASE}/${slug}/summary?event=${eventId}`, {
-      next: { revalidate: 300 },
-    });
-    if (!res.ok) return null;
-    const data = await res.json() as EspnBoxscoreResponse;
+    const data = await fetchEspnJsonWithTimeout<EspnBoxscoreResponse>(
+      `${ESPN_BASE}/${slug}/summary?event=${eventId}`,
+      { next: { revalidate: 300 } },
+    );
+    if (!data) return null;
     const teams = data.boxscore?.teams;
     if (!teams || teams.length < 2) return null;
 
@@ -164,39 +193,50 @@ type EngineResult = Awaited<ReturnType<typeof runEngineFromRealWithProfiles>>;
 type MatchSummaryLite = Awaited<ReturnType<typeof fetchSummary>>;
 
 /**
- * Run the engine for a single ranking mode. Sets RANKING_MODE for the duration
- * of the call so the selector picks up the requested mode via
- * `resolveRankingMode`. The env var is restored in a `finally` block.
+ * Run the engine with a request-scoped ranking mode. Never mutate
+ * process.env.RANKING_MODE: concurrent requests share one Node process, while
+ * the selector already accepts the mode explicitly through SelectOptions.
  */
-async function runEngineForMode(
+function runEngineForMode(
   fixture: FixtureLite,
   summary: MatchSummaryLite,
   liveStats: Record<string, number> | null,
   rankingMode: RankingMode,
   inputs: RealEngineInputs,
 ): Promise<EngineResult> {
-  const prevRankingEnv = process.env.RANKING_MODE;
-  process.env.RANKING_MODE = rankingMode;
-  try {
-    return await runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode, undefined, inputs);
-  } finally {
-    if (prevRankingEnv === undefined) delete process.env.RANKING_MODE;
-    else process.env.RANKING_MODE = prevRankingEnv;
-  }
+  return runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode, undefined, inputs);
 }
 
 function withholdModelOnlyPicks(prediction: EngineResult): EngineResult {
-  if (prediction.deepStats?.provenance?.hasUsableEvidence) return prediction;
-  const reason = prediction.deepStats?.provenance?.reason ??
+  const provenance = prediction.deepStats?.provenance;
+  // Advanced-source evidence is the only gate for betting-qualified Top Picks.
+  // A pending lookup may coexist with qualified evidence; keep those picks, but
+  // leave overall status pending. Partial evidence gets a separate rank-only
+  // display and is never passed through the Top Pick tiers.
+  if (provenance?.hasUsableEvidence && provenance.advancedEvidence.qualified) return prediction;
+
+  const reason = provenance?.reason ??
     "No usable source-backed inputs were available; model-only picks are withheld.";
+  const rankOnlyMarkets = provenance?.hasUsableEvidence
+    ? prediction.rankOnlyMarkets?.length
+      ? prediction.rankOnlyMarkets
+      : prediction.top10.length > 0
+        ? prediction.top10
+        : [...prediction.markets]
+            .filter((market) => !market.rejected && Number.isFinite(market.hitRate))
+            .sort((a, b) => b.hitRate - a.hitRate || a.name.localeCompare(b.name))
+            .slice(0, 10)
+    : [];
   return {
     ...prediction,
+    lambdas: provenance?.status === "pending" || !provenance?.hasUsableEvidence ? {} : prediction.lambdas,
     scoreGrid: undefined,
     markets: [],
     top1: [],
     top3: [],
     top5: [],
     top10: [],
+    rankOnlyMarkets,
     safeMode: [],
     ultraSafe: [],
     rejected: [],
@@ -220,8 +260,14 @@ async function persistAndEvaluate(
   valueBets: ValueBet[] = [],
   allowPreMatchCapture = false,
 ): Promise<{ boxscore: Record<string, number> | null; forecastSnapshotId: number | null }> {
-  // Never persist or settle a model-only ranking as if it were a sourced pick.
-  if (!prediction.deepStats?.provenance?.hasUsableEvidence) {
+  // Persist/evaluate only a betting-qualified result with a settled lookup.
+  // Rank-Only candidates are informational and never become tracked Top Picks.
+  const provenance = prediction.deepStats?.provenance;
+  if (
+    !provenance?.hasUsableEvidence ||
+    !provenance.advancedEvidence.qualified ||
+    provenance.status === "pending"
+  ) {
     return { boxscore: null, forecastSnapshotId: null };
   }
   // Finished requests still evaluate the displayed prediction, but must never
@@ -344,6 +390,7 @@ async function persistAndEvaluate(
 async function enrichBookmakerOdds(
   fixture: FixtureLite,
   summary: MatchSummaryLite,
+  espnLeagueSlug = fixture.leagueSlug,
 ): Promise<{
   bookOdds: BookmakerOdds | null;
   multiBookOdds: Array<{ bookmaker: string; homeOdds: number; drawOdds: number; awayOdds: number }>;
@@ -365,36 +412,33 @@ async function enrichBookmakerOdds(
 
   // ── Bookmaker odds — layer 2: ESPN pickcenter (richer, line history) ─────────
   try {
-    const summaryRes = await fetch(
-      `${ESPN_BASE}/${fixture.leagueSlug}/summary?event=${fixture.id}`,
+    const raw = await fetchEspnJsonWithTimeout<EspnSummaryWithPickcenter>(
+      `${ESPN_BASE}/${espnLeagueSlug}/summary?event=${fixture.id}`,
       { next: { revalidate: 300 } },
     );
-    if (summaryRes.ok) {
-      const raw = await summaryRes.json() as EspnSummaryWithPickcenter;
-      const pc  = raw.pickcenter?.[0];
-      const provider = pc?.provider?.name?.trim() ?? "";
-      if (pc && commonBookmakerName([provider]) !== null) {
-        const sameBook = commonBookmakerName([bookOdds?.provider, provider]) !== null;
-        bookOdds = {
-          provider,
-          // Only fill missing pickcenter fields from the summary when both
-          // payloads identify the same bookmaker; never splice books.
-          homeML:         pc.moneyline?.home?.close?.odds  ?? (sameBook ? bookOdds?.homeML : undefined),
-          drawML:         pc.moneyline?.draw?.close?.odds  ?? (sameBook ? bookOdds?.drawML : undefined),
-          awayML:         pc.moneyline?.away?.close?.odds  ?? (sameBook ? bookOdds?.awayML : undefined),
-          overUnder:      pc.overUnder                     ?? (sameBook ? bookOdds?.overUnder : undefined),
-          overOdds:       pc.total?.over?.close?.odds,
-          underOdds:      pc.total?.under?.close?.odds,
-          openHomeML:     pc.moneyline?.home?.open?.odds,
-          openDrawML:     pc.moneyline?.draw?.open?.odds,
-          openAwayML:     pc.moneyline?.away?.open?.odds,
-          openOverOdds:   pc.total?.over?.open?.odds,
-          openUnderOdds:  pc.total?.under?.open?.odds,
-          spreadHome:     pc.pointSpread?.home?.close?.odds,
-          spreadAway:     pc.pointSpread?.away?.close?.odds,
-          spreadLine:     pc.pointSpread?.home?.close?.line,
-        };
-      }
+    const pc  = raw?.pickcenter?.[0];
+    const provider = pc?.provider?.name?.trim() ?? "";
+    if (pc && commonBookmakerName([provider]) !== null) {
+      const sameBook = commonBookmakerName([bookOdds?.provider, provider]) !== null;
+      bookOdds = {
+        provider,
+        // Only fill missing pickcenter fields from the summary when both
+        // payloads identify the same bookmaker; never splice books.
+        homeML:         pc.moneyline?.home?.close?.odds  ?? (sameBook ? bookOdds?.homeML : undefined),
+        drawML:         pc.moneyline?.draw?.close?.odds  ?? (sameBook ? bookOdds?.drawML : undefined),
+        awayML:         pc.moneyline?.away?.close?.odds  ?? (sameBook ? bookOdds?.awayML : undefined),
+        overUnder:      pc.overUnder                     ?? (sameBook ? bookOdds?.overUnder : undefined),
+        overOdds:       pc.total?.over?.close?.odds,
+        underOdds:      pc.total?.under?.close?.odds,
+        openHomeML:     pc.moneyline?.home?.open?.odds,
+        openDrawML:     pc.moneyline?.draw?.open?.odds,
+        openAwayML:     pc.moneyline?.away?.open?.odds,
+        openOverOdds:   pc.total?.over?.open?.odds,
+        openUnderOdds:  pc.total?.under?.open?.odds,
+        spreadHome:     pc.pointSpread?.home?.close?.odds,
+        spreadAway:     pc.pointSpread?.away?.close?.odds,
+        spreadLine:     pc.pointSpread?.home?.close?.line,
+      };
     }
   } catch {
     // keep whatever named bookmaker odds we already have
@@ -895,9 +939,9 @@ function enrichPredictionWithMonteCarlo(
   const dataQuality: PredictionDataQuality = provenance?.dataQuality ??
     (prediction.match?.fallbackMode === true || completeness < 45 ? "Synthetic" : "Mixed");
 
-  // No source-backed evidence means no numerical forecast is exposed. The
-  // response carries an explicit N/A/pending status via deepStats.provenance.
-  if (!provenance?.hasUsableEvidence) {
+  // Model-only or still-pending evidence means no numerical forecast is exposed.
+  // The response carries an explicit N/A/pending status via deepStats.provenance.
+  if (!provenance?.hasUsableEvidence || provenance.status === "pending") {
     return { ...prediction, dataQuality, top10Criteria };
   }
 
@@ -1002,38 +1046,48 @@ async function handlePost(req: Request): Promise<Response> {
   if (!fixture?.id || !fixture?.leagueSlug || !fixture?.home || !fixture?.away) {
     return Response.json({ error: "Missing fixture data." }, { status: 400 });
   }
-  // Fixtures discovered through ESPN's comprehensive global scoreboard carry
-  // the special `all` slug. ESPN supports it for summary/boxscore requests, so
-  // accept it even though it is not a browsable league in our local catalog.
+  // Oracle Search discovers fixtures through ESPN's global `all` scoreboard.
+  // Keep that slug for ESPN event-summary/boxscore lookups, but use the known
+  // competition slug for source coverage, model anchors, and bookmaker markets.
+  const espnLeagueSlug = fixture.leagueSlug;
+  if (fixture.leagueSlug === "all" && fixture.competitionSlug) {
+    const competitionSlug = canonicalLeagueSlug(fixture.competitionSlug);
+    if (LEAGUE_MAP[competitionSlug]) fixture = { ...fixture, leagueSlug: competitionSlug };
+  }
+  const sourceLeagueSlug = fixture.leagueSlug;
+
+  // Fixtures with an unresolved `all` slug are still valid ESPN events; retain
+  // the existing ESPN fallback rather than rejecting a match we can identify.
   if (fixture.leagueSlug !== "all" && !LEAGUE_MAP[fixture.leagueSlug]) {
     return Response.json({ error: "Unknown league." }, { status: 400 });
   }
 
   // The request fixture is client-supplied, so do not trust its `state` for
   // performance provenance. A pre-match snapshot is eligible only when ESPN's
-  // own scoreboard confirms the same event is still upcoming.
+  // own global/league scoreboard confirms the same event is still upcoming.
   let allowPreMatchCapture = false;
   if (canCapturePreMatchForecast(fixture.state, fixture.date)) {
     const day = fixture.date.slice(0, 10).replace(/-/g, "");
-    const scheduled = await fetchScoreboard(fixture.leagueSlug, day);
-    const canonicalFixture = scheduled.find((candidate) => candidate.id === fixture.id);
-    if (canonicalFixture) {
-      fixture = canonicalFixture;
+    const scheduled = await fetchScoreboard(espnLeagueSlug, day);
+    const scheduledFixture = scheduled.find((candidate) => candidate.id === fixture.id);
+    if (scheduledFixture) {
+      fixture = { ...scheduledFixture, leagueSlug: sourceLeagueSlug };
       allowPreMatchCapture = canCapturePreMatchForecast(fixture.state, fixture.date);
     }
   }
 
-  const summary = await fetchSummary(fixture.leagueSlug, fixture.id);
+  const summary = await fetchSummary(espnLeagueSlug, fixture.id);
 
   // For LIVE matches, fetch current in-play stats so the engine can calibrate
-  // against live reality
+  // against live reality.
   let liveStats: Record<string, number> | null = null;
   if (fixture.state === "in") {
-    liveStats = await fetchBoxscore(fixture.leagueSlug, fixture.id);
+    liveStats = await fetchBoxscore(espnLeagueSlug, fixture.id);
   }
 
-  // Bookmaker odds are ranking-independent — fetched once and shared.
-  const { bookOdds, multiBookOdds } = await enrichBookmakerOdds(fixture, summary);
+  // Bookmaker odds are ranking-independent — fetched once and shared. ESPN
+  // keeps the global slug; the Odds API receives the canonical competition.
+  const { bookOdds, multiBookOdds } = await enrichBookmakerOdds(fixture, summary, espnLeagueSlug);
 
   // ── Run the engine for one (single mode) or four (all) ranking modes ────────
   const modes: RankingMode[] = isAll ? ['A', 'B', 'C', 'D'] : [rankingMode];

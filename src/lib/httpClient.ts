@@ -9,14 +9,20 @@
 //     duplicate bursts and stop failure-retry storms from repeating
 
 const MAX_CONCURRENT = Number(process.env.HTTP_MAX_CONCURRENT ?? 12);
+const MAX_EXTERNAL_CALL_MS = 3_000;
 
-// Hard ceiling on a single network attempt. Without this a hung upstream holds
-// a concurrency slot forever and starves every other request in the process.
-const ATTEMPT_TIMEOUT_MS = Number(process.env.HTTP_TIMEOUT_MS ?? 6000);
+function configuredTimeoutMs(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw ?? fallback);
+  return Number.isFinite(parsed)
+    ? Math.max(1, Math.min(parsed, MAX_EXTERNAL_CALL_MS))
+    : fallback;
+}
 
-// Ceiling on the whole call (all attempts + backoff). Guarantees a caller that
-// fans out N requests can bound its own latency.
-const TOTAL_TIMEOUT_MS = Number(process.env.HTTP_TOTAL_TIMEOUT_MS ?? 12000);
+// Hard ceilings on one external call and on each attempt. Environment values
+// may lower these budgets for a deployment, but cannot raise the Constitution's
+// 3-second maximum.
+const ATTEMPT_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_TIMEOUT_MS, MAX_EXTERNAL_CALL_MS);
+const TOTAL_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_TOTAL_TIMEOUT_MS, MAX_EXTERNAL_CALL_MS);
 
 // ─── Hard per-request ceiling (THIS is the enforcement) ──────────────────────
 //
@@ -34,10 +40,9 @@ const TOTAL_TIMEOUT_MS = Number(process.env.HTTP_TOTAL_TIMEOUT_MS ?? 12000);
 //      as a FAILURE and discarded, so it trips the breaker instead of being
 //      treated as a win.
 //
-// 3000ms: past that a mobile user has noticed. Callers may pass a lower
-// timeoutMs; raising it above the ceiling requires an explicit number, which
-// keeps the exception visible in review instead of buried in a default.
-const HARD_REQUEST_TIMEOUT_MS = Number(process.env.HTTP_HARD_TIMEOUT_MS ?? 3000);
+// 3000ms: past that a mobile user has noticed. Callers and environment
+// settings may lower the cap, but no configuration can raise it.
+const HARD_REQUEST_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_HARD_TIMEOUT_MS, MAX_EXTERNAL_CALL_MS);
 
 /**
  * The timeout actually applied to one fetch attempt.
@@ -52,21 +57,26 @@ function backoffFor(attempt: number): number {
 
 function attemptTimeoutMs(opts: FetchOpts, deadline: number): number {
   const remaining = deadline - Date.now();
-  const requested = opts.timeoutMs !== undefined ? opts.timeoutMs : HARD_REQUEST_TIMEOUT_MS;
+  const requested = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs! : ATTEMPT_TIMEOUT_MS;
   const bounded = Math.min(requested, HARD_REQUEST_TIMEOUT_MS, remaining);
   return Math.max(1, bounded);
 }
 
 let inFlight = 0;
-const queue: Array<() => void> = [];
+interface QueueWaiter {
+  resolve: (acquired: boolean) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+}
+const queue: QueueWaiter[] = [];
 
 // ─── Host circuit breaker ────────────────────────────────────────────────────
 //
 // Why this exists.
-// A blocked or dead host (site.api.espn.com from a restricted network) makes
-// every request to it run the full retry ladder: 3 attempts x 6s + backoff,
-// capped at TOTAL_TIMEOUT_MS = 12s. Nothing remembered that the host was dead,
-// so a feed that fans out over a catalogue paid that 12s over and over.
+// A blocked or dead host (site.api.espn.com from a restricted network) used to
+// make every request run its full retry ladder before the caller could move on.
+// The bounded call deadline now caps that wait, while the breaker remembers a
+// host that has failed twice so later requests can fail soft immediately.
 // Measured cold on the fixture sweep: UEFA block 29.6s, discovery 8.3s,
 // fallbacks 8.6s — ~47s, almost all of it waiting on a host that never answered.
 //
@@ -75,7 +85,7 @@ const queue: Array<() => void> = [];
 // One success closes it again. This is a *transport* breaker only — an HTTP
 // 404/500 is a live host answering and never trips it, so a genuinely empty
 // competition is still fetched properly.
-const HOST_FAILURE_THRESHOLD = Number(process.env.HTTP_HOST_FAILURE_THRESHOLD ?? 2);
+const HOST_FAILURE_THRESHOLD = 2;
 const HOST_OPEN_MS = Number(process.env.HTTP_HOST_OPEN_MS ?? 60_000);
 
 // ─── Latency budget (slow != dead) ───────────────────────────────────────────
@@ -116,6 +126,15 @@ function recordLatency(host: string, ms: number): void {
         `[http] ${host} is alive but slow (median ${Math.round(median)}ms > ${LATENCY_BUDGET_MS}ms budget) — skipping it for ${Math.round(HOST_OPEN_MS / 1000)}s`,
       );
     }
+  }
+
+  // A caller that explicitly probes a host during its cooldown has fresh
+  // evidence. One response back inside budget is enough to close the slow
+  // circuit; a successful but still-slow response continues to honor it.
+  if (ms <= LATENCY_BUDGET_MS && entry.slowUntil > Date.now()) {
+    entry.slowUntil = 0;
+    entry.samples = [];
+    console.info(`[http] ${host} answered within the latency budget — slow circuit closed`);
   }
   hostLatency.set(host, entry);
 }
@@ -226,31 +245,71 @@ export function resetHostBreakers(): void {
   hostLatency.clear();
 }
 
-function acquire(): Promise<void> {
+function acquire(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
   if (inFlight < MAX_CONCURRENT) {
     inFlight++;
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
-  return new Promise((resolve) => queue.push(resolve));
+  return new Promise((resolve) => {
+    const waiter: QueueWaiter = { resolve, signal };
+    queue.push(waiter);
+    if (signal) {
+      waiter.onAbort = () => {
+        const index = queue.indexOf(waiter);
+        if (index < 0) return;
+        queue.splice(index, 1);
+        if (waiter.onAbort) signal.removeEventListener("abort", waiter.onAbort);
+        resolve(false);
+      };
+      signal.addEventListener("abort", waiter.onAbort, { once: true });
+      if (signal.aborted) waiter.onAbort();
+    }
+  });
 }
 
 function release(): void {
   inFlight--;
-  const next = queue.shift();
-  if (next) {
+  while (queue.length > 0) {
+    const next = queue.shift()!;
+    if (next.signal && next.onAbort) {
+      next.signal.removeEventListener("abort", next.onAbort);
+    }
+    if (next.signal?.aborted) {
+      next.resolve(false);
+      continue;
+    }
     inFlight++;
-    next();
+    next.resolve(true);
+    break;
   }
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (completed: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(completed);
+    };
+    const onAbort = () => finish(false);
+    timer = setTimeout(() => finish(true), ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) finish(false);
+  });
+}
 
 // Short in-memory cache (per server instance) — dedupes identical GETs in a burst.
 interface CacheEntry {
   at:   number;
   data: unknown;
-  /** Failures are cached too, for a shorter window, to avoid retry storms. */
-  ok:   boolean;
+  /** Whether the provider returned a successful JSON response (including JSON null). */
+  kind: "response" | "transport-error" | "http-error";
 }
 const memCache = new Map<string, CacheEntry>();
 const MEM_TTL_MS = 60 * 1000; // 60 s for successful responses
@@ -267,8 +326,11 @@ const NEG_TTL_MS = Number(process.env.HTTP_NEGATIVE_TTL_MS ?? 5_000);
 
 // Single-flight: identical concurrent GETs share one network round trip.
 const inFlightByUrl = new Map<string, Promise<unknown>>();
+// Signal-bound callers only share work when they share the exact cancellation
+// scope; aborting one request must not cancel an unrelated caller's flight.
+const inFlightBySignal = new WeakMap<AbortSignal, Map<string, Promise<unknown>>>();
 
-interface FetchOpts {
+export interface ResilientJsonOptions {
   headers?:       Record<string, string>;
   revalidate?:    number;
   retries?:       number;
@@ -277,15 +339,33 @@ interface FetchOpts {
   forceRefresh?:  boolean;
   /** Per-attempt network timeout override (ms). */
   timeoutMs?:     number;
-  /** Whole-call timeout override (ms). */
+  /** Whole-call timeout override (ms), capped by the repository-wide 3-second limit. */
   totalTimeoutMs?: number;
+  /** Cancel this caller's request without cancelling unrelated shared requests. */
+  signal?: AbortSignal;
+  /** Make an explicit recovery attempt even while either host breaker is open. */
+  bypassHostBreaker?: boolean;
 }
+
+type FetchOpts = ResilientJsonOptions;
+
+/**
+ * Result of a resilient JSON request. A successful JSON `null` is a response,
+ * not a transport failure; callers that need exhaustion provenance can keep
+ * those cases distinct instead of treating every soft-fail null as no-data.
+ */
+export type ResilientJsonOutcome<T> =
+  | { kind: "response"; data: T | null }
+  | { kind: "transport-error"; data: null }
+  | { kind: "http-error"; data: null }
+  | { kind: "cancelled"; data: null };
 
 function pruneCache(): void {
   if (memCache.size <= 500) return;
   const now = Date.now();
   for (const [k, v] of memCache) {
-    if (now - v.at > (v.ok ? MEM_TTL_MS : NEG_TTL_MS)) memCache.delete(k);
+    const ttl = v.kind === "response" ? MEM_TTL_MS : NEG_TTL_MS;
+    if (now - v.at > ttl) memCache.delete(k);
   }
   // Still oversized (lots of fresh entries) — drop oldest insertions.
   if (memCache.size > 500) {
@@ -298,46 +378,58 @@ function pruneCache(): void {
   }
 }
 
-async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null> {
-  const retries  = opts.retries ?? 2;
-  const totalMs  = opts.totalTimeoutMs ?? TOTAL_TIMEOUT_MS;
+async function performRequest<T>(url: string, opts: FetchOpts): Promise<ResilientJsonOutcome<T>> {
+  const retries = Math.max(0, Math.floor(opts.retries ?? 2));
+  const totalMs = configuredTimeoutMs(opts.totalTimeoutMs?.toString(), TOTAL_TIMEOUT_MS);
   const deadline = Date.now() + totalMs;
-  const host     = hostOf(url);
+  const host = hostOf(url);
 
-  // Short-circuit a host that is already known dead or known too slow.
-  // Returning null is exactly what a failed request returns, so every caller's
-  // `.catch(() => [])` path keeps working — it just no longer costs 3 seconds
-  // to find out. This is the breaker doing its job on the request path.
-  if (hostIsOpen(host) || slowHostIsOpen(host)) return null;
+  if (opts.signal?.aborted) return { kind: "cancelled", data: null };
+  // A breaker-open host is not exhausted. It was skipped because prior
+  // transport failures made it temporarily ineligible.
+  if (!opts.bypassHostBreaker && (hostIsOpen(host) || slowHostIsOpen(host))) {
+    return { kind: "transport-error", data: null };
+  }
 
-  // A timeout earns exactly ONE retry; anything else earns the caller's budget.
-  // `attempts` therefore has to be MAX_ATTEMPTS, not `retries` — bounding the
-  // loop by `retries` was the bug that made retries=0 mean "one attempt, no
-  // retry, and the bookkeeping below unreachable".
+  // Start the whole-call timer before waiting for a concurrency slot, so queue
+  // time and retry backoff cannot silently exceed the external-call budget.
+  const callController = new AbortController();
+  const abortFromCaller = () => callController.abort(opts.signal?.reason);
+  opts.signal?.addEventListener("abort", abortFromCaller, { once: true });
+  if (opts.signal?.aborted) abortFromCaller();
+  const callTimeoutId = setTimeout(() => callController.abort(), totalMs);
+  const requestSignal = callController.signal;
+  const clearCallDeadline = () => {
+    clearTimeout(callTimeoutId);
+    opts.signal?.removeEventListener("abort", abortFromCaller);
+  };
+
   const maxAttempts = retries + 1;
+  const acquired = await acquire(requestSignal);
+  if (!acquired) {
+    if (opts.signal?.aborted) {
+      clearCallDeadline();
+      return { kind: "cancelled", data: null };
+    }
+    recordTransportFailure(host);
+    clearCallDeadline();
+    return { kind: "transport-error", data: null };
+  }
 
-  await acquire();
   try {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      // Out of clock before this attempt can even start. The host consumed the
-      // whole budget and answered nothing — that is precisely what the breaker
-      // exists to remember, so record it before leaving.
-      if (Date.now() >= deadline) {
+      if (opts.signal?.aborted) return { kind: "cancelled", data: null };
+      if (requestSignal.aborted || Date.now() >= deadline) {
         recordTransportFailure(host);
-        return null;
+        return { kind: "transport-error", data: null };
       }
 
       const attemptStartedAt = Date.now();
       const attemptMs = attemptTimeoutMs(opts, deadline);
-
-      // One controller and one timer per attempt.
-      //
-      // The timer stays armed past fetch() on purpose: an AbortSignal passed to
-      // fetch covers the RESPONSE BODY as well as the headers. Arming it for the
-      // whole attempt — fetch(), res.json(), everything — is what makes the
-      // deadline real instead of advisory. Aborting during the body makes
-      // res.json() reject, which the catch below sees as a timeout.
       const controller = new AbortController();
+      const abortFromCall = () => controller.abort(requestSignal.reason);
+      requestSignal.addEventListener("abort", abortFromCall, { once: true });
+      if (requestSignal.aborted) abortFromCall();
       const timeoutId = setTimeout(() => controller.abort(), attemptMs);
 
       let shouldRetry = false;
@@ -357,118 +449,162 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<T | null
             : undefined,
         });
 
+        if (opts.signal?.aborted) return { kind: "cancelled", data: null };
+        if (requestSignal.aborted) {
+          recordTransportFailure(host);
+          return { kind: "transport-error", data: null };
+        }
+
         // Rate-limited or transient server error → back off and retry.
         if (res.status === 429 || res.status >= 500) {
           const retryAfter = Number(res.headers.get("retry-after"));
           retryAfterMs = !isNaN(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoffFor(attempt);
           shouldRetry = attempt + 1 < maxAttempts && Date.now() + retryAfterMs < deadline;
-          if (shouldRetry) continue;   // finally still runs → timer cleared
+          if (shouldRetry) continue;
           recordTransportFailure(host);
-          return null;
+          return { kind: "transport-error", data: null };
         }
 
         // 4xx (other than 429) is a permanent answer. The host is healthy; this
-        // URL is not. Never trips the breaker.
-        if (!res.ok) return null;
+        // URL is not. It is a completed provider response, not a network outage.
+        if (!res.ok) return { kind: "http-error", data: null };
 
-        const data = (await res.json()) as T;
+        const data = (await res.json()) as T | null;
+        if (opts.signal?.aborted) return { kind: "cancelled", data: null };
+        if (requestSignal.aborted) {
+          recordTransportFailure(host);
+          return { kind: "transport-error", data: null };
+        }
         const elapsed = Date.now() - attemptStartedAt;
 
-        // THE FIX. This used to be an unconditional success. A 10-second reply
-        // was booked as a win: the breaker never saw it, and the next request
-        // paid the same 10 seconds. A response slower than the ceiling is now a
-        // FAILURE and is discarded, so the host is demoted instead of patiently
-        // waited on forever.
         if (elapsed > HARD_REQUEST_TIMEOUT_MS) {
           recordTransportFailure(host);
           console.warn(
             `[http] ${host} answered in ${elapsed}ms (> ${HARD_REQUEST_TIMEOUT_MS}ms ceiling) — counted as a failure`,
           );
-          return null;
+          return { kind: "transport-error", data: null };
         }
 
         recordSuccess(host);
         recordLatency(host, elapsed);
-        memCache.set(url, { at: Date.now(), data, ok: true });
-        pruneCache();
-        return data;
+        return { kind: "response", data };
       } catch (error) {
+        // A caller cancellation is not evidence that the provider is unhealthy.
+        if (opts.signal?.aborted) return { kind: "cancelled", data: null };
+
         const timedOut =
           error instanceof Error &&
           (error.name === "TimeoutError" || error.name === "AbortError");
 
-        shouldRetry = attempt + 1 < maxAttempts && Date.now() + backoffFor(attempt) < deadline;
+        shouldRetry = !requestSignal.aborted && attempt + 1 < maxAttempts &&
+          Date.now() + backoffFor(attempt) < deadline;
         retryAfterMs = backoffFor(attempt);
 
         if (!shouldRetry) {
-          // Out of attempts. Whether it timed out or was unreachable, the host
-          // is not usable right now — count it toward the breaker.
           recordTransportFailure(host);
-          if (timedOut) {
+          if (timedOut || requestSignal.aborted) {
             console.warn(
-              `[http] ${host} exceeded ${attemptMs}ms — aborted and counted as a failure`,
+              `[http] ${host} exceeded ${requestSignal.aborted ? totalMs : attemptMs}ms — aborted and counted as a failure`,
             );
           }
-          return null;
+          return { kind: "transport-error", data: null };
         }
       } finally {
         clearTimeout(timeoutId);
+        requestSignal.removeEventListener("abort", abortFromCall);
       }
 
-      if (shouldRetry) {
-        await sleep(retryAfterMs);
+      if (shouldRetry && !(await sleep(retryAfterMs, requestSignal))) {
+        if (opts.signal?.aborted) return { kind: "cancelled", data: null };
+        recordTransportFailure(host);
+        return { kind: "transport-error", data: null };
       }
     }
 
-    // Unreachable in practice, but never leave without recording: a bare
-    // `return null` here is exactly how the breaker was silently disabled.
     recordTransportFailure(host);
-    return null;
+    return { kind: "transport-error", data: null };
   } finally {
     release();
+    clearCallDeadline();
   }
 }
 
 /**
- * Resilient JSON GET. Returns parsed JSON or null (never throws).
- * Concurrency-limited, timeout-bounded, retries on 429/5xx with exponential
- * backoff, coalesces identical concurrent calls, and memoizes both successes
- * and failures for a short window.
+ * Resilient JSON GET with an explicit transport outcome. A successful JSON
+ * `null` stays distinguishable from a request that failed before source
+ * exhaustion could be verified. Concurrency-limited, timeout-bounded, retries
+ * on 429/5xx, and single-flight coalesced.
  */
-export async function resilientJson<T>(
-  url:  string,
-  opts: FetchOpts = {},
-): Promise<T | null> {
+export async function resilientJsonWithOutcome<T>(
+  url: string,
+  opts: ResilientJsonOptions = {},
+): Promise<ResilientJsonOutcome<T>> {
+  if (opts.signal?.aborted) return { kind: "cancelled", data: null };
+
   const ttl = opts.cacheTtlMs ?? MEM_TTL_MS;
   const cached = opts.forceRefresh ? undefined : memCache.get(url);
   if (cached) {
     const age = Date.now() - cached.at;
-    if (cached.ok && age < ttl) return cached.data as T;
-    // Negative cache: suppress the retry storm, but only for a moment. Once it
-    // expires the entry is dropped entirely so the next caller genuinely
-    // retries instead of being served a stale failure as if it were a result.
-    if (!cached.ok) {
-      if (age < NEG_TTL_MS) return null;
+    if (cached.kind === "response" && age < ttl) {
+      return { kind: "response", data: cached.data as T | null };
+    }
+    if (cached.kind !== "response") {
+      // A negative cache is only a short-lived outcome, never evidence that a
+      // provider was exhausted. Preserve whether the miss was transport-level
+      // or a completed HTTP error for callers that track source lifecycle.
+      if (age < NEG_TTL_MS) return { kind: cached.kind, data: null };
       memCache.delete(url);
     }
   }
 
-  // Single-flight: if the same URL is already being fetched, await that one.
-  const existing = inFlightByUrl.get(url);
-  if (existing) return (await existing) as T | null;
+  const request = async (): Promise<ResilientJsonOutcome<T>> => {
+    const result = await performRequest<T>(url, opts);
+    if (result.kind === "response") {
+      memCache.set(url, { at: Date.now(), data: result.data, kind: "response" });
+      pruneCache();
+    } else if (result.kind !== "cancelled") {
+      memCache.set(url, { at: Date.now(), data: null, kind: result.kind });
+      pruneCache();
+    }
+    return result;
+  };
 
-  const promise = performRequest<T>(url, opts)
-    .then((data) => {
-      if (data === null) {
-        memCache.set(url, { at: Date.now(), data: null, ok: false });
-        pruneCache();
-      }
-      return data;
-    })
-    .finally(() => {
-      inFlightByUrl.delete(url);
+  if (opts.signal) {
+    let scopedFlights = inFlightBySignal.get(opts.signal);
+    const scopedExisting = scopedFlights?.get(url);
+    if (scopedExisting) return (await scopedExisting) as ResilientJsonOutcome<T>;
+    if (!scopedFlights) {
+      scopedFlights = new Map<string, Promise<unknown>>();
+      inFlightBySignal.set(opts.signal, scopedFlights);
+    }
+    const flights = scopedFlights;
+    let promise: Promise<ResilientJsonOutcome<T>>;
+    promise = request().finally(() => {
+      if (flights.get(url) === promise) flights.delete(url);
     });
+    flights.set(url, promise);
+    return promise;
+  }
 
+  // Single-flight: identical GETs share the same provider outcome.
+  const existing = inFlightByUrl.get(url);
+  if (existing) return (await existing) as ResilientJsonOutcome<T>;
+
+  const promise = request().finally(() => {
+    inFlightByUrl.delete(url);
+  });
   inFlightByUrl.set(url, promise);
   return promise;
+}
+
+/**
+ * Backwards-compatible resilient JSON GET. Non-response outcomes continue to
+ * soft-fail to null for callers that do not need provider lifecycle details.
+ */
+export async function resilientJson<T>(
+  url: string,
+  opts: ResilientJsonOptions = {},
+): Promise<T | null> {
+  const result = await resilientJsonWithOutcome<T>(url, opts);
+  return result.kind === "response" ? result.data : null;
 }
