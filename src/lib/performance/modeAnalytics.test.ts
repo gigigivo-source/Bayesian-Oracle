@@ -114,9 +114,10 @@ describe("primitives & math helpers", () => {
     expect(toResult("something else")).toBe("PENDING");
   });
 
-  it("only accepts the four ranking modes", () => {
+  it("accepts A–E and rejects unknown ranking modes", () => {
     expect(toMode("a")).toBe("A");
     expect(toMode("D")).toBe("D");
+    expect(toMode("E")).toBe("E");
     expect(toMode("Z")).toBeNull();
     expect(toMode(undefined)).toBeNull();
   });
@@ -477,13 +478,19 @@ describe("series, windows, calibration & multi-mode", () => {
     const rB = buildModeReport("B", [bet({ id: "2", date: "2026-08-02", pnl: 20, mode: "B" })], { tenOfTenHits: 0, matchesTracked: 1, now });
     const rC = buildModeReport("C", [], { tenOfTenHits: 0, matchesTracked: 0, now });
     const rD = buildModeReport("D", [], { tenOfTenHits: 0, matchesTracked: 0, now });
+    const rE = buildModeReport("E", [bet({ id: "5", date: "2026-08-02", mode: "E", pnl: 30 })], {
+      tenOfTenHits: 0,
+      matchesTracked: 1,
+      now,
+    });
 
-    const multi = buildMultiModeSeries([rA, rB, rC, rD]);
+    const multi = buildMultiModeSeries([rA, rB, rC, rD, rE]);
     expect(multi.length).toBe(2);
     expect(multi[0].date).toBe("2026-08-01");
     expect(multi[0].A).toBe(10);
     expect(multi[1].date).toBe("2026-08-02");
     expect(multi[1].B).toBe(20);
+    expect(multi[1].E).toBe(30);
   });
 });
 

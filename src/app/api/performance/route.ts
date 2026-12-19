@@ -13,7 +13,7 @@ export async function GET(req: Request) {
   const denied = requireAppAuth(req);
   if (denied) return denied;
   try {
-    // Only verified pre-kickoff, feature-less A/B/C/D snapshots feed the
+    // Only verified pre-kickoff, feature-less A–E snapshots feed the
     // ranking accuracy dashboard. Fetch enough rows to recover 100 distinct
     // matches, then keep one canonical mode per physical event.
     const joinedRecords = await db

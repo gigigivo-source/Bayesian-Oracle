@@ -17,7 +17,7 @@ import { hasAuditedValueBetCashflow, isReportableValueBet } from "./valueBetRepo
 
 // ─── Core types ───────────────────────────────────────────────────────────────
 
-export const RANKING_MODES = ["A", "B", "C", "D"] as const;
+export const RANKING_MODES = ["A", "B", "C", "D", "E"] as const;
 export type RankingModeKey = (typeof RANKING_MODES)[number];
 
 export const MODE_META: Record<
@@ -47,6 +47,12 @@ export const MODE_META: Record<
     short: "Consensus D",
     label: "Rank D · Consensus",
     description: "Consensus ranking — picks agreed on by the other ranking modes.",
+  },
+  E: {
+    key: "E",
+    short: "Vault E",
+    label: "Rank E · Nuclear Protocol",
+    description: "Strict fail-closed filter: unanimous A–D Top-1 plus extreme λ, direct odds, a 20-percentage-point edge, and verified six-hour movement.",
   },
 };
 
@@ -1241,6 +1247,7 @@ export interface MultiModePoint {
   B: number;
   C: number;
   D: number;
+  E: number;
 }
 
 export function buildMultiModeSeries(reports: ModeReport[]): MultiModePoint[] {
@@ -1257,7 +1264,7 @@ export function buildMultiModeSeries(reports: ModeReport[]): MultiModePoint[] {
   }
 
   const sortedDates = [...allDates].sort();
-  const lastKnown: Record<RankingModeKey, number> = { A: 0, B: 0, C: 0, D: 0 };
+  const lastKnown: Record<RankingModeKey, number> = { A: 0, B: 0, C: 0, D: 0, E: 0 };
 
   return sortedDates.map((date) => {
     for (const mode of RANKING_MODES) {
@@ -1270,6 +1277,7 @@ export function buildMultiModeSeries(reports: ModeReport[]): MultiModePoint[] {
       B: round(lastKnown.B, 2),
       C: round(lastKnown.C, 2),
       D: round(lastKnown.D, 2),
+      E: round(lastKnown.E, 2),
     };
   });
 }
@@ -1801,7 +1809,7 @@ export interface PerformanceLogLike {
   lowConfidence?: boolean | null;
   /** True only for an immutable ranking snapshot captured before kickoff. */
   isPreMatch?: boolean | null;
-  /** Non-null identifies a separate feature product, never an A/B/C/D row. */
+  /** Non-null identifies a separate feature product, never a ranking-mode row. */
   feature?: string | null;
   top10Detail: unknown;
 }
@@ -2090,7 +2098,7 @@ export function applyFilters(bets: ModeBet[], filters: BetFilters): ModeBet[] {
 // the full per-mode ledger, but league / match-level pages count each match
 // and physical bet once. Performance rows without pre-kickoff provenance,
 // feature rows, and unknown modes are rejected before deduplication. Remaining
-// rows prefer mode B, otherwise the most recent known A/B/C/D mode.
+// rows prefer mode B, otherwise the most recent known A–E mode.
 
 interface DedupeMatchRowLike {
   eventId: string;

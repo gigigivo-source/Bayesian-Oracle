@@ -1,15 +1,15 @@
 // ĞIGI GIVØ — Ranking-mode performance API.
 //
-// Returns a per-mode performance report (Rank A Classic, Rank B 12-Factor,
-// Rank C Hybrid, Rank D Consensus). The default comparison is the pre-kickoff
-// Top-10 snapshots in performance_log; value bets and slips can be included
+// Returns a per-mode performance report (Ranks A–D plus strict Rank E Vault).
+// The default comparison is the pre-kickoff ranked snapshots in performance_log;
+// value bets and slips can be included
 // explicitly with source=all.
 //
 // Query parameters
 //   days    7 | 30 | 90 | all | <n>     window on the bet date (default 30)
 //   from    YYYY-MM-DD                  custom range start (overrides days)
 //   to      YYYY-MM-DD                  custom range end
-//   mode    A | B | C | D | all         restrict the returned reports
+//   mode    A | B | C | D | E | all     restrict the returned reports
 //   league  free text                   matches competition name or slug
 //   result  WIN|LOSS|PUSH|VOID|PENDING  result filter
 //   source  pick | valueBet | slip | all  product filter (default pick)
@@ -124,8 +124,8 @@ export async function GET(req: Request) {
       to: window.to,
       league: url.searchParams.get("league"),
       result: url.searchParams.get("result"),
-      // The endpoint compares A/B/C/D ranked forecasts by default. Other
-      // products are available explicitly with source=all/valueBet/slip.
+      // The endpoint compares A–E ranked forecasts by default. Other products
+      // are available explicitly with source=all/valueBet/slip.
       source: url.searchParams.get("source") ?? "pick",
       search: url.searchParams.get("search"),
     };

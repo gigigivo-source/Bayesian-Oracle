@@ -2,8 +2,8 @@
 
 // ĞIGI GIVØ — Ranking Mode Performance Dashboard.
 //
-// Complete, comprehensive dashboard for the four ranking modes:
-// Classic A, 12-Factor B, Hybrid C, Consensus D.
+// Complete, comprehensive dashboard for all five ranking modes:
+// Classic A, 12-Factor B, Hybrid C, Consensus D, and strict Vault E.
 // Includes Ranking Leaderboard, Comprehensive Summary Cards, Mode Comparison Table,
 // Consistency Analysis, Tier Breakdowns (Top 1/3/10), Factor Accuracy & Heatmaps,
 // Interactive Trends, Granular Breakdowns, Detailed Bet Log, and Automated Insights.
@@ -203,7 +203,7 @@ export function ModesDashboard() {
 
   // Cross-mode factor map for the heatmap
   const factorsByMode = useMemo(() => {
-    const map: Record<RankingModeKey, FactorAccuracyRow[]> = { A: [], B: [], C: [], D: [] };
+    const map: Record<RankingModeKey, FactorAccuracyRow[]> = { A: [], B: [], C: [], D: [], E: [] };
     if (data?.modes) {
       for (const m of data.modes) {
         map[m.mode] = m.factorAccuracy;
@@ -298,7 +298,7 @@ export function ModesDashboard() {
 
       {source !== "pick" ? (
         <p className="text-[11px] text-amber-200/80">
-          Value bets and accumulators are separate ledgers; older rows lack verified prediction-time provenance, and slips are windowed by creation date rather than match date. Use “Ranked picks” for a strict A/B/C/D forecast comparison.
+          Value bets and accumulators are separate ledgers; older rows lack verified prediction-time provenance, and slips are windowed by creation date rather than match date. Use “Ranked picks” for a strict A–E forecast comparison.
         </p>
       ) : null}
 
@@ -576,7 +576,7 @@ export function ModesDashboard() {
           {/* 3. Mode Comparison Table */}
           <Section
             title="Comprehensive Mode Comparison"
-            subtitle="All four ranking modes side by side — ★ marks the best-in-class value for each metric"
+            subtitle="All five ranking modes side by side — ★ marks the best-in-class value for each metric"
           >
             <ComprehensiveModeComparison rows={data.comparison} selected={active.mode} onSelect={setMode} />
           </Section>

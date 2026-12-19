@@ -57,8 +57,9 @@ function compatibilityValues(snapshot: typeof rankingForecastSnapshots.$inferSel
 }
 
 /**
- * Freeze a pre-kickoff A/B/C/D forecast and create its mutable performance_log
- * projection in one transaction. Replays are idempotent on event + mode, and
+ * Freeze a pre-kickoff A–E forecast and create its mutable performance_log
+ * projection in one transaction. Empty Top-10s (including a valid no-pick E)
+ * produce no snapshot or performance row. Replays are idempotent on event + mode, and
  * an existing legacy projection is never retroactively assigned invented
  * forecast provenance.
  */

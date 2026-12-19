@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { predictions, valueBetLog } from "@/db/schema";
 import { fetchScoreboard, fetchSummary, type FixtureLite } from "@/lib/espn";
 import type { RankingMode } from "@/lib/engine/selector";
-import { resolveRankingMode } from "@/lib/engine/selector";
+import { ALL_RANKING_MODES, resolveRankingMode } from "@/lib/engine/selector";
 import {
   loadRealEngineInputs,
   runEngineFromRealWithProfiles,
@@ -165,11 +165,10 @@ async function fetchBoxscore(
 // ─── Main handler ─────────────────────────────────────────────────────────────
 
 /**
- * Parse the `?ranking=` query param. Accepts "A", "B", "C", "D", or the special
- * "all" sentinel that triggers a single-response payload containing all four
- * ranking modes (A Classic 11-factor, B 12-Factor, C Hybrid, D Consensus).
- * An omitted parameter uses the configured default; an unknown explicit value
- * is rejected instead of being silently relabelled as mode B.
+ * Parse the `?ranking=` query param. Accepts A–E, or the special "all"
+ * sentinel that returns A–D plus Rank E (Vault). An omitted parameter uses the
+ * configured default; an unknown explicit value is rejected instead of being
+ * silently relabelled as mode B.
  */
 type RankingRequest = RankingMode | "all";
 
@@ -195,7 +194,7 @@ function parseRankingMode(req: Request): RankingRequest | null {
     const q = url.searchParams.get("ranking");
     if (q !== null) {
       const upper = q.trim().toUpperCase();
-      if (upper === "A" || upper === "B" || upper === "C" || upper === "D") return upper as RankingMode;
+      if (upper === "A" || upper === "B" || upper === "C" || upper === "D" || upper === "E") return upper as RankingMode;
       if (upper === "ALL") return "all";
       return null;
     }
@@ -266,7 +265,7 @@ function withholdModelOnlyPicks(prediction: EngineResult): EngineResult {
 /**
  * Persist the full prediction, capture an eligible pre-kickoff performance
  * snapshot, and evaluate finished-match responses for display. Post-match runs
- * never create retrospective A/B/C/D performance rows. Side-effect failures are
+ * never create retrospective A–E performance rows. Side-effect failures are
  * logged and swallowed so they cannot fail the prediction request.
  */
 async function persistAndEvaluate(
@@ -497,10 +496,11 @@ function computeValueBets(
   prediction: EngineResult,
   bookOdds: BookmakerOdds | null,
   fixture: FixtureLite,
+  markets: EngineResult["markets"] = prediction.markets,
 ): ValueBet[] {
   if (!bookOdds || fixture.state !== "pre") return [];
   return findValueBets(
-    prediction.markets,
+    markets,
     bookOdds,
     fixture.home.name,
     fixture.away.name,
@@ -1041,11 +1041,11 @@ function enrichPredictionWithMonteCarlo(
 }
 
 async function handlePost(req: Request): Promise<Response> {
-  // Ranking mode: ?ranking=A|B|C|D|all — A = Classic 11-factor, B = 12-Factor,
-  // C = Hybrid (A+B averaged), D = Consensus, "all" returns every mode in a single response.
+  // Ranking mode: ?ranking=A|B|C|D|E|all. Rank E is the strict Vault
+  // protocol; "all" returns the four base modes and E in one response.
   const rankingRequest = parseRankingMode(req);
   if (!rankingRequest) {
-    return matchJsonResponse({ error: "Unknown ranking mode; expected A, B, C, D, or all." }, 400);
+    return matchJsonResponse({ error: "Unknown ranking mode; expected A, B, C, D, E, or all." }, 400);
   }
   const isAll = rankingRequest === "all";
   const rankingMode: RankingMode = isAll ? "B" : rankingRequest;
@@ -1105,8 +1105,10 @@ async function handlePost(req: Request): Promise<Response> {
   // keeps the global slug; the Odds API receives the canonical competition.
   const { bookOdds, multiBookOdds } = await enrichBookmakerOdds(fixture, summary, espnLeagueSlug);
 
-  // ── Run the engine for one (single mode) or four (all) ranking modes ────────
-  const modes: RankingMode[] = isAll ? ['A', 'B', 'C', 'D'] : [rankingMode];
+  // ── Run one selected mode, or A–D plus the strict E filter for `all` ───────
+  // ALL_RANKING_MODES intentionally remains the four scored base passes; E is
+  // appended here because its selector is a hard-gated filter over A–D.
+  const modes: RankingMode[] = isAll ? [...ALL_RANKING_MODES, "E"] : [rankingMode];
   // Share one bounded, field-aware source walk across all ranking variants.
   // The profile cache and canonical provider lifecycle are each consulted once
   // per fixture. Explicit Refresh All bypasses the canonical result cache,
@@ -1138,7 +1140,9 @@ async function handlePost(req: Request): Promise<Response> {
     const evidenceQualified = pred.deepStats?.provenance?.advancedEvidence.qualified === true;
     valueBetsByMode.set(
       mode,
-      evidenceQualified ? computeValueBets(pred, bookOdds, fixture) : [],
+      evidenceQualified
+        ? computeValueBets(pred, bookOdds, fixture, mode === "E" ? pred.top10 : pred.markets)
+        : [],
     );
   }
 

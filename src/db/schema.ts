@@ -84,7 +84,7 @@ export const teamProfiles = pgTable("team_profiles", {
 });
 
 // ─── Immutable ranking forecast snapshots ────────────────────────────────────
-// Frozen A/B/C/D forecast payloads. Settlement outcomes and actual results live
+// Frozen A–E forecast payloads. Settlement outcomes and actual results live
 // only in performance_log; a database trigger rejects UPDATE and DELETE here.
 export const rankingForecastSnapshots = pgTable("ranking_forecast_snapshots", {
   id:               serial("id").primaryKey(),
@@ -99,7 +99,7 @@ export const rankingForecastSnapshots = pgTable("ranking_forecast_snapshots", {
 }, (table) => [
   uniqueIndex("ranking_forecast_snapshots_event_mode_uidx").on(table.eventId, table.rankingMode),
   index("ranking_forecast_snapshots_kickoff_idx").on(table.kickoffAt),
-  check("ranking_forecast_snapshots_mode_check", sql`${table.rankingMode} IN ('A', 'B', 'C', 'D')`),
+  check("ranking_forecast_snapshots_mode_check", sql`${table.rankingMode} IN ('A', 'B', 'C', 'D', 'E')`),
   check("ranking_forecast_snapshots_capture_before_kickoff_check", sql`${table.capturedAt} < ${table.kickoffAt}`),
 ]);
 
@@ -132,7 +132,7 @@ export const predictions = pgTable("predictions", {
   index("predictions_forecast_snapshot_idx").on(table.forecastSnapshotId),
   check(
     "predictions_ranking_mode_check",
-    sql`${table.rankingMode} IS NULL OR ${table.rankingMode} IN ('A', 'B', 'C', 'D')`,
+    sql`${table.rankingMode} IS NULL OR ${table.rankingMode} IN ('A', 'B', 'C', 'D', 'E')`,
   ),
 ]);
 
@@ -140,7 +140,7 @@ export type PredictionRow = typeof predictions.$inferSelect;
 export type NewPrediction  = typeof predictions.$inferInsert;
 
 // ─── Performance Log ──────────────────────────────────────────────────────────
-// Stores each ranking-mode Top-10 snapshot plus its eventual settlement. A/B/C/D
+// Stores each ranking-mode Top-10 snapshot plus its eventual settlement. A–E
 // rows are eligible for comparison only when `is_pre_match` is true; legacy and
 // retrospective rows default false because their prediction-time inputs are unknown.
 export const performanceLog = pgTable("performance_log", {
@@ -172,11 +172,11 @@ export const performanceLog = pgTable("performance_log", {
   // Existing/retrospective rows default false and are excluded from mode
   // performance comparisons because their prediction-time inputs are unknown.
   isPreMatch:      boolean("is_pre_match").notNull().default(false),
-  /** Links mutable settlement projection to its frozen A/B/C/D forecast. */
+  /** Links mutable settlement projection to its frozen A–E forecast. */
   forecastSnapshotId: integer("forecast_snapshot_id").references(() => rankingForecastSnapshots.id),
   // ── Dedicated feature tracking (independent of the ranking modes) ─────────
   // Discriminator for the standalone feature dashboards, kept fully separate
-  // from the A/B/C/D ranking-mode rows:
+  // from the A–E ranking-mode rows:
   //   'corners' — Sure Bet Corners pick      (/performance/corners)
   //   'first5'  — First 5 Minutes pick       (/performance/first5)
   //   NULL      — main ranking-mode pick     (/performance, /performance/modes)
@@ -189,7 +189,7 @@ export const performanceLog = pgTable("performance_log", {
   // verification chip (/api/sure-corners/verify): 'pending' rows are
   // evaluated once the match finishes and stamped with WIN | LOSS | PUSH |
   // VOID plus `settledAt`. The remaining columns are nullable so rows
-  // written by the other writers (modes A–D) are unaffected.
+  // written by the other ranking-mode writers are unaffected.
   market:          text("market"),                    // e.g. "Total Corners O/U 9.5"
   selection:       text("selection"),                 // e.g. "Over 9.5"
   outcome:         text("outcome").default("pending"),// pending | WIN | LOSS | PUSH | VOID
@@ -202,7 +202,7 @@ export const performanceLog = pgTable("performance_log", {
   //
   // Ranking-mode writers capture snapshots in more than one path. The unique
   // index makes repeated requests and overlapping cron runs idempotent, so a
-  // match cannot be double-counted in the A/B/C/D comparison.
+  // match cannot be double-counted in the A–E mode comparisons.
   //
   // PARTIAL on purpose: only verified pre-match snapshots (feature IS NULL
   // AND is_pre_match = true) participate. Feature rows and legacy/unverified
@@ -238,7 +238,7 @@ export const performanceLog = pgTable("performance_log", {
   // ISO day strings sort chronologically, so a plain btree on the text column
   // serves both the range filter and the ORDER BY.
   index("performance_log_match_date_idx").on(table.matchDate),
-  // The A/B/C/D comparison only trusts snapshots captured before kickoff.
+  // Ranking-mode comparisons only trust snapshots captured before kickoff.
   index("performance_log_prematch_date_idx")
     .on(table.matchDate)
     .where(sql`feature IS NULL AND is_pre_match = true`),

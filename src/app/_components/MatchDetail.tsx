@@ -586,7 +586,8 @@ interface ValueBetData {
   provider: string;
 }
 
-type RankingMode = 'A' | 'B' | 'C' | 'D';
+type RankingMode = 'A' | 'B' | 'C' | 'D' | 'E';
+const RANKING_MODE_KEYS: readonly RankingMode[] = ["A", "B", "C", "D", "E"];
 
 /** Predicted 1X2 outcome label from the Monte Carlo enrichment. */
 type PredictedWinnerLabel = "Home Win" | "Draw" | "Away Win";
@@ -679,7 +680,7 @@ function setCachedRankings(entry: CachedRankings): void {
 }
 
 export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClose: () => void }) {
-  // Selected ranking mode — A = Classic 11-factor, B = 12-Factor, C = Hybrid, D = Consensus.
+  // Selected ranking mode — A–D are the base scores; E is the strict Vault filter.
   // The default is deterministic for SSR/first paint; localStorage is read only
   // after mount so it can never change the hydrating markup.
   const [selectedMode, setSelectedMode] = useState<RankingMode>("B");
@@ -688,7 +689,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   useEffect(() => {
     try {
       const stored = window.localStorage.getItem("rankingMode");
-      if (stored === "A" || stored === "B" || stored === "C" || stored === "D") {
+      if (stored === "A" || stored === "B" || stored === "C" || stored === "D" || stored === "E") {
         // eslint-disable-next-line react-hooks/set-state-in-effect
         setSelectedMode(stored as RankingMode);
       }
@@ -709,7 +710,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
 
   // The cache holds the FULL `?ranking=all` response per eventId (30-min TTL).
   // Cache reads (which use Date.now()) happen in the mount effect, never in a
-  // render-time lazy initializer. Once hydrated, the four pill chips switch
+  // render-time lazy initializer. Once hydrated, all five pill chips switch
   // between modes INSTANTLY without any network call.
   const [cached, setCached] = useState<CachedRankings | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -859,7 +860,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           </button>
         </div>
 
-        {/* Four ranking-mode pill chips (always visible, instant switching) */}
+        {/* Five ranking-mode pill chips (always visible, instant switching) */}
         <div
           className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/60 p-2"
           title="Choose ranking system"
@@ -893,6 +894,13 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             label="Consensus D"
             description="Consensus — strongest agreement across all systems"
             active={selectedMode === 'D'}
+            onSelect={setSelectedMode}
+          />
+          <RankingChip
+            mode="E"
+            label="Vault E"
+            description="Strict Nuclear Protocol — unanimous A–D top pick, extreme λ divergence, direct quote, +20pp edge, and confirmed six-hour movement"
+            active={selectedMode === 'E'}
             onSelect={setSelectedMode}
           />
           <button
@@ -1139,6 +1147,23 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               cached={cached}
               dataSource={dataSource}
             />
+
+            {selectedMode === "E" && result.top10.length === 0 ? (
+              <Section
+                id="sec-rank-e-empty"
+                title="RANK E · NUCLEAR PROTOCOL"
+                subtitle="The selector fails closed; it never backfills a weaker candidate."
+              >
+                <div role="status" className="rounded-lg border border-emerald-400/30 bg-emerald-400/5 p-5 text-center">
+                  <p className="font-mono text-lg font-black tracking-[0.18em] text-emerald-300">
+                    NO TARGETS ACQUIRED
+                  </p>
+                  <p className="mt-2 text-sm text-slate-400">
+                    No candidate passed every Rank E requirement. Missing or unverified odds and movement evidence do not produce a pick.
+                  </p>
+                </div>
+              </Section>
+            ) : null}
 
             {/* A partial-evidence ranking is a separate informational surface, never a Top Pick tier. */}
             {result.rankOnlyMarkets?.length ? (
@@ -1428,6 +1453,7 @@ const MODE_LABEL: Record<RankingMode, string> = {
   B: "B (12-Factor)",
   C: "C (Hybrid)",
   D: "D (Consensus)",
+  E: "E (Vault)",
 };
 
 function pickLabel(m: Market | undefined): string {
@@ -1463,6 +1489,7 @@ function RankingDebugPanel({
     B: "bg-teal-500/20 border-cyan-400/40",
     C: "bg-purple-500/20 border-indigo-400/40",
     D: "bg-gradient-to-br from-yellow-200/20 via-amber-400/15 to-white/10 border-yellow-200/50",
+    E: "bg-emerald-500/20 border-emerald-400/40",
   };
 
   const top3 = (mode: RankingMode): string[] =>
@@ -1483,8 +1510,8 @@ function RankingDebugPanel({
         <span className="text-slate-400">{sourceLabel}</span>
       </div>
 
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-        {(["A", "B", "C", "D"] as RankingMode[]).map((mode) => (
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+        {RANKING_MODE_KEYS.map((mode) => (
           <div key={mode} className={`rounded-md border p-2 ${colClass[mode]}`}>
             <div className="mb-1 font-bold text-slate-100">{MODE_LABEL[mode]}</div>
             <ol className="list-decimal list-inside space-y-0.5 text-slate-200">
@@ -1498,7 +1525,7 @@ function RankingDebugPanel({
       </div>
 
       <div className="space-y-0.5 text-[10px] text-slate-400">
-        {(["A", "B", "C", "D"] as RankingMode[]).map((mode) => (
+        {RANKING_MODE_KEYS.map((mode) => (
           <div key={`fp-${mode}`}>
             Fingerprint {mode}: {fingerprintOf(cached?.rankings[mode]?.prediction.top10)}
           </div>
@@ -1509,11 +1536,10 @@ function RankingDebugPanel({
 }
 
 /**
- * One pill-shaped ranking-mode button. Four of these are always visible at
- * the top of the match detail panel. The active chip is highlighted with a
- * mode-specific color (Classic A = amber/gold, 12-Factor B = teal/blue,
- * Hybrid C = purple/indigo, Consensus D = gold/white); inactive chips are dimmed but clearly clickable
- * with a hover effect. Switching is instant — no network call, no spinner.
+ * One pill-shaped ranking-mode button. Five are always visible at the top of
+ * the match detail panel. The active chip is highlighted with a mode-specific
+ * color; inactive chips stay clickable. Switching is instant — no network call,
+ * no spinner.
  */
 function RankingChip({
   mode,
@@ -1528,13 +1554,12 @@ function RankingChip({
   active: boolean;
   onSelect: (mode: RankingMode) => void;
 }) {
-  // Color per mode — exactly matches the task spec:
-  //   A = amber/gold   B = teal/blue   C = purple/indigo   D = gold/white consensus
   const ACTIVE_STYLE: Record<RankingMode, string> = {
     A: "bg-gradient-to-r from-amber-500 to-yellow-500 text-white shadow-lg shadow-amber-500/40 ring-2 ring-amber-300/60",
     B: "bg-gradient-to-r from-teal-500 to-cyan-600 text-white shadow-lg shadow-teal-500/40 ring-2 ring-cyan-300/60",
     C: "bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-lg shadow-purple-600/40 ring-2 ring-purple-300/60",
     D: "bg-gradient-to-r from-yellow-200 via-amber-300 to-white text-slate-950 shadow-lg shadow-yellow-300/40 ring-2 ring-white/70",
+    E: "bg-gradient-to-r from-emerald-400 to-lime-400 text-slate-950 shadow-lg shadow-emerald-500/40 ring-2 ring-emerald-200/70",
   };
   const INACTIVE_STYLE =
     "bg-slate-800 text-slate-400 hover:bg-slate-700 hover:text-white border border-slate-700 hover:border-slate-500";

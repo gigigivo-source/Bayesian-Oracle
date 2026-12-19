@@ -329,13 +329,14 @@ export function PnLTrendChart({
   );
 }
 
-// ─── Multi-Mode Cumulative P&L Chart (All 4 modes on 1 chart) ──────────────────
+// ─── Multi-Mode Cumulative P&L Chart (all five modes on one chart) ────────────
 
 export const MULTI_MODE_COLORS: Record<RankingModeKey, string> = {
   A: "#F59E0B", // Amber
   B: "#14B8A6", // Teal
   C: "#8B5CF6", // Purple/Violet
   D: "#FDE047", // Yellow
+  E: "#34D399", // Emerald / Vault
 };
 
 export function MultiModePnLChart({
@@ -364,7 +365,7 @@ export function MultiModePnLChart({
     );
   }
 
-  const allVals = series.flatMap((s) => [s.A, s.B, s.C, s.D]);
+  const allVals = series.flatMap((s) => [s.A, s.B, s.C, s.D, s.E]);
   const dataMin = Math.min(...allVals, 0);
   const dataMax = Math.max(...allVals, 0);
   const range = dataMax - dataMin || 1;

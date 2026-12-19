@@ -132,6 +132,7 @@ describe("GET /api/performance/modes", () => {
         isPreMatch: true,
       }),
       performanceRow({ id: 4, eventId: "event-4", rankingMode: "Z" }),
+      performanceRow({ id: 5, eventId: "event-e", rankingMode: "E" }),
     ]);
     mocks.rowsByTable.set("valueBetLog", []);
     mocks.rowsByTable.set("savedSlips", []);
@@ -148,6 +149,7 @@ describe("GET /api/performance/modes", () => {
     expect(body.filters.source).toBe("pick");
     expect(body.modes.find((mode) => mode.mode === "A")?.betsTotal).toBe(1);
     expect(body.modes.find((mode) => mode.mode === "B")?.betsTotal).toBe(0);
+    expect(body.modes.find((mode) => mode.mode === "E")?.betsTotal).toBe(1);
 
     const performanceWhere = mocks.whereCalls.find((call) => call.table === "performanceLog");
     expect(performanceWhere).toBeDefined();
@@ -167,7 +169,7 @@ describe("GET /api/performance/modes", () => {
       performanceWhere?.condition,
       (item) => item.op === "inArray" &&
         (item.column as { name?: string })?.name === "rankingMode" &&
-        Array.isArray(item.value) && item.value.join(",") === "A,B,C,D",
+        Array.isArray(item.value) && item.value.join(",") === "A,B,C,D,E",
     )).toBe(true);
 
     for (const table of ["valueBetLog", "savedSlips"]) {
@@ -181,7 +183,7 @@ describe("GET /api/performance/modes", () => {
       expect(containsCondition(where?.condition, (item) =>
         item.op === "inArray" &&
         (item.column as { name?: string })?.name === "rankingMode" &&
-        Array.isArray(item.value) && item.value.join(",") === "A,B,C,D",
+        Array.isArray(item.value) && item.value.join(",") === "A,B,C,D,E",
       )).toBe(true);
     }
   });
