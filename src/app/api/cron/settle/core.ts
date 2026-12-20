@@ -667,8 +667,18 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
         const label = LEAGUE_MAP[row.leagueSlug ?? ""]?.name ?? row.competitionName ?? row.league;
         resolvedByLeague[label] = (resolvedByLeague[label] ?? 0) + resolved;
       }
-    } catch {
-      // best-effort per row
+    } catch (err) {
+      // A failed row must never vanish invisibly: surface it in the server
+      // logs and the error_log so a permanently stuck `pending` row can be
+      // diagnosed instead of silently re-swept forever.
+      await captureError("cron/settle:refreshPendingPerformanceRows:row", err, {
+        context: {
+          rowId: row.id,
+          eventId: row.eventId,
+          matchLabel: row.matchLabel,
+          rankingMode: row.rankingMode,
+        },
+      });
     }
   }
   for (const [league, resolved] of Object.entries(resolvedByLeague)) {
@@ -863,8 +873,11 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
         if (voids > 0) pass.void++;
         if (pushes > 0) pass.push++;
       }
-    } catch {
+    } catch (err) {
       pass.failed++;
+      await captureError("cron/settle:multiSource:dailyPick", err, {
+        context: { eventId: row.eventId, match: row.match },
+      });
     }
   }
 
@@ -893,8 +906,15 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
         else if (evaluation.push) pass.push++;
         else pass.void++;
       }
-    } catch {
+    } catch (err) {
       pass.failed++;
+      await captureError("cron/settle:multiSource:valueBet", err, {
+        context: {
+          eventId: row.eventId,
+          marketName: row.marketName,
+          selection: row.selection,
+        },
+      });
     }
   }
 
@@ -978,8 +998,11 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
         else if (status === "lost") pass.lost++;
         else pass.void++;
       }
-    } catch {
+    } catch (err) {
       pass.failed++;
+      await captureError("cron/settle:multiSource:accumulator", err, {
+        context: { slipId: slip.id, leagueSlug: slip.leagueSlug },
+      });
     }
   }
 
@@ -1432,12 +1455,22 @@ export async function settleFeaturePicks(force = false): Promise<FeatureSettlePa
           console.log(
             `[Settle] Feature ${pick.feature} · ${pick.matchLabel}: ${market} → ${selection} ${outcome}`,
           );
-        } catch {
+        } catch (err) {
           pass.failed++;
+          await captureError("cron/settle:featurePicks:pick", err, {
+            context: {
+              rowId: pick.id,
+              matchLabel: pick.matchLabel,
+              feature: pick.feature,
+            },
+          });
         }
       }
-    } catch {
+    } catch (err) {
       pass.failed += picks.length;
+      await captureError("cron/settle:featurePicks:match", err, {
+        context: { picks: picks.length },
+      });
     }
   }
 

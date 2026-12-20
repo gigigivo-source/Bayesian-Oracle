@@ -55,6 +55,32 @@ function snapshotPrediction(row: typeof rankingForecastSnapshots.$inferSelect): 
 }
 
 /**
+ * Rank E is the Vault shortlist: at most three candidates (VAULT_MAX_PICKS in
+ * selector.ts). A stored E record carrying a full Top-10 predates the Vault
+ * contract — serving it would let stale data masquerade as the Vault, so it is
+ * rejected here and the caller falls through to the next source (prediction-log
+ * fallback, otherwise an explicit missing-mode panel).
+ */
+const RANK_E_MAX_PICKS = 3;
+
+function isServableFrozenSource(
+  mode: RankingMode,
+  prediction: EngineResult,
+  eventId: string,
+  origin: FrozenMatchSourceKind,
+): boolean {
+  if (mode === "E" && prediction.top10.length > RANK_E_MAX_PICKS) {
+    console.warn(
+      `[frozen] Rejected Rank E ${origin} record for event ${eventId}: ` +
+        `${prediction.top10.length} picks exceeds the Vault shortlist maximum of ` +
+        `${RANK_E_MAX_PICKS} — stale pre-Vault payload, not serving it.`,
+    );
+    return false;
+  }
+  return true;
+}
+
+/**
  * Load the frozen pre-match prediction for each requested ranking mode.
  *
  * Snapshots win over learning-log rows; among learning-log rows the most
@@ -93,6 +119,7 @@ export async function loadFrozenMatchSources(
     if (existing && row.dataCompletenessScore <= existing.dataCompletenessScore) continue;
     const prediction = snapshotPrediction(row);
     if (!prediction) continue;
+    if (!isServableFrozenSource(mode, prediction, eventId, "snapshot")) continue;
     byMode.set(mode, {
       mode,
       prediction,
@@ -137,6 +164,7 @@ export async function loadFrozenMatchSources(
     if (row.createdAt.getTime() >= kickoffMs) continue;
     const prediction = asEngineResult(row.result);
     if (!prediction) continue;
+    if (!isServableFrozenSource(mode, prediction, eventId, "prediction-log")) continue;
     byMode.set(mode, {
       mode,
       prediction,
