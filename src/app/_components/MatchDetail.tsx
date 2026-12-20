@@ -662,6 +662,10 @@ interface MatchAllRankingsResponse {
   bookOdds: BookmakerOdds | null;
   multiBookOdds: Array<{ bookmaker: string; homeOdds: number; drawOdds: number; awayOdds: number }>;
   rankings: Record<RankingMode, RankingPayload>;
+  /** Server served the immutable pre-match snapshot instead of a live run. */
+  frozen?: boolean;
+  /** ISO timestamp of the newest pre-match record behind the frozen view. */
+  frozenCapturedAt?: string | null;
 }
 
 // ─── In-memory cache (per-eventId, 30-minute TTL) ────────────────────────────
@@ -678,6 +682,13 @@ interface CachedRankings {
   rankings: Record<RankingMode, RankingPayload>;
   /** Epoch ms when this entry was last (re)hydrated from the API. */
   timestamp: number;
+  /**
+   * True when the server answered from the immutable pre-match snapshot.
+   * Frozen entries never retry for pending providers (the stored forecast
+   * cannot change) and are never invalidated by the pending-source guard.
+   */
+  frozen: boolean;
+  frozenCapturedAt: string | null;
 }
 
 /** A source lookup can remain pending even when a partial ranking is otherwise usable. */
@@ -701,7 +712,9 @@ if (typeof globalThis !== "undefined") {
 function getCachedRankings(eventId: string): CachedRankings | null {
   const entry = rankingsCache.get(eventId);
   if (!entry) return null;
-  if (rankingsHavePendingSources(entry.rankings) || Date.now() - entry.timestamp > RANKINGS_CACHE_TTL_MS) {
+  // A frozen entry is immutable server-side, so a deferred/pending provider
+  // note inside it must not bust the cache or trigger refetch loops.
+  if ((!entry.frozen && rankingsHavePendingSources(entry.rankings)) || Date.now() - entry.timestamp > RANKINGS_CACHE_TTL_MS) {
     rankingsCache.delete(eventId);
     return null;
   }
@@ -709,7 +722,7 @@ function getCachedRankings(eventId: string): CachedRankings | null {
 }
 
 function setCachedRankings(entry: CachedRankings): void {
-  if (rankingsHavePendingSources(entry.rankings)) {
+  if (!entry.frozen && rankingsHavePendingSources(entry.rankings)) {
     rankingsCache.delete(entry.fixture.id);
     return;
   }
@@ -812,8 +825,10 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           multiBookOdds: d.multiBookOdds ?? [],
           rankings: d.rankings,
           timestamp: Date.now(),
+          frozen: d.frozen === true,
+          frozenCapturedAt: d.frozenCapturedAt ?? null,
         };
-        if (!rankingsHavePendingSources(entry.rankings)) pendingRetryAttemptRef.current = 0;
+        if (entry.frozen || !rankingsHavePendingSources(entry.rankings)) pendingRetryAttemptRef.current = 0;
         setCachedRankings(entry);
         setCached(entry);
         setDataSource("api");
@@ -835,6 +850,8 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
       loading ||
       !cached ||
       cached.fixture.id !== fixture.id ||
+      // Frozen pre-match data can never change — never retry-refresh it.
+      cached.frozen ||
       !rankingsHavePendingSources(cached.rankings)
     ) {
       return;
@@ -1038,6 +1055,16 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             </div>
           ) : null}
         </div>
+
+        {/* Immutable pre-match snapshot banner — finished matches are read-only */}
+        {cached?.frozen && !loading && !error ? (
+          <div className="mb-4 rounded-lg border border-sky-500/40 bg-sky-500/10 px-4 py-3 text-xs font-mono leading-relaxed text-sky-100">
+            <span className="font-bold">🧊 IMMUTABLE PRE-MATCH SNAPSHOT</span> — this match displays the
+            exact forecast and stats saved before kickoff. Live recalculation is disabled so the view can
+            never differ from the pre-match prediction.
+            {cached.frozenCapturedAt ? ` Captured ${formatUtcDateTime(cached.frozenCapturedAt)}.` : ""}
+          </div>
+        ) : null}
 
         {loading ? (
           <div className="rounded-lg bg-slate-900 p-10 text-center text-slate-200">
@@ -1496,6 +1523,21 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                 </ul>
               </Section>
             </div>
+          </div>
+        ) : cached?.frozen ? (
+          <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-6 text-sky-100">
+            <div className="mb-2 font-mono text-sm font-bold text-sky-200">
+              NO FROZEN FORECAST · RANKING MODE {selectedMode}
+            </div>
+            <p className="text-xs leading-relaxed text-sky-100/85">
+              This match is past kickoff, so the engine will not be re-run with hindsight data. Pre-match
+              snapshots exist for{" "}
+              {RANKING_MODE_KEYS
+                .filter((mode) => cached.rankings[mode])
+                .map((mode) => MODE_LABEL[mode])
+                .join(", ")}{" "}
+              — switch ranking modes to view them. Capture the forecast before kickoff to track this mode.
+            </p>
           </div>
         ) : null}
       </div>

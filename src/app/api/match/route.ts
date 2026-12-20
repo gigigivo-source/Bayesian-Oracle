@@ -11,7 +11,8 @@ import {
   type RealEngineInputs,
 } from "@/lib/engine";
 import { findValueBets, type BookmakerOdds, type ValueBet } from "@/lib/engine/value";
-import { canCapturePreMatchForecast } from "@/lib/performance/provenance";
+import { canCapturePreMatchForecast, isFinishedOrPastKickoff } from "@/lib/performance/provenance";
+import { loadFrozenMatchSources, type FrozenMatchSource } from "@/lib/performance/frozenMatchSnapshot";
 import { captureRankingForecast } from "@/lib/performance/forecastCapture";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { LEAGUE_MAP } from "@/lib/leagues";
@@ -1043,6 +1044,127 @@ function enrichPredictionWithMonteCarlo(
   }
 }
 
+// ─── Immutable pre-match snapshot serving ────────────────────────────────────
+
+/** Ranking modes a request asks for: `all` expands to A–E, otherwise one mode. */
+function modesForRequest(rankingRequest: RankingRequest): RankingMode[] {
+  return rankingRequest === "all" ? [...ALL_RANKING_MODES, "E"] : [rankingRequest];
+}
+
+/**
+ * Serve a finished (or in-play-with-record) match exclusively from data
+ * persisted before kickoff: no engine run, no provider/odds/boxscore fetches,
+ * no post-match evaluation, and no database writes. The additive Top-10 /
+ * Monte Carlo banners are re-derived from the FROZEN prediction with the same
+ * pure functions the live path used pre-kickoff — the Monte Carlo draws are
+ * seeded from the frozen goal λ, so the reconstruction is deterministic and
+ * matches the pre-match render instead of recalculating from live data.
+ *
+ * Response contract is identical to the live handler (shared fields plus the
+ * per-mode `rankings` map), with `frozen: true` so the UI can label the
+ * immutable view. Modes with no pre-kickoff record are omitted from
+ * `rankings`; when no mode at all has a record this is an error, never a
+ * silent fall-through to hindsight recalculation.
+ */
+async function serveFrozenMatch(
+  fixture: FixtureLite,
+  rankingRequest: RankingRequest,
+  preloaded?: Map<RankingMode, FrozenMatchSource>,
+): Promise<Response> {
+  const isAll = rankingRequest === "all";
+  const defaultMode: RankingMode = isAll ? "B" : rankingRequest;
+  const modes = modesForRequest(rankingRequest);
+
+  let sources = preloaded;
+  if (!sources) {
+    try {
+      sources = await loadFrozenMatchSources(fixture.id, fixture.date, modes);
+    } catch (e) {
+      console.error("pre-match snapshot lookup failed", e);
+      return matchJsonResponse({
+        error: "The immutable pre-match snapshot store is unavailable. Refusing to recalculate a finished match from live data.",
+      }, 503);
+    }
+  }
+
+  if (sources.size === 0) {
+    return matchJsonResponse({
+      error: "No pre-match forecast was saved before this match started. Finished matches only display forecasts frozen before kickoff — live re-calculation is disabled to prevent hindsight results.",
+    }, 404);
+  }
+
+  const available = modes.filter((mode) => sources!.has(mode));
+
+  // Mirror the live path's banner gate: one inspection over the default
+  // mode's frozen DeepStats, evaluated in pre-match context (post-match-only
+  // fields such as cleanSheet never existed at capture time).
+  const gateSource = sources.get(defaultMode) ?? sources.get(available[0])!;
+  const gateStats = gateSource.prediction.deepStats ?? null;
+  logTop10CriteriaGateSource(gateStats);
+  const statsInspection = inspectTop10CriteriaFields(gateStats, "pre");
+  logTop10CriteriaGate(statsInspection);
+
+  const rankings = {} as Record<RankingMode, {
+    prediction: EngineResult & MatchPredictionExtras;
+    boxscore: Record<string, number> | null;
+    valueBets: ValueBet[];
+    rankingMode: RankingMode;
+  }>;
+  let frozenCapturedAt: string | null = null;
+  for (const mode of available) {
+    const source = sources.get(mode)!;
+    const top10Criteria = buildTop10Criteria(
+      source.prediction,
+      fixture,
+      statsInspection.quality,
+      mode,
+      statsInspection,
+    );
+    rankings[mode] = {
+      prediction: enrichPredictionWithMonteCarlo(source.prediction, fixture, top10Criteria),
+      boxscore: null,
+      valueBets: [],
+      rankingMode: mode,
+    };
+    const capturedAt = source.capturedAt.toISOString();
+    if (frozenCapturedAt === null || capturedAt > frozenCapturedAt) {
+      frozenCapturedAt = capturedAt;
+    }
+  }
+
+  const gatePayload = rankings[defaultMode] ?? rankings[available[0]];
+
+  if (isAll) {
+    return matchJsonResponse({
+      fixture,
+      summary: null,
+      bookOdds: null,
+      multiBookOdds: [],
+      rankings,
+      frozen: true,
+      frozenCapturedAt,
+      top10Criteria: gatePayload.prediction.top10Criteria ?? null,
+      monteCarlo: gatePayload.prediction.monteCarlo ?? null,
+    });
+  }
+
+  const single = rankings[defaultMode];
+  return matchJsonResponse({
+    fixture,
+    summary: null,
+    prediction: single.prediction,
+    top10Criteria: single.prediction.top10Criteria ?? null,
+    monteCarlo: single.prediction.monteCarlo ?? null,
+    boxscore: null,
+    bookOdds: null,
+    valueBets: [],
+    multiBookOdds: [],
+    rankingMode: defaultMode,
+    frozen: true,
+    frozenCapturedAt,
+  });
+}
+
 async function handlePost(req: Request): Promise<Response> {
   // Ranking mode: ?ranking=A|B|C|D|E|all. Rank E is the Vault shortlist;
   // "all" returns the four base modes and E in one response.
@@ -1079,6 +1201,28 @@ async function handlePost(req: Request): Promise<Response> {
   // the existing ESPN fallback rather than rejecting a match we can identify.
   if (fixture.leagueSlug !== "all" && !LEAGUE_MAP[fixture.leagueSlug]) {
     return matchJsonResponse({ error: "Unknown league." }, 400);
+  }
+
+  // ── Immutable pre-match snapshot rule (status check first) ─────────────────
+  // Finished matches (ESPN `post`, or a stale `pre` fixture whose kickoff has
+  // already passed) are strictly read-only: serve the forecast saved before
+  // kickoff and never re-run the engine or fetch fresh data. In-play matches
+  // use the hybrid policy — frozen when a pre-match record exists, otherwise
+  // the live engine continues as before for first-time viewers.
+  if (isFinishedOrPastKickoff(fixture.state, fixture.date)) {
+    return serveFrozenMatch(fixture, rankingRequest);
+  }
+  if (fixture.state === "in") {
+    try {
+      const frozen = await loadFrozenMatchSources(fixture.id, fixture.date, modesForRequest(rankingRequest));
+      if (frozen.size > 0) {
+        return serveFrozenMatch(fixture, rankingRequest, frozen);
+      }
+    } catch (e) {
+      // In-play probe is best-effort: with no readable record there is no
+      // pre-match view to protect, so the live path below stays available.
+      console.error("in-play pre-match snapshot probe failed", e);
+    }
   }
 
   // The request fixture is client-supplied, so do not trust its `state` for
