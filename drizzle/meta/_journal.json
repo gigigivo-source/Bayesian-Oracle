@@ -120,6 +120,13 @@
       "when": 1797498251035,
       "tag": "0016_rank_e_performance_support",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1797793365923,
+      "tag": "0017_versioned_ranking_forecast_snapshots",
+      "breakpoints": true
     }
   ]
 }

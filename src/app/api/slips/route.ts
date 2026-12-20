@@ -242,7 +242,9 @@ export async function POST(req: Request) {
       if (
         !fixture ||
         fixture.date.slice(0, 10) !== pick.date ||
-        !canCapturePreMatchForecast(fixture.state, fixture.date)
+        // User-submitted slip confirmation ("upcoming fixture"), not an oracle
+        // lock capture — the 12-hour official window does not apply here.
+        !canCapturePreMatchForecast(fixture.state, fixture.date, Date.now(), { windowMs: null })
       ) {
         return Response.json(
           { error: "Every slip leg must be confirmed by ESPN as a future pre-kickoff fixture." },

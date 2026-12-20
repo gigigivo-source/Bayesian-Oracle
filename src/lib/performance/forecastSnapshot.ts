@@ -37,6 +37,8 @@ export interface ForecastSnapshotCandidate {
   forecastPayload: Record<string, unknown>;
   inputProvenance: Record<string, unknown>;
   snapshotHash: string;
+  /** Rounded prediction.match.dataCompletenessScore — the append-gate quality. */
+  dataCompletenessScore: number;
 }
 
 function stableValue(value: unknown): unknown {
@@ -207,6 +209,9 @@ export function buildForecastSnapshotCandidate(
   });
   const inputProvenance = plainJson(normalizeInputProvenance(input.prediction));
   const modelVersion = input.modelVersion ?? FORECAST_MODEL_VERSION;
+  const rawScore = input.prediction.match?.dataCompletenessScore;
+  const dataCompletenessScore =
+    typeof rawScore === "number" && Number.isFinite(rawScore) ? Math.round(rawScore) : 0;
   const hashBasis = {
     eventId: input.fixture.eventId,
     rankingMode: input.rankingMode,
@@ -226,6 +231,7 @@ export function buildForecastSnapshotCandidate(
     forecastPayload,
     inputProvenance,
     snapshotHash,
+    dataCompletenessScore,
   };
 }
 

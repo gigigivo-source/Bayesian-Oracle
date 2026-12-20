@@ -177,7 +177,7 @@ describe("GET /api/value-bets audited report shape", () => {
 
 describe("POST /api/value-bets trusted quote provenance", () => {
   it("recomputes the model and quote from server sources and stores the named book", async () => {
-    const kickoff = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString();
+    const kickoff = new Date(Date.now() + 6 * 60 * 60_000).toISOString();
     const matchDate = kickoff.slice(0, 10);
     mocks.fetchScoreboard.mockResolvedValue([fixture("pre", kickoff)]);
 
@@ -218,7 +218,7 @@ describe("POST /api/value-bets trusted quote provenance", () => {
   });
 
   it("rejects aggregate-only quotes and does not write client-claimed prices", async () => {
-    const kickoff = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString();
+    const kickoff = new Date(Date.now() + 6 * 60 * 60_000).toISOString();
     const matchDate = kickoff.slice(0, 10);
     mocks.fetchScoreboard.mockResolvedValue([fixture("pre", kickoff)]);
     mocks.fetchLeagueRealOdds.mockResolvedValue(namedOddsRows("Consensus", 2.2, kickoff));
@@ -234,7 +234,7 @@ describe("POST /api/value-bets trusted quote provenance", () => {
   });
 
   it("rejects a market with no positive edge at the current named-book price", async () => {
-    const kickoff = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString();
+    const kickoff = new Date(Date.now() + 6 * 60 * 60_000).toISOString();
     const matchDate = kickoff.slice(0, 10);
     mocks.fetchScoreboard.mockResolvedValue([fixture("pre", kickoff)]);
     mocks.fetchLeagueRealOdds.mockResolvedValue(namedOddsRows("Bet365", 1.4, kickoff));
@@ -250,7 +250,7 @@ describe("POST /api/value-bets trusted quote provenance", () => {
   });
 
   it("rejects unsupported Double Chance before looking up or storing a quote", async () => {
-    const kickoff = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString();
+    const kickoff = new Date(Date.now() + 6 * 60 * 60_000).toISOString();
     const matchDate = kickoff.slice(0, 10);
     const response = await POST(new Request("https://app.test/api/value-bets", {
       method: "POST",
@@ -267,7 +267,7 @@ describe("POST /api/value-bets trusted quote provenance", () => {
   });
 
   it("rejects finished, stale, missing, or date-mismatched fixtures without inserting", async () => {
-    const kickoff = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString();
+    const kickoff = new Date(Date.now() + 6 * 60 * 60_000).toISOString();
     const matchDate = kickoff.slice(0, 10);
     mocks.fetchScoreboard.mockResolvedValue([fixture("post", kickoff)]);
 

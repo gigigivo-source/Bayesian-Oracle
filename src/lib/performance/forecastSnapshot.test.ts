@@ -146,6 +146,24 @@ describe("immutable ranking forecast candidate", () => {
     }, NOW)).toBeNull();
   });
 
+  it("applies the 12-hour official-lock window and carries the quality score", () => {
+    const input = forecastInput();
+    const kickoffMs = Date.parse(input.fixture.kickoffAt);
+
+    // Inside the window (kickoff is 1h after NOW): builds with the rounded
+    // prediction quality score that drives the strictly-higher append gate.
+    const inside = buildForecastSnapshotCandidate(input, NOW);
+    expect(inside?.dataCompletenessScore).toBe(84);
+
+    // Outside the window: an early projection is never an official lock.
+    const thirteenHoursOut = new Date(kickoffMs - 13 * 60 * 60 * 1000);
+    expect(buildForecastSnapshotCandidate(input, thirteenHoursOut)).toBeNull();
+
+    // Exactly at the 12-hour boundary the capture is still eligible.
+    const atBoundary = new Date(kickoffMs - 12 * 60 * 60 * 1000);
+    expect(buildForecastSnapshotCandidate(input, atBoundary)).not.toBeNull();
+  });
+
   it("combines frozen pick fields with mutable settlement outcomes without changing the snapshot", () => {
     const candidate = buildForecastSnapshotCandidate(forecastInput("B"), NOW)!;
     const frozenBefore = structuredClone(candidate.forecastPayload);

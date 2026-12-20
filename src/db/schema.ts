@@ -86,6 +86,12 @@ export const teamProfiles = pgTable("team_profiles", {
 // ─── Immutable ranking forecast snapshots ────────────────────────────────────
 // Frozen A–E forecast payloads. Settlement outcomes and actual results live
 // only in performance_log; a database trigger rejects UPDATE and DELETE here.
+//
+// Append-only quality versioning (Option B): a (event, mode) pair may hold a
+// chain of rows, but a writer only appends when the new row's
+// data_completeness_score is STRICTLY higher than the current best — never a
+// downgrade, never a mutation. Readers treat the highest-scoring row (earliest
+// captured wins ties) as the Official Pre-Match Lock.
 export const rankingForecastSnapshots = pgTable("ranking_forecast_snapshots", {
   id:               serial("id").primaryKey(),
   eventId:          text("event_id").notNull(),
@@ -96,8 +102,16 @@ export const rankingForecastSnapshots = pgTable("ranking_forecast_snapshots", {
   forecastPayload:  jsonb("forecast_payload").notNull(),
   inputProvenance:  jsonb("input_provenance").notNull(),
   snapshotHash:     text("snapshot_hash").notNull(),
+  /**
+   * Quality of this frozen forecast (0..100, rounded from
+   * prediction.match.dataCompletenessScore). Drives the strictly-higher
+   * append gate and the reader's official-lock selection.
+   */
+  dataCompletenessScore: integer("data_completeness_score").notNull(),
 }, (table) => [
-  uniqueIndex("ranking_forecast_snapshots_event_mode_uidx").on(table.eventId, table.rankingMode),
+  // Serves the per-event version scan; (event, mode) uniqueness is gone by
+  // design — versions coexist and the reader picks the best score.
+  index("ranking_forecast_snapshots_event_idx").on(table.eventId),
   index("ranking_forecast_snapshots_kickoff_idx").on(table.kickoffAt),
   check("ranking_forecast_snapshots_mode_check", sql`${table.rankingMode} IN ('A', 'B', 'C', 'D', 'E')`),
   check("ranking_forecast_snapshots_capture_before_kickoff_check", sql`${table.capturedAt} < ${table.kickoffAt}`),

@@ -52,6 +52,7 @@ dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
     for (const migrationName of [
       "0011_immutable_ranking_forecast_snapshots.sql",
       "0016_rank_e_performance_support.sql",
+      "0017_versioned_ranking_forecast_snapshots.sql",
     ]) {
       const migration = readFileSync(
         new URL(`../../../drizzle/${migrationName}`, import.meta.url),
@@ -72,31 +73,32 @@ dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
     }
   }, 30_000);
 
-  async function insertSnapshot(eventId: string, mode: "A" | "B" | "C" | "D" | "E") {
+  async function insertSnapshot(
+    eventId: string,
+    mode: "A" | "B" | "C" | "D" | "E",
+    dataCompletenessScore = 84,
+  ) {
     const kickoffAt = new Date(Date.now() + 60 * 60_000);
     const capturedAt = new Date();
     const payload = { top10Detail: [{ name: "Total Goals O/U 2.5", selection: "Over 2.5", hitRate: 0.8 }] };
     const result = await client.query(
       `INSERT INTO ranking_forecast_snapshots
-        (event_id, ranking_mode, kickoff_at, captured_at, model_version, forecast_payload, input_provenance, snapshot_hash)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)
-       ON CONFLICT (event_id, ranking_mode) DO NOTHING
+        (event_id, ranking_mode, kickoff_at, captured_at, model_version, forecast_payload, input_provenance, snapshot_hash, data_completeness_score)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9)
        RETURNING id, snapshot_hash, forecast_payload`,
-      [eventId, mode, kickoffAt, capturedAt, "postgres-test-v1", JSON.stringify(payload), JSON.stringify({ sources: ["test"] }), `${mode}-${eventId}`],
+      [eventId, mode, kickoffAt, capturedAt, "postgres-test-v1", JSON.stringify(payload), JSON.stringify({ sources: ["test"] }), `${mode}-${eventId}`, dataCompletenessScore],
     );
     return { result, kickoffAt, capturedAt, payload };
   }
 
-  it("keeps A–E snapshots distinct, idempotent, and permits Rank E prediction rows", async () => {
+  it("keeps A–E snapshot versions distinct and coexisting (append-only), and permits Rank E prediction rows", async () => {
     await client.query("BEGIN");
     try {
       const eventId = `forecast-test-${randomUUID()}`;
       const ids: number[] = [];
       for (const mode of ["A", "B", "C", "D", "E"] as const) {
         const first = await insertSnapshot(eventId, mode);
-        const replay = await insertSnapshot(eventId, mode);
         expect(first.result.rows).toHaveLength(1);
-        expect(replay.result.rows).toHaveLength(0);
         ids.push(first.result.rows[0].id as number);
       }
       expect(new Set(ids).size).toBe(5);
@@ -105,6 +107,19 @@ dbSuite("ranking forecast snapshot PostgreSQL constraints", () => {
         [eventId],
       );
       expect(count.rows[0].count).toBe(5);
+
+      // Append-only versioning: a strictly better second version for the same
+      // (event, mode) coexists with the first — the old (event_id, ranking_mode)
+      // unique index is gone and nothing is ever overwritten. The application's
+      // strictly-higher gate + advisory lock decide what may append.
+      const appended = await insertSnapshot(eventId, "B", 95);
+      expect(appended.result.rows).toHaveLength(1);
+      const modeCount = await client.query(
+        "SELECT count(*)::int AS count FROM ranking_forecast_snapshots WHERE event_id = $1 AND ranking_mode = 'B'",
+        [eventId],
+      );
+      expect(modeCount.rows[0].count).toBe(2);
+
       const prediction = await client.query(
         "INSERT INTO predictions (ranking_mode) VALUES ('E') RETURNING ranking_mode",
       );

@@ -10,6 +10,59 @@ const mocks = vi.hoisted(() => ({
   fetchTheOddsApiBookPrices: vi.fn(),
 }));
 
+// Configurable stand-in for the Neon/Postgres store: the frozen-match loader
+// reads snapshots + pre-kickoff prediction rows, while the live path only
+// inserts. Tests assert on `selectTables` / `insertTables` to prove which
+// side of the immutable pre-match rule ran.
+const dbMocks = vi.hoisted(() => ({
+  snapshotRows: [] as unknown[],
+  predictionRows: [] as unknown[],
+  selectTables: [] as string[],
+  insertTables: [] as string[],
+}));
+
+vi.mock("@/db", async () => {
+  const schema = await vi.importActual<typeof import("@/db/schema")>("@/db/schema");
+  const tableKey = (table: unknown): string =>
+    table === schema.rankingForecastSnapshots ? "snapshots"
+      : table === schema.predictions ? "predictions"
+        : table === schema.valueBetLog ? "valueBetLog"
+          : "other";
+
+  const selectQuery = (rows: () => unknown[]) => {
+    const query: Record<string, unknown> = {};
+    const chain = () => query;
+    query.from = chain;
+    query.where = chain;
+    query.orderBy = chain;
+    query.limit = () => Promise.resolve(rows());
+    query.then = (onFulfilled: (value: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
+      Promise.resolve(rows()).then(onFulfilled, onRejected);
+    return query;
+  };
+
+  return {
+    db: {
+      select: () => ({
+        from: (table: unknown) => {
+          const key = tableKey(table);
+          dbMocks.selectTables.push(key);
+          if (key === "snapshots") return selectQuery(() => dbMocks.snapshotRows);
+          if (key === "predictions") return selectQuery(() => dbMocks.predictionRows);
+          return selectQuery(() => []);
+        },
+      }),
+      insert: (table: unknown) => ({
+        values: () => {
+          dbMocks.insertTables.push(tableKey(table));
+          const inserted = { onConflictDoNothing: () => Promise.resolve(undefined) };
+          return Object.assign(Promise.resolve(undefined), inserted);
+        },
+      }),
+    },
+  };
+});
+
 vi.mock("@/lib/engine", () => ({
   loadRealEngineInputs: mocks.loadRealEngineInputs,
   runEngineFromRealWithProfiles: mocks.runEngineFromRealWithProfiles,
@@ -61,6 +114,20 @@ function fixture(): FixtureLite {
       score: null,
       homeAway: "away",
     },
+  };
+}
+
+/**
+ * Upcoming fixture for live-path tests: the immutable pre-match rule sends
+ * finished/stale fixtures to the snapshot reader, so engine behaviour is
+ * exercised against a match that has not kicked off yet.
+ */
+function upcomingFixture(): FixtureLite {
+  return {
+    ...fixture(),
+    date: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+    state: "pre",
+    statusDetail: "Scheduled",
   };
 }
 
@@ -173,11 +240,11 @@ function pendingPredictionWithMarkets(): EngineResult {
   return prediction;
 }
 
-function requestForMode(mode: "A" | "B" | "E"): Request {
+function requestForMode(mode: "A" | "B" | "E", fx: FixtureLite = upcomingFixture()): Request {
   return new Request(`http://localhost/api/match?ranking=${mode}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ fixture: fixture() }),
+    body: JSON.stringify({ fixture: fx }),
   });
 }
 
@@ -194,6 +261,10 @@ describe("POST /api/match ranking mode isolation", () => {
     mocks.fetchScoreboard.mockResolvedValue([]);
     mocks.fetchSummary.mockResolvedValue(null);
     mocks.fetchTheOddsApiBookPrices.mockResolvedValue([]);
+    dbMocks.snapshotRows = [];
+    dbMocks.predictionRows = [];
+    dbMocks.selectTables = [];
+    dbMocks.insertTables = [];
     mocks.loadRealEngineInputs.mockResolvedValue({
       profiles: undefined,
       stats: null,
@@ -252,7 +323,7 @@ describe("POST /api/match ranking mode isolation", () => {
     const response = await POST(new Request("http://localhost/api/match?ranking=all", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fixture: fixture() }),
+      body: JSON.stringify({ fixture: upcomingFixture() }),
     }));
     const body = await response.json() as {
       rankings: Record<string, { prediction: EngineResult }>;
@@ -375,7 +446,9 @@ describe("POST /api/match ranking mode isolation", () => {
       ...fixture(),
       leagueSlug: "all",
       competitionSlug: "eng.1",
-      date: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+      // Inside the 12-hour official-lock window so the scoreboard confirmation
+      // branch (capture-eligible fixtures) runs.
+      date: new Date(Date.now() + 6 * 60 * 60_000).toISOString(),
       state: "pre" as const,
     };
     mocks.runEngineFromRealWithProfiles.mockResolvedValue(noEvidencePrediction());
@@ -476,5 +549,287 @@ describe("POST /api/match ranking mode isolation", () => {
     expect(body.prediction.top1).toHaveLength(1);
     expect(body.prediction.lambdas).toEqual({ "λ Home Goals": 1.6 });
     expect(body.prediction.rankOnlyMarkets).toBeUndefined();
+  });
+});
+
+describe("POST /api/match immutable pre-match snapshot", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
+
+    mocks.fetchScoreboard.mockResolvedValue([]);
+    mocks.fetchSummary.mockResolvedValue(null);
+    mocks.fetchTheOddsApiBookPrices.mockResolvedValue([]);
+    mocks.loadRealEngineInputs.mockResolvedValue({
+      profiles: undefined,
+      stats: null,
+      statsLookup: {
+        status: "exhausted",
+        reason: "Eligible providers were exhausted without contributing data.",
+        sourcesAttempted: [],
+        sourcesContributed: [],
+        fieldStatuses: {},
+      },
+    });
+    dbMocks.snapshotRows = [];
+    dbMocks.predictionRows = [];
+    dbMocks.selectTables = [];
+    dbMocks.insertTables = [];
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  /** Betting-qualified prediction as stored pre-kickoff (snapshot payload shape). */
+  function qualifiedFrozenPrediction(): EngineResult {
+    const prediction = pendingPredictionWithMarkets();
+    const provenance = prediction.deepStats?.provenance;
+    if (!provenance) throw new Error("Expected test prediction provenance.");
+    provenance.status = "qualified";
+    provenance.hasUsableEvidence = true;
+    provenance.dataQuality = "Real";
+    provenance.advancedEvidence.qualified = true;
+    provenance.advancedEvidence.missing = [];
+    provenance.statsLookup = {
+      status: "complete",
+      reason: null,
+      sourcesAttempted: ["StatsBomb"],
+      sourcesContributed: ["StatsBomb"],
+      fieldStatuses: {},
+    };
+
+    const matchResult = {
+      id: "match-result-home",
+      name: "Match Result: Home FC Win",
+      family: "Match Result",
+      selection: "Home FC Win",
+      hitRate: 0.55,
+      rejected: false,
+    } as unknown as EngineResult["markets"][number];
+    const correctScore = {
+      id: "correct-score-2-1",
+      name: "Correct Score 2-1",
+      family: "Correct Score",
+      selection: "2-1",
+      hitRate: 0.11,
+      rejected: false,
+    } as unknown as EngineResult["markets"][number];
+    const generated = prediction.markets[0];
+
+    prediction.markets = [matchResult, correctScore, generated];
+    prediction.top1 = [matchResult];
+    prediction.top3 = [matchResult, correctScore, generated];
+    prediction.top5 = [matchResult, correctScore, generated];
+    prediction.top10 = [matchResult, correctScore, generated];
+    return prediction;
+  }
+
+  function snapshotRow(
+    mode: string,
+    prediction: EngineResult,
+    id = 1,
+    dataCompletenessScore = 75,
+  ) {
+    return {
+      id,
+      eventId: "event-1",
+      rankingMode: mode,
+      kickoffAt: new Date("2026-12-10T15:00:00Z"),
+      capturedAt: new Date("2026-12-10T09:00:00Z"),
+      modelVersion: "bayesian-oracle-v1",
+      forecastPayload: { schemaVersion: 1, prediction },
+      inputProvenance: {},
+      snapshotHash: `hash-${mode}-${id}`,
+      dataCompletenessScore,
+    };
+  }
+
+  function matchRequest(fx: FixtureLite, ranking: string): Request {
+    return new Request(`http://localhost/api/match?ranking=${ranking}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fixture: fx }),
+    });
+  }
+
+  it("serves the immutable pre-match snapshot for a finished match without running the engine", async () => {
+    const prediction = qualifiedFrozenPrediction();
+    dbMocks.snapshotRows = ["A", "B", "C", "D", "E"].map((mode, index) =>
+      snapshotRow(mode, prediction, index + 1),
+    );
+
+    const response = await POST(matchRequest(fixture(), "all"));
+    const body = await response.json() as {
+      frozen?: boolean;
+      summary: unknown;
+      bookOdds: unknown;
+      multiBookOdds: unknown[];
+      top10Criteria: { available: boolean } | null;
+      monteCarlo: { dataQuality: string } | null;
+      rankings: Record<string, {
+        prediction: EngineResult & {
+          top10Criteria?: { available: boolean; winner?: string };
+          monteCarlo?: { dataQuality: string };
+        };
+        boxscore: Record<string, number> | null;
+        valueBets: unknown[];
+      }>;
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBe(true);
+    expect(Object.keys(body.rankings).sort()).toEqual(["A", "B", "C", "D", "E"]);
+    expect(body.summary).toBeNull();
+    expect(body.bookOdds).toBeNull();
+    expect(body.multiBookOdds).toEqual([]);
+    expect(body.rankings.B.boxscore).toBeNull();
+    expect(body.rankings.B.valueBets).toEqual([]);
+
+    // The frozen prediction itself is served verbatim…
+    expect(body.rankings.B.prediction.top1[0].name).toBe("Match Result: Home FC Win");
+    expect(body.rankings.B.prediction.deepStats?.provenance?.status).toBe("qualified");
+    // …with the additive banners re-derived deterministically from frozen inputs.
+    expect(body.rankings.B.prediction.top10Criteria).toMatchObject({ available: true, winner: "Home Win" });
+    expect(body.rankings.B.prediction.monteCarlo).toMatchObject({ dataQuality: "Real" });
+    expect(body.top10Criteria).toMatchObject({ available: true });
+    expect(body.monteCarlo).toMatchObject({ dataQuality: "Real" });
+
+    // No live path ran: no engine, no provider/odds/boxscore fetches, no writes.
+    expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    expect(mocks.loadRealEngineInputs).not.toHaveBeenCalled();
+    expect(mocks.fetchSummary).not.toHaveBeenCalled();
+    expect(mocks.fetchScoreboard).not.toHaveBeenCalled();
+    expect(mocks.fetchTheOddsApiBookPrices).not.toHaveBeenCalled();
+    expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
+    expect(dbMocks.insertTables).toEqual([]);
+    expect(dbMocks.selectTables).toEqual(["snapshots"]);
+  });
+
+  it("serves the highest-quality snapshot version as the official lock", async () => {
+    const stale = qualifiedFrozenPrediction();
+    stale.generatedAt = "2026-12-10T07:00:00.000Z";
+    const better = qualifiedFrozenPrediction();
+    better.generatedAt = "2026-12-10T08:45:00.000Z";
+    // Append-only versioning: two immutable rows for the same event+mode.
+    // The lower-score row (id 1) must lose to the higher-score row (id 2).
+    dbMocks.snapshotRows = [
+      snapshotRow("B", stale, 1, 70),
+      snapshotRow("B", better, 2, 92),
+    ];
+
+    const response = await POST(matchRequest(fixture(), "B"));
+    const body = await response.json() as { frozen?: boolean; prediction: EngineResult };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBe(true);
+    expect(body.prediction.generatedAt).toBe("2026-12-10T08:45:00.000Z");
+    expect(body.prediction.top1[0].name).toBe("Match Result: Home FC Win");
+    expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    expect(dbMocks.selectTables).toEqual(["snapshots"]);
+    expect(dbMocks.insertTables).toEqual([]);
+  });
+
+  it("falls back to the newest pre-kickoff prediction row and never serves a post-kickoff recalculation", async () => {
+    const preKickoff = qualifiedFrozenPrediction();
+    preKickoff.generatedAt = "2026-12-10T09:00:00.000Z";
+    const postKickoffRecalc = qualifiedFrozenPrediction();
+    postKickoffRecalc.generatedAt = "2026-12-10T17:00:00.000Z";
+    // Mock rows arrive newest-first, matching the route's ORDER BY created_at DESC.
+    dbMocks.predictionRows = [
+      { rankingMode: "B", createdAt: new Date("2026-12-10T17:00:00Z"), result: postKickoffRecalc },
+      { rankingMode: "B", createdAt: new Date("2026-12-10T09:00:00Z"), result: preKickoff },
+    ];
+
+    const response = await POST(matchRequest(fixture(), "B"));
+    const body = await response.json() as {
+      frozen?: boolean;
+      rankingMode: string;
+      prediction: EngineResult;
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBe(true);
+    expect(body.rankingMode).toBe("B");
+    expect(body.prediction.generatedAt).toBe("2026-12-10T09:00:00.000Z");
+    expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    expect(dbMocks.selectTables).toEqual(["snapshots", "predictions"]);
+    expect(dbMocks.insertTables).toEqual([]);
+  });
+
+  it("returns an explicit error instead of recalculating when no pre-match record exists", async () => {
+    const response = await POST(matchRequest(fixture(), "all"));
+    const body = await response.json() as { error?: string; rankings?: unknown };
+
+    expect(response.status).toBe(404);
+    expect(body.error).toContain("No pre-match forecast was saved");
+    expect(body.rankings).toBeUndefined();
+    expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    expect(mocks.fetchSummary).not.toHaveBeenCalled();
+    expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
+    expect(dbMocks.insertTables).toEqual([]);
+  });
+
+  it("freezes a stale pre-kickoff fixture whose kickoff time has already passed", async () => {
+    dbMocks.snapshotRows = [snapshotRow("B", qualifiedFrozenPrediction())];
+    const stale = { ...fixture(), state: "pre" as const };
+
+    const response = await POST(matchRequest(stale, "B"));
+    const body = await response.json() as { frozen?: boolean };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBe(true);
+    expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    expect(mocks.fetchScoreboard).not.toHaveBeenCalled();
+    expect(mocks.fetchSummary).not.toHaveBeenCalled();
+  });
+
+  it("freezes an in-play match when the pre-match record exists", async () => {
+    dbMocks.snapshotRows = [snapshotRow("A", qualifiedFrozenPrediction())];
+    const liveFixture = { ...fixture(), state: "in" as const };
+
+    const response = await POST(matchRequest(liveFixture, "A"));
+    const body = await response.json() as { frozen?: boolean };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBe(true);
+    expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    expect(mocks.fetchSummary).not.toHaveBeenCalled();
+    expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
+    expect(dbMocks.insertTables).toEqual([]);
+  });
+
+  it("keeps an in-play match live when no pre-match record was ever captured", async () => {
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(noEvidencePrediction());
+    const liveFixture = { ...fixture(), state: "in" as const };
+
+    const response = await POST(matchRequest(liveFixture, "A"));
+    const body = await response.json() as { frozen?: boolean; prediction?: EngineResult };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBeUndefined();
+    expect(body.prediction).toBeDefined();
+    expect(mocks.runEngineFromRealWithProfiles).toHaveBeenCalledTimes(1);
+    // The hybrid policy probed the store before falling through to the engine.
+    expect(dbMocks.selectTables).toContain("snapshots");
+  });
+
+  it("leaves the snapshot store untouched for upcoming matches", async () => {
+    // A fully qualified upcoming run still only writes the learning log —
+    // the immutable snapshot store is never consulted or written pre-kickoff
+    // without ESPN's own confirmation of an upcoming fixture.
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(qualifiedFrozenPrediction());
+
+    const response = await POST(matchRequest(upcomingFixture(), "A"));
+    const body = await response.json() as { frozen?: boolean };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBeUndefined();
+    expect(dbMocks.selectTables).toEqual([]);
+    expect(dbMocks.insertTables).toEqual(["predictions"]);
+    expect(mocks.runEngineFromRealWithProfiles).toHaveBeenCalledTimes(1);
   });
 });

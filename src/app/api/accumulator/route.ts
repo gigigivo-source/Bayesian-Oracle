@@ -110,7 +110,9 @@ async function loadUpcomingFixtures(origin: string): Promise<FixtureLite[]> {
   );
   return results
     .flat()
-    .filter((f) => canCapturePreMatchForecast(f.state, f.date))
+    // Fixture-feed selection for the accumulator screen, not an oracle lock
+    // capture — the 12-hour official window does not apply here.
+    .filter((f) => canCapturePreMatchForecast(f.state, f.date, Date.now(), { windowMs: null }))
     .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
     .slice(0, 30);
 }
@@ -136,7 +138,10 @@ async function fetchOwnFixturesFeed(origin: string): Promise<FixtureLite[]> {
     });
     if (!res.ok) return [];
     const data = (await res.json()) as { upcoming?: FixtureLite[] };
-    const upcoming = (data.upcoming ?? []).filter((f) => canCapturePreMatchForecast(f.state, f.date));
+    // Display-only upcoming-fixture filter (see the sweep above): no lock is
+    // written here, so the official-window gate is explicitly disabled.
+    const upcoming = (data.upcoming ?? []).filter((f) =>
+      canCapturePreMatchForecast(f.state, f.date, Date.now(), { windowMs: null }));
     if (upcoming.length > 0) {
       recordProviderSuccess("FixtureFeed", Date.now() - startedAt);
     }
