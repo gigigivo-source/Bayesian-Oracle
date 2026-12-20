@@ -1,40 +1,22 @@
 /**
  * A ranking result is eligible for historical mode-performance comparison only
  * when its fixture is still pre-match and its scheduled kickoff is in the
- * future. The date check also protects write routes from stale/client-supplied
- * `state: "pre"` values for completed fixtures.
+ * future — anytime before kickoff. The date check also protects write routes
+ * from stale/client-supplied `state: "pre"` values for completed fixtures.
  *
- * Official Pre-Match Lock window: captures are additionally restricted to the
- * final `PRE_MATCH_LOCK_WINDOW_MS` (12 hours) before kickoff, so the immutable
- * record reflects fresh, near-kickoff inputs (lineups released, odds close)
- * instead of an early low-information projection. Early views still render
- * live — the window only decides whether a tracked record may be written.
- * Callers that merely confirm "is this an upcoming fixture" for display or
- * user-initiated actions (fixture feeds, user slip confirmation) opt out with
- * `{ windowMs: null }`.
+ * Capture timing does NOT rank records: quality alone does. Every capture is
+ * appended as an immutable version and `dataCompletenessScore` strictly
+ * dictates which version becomes the Official Pre-Match Lock (strictly-higher
+ * gate under an advisory lock).
  */
-export const PRE_MATCH_LOCK_WINDOW_MS = 12 * 60 * 60 * 1000;
-
-export interface PreMatchCaptureOptions {
-  /**
-   * Override the official-lock window. `null` disables the window entirely
-   * (upcoming-check only); a number replaces the default 12-hour window.
-   */
-  windowMs?: number | null;
-}
-
 export function canCapturePreMatchForecast(
   state: string | null | undefined,
   kickoffAt: string | Date | null | undefined,
   nowMs: number = Date.now(),
-  options: PreMatchCaptureOptions = {},
 ): boolean {
   if (state !== "pre" || kickoffAt == null) return false;
   const kickoffMs = kickoffAt instanceof Date ? kickoffAt.getTime() : Date.parse(kickoffAt);
-  if (!Number.isFinite(kickoffMs) || kickoffMs <= nowMs) return false;
-  const windowMs = options.windowMs === undefined ? PRE_MATCH_LOCK_WINDOW_MS : options.windowMs;
-  if (windowMs === null) return true;
-  return kickoffMs - nowMs <= windowMs;
+  return Number.isFinite(kickoffMs) && kickoffMs > nowMs;
 }
 
 /**

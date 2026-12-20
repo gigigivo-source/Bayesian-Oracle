@@ -146,22 +146,19 @@ describe("immutable ranking forecast candidate", () => {
     }, NOW)).toBeNull();
   });
 
-  it("applies the 12-hour official-lock window and carries the quality score", () => {
+  it("builds captures anytime before kickoff and carries the quality score", () => {
     const input = forecastInput();
-    const kickoffMs = Date.parse(input.fixture.kickoffAt);
 
-    // Inside the window (kickoff is 1h after NOW): builds with the rounded
-    // prediction quality score that drives the strictly-higher append gate.
-    const inside = buildForecastSnapshotCandidate(input, NOW);
-    expect(inside?.dataCompletenessScore).toBe(84);
+    // The rounded prediction quality score drives the strictly-higher
+    // append gate that picks the Official Pre-Match Lock.
+    expect(buildForecastSnapshotCandidate(input, NOW)?.dataCompletenessScore).toBe(84);
 
-    // Outside the window: an early projection is never an official lock.
-    const thirteenHoursOut = new Date(kickoffMs - 13 * 60 * 60 * 1000);
-    expect(buildForecastSnapshotCandidate(input, thirteenHoursOut)).toBeNull();
-
-    // Exactly at the 12-hour boundary the capture is still eligible.
-    const atBoundary = new Date(kickoffMs - 12 * 60 * 60 * 1000);
-    expect(buildForecastSnapshotCandidate(input, atBoundary)).not.toBeNull();
+    // No timing window: even an early projection days ahead is eligible —
+    // a later, better score simply appends and outranks it.
+    const early = new Date(NOW.getTime() - 13 * 60 * 60 * 1000);
+    expect(buildForecastSnapshotCandidate(input, early)).not.toBeNull();
+    const farAhead = new Date(NOW.getTime() - 7 * 24 * 60 * 60 * 1000);
+    expect(buildForecastSnapshotCandidate(input, farAhead)).not.toBeNull();
   });
 
   it("combines frozen pick fields with mutable settlement outcomes without changing the snapshot", () => {
