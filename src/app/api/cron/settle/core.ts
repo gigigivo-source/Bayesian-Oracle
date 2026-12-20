@@ -241,11 +241,14 @@ const STUCK_PENDING_MAX_AGE_HOURS = STATS_SETTLEMENT_GRACE_HOURS + 24;
  */
 export async function voidAbandonedPendingRows(
   nowMs: number = Date.now(),
+  scope?: { eventId?: string },
 ): Promise<{ voided: number; failed: number }> {
   const tallies = { voided: 0, failed: 0 };
   // Coarse pre-filter in SQL, exact age check in JS. `match_date` is TEXT
   // ('YYYY-MM-DD'), so the comparison is a string range — only rows from this
-  // day or earlier can possibly be old enough.
+  // day or earlier can possibly be old enough. `scope.eventId` narrows the
+  // watchdog to one match for the settle-on-arrival path; the age rules and
+  // the feature-row gate are identical to the full sweep.
   const cutoffDay = new Date(nowMs - STUCK_PENDING_MAX_AGE_HOURS * 3_600_000)
     .toISOString()
     .slice(0, 10);
@@ -260,6 +263,7 @@ export async function voidAbandonedPendingRows(
           eq(performanceLog.outcome, "pending"),
           isNotNull(performanceLog.feature),
           lte(performanceLog.matchDate, cutoffDay),
+          ...(scope?.eventId ? [eq(performanceLog.eventId, scope.eventId)] : []),
         ),
       )
       .limit(SWEEP_LIMIT(true));
@@ -410,7 +414,10 @@ export async function backfillStalePerformanceOutcomes(
 }
 
 /** Exported for tests — the cron sweeps it through runAllLeagueSettlement(). */
-export async function refreshPendingPerformanceRows(force = false): Promise<PerformanceRefreshResult> {
+export async function refreshPendingPerformanceRows(
+  force = false,
+  scope?: { eventId?: string },
+): Promise<PerformanceRefreshResult> {
   // Feature-agnostic by design. The only gate on this pass is the per-row
   // `pending` market counter, so it sweeps EVERY row that still has unsettled
   // Top-10 markets — ranking-mode rows (feature IS NULL, the vast majority)
@@ -419,10 +426,19 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
   // by pick family; it is deliberately NOT part of the WHERE clause. Rows whose
   // market family needs different evaluation are separated further down, in the
   // settlement logic, never here in the row selection.
+  //
+  // `scope.eventId` narrows the sweep to ONE match — the settle-on-arrival
+  // path (ensureSettled) uses it so a match view or dashboard load settles
+  // exactly the rows for that match, with the identical WHERE predicate the
+  // full sweep applies. Unscoped calls (the cron sweep) are unchanged.
   const rows = await db
     .select()
     .from(performanceLog)
-    .where(gt(performanceLog.pending, 0))
+    .where(
+      scope?.eventId
+        ? and(gt(performanceLog.pending, 0), eq(performanceLog.eventId, scope.eventId))
+        : gt(performanceLog.pending, 0),
+    )
     .limit(SWEEP_LIMIT(force));
   const result: PerformanceRefreshResult = { resolved: 0, voided: 0, win: 0, loss: 0, push: 0, matches: 0 };
 
@@ -440,6 +456,13 @@ export async function refreshPendingPerformanceRows(force = false): Promise<Perf
         ? ` — ${Object.entries(byFeature).map(([feature, n]) => `${feature}: ${n}`).join(", ")}`
         : ""),
   );
+
+  // Fast path for settle-on-arrival: nothing pending in this scope means
+  // zero rows would be processed below — skip the results-provider walk
+  // entirely (an empty sweep would otherwise still run its fallback lookups,
+  // and this path fires on every match view / dashboard load).
+  if (rows.length === 0) return result;
+
   const resolvedByLeague: Record<string, number> = {};
 
   // Resolve every pending match's FINAL SCORE through the fixed summary-first

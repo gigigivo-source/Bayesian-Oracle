@@ -17,6 +17,7 @@
 // home/away/date returns the capability matrix + a hint (no network).
 
 import { requireAppAuth } from "@/lib/apiAuth";
+import { scheduleEnsureSettled } from "@/app/api/cron/settle/ensureSettled";
 import {
   fetchOracleStats,
   oracleSourceCooldownSnapshot,
@@ -61,6 +62,11 @@ async function handle(params: StatsRouteParams, req: Request): Promise<Response>
   const state: MatchStatsQuery["state"] = stateParam === "pre" || stateParam === "in" || stateParam === "post"
     ? stateParam
     : undefined;
+
+  // Settle-on-arrival: a `state=post` request means post-match stats are
+  // being consumed — schedule an idempotent settle of that match's pending
+  // performance rows after the response is sent (never blocks this request).
+  if (state === "post") scheduleEnsureSettled(eventId);
 
   const query = {
     leagueSlug,

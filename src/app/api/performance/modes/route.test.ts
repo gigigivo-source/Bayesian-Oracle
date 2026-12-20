@@ -80,6 +80,11 @@ vi.mock("@/db", () => ({
   },
 }));
 
+vi.mock("@/app/api/cron/settle/ensureSettled", () => ({
+  scheduleEnsureSettled: vi.fn(),
+}));
+
+const { scheduleEnsureSettled } = await import("@/app/api/cron/settle/ensureSettled");
 const { GET } = await import("./route");
 
 function containsCondition(value: unknown, predicate: (item: Record<string, unknown>) => boolean): boolean {
@@ -242,5 +247,37 @@ describe("GET /api/performance/modes", () => {
         (item.column as { name?: string })?.name === "matchDate" &&
         item.value === "2026-12-10",
     )).toBe(true);
+  });
+
+  it("schedules settle-on-arrival for the pending rows this load displays", async () => {
+    vi.mocked(scheduleEnsureSettled).mockClear();
+    mocks.rowsByTable.set("performanceLog", [
+      performanceRow({ pending: 3 }),
+      performanceRow({ id: 2, eventId: "event-2", rankingMode: "B", pending: 0 }),
+      performanceRow({ id: 6, eventId: "event-6", rankingMode: "C", pending: 2 }),
+    ]);
+    mocks.rowsByTable.set("valueBetLog", []);
+    mocks.rowsByTable.set("savedSlips", []);
+
+    const response = await GET(new Request(
+      "https://app.test/api/performance/modes?from=2026-12-01&refresh=true",
+    ));
+
+    expect(response.status).toBe(200);
+    expect(scheduleEnsureSettled).toHaveBeenCalledWith(["event-1", "event-6"]);
+  });
+
+  it("schedules nothing when every displayed row is already settled", async () => {
+    vi.mocked(scheduleEnsureSettled).mockClear();
+    mocks.rowsByTable.set("performanceLog", [performanceRow({ pending: 0 })]);
+    mocks.rowsByTable.set("valueBetLog", []);
+    mocks.rowsByTable.set("savedSlips", []);
+
+    const response = await GET(new Request(
+      "https://app.test/api/performance/modes?from=2026-12-01&refresh=true",
+    ));
+
+    expect(response.status).toBe(200);
+    expect(scheduleEnsureSettled).not.toHaveBeenCalled();
   });
 });

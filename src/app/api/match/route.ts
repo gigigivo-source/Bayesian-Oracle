@@ -15,6 +15,7 @@ import { canCapturePreMatchForecast, isFinishedOrPastKickoff } from "@/lib/perfo
 import { loadFrozenMatchSources, type FrozenMatchSource } from "@/lib/performance/frozenMatchSnapshot";
 import { captureRankingForecast } from "@/lib/performance/forecastCapture";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
+import { scheduleEnsureSettled } from "@/app/api/cron/settle/ensureSettled";
 import { LEAGUE_MAP } from "@/lib/leagues";
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
 import { fetchTheOddsApiBookPrices } from "@/lib/theOddsApiMarket";
@@ -1210,6 +1211,12 @@ async function handlePost(req: Request): Promise<Response> {
   // use the hybrid policy — frozen when a pre-match record exists, otherwise
   // the live engine continues as before for first-time viewers.
   if (isFinishedOrPastKickoff(fixture.state, fixture.date)) {
+    // Settle-on-arrival: a finished-match view is the app's natural
+    // post-match data moment. Schedule an idempotent settle of this match's
+    // pending performance rows after the response is sent — the stored
+    // pre-match picks are evaluated against observed final stats by the
+    // shared core (engine never re-predicts, anti-hindsight preserved).
+    scheduleEnsureSettled(fixture.id);
     return serveFrozenMatch(fixture, rankingRequest);
   }
   if (fixture.state === "in") {

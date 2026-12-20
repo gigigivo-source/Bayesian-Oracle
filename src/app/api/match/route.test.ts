@@ -81,7 +81,11 @@ vi.mock("@/lib/monitoring", () => ({
 vi.mock("@/lib/theOddsApiMarket", () => ({
   fetchTheOddsApiBookPrices: mocks.fetchTheOddsApiBookPrices,
 }));
+vi.mock("@/app/api/cron/settle/ensureSettled", () => ({
+  scheduleEnsureSettled: vi.fn(),
+}));
 
+import { scheduleEnsureSettled } from "@/app/api/cron/settle/ensureSettled";
 import { POST } from "./route";
 
 function fixture(): FixtureLite {
@@ -655,6 +659,7 @@ describe("POST /api/match immutable pre-match snapshot", () => {
   }
 
   it("serves the immutable pre-match snapshot for a finished match without running the engine", async () => {
+    vi.mocked(scheduleEnsureSettled).mockClear();
     const prediction = qualifiedFrozenPrediction();
     dbMocks.snapshotRows = ["A", "B", "C", "D", "E"].map((mode, index) =>
       snapshotRow(mode, prediction, index + 1),
@@ -705,6 +710,10 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
     expect(dbMocks.insertTables).toEqual([]);
     expect(dbMocks.selectTables).toEqual(["snapshots"]);
+    // Settle-on-arrival: a finished-match view schedules the shared core for
+    // this match (runs after the response via after(); mocked here so no
+    // settlement executes during the test).
+    expect(scheduleEnsureSettled).toHaveBeenCalledWith("event-1");
   });
 
   it("serves the highest-quality snapshot version as the official lock", async () => {
