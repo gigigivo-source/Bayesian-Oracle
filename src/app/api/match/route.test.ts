@@ -446,9 +446,7 @@ describe("POST /api/match ranking mode isolation", () => {
       ...fixture(),
       leagueSlug: "all",
       competitionSlug: "eng.1",
-      // Inside the 12-hour official-lock window so the scoreboard confirmation
-      // branch (capture-eligible fixtures) runs.
-      date: new Date(Date.now() + 6 * 60 * 60_000).toISOString(),
+      date: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
       state: "pre" as const,
     };
     mocks.runEngineFromRealWithProfiles.mockResolvedValue(noEvidencePrediction());

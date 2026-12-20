@@ -280,20 +280,16 @@ describe("append-only official pre-match lock", () => {
     expect(store.order).not.toContain("insert-snapshot");
   });
 
-  it("refuses captures outside the 12-hour window without opening a transaction", async () => {
-    const tooEarly = captureInput({
+  it("captures anytime before kickoff, even far ahead — quality alone ranks locks", async () => {
+    const farFuture = captureInput({
       kickoffAt: new Date(Date.now() + 25 * 60 * 60_000).toISOString(),
     });
 
-    const result = await captureRankingForecast(tooEarly);
+    const result = await captureRankingForecast(farFuture);
 
-    expect(result).toEqual({
-      captured: false,
-      alreadyExists: false,
-      performanceLogId: null,
-      snapshotId: null,
-    });
-    expect(store.transactions).toBe(0);
-    expect(store.order).toEqual([]);
+    expect(result).toMatchObject({ captured: true, alreadyExists: false, snapshotId: 1 });
+    expect(store.snapshots).toHaveLength(1);
+    expect(store.transactions).toBe(1);
+    expect(store.order[0]).toBe("advisory-lock");
   });
 });
