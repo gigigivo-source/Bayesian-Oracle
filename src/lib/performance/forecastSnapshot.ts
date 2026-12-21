@@ -142,6 +142,12 @@ function freezeModelOnlyPrediction(prediction: EngineResult): EngineResult {
     safeMode: modelOnly(supported.safeMode),
     ultraSafe: modelOnly(supported.ultraSafe),
     rejected: modelOnly(supported.rejected),
+    // SAFEST LOCK embeds a market reference — scrub it with the same
+    // model-only rule as the arrays above (the stored lock is informational;
+    // frozen responses re-derive it from stored λ anyway).
+    lock: supported.lock
+      ? { ...supported.lock, market: modelOnly([supported.lock.market])[0] }
+      : supported.lock,
   };
 }
 

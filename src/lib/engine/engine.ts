@@ -6,6 +6,7 @@ import { getCachedMeshProfileWithStatus } from "./dataMesh";
 import { MarketEngine } from "./markets";
 import {
   selectTopPicks,
+  lambdaDisplayMap,
   isRankingExcluded,
   type ImportanceContext,
   type RankingContext,
@@ -14,7 +15,6 @@ import {
   type TeamFormSignal,
   type RankingMode,
 } from "./selector";
-import { round } from "./stats";
 import { fetchOracleStats, ORACLE_TEAM_METRIC_FIELDS, type OracleStatsFetchResult } from "../data/oracleStatsService";
 import type { CanonicalMatchStats, MatchStatsQuery } from "../data/types";
 import type {
@@ -112,24 +112,15 @@ function assemble(
   const familyCounts: Record<string, number> = {};
   for (const m of markets) familyCounts[m.family] = (familyCounts[m.family] ?? 0) + 1;
 
-  const lambdas: Record<string, number> = {
-    "λ Home Goals":     round(lam.homeGoals, 2),
-    "λ Away Goals":     round(lam.awayGoals, 2),
-    "λ Home Corners":   round(lam.homeCorners, 2),
-    "λ Away Corners":   round(lam.awayCorners, 2),
-    "λ Home Cards":     round(lam.homeCards, 2),
-    "λ Away Cards":     round(lam.awayCards, 2),
-    "λ Home SOT":       round(lam.homeSot, 2),
-    "λ Away SOT":       round(lam.awaySot, 2),
-    "λ Total Shots":    round(lam.homeShots + lam.awayShots, 2),
-    "λ Total Throw-ins":round(lam.homeThrowIns + lam.awayThrowIns, 2),
-    "P(Red Card)":      round(lam.redCardProb, 3),
-    "P(Penalty)":       round(lam.penaltyProb, 3),
-  };
+  const lambdas = lambdaDisplayMap(lam);
 
   return {
     match, input, lambdas, scoreGrid, deepStats, agents: AGENTS,
     markets, top1, top3, top5, top10,
+    // SAFEST LOCK: modes A–D attach it inside selectTopPicks (rank E never
+    // does); lambdaUncertainty rides along so new captures can store Λ.
+    lock: selection.lock,
+    lambdaUncertainty: opts?.lambdaUncertainty,
     safeMode, ultraSafe, rejected, familyCounts,
     totalMarkets:    markets.length,
     qualifiedMarkets: qualified.length,
@@ -156,7 +147,11 @@ export function runEngineFromReal(
 ): EngineResult {
   // Layer-2 xG: the aggregator stats (when the caller ran the walk) flow into
   // the lambda builder so stats.home.xg / stats.away.xg ground the goal λ.
-  const { lam, completeness, notes, deepStats } = buildRealLambdas(fx, sum, profiles, opts?.stats ?? null);
+  const { lam, completeness, notes, deepStats, uncertainty } =
+    buildRealLambdas(fx, sum, profiles, opts?.stats ?? null);
+  // Real provider-vs-model disagreement captured while blending the λ — the
+  // SAFEST LOCK's Λ source (never synthetic jitter; absent → band 0).
+  const lambdaUncertainty = opts?.lambdaUncertainty ?? uncertainty;
 
   const stage = /final/i.test(fx.statusDetail ?? "")
     ? "Final"
@@ -190,7 +185,7 @@ export function runEngineFromReal(
     date:   fx.date.slice(0, 10),
   };
 
-  return assemble(match, lam, input, notes, deepStats, opts);
+  return assemble(match, lam, input, notes, deepStats, { ...opts, lambdaUncertainty });
 }
 
 /** All real inputs shared by ranking modes for one fixture request. */

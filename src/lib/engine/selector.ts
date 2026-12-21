@@ -99,9 +99,9 @@
 //   calibration factor and the loss-probability tiebreak, so the engine stops
 //   overvaluing their extreme probabilities.
 
-import { poissonPmf, clamp } from "./stats";
-import { marketReliability, type MatchVolatility } from "./calibration";
-import type { Market, RankEVaultStatus } from "./types";
+import { poissonPmf, poissonOver, negBinomOver, betaBinomOver, clamp, round } from "./stats";
+import { marketReliability, calibrateAgainstBacktest, type MatchVolatility } from "./calibration";
+import type { Market, RankEVaultStatus, SafestLock, LambdaUncertaintyBand } from "./types";
 import type { LambdaSet } from "./lambdas";
 import { LEAGUE_ANCHORS, getAnchors } from "./statisticalAnchors";
 import { analyseFormationMismatch } from "./players";
@@ -806,7 +806,12 @@ export interface SelectOptions {
   confidence?:    ConfidenceOptions;
   /** Ranking mode: A = Classic, B = 12-factor, C = Hybrid, D = Consensus, E = Vault; default B. */
   rankingMode?:  RankingMode;
-
+  /**
+   * Real per-family λ disagreement band captured with the λ builder (never
+   * synthetic jitter). Drives the SAFEST LOCK's worst-case leg; absent in
+   * old results → band 0 (no measurable disagreement recorded).
+   */
+  lambdaUncertainty?: LambdaUncertaintyBand;
 }
 
 // ─── Factor scorers (each returns a 0..1 score + optional gap log) ────────────
@@ -2649,6 +2654,12 @@ export interface SelectionResult {
   top3:     Market[];
   top5:     Market[];
   top10:    Market[];
+  /**
+   * SAFEST LOCK (modes A–D): robust worst-case Top Pick from the full
+   * eligible pool — separate from the pure hit-rate Top-10 list (contract
+   * Option A). null = abstained; absent = rank E (Vault keeps its card).
+   */
+  lock?:    SafestLock | null;
   /** Set only when no eligible market remains for Top-N output. */
   skipped?: string;
   /** Data gaps logged while scoring (deduplicated). */
@@ -2723,19 +2734,27 @@ export function selectTopPicks(
 
   const rankingMode = resolveRankingMode(opts);
   console.log(rankingModeLogLine(rankingMode));
-  if (rankingMode === 'A') {
-    return rankClassic(markets, lam, homeName, awayName, confidenceMap, opts);
-  }
-  if (rankingMode === 'C') {
-    return rankHybrid(markets, lam, homeName, awayName, confidenceMap, opts);
-  }
-  if (rankingMode === 'D') {
-    return rankConsensus(markets, lam, homeName, awayName, confidenceMap, opts);
-  }
   if (rankingMode === 'E') {
+    // Rank E keeps the Vault card contract — no SAFEST LOCK attachment.
     return rankVault(markets, lam, homeName, awayName, confidenceMap, opts);
   }
-  return rankNew(markets, lam, homeName, awayName, confidenceMap, opts);
+
+  const result = rankingMode === 'A'
+    ? rankClassic(markets, lam, homeName, awayName, confidenceMap, opts)
+    : rankingMode === 'C'
+      ? rankHybrid(markets, lam, homeName, awayName, confidenceMap, opts)
+      : rankingMode === 'D'
+        ? rankConsensus(markets, lam, homeName, awayName, confidenceMap, opts)
+        : rankNew(markets, lam, homeName, awayName, confidenceMap, opts);
+
+  // SAFEST LOCK (contract Option A): the ranked list above stays pure
+  // hit-rate — the lock is a SEPARATE robust pick computed from the full
+  // eligible pool, never from the list itself. Modes A–D only. Skipped
+  // matches (empty Top-10) never crown a lock.
+  result.lock = result.top10.length > 0
+    ? selectTop1Lock(markets, lambdaDisplayMap(lam), opts, result.top10, homeName, awayName)
+    : null;
+  return result;
 }
 
 /** Rank B — balanced 12-factor engine (no mode dispatch). */
@@ -3907,5 +3926,258 @@ export function rankVault(
     ])],
     confidence,
     confidenceLog: confidence ? [confidence.summary, ...confidence.reasons.map((reason) => `· ${reason}`)] : undefined,
+  };
+}
+
+// ─── SAFEST LOCK — robust worst-case Top Pick (contract Option A) ─────────────
+//
+// The Top-10 list stays pure hit-rate (see top10ByHitRate / PR #339): no
+// probability floor, no padding, no composite. The lock is a SEPARATE premium
+// pick computed from the full eligible pool:
+//
+//   lockScore = g_empirical( min_{λ∈Λ} P_family(selection | λ) )
+//
+// where Λ is the captured REAL per-family λ disagreement (provider
+// observation vs the model/prior value it blends into — never synthetic
+// jitter; anti-fabrication stance honored) and g is the empirical backtest
+// calibration (calibrateAgainstBacktest). Direction-aware worst case: the
+// Over side is stressed down to λ(1−u), the Under side up to λ(1+u); Poisson
+// families additionally take min vs the size-6 negative binomial (fat-tail
+// guard — pure Poisson understates real count tails). Abstain when the best
+// worst-case probability clears no bar: a weak pick is never forced into the
+// crown slot.
+
+/**
+ * Abstention bar, applied to the WORST-CASE PRE-CALIBRATION probability
+ * pWorst. 0.85 reuses MIN_CALIBRATION_HIT_RATE (calibration.ts): the
+ * empirical map's own high-confidence floor — backtest buckets ≥0.85 claim
+ * (0.85→0.75, 0.90→0.79, 0.95→0.83, 1.00→0.85 cap) all observe <0.85, and
+ * g() clamps a 1.00 claim down to 0.85, so a *calibrated* ≥0.85 is
+ * arithmetically unreachable. The bar therefore sits on pWorst and the card
+ * DISPLAYS g(pWorst) as "SAFEST LOCK · calibrated [X.XX]" (flagged arithmetic
+ * to the Visionary).
+ */
+export const LOCK_MIN_WORST_CASE_P = 0.85;
+
+/**
+ * Display λ map — the exact keys stored on EngineResult.lambdas (and on old
+ * frozen captures). Both live and frozen lock derivations consume THIS map so
+ * the two paths stay byte-identical.
+ */
+export function lambdaDisplayMap(lam: LambdaSet): Record<string, number> {
+  return {
+    "λ Home Goals":     round(lam.homeGoals, 2),
+    "λ Away Goals":     round(lam.awayGoals, 2),
+    "λ Home Corners":   round(lam.homeCorners, 2),
+    "λ Away Corners":   round(lam.awayCorners, 2),
+    "λ Home Cards":     round(lam.homeCards, 2),
+    "λ Away Cards":     round(lam.awayCards, 2),
+    "λ Home SOT":       round(lam.homeSot, 2),
+    "λ Away SOT":       round(lam.awaySot, 2),
+    "λ Total Shots":    round(lam.homeShots + lam.awayShots, 2),
+    "λ Total Throw-ins": round(lam.homeThrowIns + lam.awayThrowIns, 2),
+    "P(Red Card)":      round(lam.redCardProb, 3),
+    "P(Penalty)":       round(lam.penaltyProb, 3),
+  };
+}
+
+interface LockDerivation {
+  familyKey: "goals" | "corners" | "cards" | "shots" | "sot";
+  line:      number;
+  lambda:    number;
+  side:      "Over" | "Under";
+  model:     "poisson" | "negbinom" | "betabinom";
+  /** Beta-binomial trial count (corners); unused by the other models. */
+  n:         number;
+  unit:      string;
+}
+
+/**
+ * Map an O/U market to its pricing family λ from the stored display map.
+ * Returns null when the family/line has no stored λ (e.g. team shots, saves)
+ * — those markets are simply not lock-eligible, identically live and frozen.
+ */
+function deriveLockInputs(
+  m:         Market,
+  display:   Record<string, number>,
+  homeName:  string,
+  awayName:  string,
+): LockDerivation | null {
+  if (!m.name.includes("O/U")) return null;
+  const lineMatch = m.name.match(/O\/U\s+([\d.]+)/);
+  if (!lineMatch) return null;
+  const line = Number.parseFloat(lineMatch[1]);
+  if (!Number.isFinite(line)) return null;
+  const side = m.selection.startsWith("Over") ? "Over"
+    : m.selection.startsWith("Under") ? "Under"
+    : null;
+  if (!side) return null;
+
+  const num = (key: string): number | null => {
+    const v = display[key];
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+  };
+  const pair = (hKey: string, aKey: string): [number, number] | null => {
+    const h = num(hKey); const a = num(aKey);
+    return h !== null && a !== null ? [h, a] : null;
+  };
+  const sideOf = (pairVals: [number, number], isTotal: boolean, total: number): number | null =>
+    isTotal ? total : m.name.startsWith(homeName) ? pairVals[0]
+      : m.name.startsWith(awayName) ? pairVals[1] : null;
+
+  if (m.family === "Goals") {
+    const p = pair("λ Home Goals", "λ Away Goals");
+    if (!p) return null;
+    const isTotal = m.name.startsWith("Total Goals");
+    const lambda = sideOf(p, isTotal, p[0] + p[1]);
+    if (lambda === null) return null;
+    return { familyKey: "goals", line, lambda, side, model: "poisson", n: 0, unit: "goals" };
+  }
+  if (m.family === "Corners") {
+    const p = pair("λ Home Corners", "λ Away Corners");
+    if (!p) return null;
+    const isTotal = m.name.startsWith("Total Corners");
+    const lambda = sideOf(p, isTotal, p[0] + p[1]);
+    if (lambda === null) return null;
+    // Matches the pricing in markets.ts: betaBinomOver(line, mean, 20) for
+    // totals, 12 for team lines (conc defaults to 8).
+    return { familyKey: "corners", line, lambda, side, model: "betabinom", n: isTotal ? 20 : 12, unit: "corners" };
+  }
+  if (m.family === "Yellow Cards") {
+    const p = pair("λ Home Cards", "λ Away Cards");
+    if (!p) return null;
+    const isTotal = m.name.startsWith("Total Cards");
+    const lambda = sideOf(p, isTotal, p[0] + p[1]);
+    if (lambda === null) return null;
+    return { familyKey: "cards", line, lambda, side, model: "negbinom", n: 0, unit: "cards" };
+  }
+  if (m.family === "Shots on Target") {
+    const p = pair("λ Home SOT", "λ Away SOT");
+    if (!p) return null;
+    const isTotal = m.name.startsWith("Total SOT");
+    const lambda = sideOf(p, isTotal, p[0] + p[1]);
+    if (lambda === null) return null;
+    return { familyKey: "sot", line, lambda, side, model: "poisson", n: 0, unit: "shots on target" };
+  }
+  if (m.family === "Shots Towards Goal") {
+    // Only the total carries a stored λ ("λ Total Shots"); team shots have no
+    // published map entry, so they are not lock-eligible (kept uniform live
+    // and frozen by construction).
+    if (!m.name.startsWith("Total Shots")) return null;
+    const lambda = num("λ Total Shots");
+    if (lambda === null) return null;
+    return { familyKey: "shots", line, lambda, side, model: "poisson", n: 0, unit: "shots" };
+  }
+  return null;
+}
+
+/** As-priced side probability for a family model at a given λ. */
+function lockSideProbability(
+  model:  LockDerivation["model"],
+  line:   number,
+  lambda: number,
+  n:      number,
+): number {
+  if (model === "poisson")  return poissonOver(line, lambda);
+  if (model === "negbinom") return negBinomOver(line, lambda);
+  return betaBinomOver(line, lambda, n);
+}
+
+/**
+ * min_{λ∈Λ} P(selection | λ): direction-aware worst case (Over stressed to
+ * λ(1−u), Under to λ(1+u)) with the Poisson-family fat-tail guard.
+ */
+function lockWorstCaseProbability(d: LockDerivation, band: number): number {
+  const u = clamp(band, 0, 0.5);
+  const worstLambda = Math.max(0, d.side === "Over" ? d.lambda * (1 - u) : d.lambda * (1 + u));
+  const over = lockSideProbability(d.model, d.line, worstLambda, d.n);
+  let p = d.side === "Over" ? over : 1 - over;
+  if (d.model === "poisson") {
+    const nbOver = negBinomOver(d.line, worstLambda, 6);
+    const nb = d.side === "Over" ? nbOver : 1 - nbOver;
+    p = Math.min(p, nb);
+  }
+  return p;
+}
+
+/** Predictive σ of the pricing family at λ (unit-comparable margin of safety). */
+function lockSigma(model: LockDerivation["model"], lambda: number, n: number): number {
+  if (model === "poisson")  return Math.sqrt(Math.max(lambda, 0));
+  if (model === "negbinom") return Math.sqrt(lambda + (lambda * lambda) / 6);
+  // Beta-Binomial closed form: α = p·conc, β = (1−p)·conc, conc = 8 (mirrors
+  // stats.betaBinomOver's parameterization).
+  const pMean = Math.min(0.98, Math.max(0.02, lambda / Math.max(n, 1)));
+  const alpha = pMean * 8;
+  const beta  = (1 - pMean) * 8;
+  const sum   = alpha + beta;
+  const variance = (n * alpha * beta * (sum + n)) / (sum * sum * (sum + 1));
+  return Math.sqrt(Math.max(variance, 0));
+}
+
+/**
+ * SAFEST LOCK derivation over the full eligible pool (not just the Top-10).
+ * Returns null when every candidate's worst-case probability is below
+ * LOCK_MIN_WORST_CASE_P (abstention) or no O/U market is derivable.
+ *
+ * @param lambdas stored display map ("λ Home Goals", …) — identical input
+ *                live (lambdaDisplayMap(lam)) and frozen (stored payload).
+ * @param top10   the SERVED Top-10, for the divergence rank only.
+ */
+export function selectTop1Lock(
+  markets:   Market[],
+  lambdas:   Record<string, number>,
+  opts:      SelectOptions | undefined,
+  top10:     Market[],
+  homeName:  string,
+  awayName:  string,
+): SafestLock | null {
+  const bandFor = (key: keyof NonNullable<SelectOptions["lambdaUncertainty"]>): number => {
+    const b = opts?.lambdaUncertainty?.[key];
+    return typeof b === "number" && Number.isFinite(b) ? clamp(b, 0, 0.5) : 0;
+  };
+
+  let best: { m: Market; d: LockDerivation; pWorst: number; band: number } | null = null;
+  for (const m of markets) {
+    // Sparse/stored rows (older payloads, test fixtures) may lack the full
+    // Market shape — they are simply not lock-eligible.
+    if (typeof m.name !== "string" || typeof m.family !== "string" || typeof m.selection !== "string") continue;
+    if (m.rejected || isRankingExcluded(m) || !isVerifiable(m)) continue;
+    if (typeof m.hitRate !== "number" || !Number.isFinite(m.hitRate)) continue;
+    if (opts?.context && injurySeverityBlocksMarket(m, opts.context, homeName, awayName)) continue;
+    if (isBlockedTeamSpecificUnder35Goals(m, homeName, awayName)) continue;
+
+    const d = deriveLockInputs(m, lambdas, homeName, awayName);
+    if (!d) continue;
+    const band  = bandFor(d.familyKey);
+    const pWorst = lockWorstCaseProbability(d, band);
+    if (
+      best === null ||
+      pWorst > best.pWorst + 1e-12 ||
+      (Math.abs(pWorst - best.pWorst) <= 1e-12 && m.id < best.m.id)
+    ) {
+      best = { m, d, pWorst, band };
+    }
+  }
+  if (!best) return null;
+
+  // Abstention: never crown a pick whose worst-case probability clears no bar.
+  if (best.pWorst < LOCK_MIN_WORST_CASE_P) return null;
+
+  const { m, d, pWorst, band } = best;
+  const rankIdx = top10.findIndex((t) => t.id === m.id);
+  const buffer = d.side === "Over" ? d.lambda - d.line : d.line - d.lambda;
+  return {
+    market:    m,
+    rank:      rankIdx >= 0 ? rankIdx + 1 : null,
+    buffer,
+    sigma:     lockSigma(d.model, d.lambda, d.n),
+    pModel:    m.hitRate,
+    pWorst,
+    calibrated: calibrateAgainstBacktest(pWorst),
+    lambda:    d.lambda,
+    line:      d.line,
+    unit:      d.unit,
+    band,
+    model:     d.model,
   };
 }

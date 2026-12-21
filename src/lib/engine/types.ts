@@ -351,12 +351,67 @@ export interface DeepStatsVector {
 /** @deprecated — DataSource now inlined in DeepStatsVector.sources */
 export interface DataSource { name: string; trust?: number; coverage: string; }
 
+/**
+ * Real per-family λ disagreement captured at engine build time: the relative
+ * spread |model − provider| / max between the provider observation (canonical
+ * xG, mesh profile means) and the model/prior value the λ blends it into.
+ * Never synthetic jitter (anti-fabrication stance): an absent second source
+ * records 0 — no measurable disagreement, not invented uncertainty.
+ */
+export type LambdaUncertaintyBand = Partial<
+  Record<"goals" | "corners" | "cards" | "shots" | "sot", number>
+>;
+
+/**
+ * SAFEST LOCK — the robust worst-case Top Pick (contract Option A: the Top-10
+ * list stays pure hit-rate; this is a separate premium card).
+ *
+ * lockScore = g_empirical(min_{λ∈Λ} P_family(selection | λ)) where Λ is the
+ * captured real-disagreement band and g is the empirical backtest calibration.
+ * `pWorst` is the robust score input (pre-calibration), `calibrated` the
+ * displayed value. Fields are derived from the stored λ + markets (response
+ * only) so live and frozen snapshots stay byte-identical.
+ */
+export interface SafestLock {
+  market:            Market;
+  /** 1-based position in the served Top-10, null when outside it. */
+  rank:              number | null;
+  /** Native-unit headroom of the selected side: λ−line (Over) / line−λ (Under). */
+  buffer:            number;
+  /** Predictive σ of the pricing family at λ (Poisson √λ · NB √(λ+λ²/6) · Beta-Binomial). */
+  sigma:             number;
+  /** Point-estimate probability of the selected side (as priced). */
+  pModel:            number;
+  /** min P over the λ band (worst case) — the robust score input. */
+  pWorst:            number;
+  /** g(pWorst) via calibrateAgainstBacktest — the displayed calibrated score. */
+  calibrated:        number;
+  lambda:            number;
+  line:              number;
+  unit:              string;
+  /** Relative λ band applied (0 = no second source recorded for this capture). */
+  band:              number;
+  model:             "poisson" | "negbinom" | "betabinom";
+}
+
 // ─── Full engine result ───────────────────────────────────────────────────────
 
 export interface EngineResult {
   match:             LockedMatchObject;
   input:             PredictInput;
   lambdas:           Record<string, number>;
+  /**
+   * Real per-family λ disagreement band captured with this result (0/absent =
+   * no second source recorded). Stored on new captures; frozen responses
+   * re-derive the lock from the stored λ either way.
+   */
+  lambdaUncertainty?: LambdaUncertaintyBand;
+  /**
+   * SAFEST LOCK (modes A–D): robust worst-case Top Pick derived from the
+   * full eligible market pool. null/absent = abstained (no market cleared the
+   * worst-case bar) or Vault mode (rank E keeps its own card).
+   */
+  lock?:             SafestLock | null;
   /**
    * Dixon–Coles corrected 1X2 + Correct Score grid the score-dependent
    * markets were priced from (see `buildCorrectScoreGrid`). Optional for
