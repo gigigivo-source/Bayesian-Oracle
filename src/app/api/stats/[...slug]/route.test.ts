@@ -3,9 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/apiAuth", () => ({
   requireAppAuth: vi.fn(() => null),
 }));
+vi.mock("@/app/api/cron/settle/ensureSettled", () => ({
+  scheduleEnsureSettled: vi.fn(),
+}));
 
 import { resetOracleStatsServiceForTests } from "@/lib/data/oracleStatsService";
 import { STRIKER_API_KEY_ENV_ALIASES } from "@/lib/data/sources/strikerApi";
+import { scheduleEnsureSettled } from "@/app/api/cron/settle/ensureSettled";
 import { GET } from "./route";
 
 const API_FOOTBALL_RESPONSE = {
@@ -157,5 +161,27 @@ describe("GET /api/stats/{leagueSlug}/{eventId} — Universal Ask integration", 
     expect(body.sourceReadiness).toHaveLength(14);
     // A priority hint reorders the full source chain; API-Football remains eligible.
     expect(body.stats.home.xg).toBe(1.42);
+  });
+});
+
+describe("settle-on-arrival", () => {
+  it("schedules an idempotent settle for post-match stats requests", async () => {
+    vi.mocked(scheduleEnsureSettled).mockClear();
+
+    await getStats();
+
+    expect(scheduleEnsureSettled).toHaveBeenCalledWith("apif:88001");
+  });
+
+  it("does not schedule settlement for non-post stats requests", async () => {
+    vi.mocked(scheduleEnsureSettled).mockClear();
+
+    // No state param and no home/away → capability-matrix response, no network.
+    await GET(
+      new Request("http://localhost/api/stats/eng.1/apif:88001"),
+      { params: Promise.resolve({ slug: ["eng.1", "apif:88001"] }) },
+    );
+
+    expect(scheduleEnsureSettled).not.toHaveBeenCalled();
   });
 });

@@ -23,6 +23,7 @@
 import { db } from "@/db";
 import { accumulatorPerformance, performanceLog, rankingForecastSnapshots, savedSlips, valueBetLog } from "@/db/schema";
 import { and, eq, gte, inArray, isNull, lte } from "drizzle-orm";
+import { scheduleEnsureSettled } from "@/app/api/cron/settle/ensureSettled";
 import {
   RANKING_MODES,
   applyFilters,
@@ -163,6 +164,14 @@ export async function GET(req: Request) {
 
     const perfRows = mergePerformanceSnapshotRows(joinedPerfRows);
 
+    // Pending performance rows inside the loaded window — the dashboard
+    // backstop settles exactly these after the response is sent (see below).
+    const pendingPerformanceEventIds = [...new Set(
+      perfRows
+        .filter((row) => (row.pending ?? 0) > 0)
+        .map((row) => String(row.eventId)),
+    )];
+
     // ── Normalise every product into a single bet stream ────────────────────
     const bets: ModeBet[] = [];
     const perfect = new Map<RankingModeKey, Set<string>>();
@@ -250,6 +259,16 @@ export async function GET(req: Request) {
       comparison,
       modes,
     };
+
+    // Dashboard backstop (settle-on-arrival): this load displayed those
+    // pending rows, so settle them right after the response is sent —
+    // idempotent per match (CAS guards) and capped so one load never
+    // schedules an unbounded settle wave. Cache hits skip this by design
+    // (TTL-bounded); the finished-match view and post-match stats arrival
+    // hooks plus the cron sweep remain the guarantees.
+    if (pendingPerformanceEventIds.length > 0) {
+      scheduleEnsureSettled(pendingPerformanceEventIds.slice(0, 20));
+    }
 
     // Store in cache with fresh timestamp
     cache.set(cacheKey, { data: responseData, timestamp: Date.now() });

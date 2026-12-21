@@ -81,7 +81,11 @@ vi.mock("@/lib/monitoring", () => ({
 vi.mock("@/lib/theOddsApiMarket", () => ({
   fetchTheOddsApiBookPrices: mocks.fetchTheOddsApiBookPrices,
 }));
+vi.mock("@/app/api/cron/settle/ensureSettled", () => ({
+  scheduleEnsureSettled: vi.fn(),
+}));
 
+import { scheduleEnsureSettled } from "@/app/api/cron/settle/ensureSettled";
 import { POST } from "./route";
 
 function fixture(): FixtureLite {
@@ -655,6 +659,7 @@ describe("POST /api/match immutable pre-match snapshot", () => {
   }
 
   it("serves the immutable pre-match snapshot for a finished match without running the engine", async () => {
+    vi.mocked(scheduleEnsureSettled).mockClear();
     const prediction = qualifiedFrozenPrediction();
     dbMocks.snapshotRows = ["A", "B", "C", "D", "E"].map((mode, index) =>
       snapshotRow(mode, prediction, index + 1),
@@ -705,6 +710,10 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
     expect(dbMocks.insertTables).toEqual([]);
     expect(dbMocks.selectTables).toEqual(["snapshots"]);
+    // Settle-on-arrival: a finished-match view schedules the shared core for
+    // this match (runs after the response via after(); mocked here so no
+    // settlement executes during the test).
+    expect(scheduleEnsureSettled).toHaveBeenCalledWith("event-1");
   });
 
   it("serves the highest-quality snapshot version as the official lock", async () => {
@@ -729,6 +738,32 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
     expect(dbMocks.selectTables).toEqual(["snapshots"]);
     expect(dbMocks.insertTables).toEqual([]);
+  });
+
+  it("rejects a stale Rank E payload carrying more than three Vault picks", async () => {
+    const validA = qualifiedFrozenPrediction();
+    const staleE = qualifiedFrozenPrediction();
+    // Pre-Vault E rows carried a full Top-10; the Vault contract is ≤3 picks,
+    // so a 4-pick E payload must never masquerade as the Vault shortlist.
+    const pick = staleE.top10[0];
+    staleE.top10 = [0, 1, 2, 3].map((i) => ({ ...pick, id: `stale-e-${i}` })) as typeof staleE.top10;
+
+    dbMocks.snapshotRows = [
+      snapshotRow("A", validA, 1, 80),
+      snapshotRow("E", staleE, 2, 95), // higher score, but structurally invalid
+    ];
+
+    // `all`: mode A serves, the stale E record is rejected, no crash.
+    const all = await POST(matchRequest(fixture(), "all"));
+    const allBody = await all.json() as { rankings?: Record<string, unknown> };
+    expect(all.status).toBe(200);
+    expect(allBody.rankings?.A).toBeDefined();
+    expect(allBody.rankings?.E).toBeUndefined();
+
+    // Single-mode Vault request: nothing servable → explicit 404, never the
+    // stale payload.
+    const eOnly = await POST(matchRequest(fixture(), "E"));
+    expect(eOnly.status).toBe(404);
   });
 
   it("falls back to the newest pre-kickoff prediction row and never serves a post-kickoff recalculation", async () => {

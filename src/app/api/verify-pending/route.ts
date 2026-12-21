@@ -150,7 +150,10 @@ export async function POST(req: Request) {
     }
 
     return Response.json({ results, hits, misses, pending, accuracy });
-  } catch {
+  } catch (e) {
+    // The UI shows a bare "Verification failed" — keep the reason in the
+    // server logs so a failing verifier is never silent.
+    console.error(`[verify-pending] failed for performance ${performanceId}:`, e);
     return Response.json({ error: "Verification failed" }, { status: 500 });
   }
 }

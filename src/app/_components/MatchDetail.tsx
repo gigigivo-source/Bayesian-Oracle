@@ -1594,8 +1594,29 @@ function RankingDebugPanel({
   const top3 = (mode: RankingMode): string[] =>
     (cached?.rankings[mode]?.prediction.top10 ?? []).slice(0, 3).map(pickLabel);
 
+  // All five modes returning byte-identical Top-10 lists means the qualified
+  // market pool was too thin for the factor weights to separate them. Present
+  // that honestly instead of showing five "different" ranks as independent
+  // signals — the fingerprints below make the convergence verifiable.
+  const top10Lists = RANKING_MODE_KEYS.map((mode) =>
+    (cached?.rankings[mode]?.prediction.top10 ?? [])
+      .map((pick) => `${pick.name}|${pick.selection}`),
+  );
+  const converged =
+    top10Lists.every((list) => list.length > 0) &&
+    top10Lists.every((list) => JSON.stringify(list) === JSON.stringify(top10Lists[0]));
+
   return (
     <div className="rounded-lg border border-slate-700 bg-slate-900/80 p-3 font-mono text-xs space-y-3">
+      {converged ? (
+        <div
+          role="status"
+          className="rounded-md border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-[11px] font-bold uppercase tracking-wider text-amber-300"
+        >
+          ⚠ Modes converged — all five ranks returned the identical Top 10 for
+          this fixture (thin data pool)
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
         <span className="font-bold text-slate-100">
           Ranking: {MODE_LABEL[selectedMode]}

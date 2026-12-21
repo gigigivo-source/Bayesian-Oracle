@@ -164,6 +164,42 @@ async function mountMatchDetail(): Promise<void> {
   });
 }
 
+/** Shared non-empty Top-10 — the convergence signal the badge must catch. */
+function sharedPick(id: string) {
+  return {
+    id,
+    name: "Total Goals O/U 2.5",
+    selection: "Over 2.5",
+    family: "Goals",
+    hitRate: 0.72,
+    rejected: false,
+  } as unknown as EngineResult["top10"][number];
+}
+
+/** All five modes returning the byte-identical Top-10 (thin data pool). */
+function convergedResponse() {
+  const base = frozenPrediction();
+  base.top10 = [sharedPick("conv-pick")];
+  const ranking = { prediction: base, boxscore: null, valueBets: [] };
+  return {
+    ...frozenResponse(),
+    rankings: { A: ranking, B: ranking, C: ranking, D: ranking, E: ranking },
+  };
+}
+
+/** Five present modes whose Top-10s genuinely differ. */
+function distinctResponse() {
+  const response = convergedResponse();
+  const rankings = {} as typeof response.rankings;
+  for (const mode of ["A", "B", "C", "D", "E"] as const) {
+    const pred = frozenPrediction();
+    pred.top10 = [{ ...sharedPick(`pick-${mode}`), id: `pick-${mode}`, name: `Distinct pick ${mode}` }];
+    rankings[mode] = { prediction: pred, boxscore: null, valueBets: [] };
+  }
+  response.rankings = rankings;
+  return response;
+}
+
 describe("MatchDetail immutable pre-match snapshot", () => {
   it("labels the frozen view and never retry-refreshes a deferred frozen payload", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -197,6 +233,59 @@ describe("MatchDetail immutable pre-match snapshot", () => {
     root = createRoot(container!);
     await mountMatchDetail();
     expect(matchCalls()).toBe(1);
+  });
+
+  it("shows an honest convergence badge when all five modes share one Top 10", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/api/live-centre") || String(input).includes("/api/boxscore")) {
+        return { json: async () => ({ error: "not available in tests" }) };
+      }
+      return { json: async () => convergedResponse() };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await mountMatchDetail();
+
+    expect(container?.textContent).toContain(
+      "Modes converged — all five ranks returned the identical Top 10",
+    );
+    expect(container?.textContent).toContain("thin data pool");
+  });
+
+  it("stays silent when the five modes return genuinely distinct Top 10s", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/api/live-centre") || String(input).includes("/api/boxscore")) {
+        return { json: async () => ({ error: "not available in tests" }) };
+      }
+      return { json: async () => distinctResponse() };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await mountMatchDetail();
+
+    expect(container?.textContent).not.toContain("Modes converged");
+  });
+
+  it("does not flag empty Top-10s as convergence (withheld evidence, not a thin pool)", async () => {
+    const response = convergedResponse();
+    const rankings = {} as typeof response.rankings;
+    for (const mode of ["A", "B", "C", "D", "E"] as const) {
+      const pred = frozenPrediction();
+      pred.top10 = [];
+      rankings[mode] = { prediction: pred, boxscore: null, valueBets: [] };
+    }
+    response.rankings = rankings;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/api/live-centre") || String(input).includes("/api/boxscore")) {
+        return { json: async () => ({ error: "not available in tests" }) };
+      }
+      return { json: async () => response };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await mountMatchDetail();
+
+    expect(container?.textContent).not.toContain("Modes converged");
   });
 
   it("explains when the selected ranking mode has no frozen forecast", async () => {
