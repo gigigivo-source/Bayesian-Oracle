@@ -95,8 +95,13 @@ describe("A–D ranking mode separation", () => {
 
     const a = run("A");
     const b = run("B");
-    expect(a.top1[0]?.id).toBe("market-b");
+    // Top-1 is hit-rate driven for every mode (both markets tie at 0.72, so
+    // the deterministic id tiebreak picks market-a) — the modes stay distinct
+    // in their SCORECARDS, which is what this separation test guards.
+    expect(a.top1[0]?.id).toBe("market-a");
     expect(b.top1[0]?.id).toBe("market-a");
+    expect(a.top10.map((m) => m.id)).toEqual(["market-a", "market-b"]);
+    expect(b.top10.map((m) => m.id)).toEqual(["market-a", "market-b"]);
     expect(a.top1[0]?.factors).toHaveProperty("Market confidence");
     expect(a.top1[0]?.factors).not.toHaveProperty("Stats");
     expect(b.top1[0]?.factors).toHaveProperty("Stats");
@@ -106,22 +111,24 @@ describe("A–D ranking mode separation", () => {
   it("runs C as the A/B score blend and D as the A/B/C rank consensus", () => {
     const c = run("C");
     const d = run("D");
-    const scoreA = scoreMarketClassic(market("market-b"), lambdas(), HOME, AWAY, confidenceMap);
-    const scoreB = scoreMarket(market("market-b"), lambdas(), HOME, AWAY, confidenceMap);
+    // Hit-rate order (tie → id) puts market-a first in every mode; the hybrid
+    // composite and consensus positions are still attached per pick.
+    const scoreA = scoreMarketClassic(market("market-a"), lambdas(), HOME, AWAY, confidenceMap);
+    const scoreB = scoreMarket(market("market-a"), lambdas(), HOME, AWAY, confidenceMap);
 
-    expect(c.top1[0]?.id).toBe("market-b");
+    expect(c.top1[0]?.id).toBe("market-a");
     expect(c.top1[0]?.compositeScore).toBeCloseTo(
       Math.round(((scoreA.composite + scoreB.composite) / 2) * 100) / 100,
       2,
     );
     expect(c.rankingNotes?.[0]).toContain("hybrid composite");
 
-    expect(d.top1[0]?.id).toBe("market-b");
+    expect(d.top1[0]?.id).toBe("market-a");
     expect(d.top1[0]?.factors).toMatchObject({
       "Rank A Position": 1,
-      "Rank B Position": 2,
+      "Rank B Position": 1,
       "Rank C Position": 1,
-      "Consensus Avg Rank": 1.333,
+      "Consensus Avg Rank": 1,
     });
     expect(d.rankingNotes?.[0]).toContain("consensus avgRank");
   });

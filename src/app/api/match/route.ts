@@ -1102,6 +1102,23 @@ async function loadSettledPickOutcomes(eventId: string): Promise<Map<string, Pic
   return outcomes;
 }
 
+/**
+ * Present a frozen Top-10 in honest hit-rate order (response-only — the
+ * stored snapshot keeps its captured bytes). Captures made before the
+ * hit-rate ranking fix were ordered by composite/value, which mislabels the
+ * "TOP 10 HIGHEST HIT RATE MARKETS" section; re-ordering the SERVED picks by
+ * the stored pre-match `hitRate` keeps that label truthful for already
+ * finished matches. No re-grade, no recalculation: only fields captured
+ * before kickoff are read, exactly like the outcome overlay above.
+ */
+function orderFrozenTop10ByHitRate<T extends { hitRate?: number; id?: string }>(picks: T[]): T[] {
+  return [...picks].sort((a, b) => {
+    const dh = (b.hitRate ?? 0) - (a.hitRate ?? 0);
+    if (Math.abs(dh) > 1e-9) return dh;
+    return String(a.id ?? "").localeCompare(String(b.id ?? ""));
+  });
+}
+
 async function serveFrozenMatch(
   fixture: FixtureLite,
   rankingRequest: RankingRequest,
@@ -1160,18 +1177,30 @@ async function serveFrozenMatch(
       mode,
       statsInspection,
     );
+    // Serve the tiers in honest hit-rate order (the section is labelled
+    // "TOP 10 HIGHEST HIT RATE MARKETS"): the stored row keeps its captured
+    // bytes — only the response presentation is re-ordered. Rank E keeps its
+    // captured Vault order (different label, different gates).
+    const servedBase = mode === "E"
+      ? source.prediction.top10
+      : orderFrozenTop10ByHitRate(source.prediction.top10);
     // Overlay settled grades where they exist; unsettled picks keep their
     // captured PENDING value (honest: settlement has not decided them yet).
-    const frozenTop10 = source.prediction.top10.map((pick) => {
+    const frozenTop10 = servedBase.map((pick) => {
       const decided = settledOutcomes.get(`${pick.name}|${pick.selection}`);
       return decided ? { ...pick, outcome: decided } : pick;
     });
+    const frozenPrediction = mode === "E"
+      ? { ...source.prediction, top10: frozenTop10 }
+      : {
+          ...source.prediction,
+          top1: frozenTop10.slice(0, 1),
+          top3: frozenTop10.slice(0, 3),
+          top5: frozenTop10.slice(0, 5),
+          top10: frozenTop10,
+        };
     rankings[mode] = {
-      prediction: enrichPredictionWithMonteCarlo(
-        { ...source.prediction, top10: frozenTop10 },
-        fixture,
-        top10Criteria,
-      ),
+      prediction: enrichPredictionWithMonteCarlo(frozenPrediction, fixture, top10Criteria),
       boxscore: null,
       valueBets: [],
       rankingMode: mode,
