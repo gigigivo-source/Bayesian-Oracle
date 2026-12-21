@@ -86,16 +86,12 @@
 //   `confidence` block for the UI warning), trimmed to the Top-3, or skipped.
 //   Every match logs one `[selector][confidence]` line for monitoring.
 //
-// CONTEXTUAL TOP-1 BAN FOR HIGH-LINE UNDERS (Part 1, applied AFTER the gate —
-// see Step 9)
-//   Total Goals / Team Goals "Under X.5" (X ≥ 4) markets are demoted out of
-//   the Top-1 slot when the match carries an explosion risk: effective
-//   combined xG × leagueFactor > 3.5 OR effective recent-avg goals ×
-//   leagueFactor > 3.0. The league factor is 1.0 for top-5 leagues, 1.1 for
-//   Bundesliga / MLS / Eredivisie and 0.9 for defensive leagues. The inputs
-//   come from the caller (`SelectOptions.explosionRisk` — real stats-aggregator
-//   xG + real last-5 scoring averages); without them the ban is inert. Blocked
-//   markets stay in the Top-N and the next best ranked market takes Top-1.
+// TOP-10 ORDERING (modes A–D, see `top10ByHitRate`)
+//   The section labelled "TOP 10 HIGHEST HIT RATE MARKETS" is ordered by
+//   nothing but hit rate (model probability) descending: #1 is the pool's
+//   highest-probability market, every slot below strictly lower. No
+//   calibration floor, no tier padding, no composite/value keys, no
+//   post-ranking reordering of the served list.
 //
 // UNDER 4.5 PROBABILITY CALIBRATION (Part 2, inside scoreMarket)
 //   Under 4.5 (Total or Team) markets with a raw hit rate above 0.93 are
@@ -213,24 +209,10 @@ export const FACTOR_LABELS: Record<FactorKey, string> = {
 };
 
 const MIN_CALIBRATION_HIT_RATE = 0.85;
-/** Backfill tier floor — used ONLY to complete the Top-10 when the trusted
- *  (≥85%) pool is exhausted. Picks from this tier are still qualified,
- *  injury-severity-checked, safety-net-checked and verifiable. */
+/** Sub-85% calibration reference floor. Top-10 membership no longer uses it
+ *  (ordering is pure hit rate); it still gates Rank E Vault qualification and
+ *  is reported to the confidence gate as the backfill-picks count. */
 const MIN_BACKFILL_CALIBRATION_HIT_RATE = 0.55;
-
-// ─── Contextual Top-1 ban for high-line Unders (Part 1) ─────────────────────
-// Total Goals / Team Goals "Under X.5" lines at or above this value
-// (Under 4.5, Under 5.5, …) are demoted out of the Top-1 slot when the match
-// carries an explosion risk. The filter is DATA-DRIVEN and contextual — the
-// caller (oracle.ts) supplies the real risk inputs via `SelectOptions`, and
-// when they are absent the ban is inert. There is no permanent hard ban.
-const EXPLOSION_MIN_UNDER_LINE = 4.5;
-/** Effective combined xG (× league factor) above which a high-line Under is
- *  blocked from the Top-1 slot. */
-const EXPLOSION_XG_THRESHOLD = 3.5;
-/** Effective recent-average goals (× league factor) above which a high-line
- *  Under is blocked from the Top-1 slot. */
-const EXPLOSION_RECENT_GOALS_THRESHOLD = 3.0;
 
 // ─── Under 4.5 probability calibration (Part 2) ──────────────────────────────
 // Raw hit rates above this floor are penalised for Under 4.5 (Total or Team)
@@ -411,20 +393,7 @@ function isUnderSelection(m: Market): boolean {
   return m.selection.startsWith("Under");
 }
 
-// ─── Contextual ban + calibration helpers (Part 1 & 2) ───────────────────────
-
-function isHalfLine(line: number): boolean {
-  return Number.isInteger(line * 2) && (line * 2) % 2 === 1;
-}
-
-/** Total Goals or Team Goals "Under X.5" with X >= 4 (Under 4.5, 5.5, …). */
-function isHighLineUnderGoals(m: Market): boolean {
-  if (!isUnderSelection(m)) return false;
-  const lineMatch = m.name.match(/Goals O\/U\s+([\d.]+)/);
-  if (!lineMatch) return false;
-  const line = Number(lineMatch[1]);
-  return Number.isFinite(line) && isHalfLine(line) && line >= EXPLOSION_MIN_UNDER_LINE;
-}
+// ─── Calibration helper (Part 2) ─────────────────────────────────────────────
 
 /** Total Goals or Team Goals "Under 4.5" (calibration-penalty target, Part 2). */
 function isUnder45Goals(m: Market): boolean {
@@ -459,66 +428,6 @@ function calibratedUnder45HitRate(m: Market): HitRateCalibration {
   }
   const effective = m.hitRate - (m.hitRate - UNDER45_CALIBRATION_FLOOR) * UNDER45_CALIBRATION_PENALTY;
   return { effective, adjusted: true };
-}
-
-/** True when a high-line Under is blocked from Top-1 by the contextual
- *  explosion-risk ban (Part 1). Inert without real risk inputs. */
-function explosionRiskBlocked(
-  m: Market,
-  opts?: SelectOptions,
-): boolean {
-  const risk = opts?.explosionRisk;
-  if (!risk) return false;
-  // Scope: Total Goals / Team Goals "Under X.5" with X >= 4 (isHighLineUnderGoals
-  // already guarantees the name is a goals O/U line at or above 4.5).
-  if (!isHighLineUnderGoals(m)) return false;
-
-  const factor = risk.leagueFactor;
-  const effXG = risk.combinedXG != null ? risk.combinedXG * factor : null;
-  const effRecent = risk.recentAvgGoals != null ? risk.recentAvgGoals * factor : null;
-  if (effXG != null && effXG > EXPLOSION_XG_THRESHOLD) return true;
-  if (effRecent != null && effRecent > EXPLOSION_RECENT_GOALS_THRESHOLD) return true;
-  return false;
-}
-
-/**
- * Part 1 — contextual Top-1 ban (applied AFTER ranking, before the Top-1 slot
- * is finalised). When the highest-ranked pick is a high-line Under on an
- * explosive match, the next best ranked market takes the Top-1 slot instead;
- * the blocked market stays in the Top-N (it is still a valuable pick) and when
- * no alternative exists the first pick is kept — never a permanent hard ban.
- */
-function applyTop1ExplosionBan(
-  picks: Market[],
-  homeName: string,
-  awayName: string,
-  opts?: SelectOptions,
-): Market[] {
-  const risk = opts?.explosionRisk;
-  if (!risk || picks.length < 2) return picks;
-
-  const ordered = [...picks];
-  const firstBlockedIdx = ordered.findIndex((m) => explosionRiskBlocked(m, opts));
-  const firstCleanIdx = ordered.findIndex((m) => !explosionRiskBlocked(m, opts));
-  if (firstBlockedIdx !== 0 || firstCleanIdx <= 0) return ordered;
-
-  const blocked = ordered[0];
-  const [lead] = ordered.splice(firstCleanIdx, 1);
-  ordered.unshift(lead);
-
-  const lineMatch = blocked.name.match(/O\/U\s+([\d.]+)/);
-  const line = lineMatch ? lineMatch[1] : "?";
-  const factor = risk.leagueFactor;
-  const effXG = risk.combinedXG != null ? risk.combinedXG * factor : null;
-  const effRecent = risk.recentAvgGoals != null ? risk.recentAvgGoals * factor : null;
-  console.log(
-    `[Selector] Blocked Under ${line} for ${homeName} vs ${awayName} ` +
-    `(combinedXG=${effXG != null ? effXG.toFixed(2) : "n/a"}, ` +
-    `threshold=${EXPLOSION_XG_THRESHOLD.toFixed(1)}` +
-    `${effRecent != null ? ` | recentAvgGoals=${effRecent.toFixed(2)} (threshold=${EXPLOSION_RECENT_GOALS_THRESHOLD.toFixed(1)})` : ""}` +
-    ` | leagueFactor=${factor.toFixed(2)})`,
-  );
-  return ordered;
 }
 
 // ─── Canonical stats integration (Part 3) ────────────────────────────────────
@@ -880,26 +789,6 @@ export interface ConfidenceOptions {
   enabled?:                boolean;
 }
 
-/**
- * Match-explosion risk inputs for the contextual Top-1 ban (Part 1).
- * Computed by the caller (oracle.ts) from the stats aggregator + multi-source
- * enrichment. All fields are REAL data or null — a null leg simply cannot
- * vote. When the whole object is omitted, the ban is inert (data-driven,
- * never a permanent hardcode).
- */
-export interface ExplosionRiskInput {
-  /** homeXG + awayXG from the stats aggregator. The oracle falls back to the
-   *  xG-grounded model λ (stats xG → enrichment xG → league prior) when a
-   *  real value is unavailable, so this is effectively always present. */
-  combinedXG: number | null;
-  /** (homeAvgGoalsLast5 + awayAvgGoalsLast5) / 2 — real last-5 scoring
-   *  averages from the enrichment fetchers; null when no source had scores. */
-  recentAvgGoals: number | null;
-  /** 1.0 for top-5 leagues · 1.1 for Bundesliga / MLS / Eredivisie · 0.9 for
-   *  defensive leagues (data-driven via the league priors table). */
-  leagueFactor: number;
-}
-
 /** Options passed to the selector. */
 export interface SelectOptions {
   homeTable?:     TeamTableInfo;
@@ -911,13 +800,6 @@ export interface SelectOptions {
    * each market's λ-factor weight is multiplied by its stat-confidence.
    */
   stats?:         CanonicalMatchStats | null;
-  /**
-   * Match-explosion risk inputs for the contextual Top-1 ban (Part 1). When
-   * provided, Total/Team Goals "Under X.5" (X ≥ 4) markets are demoted out of
-   * the Top-1 slot if combined xG or the recent-goals average (× league
-   * factor) exceeds the explosion thresholds.
-   */
-  explosionRisk?: ExplosionRiskInput | null;
   /** Which feeds supplied the real data (source-priority confidence input). */
   sourceQuality?: SourceQualityContext;
   /** Confidence-gate configuration (threshold / policy). */
@@ -1945,7 +1827,7 @@ export function computeMatchConfidenceClassic(
   components.sourceQuality.detail = src.result.available === false
     ? (src.result.gap ?? "source provenance unavailable — component excluded")
     : `${src.tier} tier (${src.sources.join(" + ") || "unknown"})` +
-      (backfillPicks ? ` · ${backfillPicks}/${pickCount} picks from the calibration backfill tier` : "");
+      (backfillPicks ? ` · ${backfillPicks}/${pickCount} picks below the 85% calibration reference` : "");
 
   const lowConfidence = cfg.enabled && score < cfg.threshold;
   const level: MatchConfidence["level"] =
@@ -2065,34 +1947,18 @@ export function selectTopPicksClassic(
     return EMPTY_SELECTION("No verifiable market remains after scoring and hard safety filters — match skipped.", [...gapLog]);
   }
 
-  const comparator = (a: ClassicMarketScore, b: ClassicMarketScore) => {
-    const dc = b.composite - a.composite;
-    if (Math.abs(dc) > 1e-6) return dc;
-    const dw = a.wrongProb - b.wrongProb;
-    if (Math.abs(dw) > 1e-6) return dw;
-    const dm = b.marginUnits - a.marginUnits;
-    if (Math.abs(dm) > 1e-6) return dm;
-    return a.market.id.localeCompare(b.market.id);
-  };
-  const trustedTier = verifiableRanked.filter((s) => s.effectiveHitRate >= MIN_CALIBRATION_HIT_RATE).sort(comparator);
-  const backfillTier = verifiableRanked.filter((s) => s.effectiveHitRate < MIN_CALIBRATION_HIT_RATE && s.effectiveHitRate >= MIN_BACKFILL_CALIBRATION_HIT_RATE).sort(comparator);
-
-  const seen = new Set<string>();
-  const deduped: ClassicMarketScore[] = [];
-  const extrasPool: ClassicMarketScore[] = [];
-  for (const s of [...trustedTier, ...backfillTier]) {
-    const key = statKey(s.market);
-    if (seen.has(key)) { extrasPool.push(s); continue; }
-    seen.add(key);
-    deduped.push(s);
-  }
-  const extras = extrasPool.sort(comparator);
-  const top10Scores = [...deduped, ...extras].slice(0, 10);
+  // Top-10 = the ten highest model probabilities among eligible markets.
+  // The section label ("TOP 10 HIGHEST HIT RATE MARKETS") is the contract:
+  // hit rate (model probability) descending and nothing else — no
+  // calibration floor, no trusted/backfill tier padding, no composite
+  // ordering, no diversity dedupe. The gates above still define
+  // eligibility; ordering is pure probability.
+  const top10Scores = top10ByHitRate(verifiableRanked);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter((s) => s.effectiveHitRate < MIN_CALIBRATION_HIT_RATE).length;
   if (backfilledCount > 0) {
-    gapLog.add(`Top-10 backfill tier used for ${backfilledCount}/10 slots (trusted ≥85% calibration pool exhausted; backfill picks still qualified, safety-net-checked and verifiable)`);
+    gapLog.add(`${backfilledCount}/10 top-10 picks sit below the 85% calibration reference — reported to the confidence gate only; list membership is pure hit rate`);
   }
 
   const excludedUnion = new Set<ClassicFactorKey>();
@@ -2107,12 +1973,9 @@ export function selectTopPicksClassic(
   if (excludedUnion.size) {
     weightLog.push(`missing factors (weight redistributed): ${[...excludedUnion].join(', ')}`);
   }
-  if (backfilledCount > 0) {
-    weightLog.push(`top-10 fill: ${10 - backfilledCount}/10 from the trusted tier (calibration ≥ 85%), ${backfilledCount}/10 backfilled from the 0.55–0.85 tier — all fully filtered`);
-  }
   console.log(
     `[selector] ${homeName} vs ${awayName} — top10: ${top10.length}/10` +
-    (backfilledCount ? ` (backfill: ${backfilledCount})` : "") +
+    (backfilledCount ? ` (sub-85% calibration: ${backfilledCount})` : "") +
     (excludedUnion.size ? ` | missing: ${[...excludedUnion].join(',')}` : " | all factors available") +
     (lead ? ` | ${weightLog[0]}` : ""),
   );
@@ -2180,7 +2043,8 @@ export function selectTopPicksClassic(
     };
   }
 
-  const orderedPicks = applyTop1ExplosionBan(finalPicks, homeName, awayName, opts);
+  // Strict hit-rate order is the contract — no post-ranking reordering.
+  const orderedPicks = finalPicks;
 
   for (const m of orderedPicks) {
     const s = scored.find((x) => x.market === m);
@@ -2419,6 +2283,26 @@ function statKey(m: Market): string {
   return m.name.replace(/\s*O\/U\s*[\d.]+\s*/, "").trim();
 }
 
+/**
+ * The Top-10 by model probability — the single ordering rule for the section
+ * labelled "TOP 10 HIGHEST HIT RATE MARKETS" (ranking modes A–D).
+ *
+ * Ranks the eligible pool by hit rate (model probability) descending with a
+ * deterministic id tiebreak and returns the first ten. No calibration floor,
+ * no trusted/backfill tier padding, no composite/value keys, no diversity
+ * dedupe: #1 is the pool's highest-probability market and every slot below
+ * it is strictly lower.
+ */
+function top10ByHitRate<T extends { market: Market }>(pool: T[]): T[] {
+  return [...pool]
+    .sort((a, b) => {
+      const dh = b.market.hitRate - a.market.hitRate;
+      if (Math.abs(dh) > 1e-9) return dh;
+      return a.market.id.localeCompare(b.market.id);
+    })
+    .slice(0, 10);
+}
+
 // ─── Match-level confidence gate ──────────────────────────────────────────────
 //
 // Ranking answers "which markets are best for THIS match?". The confidence gate
@@ -2552,7 +2436,8 @@ export interface MatchConfidence {
   /** Provenance summary. */
   sourceTier:     SourceTier;
   sources:        string[];
-  /** Top-N slots filled from the 0.55–0.85 calibration backfill tier. */
+  /** Top-N picks below the 85% calibration reference (confidence input only —
+   *  list membership is pure hit rate). */
   backfillPicks:  number;
   /** Bullet reasons behind the score (logged + surfaced to the UI). */
   reasons:        string[];
@@ -2720,7 +2605,7 @@ export function computeMatchConfidence(
   components.sourceQuality.detail = src.result.available === false
     ? (src.result.gap ?? "source provenance unavailable — component excluded")
     : `${src.tier} tier (${src.sources.join(" + ") || "unknown"})` +
-      (backfillPicks ? ` · ${backfillPicks}/${pickCount} picks from the calibration backfill tier` : "");
+      (backfillPicks ? ` · ${backfillPicks}/${pickCount} picks below the 85% calibration reference` : "");
 
   const lowConfidence = cfg.enabled && score < cfg.threshold;
   const level: MatchConfidence["level"] =
@@ -2888,9 +2773,10 @@ export function rankNew(
     return EMPTY_SELECTION("No qualified markets to rank.", [...gapLog]);
   }
 
-  // ── Step 2: Deterministic ranking (composite desc → loss prob asc → σ desc) ─
-  // The composite is the primary signal; the secondary/tertiary keys only
-  // resolve near-ties, so a genuinely better market always ranks higher.
+  // ── Step 2: Deterministic scan order for the safety-filter walk ───────────
+  // Composite desc → loss prob asc → σ desc. This orders the CANDIDATE SCAN
+  // only — the served Top-10 is ordered purely by hit rate in Step 6 (the
+  // section label is "HIGHEST HIT RATE MARKETS").
   const ranked = [...rankable].sort((a, b) => {
     const dc = b.composite - a.composite;
     if (Math.abs(dc) > 1e-6) return dc;
@@ -2902,14 +2788,9 @@ export function rankNew(
   });
 
   // ── Step 3: Hard safety filters BEFORE Top-10 assembly ────────────────────
-  // Rejected candidates are skipped here, before deduplication, so the next-best
-  // qualified line for the same underlying stat can still fill a Top-N slot.
-  // The 85% historical-calibration floor is applied as a PREFERENCE TIER
-  // (Step 6): trusted lines fill the Top-10 first, and only when fewer than 10
-  // trusted verifiable lines exist are the next-best fully-filtered markets
-  // (calibration ≥ 0.55 backfill tier) admitted — every pick, in either tier,
-  // is still qualified, injury-severity-checked, safety-net-checked and
-  // verifiable. Injury severity remains an absolute block in both tiers.
+  // Rejected candidates are skipped here so safety gates decide ELIGIBILITY
+  // only — they never influence the order of the served list (Step 6 orders
+  // strictly by hit rate). Injury severity remains an absolute block.
   const context = opts?.context ?? null;
   const hardQualified = ranked.filter((s) => {
     const reason = hardSafetyRejectReason(s, context, homeName, awayName);
@@ -2950,42 +2831,12 @@ export function rankNew(
     );
   }
 
-  // ── Step 6: Top-10 fill guarantee (trusted tier → backfill tier → extras) ──
-  // Diversity first: one line per underlying stat. Trusted (≥85% calibration)
-  // lines fill the slots first; if fewer than 10 distinct trusted stats
-  // survive the safety filters, the backfill tier (0.55–0.85 calibration,
-  // still fully filtered and verifiable) and then additional lines of
-  // already-represented stats complete the Top-10. No safety filter is
-  // relaxed to do this — only the diversity preference and the tier order.
-  const comparator = (a: MarketScore, b: MarketScore) => {
-    const dc = b.composite - a.composite;
-    if (Math.abs(dc) > 1e-6) return dc;
-    const dw = a.wrongProb - b.wrongProb;
-    if (Math.abs(dw) > 1e-6) return dw;
-    const dm = b.marginUnits - a.marginUnits;
-    if (Math.abs(dm) > 1e-6) return dm;
-    return a.market.id.localeCompare(b.market.id);
-  };
-  const trustedTier = verifiableRanked
-    .filter((s) => s.effectiveHitRate >= MIN_CALIBRATION_HIT_RATE)
-    .sort(comparator);
-  const backfillTier = verifiableRanked
-    .filter((s) =>
-      s.effectiveHitRate < MIN_CALIBRATION_HIT_RATE &&
-      s.effectiveHitRate >= MIN_BACKFILL_CALIBRATION_HIT_RATE)
-    .sort(comparator);
-
-  const seen = new Set<string>();
-  const deduped: MarketScore[] = [];
-  const extrasPool: MarketScore[] = [];
-  for (const s of [...trustedTier, ...backfillTier]) {
-    const key = statKey(s.market);
-    if (seen.has(key)) { extrasPool.push(s); continue; }
-    seen.add(key);
-    deduped.push(s);
-  }
-  const extras = extrasPool.sort(comparator);
-  const top10Scores = [...deduped, ...extras].slice(0, 10);
+  // ── Step 6: Top-10 = ten highest model probabilities (label contract) ─────
+  // The section is labelled "TOP 10 HIGHEST HIT RATE MARKETS": ordering is
+  // hit rate (model probability) descending and nothing else — no
+  // calibration floor, no trusted/backfill tier padding, no composite
+  // ordering, no diversity dedupe. The gates above still define eligibility.
+  const top10Scores = top10ByHitRate(verifiableRanked);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter(
@@ -2993,7 +2844,7 @@ export function rankNew(
   ).length;
   if (backfilledCount > 0) {
     gapLog.add(
-      `Top-10 backfill tier used for ${backfilledCount}/10 slots (trusted ≥85% calibration pool exhausted; backfill picks still qualified, safety-net-checked and verifiable)`,
+      `${backfilledCount}/10 top-10 picks sit below the 85% calibration reference — reported to the confidence gate only; list membership is pure hit rate`,
     );
   }
 
@@ -3013,12 +2864,9 @@ export function rankNew(
   if (excludedUnion.size) {
     weightLog.push(`missing factors (weight redistributed): ${[...excludedUnion].join(", ")}`);
   }
-  if (backfilledCount > 0) {
-    weightLog.push(`top-10 fill: ${10 - backfilledCount}/10 from the trusted tier (calibration ≥ 85%), ${backfilledCount}/10 backfilled from the 0.55–0.85 tier — all fully filtered`);
-  }
   console.log(
     `[selector] ${homeName} vs ${awayName} — top10: ${top10.length}/10` +
-    (backfilledCount ? ` (backfill: ${backfilledCount})` : "") +
+    (backfilledCount ? ` (sub-85% calibration: ${backfilledCount})` : "") +
     (excludedUnion.size ? ` | missing: ${[...excludedUnion].join(",")}` : " | all factors available") +
     (lead ? ` | ${weightLog[0]}` : ""),
   );
@@ -3093,12 +2941,8 @@ export function rankNew(
     };
   }
 
-  // ── Step 9: Contextual Top-1 ban (Part 1) ─────────────────────────────────
-  // Before the Top-1 slot is finalised, high-line Unders (Under 4.5 / 5.5+)
-  // on explosive matches are demoted and the next best ranked market leads.
-  // The blocked market stays in the Top-N; with no alternative the first pick
-  // is kept (data-driven filter, never a permanent hard ban).
-  const orderedPicks = applyTop1ExplosionBan(finalPicks, homeName, awayName, opts);
+  // Strict hit-rate order is the contract — no post-ranking reordering.
+  const orderedPicks = finalPicks;
 
   // ── Step 10: Factor transparency ──────────────────────────────────────────
   // Attach the 12-factor breakdown + composite score to every returned pick as
@@ -3141,13 +2985,12 @@ export function rankNew(
 //
 //     compositeScore = (scoreA + scoreB) / 2
 //
-// All markets are ranked by that averaged score descending — the market with
-// the highest average score becomes Top 1 — and the Top 10 is the top 10
-// markets by the averaged score. After the average is computed, the exact
-// same downstream pipeline as the other modes applies, in the same order:
-// injury-severity hard filter → non-giant Under-3.5 safety net → verifiability
-// gate → Top-10 fill (trusted ≥85% tier, then 55–85% backfill) → confidence
-// gate → contextual Top-1 explosion ban for high-line Unders.
+// The averaged score remains the hybrid SCORECARD attached to every pick;
+// the served Top-10 itself is ordered like every other labelled mode — pure
+// hit rate (model probability) descending, no tiers, no post-ranking
+// reordering. The downstream pipeline applies in the same order as the other
+// modes: injury-severity hard filter → non-giant Under-3.5 safety net →
+// verifiability gate → Top-10 by hit rate → confidence gate.
 //
 // The match-level confidence verdict is likewise the average of the two
 // engines' own (unchanged) verdicts on the resulting Top-10 set.
@@ -3160,7 +3003,7 @@ interface HybridScore {
   compositeA:       number;
   /** 12-Factor composite (Rank B output). */
   compositeB:       number;
-  /** Averaged effective hit rate — drives the trusted/backfill tier fill. */
+  /** Averaged effective hit rate — reported to the confidence gate. */
   effectiveHitRate: number;
   /** Consensus loss probability (1 − effectiveHitRate) for tiebreaks. */
   wrongProb:        number;
@@ -3331,32 +3174,12 @@ export function rankHybrid(
     );
   }
 
-  // ── Step 6: Top-10 fill guarantee (trusted tier → backfill tier → extras) ──
-  // Diversity first: one line per underlying stat. Trusted (≥85% effective
-  // calibration) lines fill the slots first; if fewer than 10 distinct trusted
-  // stats survive the safety filters, the backfill tier (0.55–0.85, still
-  // fully filtered and verifiable) and then additional lines of already-
-  // represented stats complete the Top-10. No safety filter is relaxed.
-  const trustedTier = verifiableRanked
-    .filter((s) => s.effectiveHitRate >= MIN_CALIBRATION_HIT_RATE)
-    .sort(comparator);
-  const backfillTier = verifiableRanked
-    .filter((s) =>
-      s.effectiveHitRate < MIN_CALIBRATION_HIT_RATE &&
-      s.effectiveHitRate >= MIN_BACKFILL_CALIBRATION_HIT_RATE)
-    .sort(comparator);
-
-  const seen = new Set<string>();
-  const deduped: HybridScore[] = [];
-  const extrasPool: HybridScore[] = [];
-  for (const s of [...trustedTier, ...backfillTier]) {
-    const key = statKey(s.market);
-    if (seen.has(key)) { extrasPool.push(s); continue; }
-    seen.add(key);
-    deduped.push(s);
-  }
-  const extras = extrasPool.sort(comparator);
-  const top10Scores = [...deduped, ...extras].slice(0, 10);
+  // ── Step 6: Top-10 = ten highest model probabilities (label contract) ─────
+  // The section is labelled "TOP 10 HIGHEST HIT RATE MARKETS": ordering is
+  // hit rate (model probability) descending and nothing else — no
+  // calibration floor, no trusted/backfill tier padding, no composite
+  // ordering, no diversity dedupe. The gates above still define eligibility.
+  const top10Scores = top10ByHitRate(verifiableRanked);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter(
@@ -3364,7 +3187,7 @@ export function rankHybrid(
   ).length;
   if (backfilledCount > 0) {
     gapLog.add(
-      `Top-10 backfill tier used for ${backfilledCount}/10 slots (trusted ≥85% calibration pool exhausted; backfill picks still qualified, safety-net-checked and verifiable)`,
+      `${backfilledCount}/10 top-10 picks sit below the 85% calibration reference — reported to the confidence gate only; list membership is pure hit rate`,
     );
   }
 
@@ -3384,12 +3207,9 @@ export function rankHybrid(
   const missingB = ALL_FACTOR_KEYS.filter((k) => excludedUnionB.has(k));
   if (missingA.length) weightLog.push(`missing factors — Classic A (weight redistributed): ${missingA.join(", ")}`);
   if (missingB.length) weightLog.push(`missing factors — 12-Factor B (weight redistributed): ${missingB.join(", ")}`);
-  if (backfilledCount > 0) {
-    weightLog.push(`top-10 fill: ${10 - backfilledCount}/10 from the trusted tier (calibration ≥ 85%), ${backfilledCount}/10 backfilled from the 0.55–0.85 tier — all fully filtered`);
-  }
   console.log(
     `[selector] ${homeName} vs ${awayName} — top10: ${top10.length}/10 (hybrid C: Classic A + 12-Factor B, averaged)` +
-    (backfilledCount ? ` (backfill: ${backfilledCount})` : "") +
+    (backfilledCount ? ` (sub-85% calibration: ${backfilledCount})` : "") +
     (lead ? ` | top1 composite=${lead.composite.toFixed(3)} (A=${lead.compositeA.toFixed(3)} B=${lead.compositeB.toFixed(3)})` : ""),
   );
 
@@ -3465,12 +3285,8 @@ export function rankHybrid(
     };
   }
 
-  // ── Step 9: Contextual Top-1 ban (Part 1) ──────────────────────────────────
-  // Before the Top-1 slot is finalised, high-line Unders (Under 4.5 / 5.5+)
-  // on explosive matches are demoted and the next best ranked market leads.
-  // The blocked market stays in the Top-N; with no alternative the first pick
-  // is kept (data-driven filter, never a permanent hard ban).
-  const orderedPicks = applyTop1ExplosionBan(finalPicks, homeName, awayName, opts);
+  // Strict hit-rate order is the contract — no post-ranking reordering.
+  const orderedPicks = finalPicks;
 
   // ── Step 10: Factor transparency ───────────────────────────────────────────
   // Attach the hybrid composite (averaged score) to every returned pick; the
@@ -3641,15 +3457,11 @@ export function rankConsensus(
     };
   });
 
-  const orderedScores = scored.sort((a, b) => {
-    const dr = a.avgRank - b.avgRank;
-    if (Math.abs(dr) > 1e-9) return dr;
-    const dc = b.rankCComposite - a.rankCComposite;
-    if (Math.abs(dc) > 1e-9) return dc;
-    return a.market.id.localeCompare(b.market.id);
-  });
-
-  const top10Scores = orderedScores.slice(0, 10);
+  // The label ("TOP 10 HIGHEST HIT RATE MARKETS") governs the served order:
+  // consensus avgRank only defines the CANDIDATE SET (the A/B/C top-10
+  // union); the list itself is the ten highest model probabilities, strictly
+  // descending — no avgRank/composite ordering of the served list.
+  const top10Scores = top10ByHitRate(scored);
   // Chip-only families (Consecutive Goals) never enter a consensus ranked
   // output — defence in depth: the A/B/C pipelines already exclude them.
   let finalPicks = top10Scores.map((s) => s.market).filter((m) => !isRankingExcluded(m));
@@ -3703,15 +3515,13 @@ export function rankConsensus(
       ),
       rankingNotes: top10Scores.map(consensusNote),
       weightLog: [
-        "consensus D = average rank position from A, B and C (missing Top-10 = 11); ties use Rank C composite score",
+        "consensus D = A/B/C top-10 union as the candidate set; served list ordered by hit rate (model probability) descending",
       ],
       missingFactors: [...new Set([...(resultA.missingFactors ?? []), ...(resultB.missingFactors ?? []), ...(resultC.missingFactors ?? [])])],
       confidence,
       confidenceLog,
     };
   }
-
-  finalPicks = applyTop1ExplosionBan(finalPicks, homeName, awayName, opts);
 
   for (const m of finalPicks) {
     const s = top10Scores.find((x) => x.market.id === m.id);
@@ -3744,7 +3554,7 @@ export function rankConsensus(
       return s ? consensusNote(s) : `${m.name} · ${m.selection}`;
     }),
     weightLog: [
-      "consensus D = average rank position from A, B and C (missing Top-10 = 11); ties use Rank C composite score",
+      "consensus D = A/B/C top-10 union as the candidate set; served list ordered by hit rate (model probability) descending",
     ],
     missingFactors: [...new Set([...(resultA.missingFactors ?? []), ...(resultB.missingFactors ?? []), ...(resultC.missingFactors ?? [])])],
     confidence,

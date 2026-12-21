@@ -713,8 +713,18 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     expect(body.rankings.B.boxscore).toBeNull();
     expect(body.rankings.B.valueBets).toEqual([]);
 
-    // The frozen prediction itself is served verbatim…
-    expect(body.rankings.B.prediction.top1[0].name).toBe("Match Result: Home FC Win");
+    // Pick payloads are served verbatim; presentation order is hit-rate
+    // descending (stored rates: generated 0.62 > match result 0.55 > correct
+    // score 0.11) with the tiers re-derived from the same stored picks —
+    // "TOP 10 HIGHEST HIT RATE MARKETS" must be literally true.
+    expect(body.rankings.B.prediction.top10.map((m: { name: string }) => m.name)).toEqual([
+      "Model-generated market",
+      "Match Result: Home FC Win",
+      "Correct Score 2-1",
+    ]);
+    expect(body.rankings.B.prediction.top1[0].name).toBe("Model-generated market");
+    expect(body.rankings.B.prediction.top3.map((m: { name: string }) => m.name))
+      .toEqual(body.rankings.B.prediction.top10.slice(0, 3).map((m: { name: string }) => m.name));
     expect(body.rankings.B.prediction.deepStats?.provenance?.status).toBe("qualified");
     // …with the additive banners re-derived deterministically from frozen inputs.
     expect(body.rankings.B.prediction.top10Criteria).toMatchObject({ available: true, winner: "Home Win" });
@@ -756,7 +766,8 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     expect(response.status).toBe(200);
     expect(body.frozen).toBe(true);
     expect(body.prediction.generatedAt).toBe("2026-12-10T08:45:00.000Z");
-    expect(body.prediction.top1[0].name).toBe("Match Result: Home FC Win");
+    // Tiers are hit-rate ordered from the same stored picks (0.62 > 0.55 > 0.11).
+    expect(body.prediction.top1[0].name).toBe("Model-generated market");
     expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
     expect(dbMocks.selectTables).toEqual(["snapshots", "performanceLog"]);
     expect(dbMocks.insertTables).toEqual([]);
@@ -791,11 +802,14 @@ describe("POST /api/match immutable pre-match snapshot", () => {
 
     expect(response.status).toBe(200);
     expect(body.frozen).toBe(true);
+    // Served order is hit-rate descending (0.62 > 0.55 > 0.11); grades follow
+    // their picks through the re-ordering.
     const served = body.prediction.top10;
-    expect(served[0].outcome).toBe("HIT");
-    expect(served[1].outcome).toBe("MISS");
-    expect(served[2].outcome).toBe("PENDING");
-    expect(served[0].name).toBe("Match Result: Home FC Win");
+    expect(served.map((m: { hitRate: number }) => m.hitRate)).toEqual([0.62, 0.55, 0.11]);
+    expect(served[0].outcome).toBe("PENDING");
+    expect(served[1].outcome).toBe("HIT");
+    expect(served[2].outcome).toBe("MISS");
+    expect(served[1].name).toBe("Match Result: Home FC Win");
     // The stored snapshot row is untouched — the overlay is response-only.
     const rawTop10 = (dbMocks.snapshotRows[0] as {
       forecastPayload: { prediction: EngineResult & { top10: Array<{ outcome?: string }> } };
@@ -845,7 +859,8 @@ describe("POST /api/match immutable pre-match snapshot", () => {
 
     expect(response.status).toBe(200);
     expect(body.frozen).toBe(true);
-    expect(body.prediction.top10[0].name).toBe("Match Result: Home FC Win");
+    // Hit-rate order still applies with the overlay degraded to raw.
+    expect(body.prediction.top10.map((m: { hitRate: number }) => m.hitRate)).toEqual([0.62, 0.55, 0.11]);
     expect(body.prediction.top10[0].outcome).toBeUndefined();
     expect(dbMocks.selectTables).toEqual(["snapshots", "performanceLog"]);
     expect(vi.mocked(monitoring.captureError)).toHaveBeenCalledWith(
@@ -853,6 +868,64 @@ describe("POST /api/match immutable pre-match snapshot", () => {
       expect.any(Error),
       expect.objectContaining({ context: expect.objectContaining({ eventId: "event-1" }) }),
     );
+  });
+
+  it("keeps the captured Vault order for Rank E (its label is not hit-rate)", async () => {
+    const prediction = qualifiedFrozenPrediction();
+    // Vault shortlist (≤3) captured in gate order — deliberately NOT hit-rate
+    // order (0.55, 0.11, 0.62): the Vault label/gates define this list, so the
+    // response must preserve the stored sequence for mode E.
+    prediction.top10 = prediction.top10.slice(0, 3);
+    prediction.top1 = [prediction.top10[0]];
+    prediction.top3 = prediction.top10.slice(0, 3);
+    prediction.top5 = prediction.top10.slice(0, 3);
+    dbMocks.snapshotRows = [snapshotRow("E", prediction, 1)];
+
+    const response = await POST(matchRequest(fixture(), "E"));
+    const body = await response.json() as {
+      frozen?: boolean;
+      prediction: EngineResult;
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBe(true);
+    expect(body.prediction.top10.map((m) => m.name)).toEqual([
+      "Match Result: Home FC Win",
+      "Correct Score 2-1",
+      "Model-generated market",
+    ]);
+    expect(body.prediction.top1[0].name).toBe("Match Result: Home FC Win");
+    expect(dbMocks.selectTables).toEqual(["snapshots", "performanceLog"]);
+  });
+
+  it("serves frozen tiers in strict hit-rate order without mutating the snapshot", async () => {
+    const prediction = qualifiedFrozenPrediction();
+    // Captured composite order (0.55, 0.11, 0.62) — the reported bug shape:
+    // a lower-probability pick sitting above higher-probability ones.
+    dbMocks.snapshotRows = [snapshotRow("B", prediction, 1)];
+
+    const response = await POST(matchRequest(fixture(), "B"));
+    const body = await response.json() as {
+      frozen?: boolean;
+      prediction: EngineResult & { top10: Array<{ name: string; hitRate: number }> };
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBe(true);
+    const rates = body.prediction.top10.map((m) => m.hitRate);
+    expect(rates).toEqual([0.62, 0.55, 0.11]);
+    for (let i = 1; i < rates.length; i++) {
+      expect(rates[i]).toBeLessThan(rates[i - 1]);
+    }
+    expect(body.prediction.top1[0].hitRate).toBe(0.62);
+    expect(body.prediction.top3.map((m) => m.id))
+      .toEqual(body.prediction.top10.slice(0, 3).map((m) => m.id));
+    // The stored row keeps its captured byte order — response presentation only.
+    const rawTop10 = (dbMocks.snapshotRows[0] as {
+      forecastPayload: { prediction: EngineResult };
+    }).forecastPayload.prediction.top10;
+    expect(rawTop10.map((m) => m.hitRate)).toEqual([0.55, 0.11, 0.62]);
+    expect(dbMocks.insertTables).toEqual([]);
   });
 
   it("rejects a stale Rank E payload carrying more than three Vault picks", async () => {

@@ -78,19 +78,6 @@ function getPrior(slug: string) {
   return LEAGUE_PRIORS[slug] ?? LEAGUE_PRIORS["default"];
 }
 
-/**
- * League factor for the match-explosion risk score (selector Part 1):
- *   1.1 — Bundesliga / MLS / Eredivisie (high-scoring, explosive leagues)
- *   0.9 — defensive leagues (prior avgGoals ≤ 2.45 — data-driven via LEAGUE_PRIORS)
- *   1.0 — everything else, including the remaining top-5 leagues
- * (Bundesliga is a top-5 league but is explicitly in the 1.1 bucket per spec.)
- */
-function leagueExplosionFactor(slug: string): number {
-  if (slug === "ger.1" || slug === "usa.1" || slug === "ned.1") return 1.1;
-  if (getPrior(slug).avgGoals <= 2.45) return 0.9;
-  return 1.0;
-}
-
 // ─── Multi-factor ranking context (fed into the shared selector) ─────────────
 // Builds the optional enrichment the selector uses for its 12-factor composite.
 // Anything unavailable here simply falls back to a neutral value in the
@@ -533,8 +520,8 @@ function formLettersFromString(s: string | null | undefined): string[] | null {
 
 /** Average goals scored by a team across its last 5 finished matches — computed
  *  from REAL scores collected by the enrichment fetchers (null when no source
- *  carried scores for this team). Feeds the selector's match-explosion risk
- *  score (Part 1). Matches must be chronological (oldest → newest). */
+ *  carried scores for this team). Kept as enrichment context on the match
+ *  record. Matches must be chronological (oldest → newest). */
 function avgGoalsLast5(
   team: string,
   matches: Array<{ home: string; away: string; hs: number; as: number }>,
@@ -744,8 +731,8 @@ async function fetchEspn(fx: FixtureLite, deadline: number): Promise<SourceFetch
   partial.formHome = formEntry(0, fx.home.form);
   partial.formAway = formEntry(1, fx.away.form);
 
-  // Last-5 scoring averages (real scores from the summary payload) — feeds the
-  // match-explosion risk score (Part 1).
+  // Last-5 scoring averages (real scores from the summary payload) —
+  // enrichment context on the match record.
   partial.homeAvgGoalsLast5 = espnAvgGoalsLast5(lastFive[0]);
   partial.awayAvgGoalsLast5 = espnAvgGoalsLast5(lastFive[1]);
 
@@ -1670,17 +1657,6 @@ export function runOracle(
     : prior.avgGoals * 0.46 * (0.82 + s2 * 0.36);
   const expTotal = expHG + expAG;
 
-  // Part 1 — Match Explosion Risk Score (inputs for the selector's contextual
-  // Top-1 ban). combinedXG uses the xG-grounded λ pair (stats-aggregator xG →
-  // enrichment xG → league-prior model, so real aggregator xG wins whenever a
-  // source provides it); recentAvgGoals uses REAL last-5 scoring averages from
-  // the enrichment fetchers — null means that leg of the OR condition is
-  // inert, never fabricated.
-  const recentAvgGoals =
-    enrichment?.data.homeAvgGoalsLast5 != null && enrichment?.data.awayAvgGoalsLast5 != null
-      ? (enrichment.data.homeAvgGoalsLast5 + enrichment.data.awayAvgGoalsLast5) / 2
-      : null;
-
   // 1X2 via bivariate Poisson
   let homeWin = 0, draw = 0, awayWin = 0;
   for (let h = 0; h <= 8; h++) {
@@ -2093,15 +2069,6 @@ export function runOracle(
     // ── Canonical stats (Part 3) — grounds every stat-backed λ in real data
     //    and applies the per-market stat-confidence weight multiplier.
     stats:     stats ?? null,
-    // ── Contextual Top-1 ban (Part 1) — match-explosion risk inputs for
-    //    high-line Unders (Under 4.5 / 5.5+). Real xG + real last-5 scoring
-    //    averages × league factor; the selector demotes the market out of the
-    //    Top-1 slot when the risk exceeds the thresholds.
-    explosionRisk: {
-      combinedXG: expTotal,
-      recentAvgGoals,
-      leagueFactor: leagueExplosionFactor(fixture.leagueSlug),
-    },
     // ── Confidence gate inputs (selector.ts, Step 8) ────────────────────────
     // Which feeds supplied the real data drives the source-priority component;
     // the policy decides what happens to a low-confidence match.
