@@ -155,6 +155,10 @@ function top10ForecastDetail(markets: Market[]): Array<Record<string, unknown>> 
   return markets.filter((market) => !isDoubleChanceMarket(market)).slice(0, 10).map((market) => ({
     name: market.name,
     selection: market.selection,
+    // Stable registry id — settlement dispatches the Market Registry kernel
+    // on it (additive: rows stored before Phase 1 lack it and fall back to
+    // name+selection resolution).
+    marketId: market.id,
     hitRate: market.hitRate,
     outcome: "PENDING",
     family: market.family,

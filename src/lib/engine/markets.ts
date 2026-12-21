@@ -29,6 +29,7 @@ import {
   round,
 } from "./stats";
 import { dixonColesTau } from "../data/dixonColes";
+import { isRegisteredMarketId } from "./registry";
 import type { LambdaSet } from "./lambdas";
 import type { LockedMatchObject, Market, PickExplanation } from "./types";
 
@@ -742,6 +743,18 @@ export class MarketEngine {
     this.buildGoalSequence();// F12 —  2 lines
     this.buildGoalkeeper();  // F13 —  8 lines
     this.buildConsecutiveGoals(); // F14 —  3 lines (chip-only)
+
+    // ── Market Registry gate (fail closed) ────────────────────────────────
+    // No market may be captured that the registry cannot settle: an id with
+    // no registry entry would be unresolvable by every settlement path, so
+    // the build refuses to produce it instead of letting it drift.
+    const unregistered = this.markets.filter((mk) => !isRegisteredMarketId(mk.id));
+    if (unregistered.length > 0) {
+      const sample = unregistered.slice(0, 8).map((mk) => `${mk.id} ("${mk.name}")`).join(", ");
+      throw new Error(
+        `Market Registry: ${unregistered.length} generated market(s) have no registry entry — refusing to build: ${sample}`,
+      );
+    }
     return this.markets;     // TOTAL: 284 + 1 race-corner = 285
   }
 }

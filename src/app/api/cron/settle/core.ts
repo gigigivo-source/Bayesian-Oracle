@@ -649,13 +649,13 @@ export async function refreshPendingPerformanceRows(
       const newlyResolved: string[] = [];
       let voidedHere = 0;
       const rowTallies = { win: 0, loss: 0, push: 0 };
-      const detail = (row.top10Detail as Array<{ name: string; selection: string; outcome?: string }>)
+      const detail = (row.top10Detail as Array<{ name: string; selection: string; outcome?: string; marketId?: string | null }>)
         .map((p) => {
           const previous = p.outcome ?? "PENDING";
           let outcome = fresh.get(`${p.name}|${p.selection}`) ?? previous ?? "PENDING";
           if (outcome === "PENDING") {
             const evaluation = evaluateLegDetailed(
-              { marketName: p.name, selection: p.selection },
+              { marketId: p.marketId ?? null, marketName: p.name, selection: p.selection },
               matchResult,
               canonicalStats,
             );
