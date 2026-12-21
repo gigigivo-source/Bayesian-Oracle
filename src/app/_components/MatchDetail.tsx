@@ -1165,16 +1165,12 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
               <FormPanel title={fixture.away.name} form={summary?.awayForm ?? null} />
             </div>
 
-            {/* Top Pick */}
-            {result.top1[0] ? (
+            {/* Top Pick — SAFEST LOCK (modes A–D) · Vault (mode E) */}
+            {selectedMode === "E" && result.top1[0] ? (
               <Section
                 id="sec-top-pick"
-                title={selectedMode === "E"
-                  ? result.top1[0].rankEStatus?.qualified ? "VAULT-QUALIFIED TOP PICK" : "PROVISIONAL VAULT TOP PICK"
-                  : "HIGH-LIKELIHOOD TOP PICK"}
-                subtitle={selectedMode === "E"
-                  ? `Rank E shortlist · ${result.top10.filter((pick) => pick.rankEStatus?.qualified).length} of ${result.top10.length} passed all Vault gates`
-                  : `Data Completeness ${result.match.dataCompletenessScore}% · ${result.qualifiedMarkets}/${result.totalMarkets} Markets Scanned`}
+                title={result.top1[0].rankEStatus?.qualified ? "VAULT-QUALIFIED TOP PICK" : "PROVISIONAL VAULT TOP PICK"}
+                subtitle={`Rank E shortlist · ${result.top10.filter((pick) => pick.rankEStatus?.qualified).length} of ${result.top10.length} passed all Vault gates`}
               >
                 <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 p-5 shadow-inner">
                   <div className="flex flex-wrap items-center gap-3">
@@ -1184,9 +1180,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                       {result.top1[0].selection}
                     </span>
                   </div>
-                  {selectedMode === "E" ? (
-                    <div className="mt-3"><RankEVaultStatusView market={result.top1[0]} /></div>
-                  ) : null}
+                  <div className="mt-3"><RankEVaultStatusView market={result.top1[0]} /></div>
                   <div className="mt-3">
                     <ConfidenceBar value={result.top1[0].hitRate} lower={result.top1[0].ciLower} upper={result.top1[0].ciUpper} />
                   </div>
@@ -1195,6 +1189,51 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                     <span>Empirical quality grade: <strong className="text-slate-100">{result.top1[0].grade === "UNRATED" ? "Not rated" : result.top1[0].grade}</strong></span>
                     <span>Empirical confidence interval: <strong className="text-slate-100">{result.top1[0].uncertaintyStatus === "empirical" ? "Available" : "Not available"}</strong></span>
                   </div>
+                </div>
+              </Section>
+            ) : selectedMode !== "E" && result.lock ? (
+              <Section
+                id="sec-top-pick"
+                title={`SAFEST LOCK · calibrated ${result.lock.calibrated.toFixed(2)}`}
+                subtitle={`Data Completeness ${result.match.dataCompletenessScore}% · robust worst-case Top Pick (margin of safety) — the Top 10 below stays pure hit-rate`}
+              >
+                <div className="rounded-lg border border-emerald-400/40 bg-emerald-400/10 p-5 shadow-inner">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <GradeBadge grade={result.lock.market.grade} />
+                    <span className="text-xl font-bold text-emerald-100">{result.lock.market.name}</span>
+                    <span className="rounded bg-emerald-500/20 px-2.5 py-1 text-xs font-bold text-emerald-300 border border-emerald-500/30">
+                      {result.lock.market.selection}
+                    </span>
+                  </div>
+                  <div className="mt-3">
+                    <ConfidenceBar value={result.lock.market.hitRate} lower={result.lock.market.ciLower} upper={result.lock.market.ciUpper} />
+                  </div>
+                  {/* Margin of Safety — the lock's own metric: buffer in native
+                      units, comparable in σ, stressed by the real λ band. */}
+                  <div className="mt-3 grid grid-cols-1 gap-1.5 text-sm font-mono text-slate-300 sm:grid-cols-2">
+                    <span>Margin of Safety: <strong className="text-emerald-300">{result.lock.buffer.toFixed(1)} {result.lock.unit} headroom</strong> (λ {result.lock.lambda.toFixed(2)} vs {result.lock.line.toFixed(1)} line)</span>
+                    <span>Predictive σ: <strong className="text-emerald-300">{result.lock.sigma.toFixed(2)} {result.lock.unit}</strong> ({(result.lock.sigma > 0 ? result.lock.buffer / result.lock.sigma : 0).toFixed(1)}σ of headroom)</span>
+                    <span>Worst-case p: <strong className="text-emerald-300">{result.lock.pWorst.toFixed(3)}</strong> {result.lock.band > 0 ? `at ±${Math.round(result.lock.band * 100)}% λ source-disagreement` : "· no source-disagreement recorded for this capture"}</span>
+                    <span>Point-estimate p: <strong className="text-slate-100">{result.lock.pModel.toFixed(3)}</strong> · family model: <strong className="text-slate-100">{result.lock.model}</strong></span>
+                  </div>
+                  {result.lock.rank !== 1 ? (
+                    <p className="mt-3 text-xs text-amber-200/90">
+                      {result.lock.rank === null ? "Outside the Top 10" : `Listed #${result.lock.rank}`} — chosen on margin of safety (robust worst-case score, not raw hit rate).
+                    </p>
+                  ) : null}
+                </div>
+              </Section>
+            ) : selectedMode !== "E" && result.top10.length > 0 ? (
+              <Section
+                id="sec-top-pick"
+                title="NO SAFE LOCK THIS MATCH"
+                subtitle={`Data Completeness ${result.match.dataCompletenessScore}% · ${result.qualifiedMarkets}/${result.totalMarkets} Markets Scanned`}
+              >
+                <div className="rounded-lg border border-slate-600 bg-slate-800/60 p-5 shadow-inner">
+                  <p className="text-sm text-slate-300">
+                    No O/U market cleared the worst-case probability bar — the engine abstains rather than
+                    forcing a weak pick into the crown slot. The Top 10 below is ranked by hit rate.
+                  </p>
                 </div>
               </Section>
             ) : null}

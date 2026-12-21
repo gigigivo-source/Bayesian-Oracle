@@ -3,7 +3,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import { performanceLog, predictions, valueBetLog } from "@/db/schema";
 import { fetchScoreboard, fetchSummary, type FixtureLite } from "@/lib/espn";
 import type { RankingMode } from "@/lib/engine/selector";
-import { ALL_RANKING_MODES, resolveRankingMode } from "@/lib/engine/selector";
+import { ALL_RANKING_MODES, resolveRankingMode, selectTop1Lock } from "@/lib/engine/selector";
 import {
   loadRealEngineInputs,
   runEngineFromRealWithProfiles,
@@ -1198,6 +1198,18 @@ async function serveFrozenMatch(
           top3: frozenTop10.slice(0, 3),
           top5: frozenTop10.slice(0, 5),
           top10: frozenTop10,
+          // SAFEST LOCK — response-only derivation from the stored λ + full
+          // stored market pool (Fix A pattern): live and frozen compute it
+          // from identical inputs, and the immutable snapshot bytes never
+          // change. Old captures without lambdaUncertainty simply get band 0.
+          lock: selectTop1Lock(
+            source.prediction.markets,
+            source.prediction.lambdas,
+            { lambdaUncertainty: source.prediction.lambdaUncertainty },
+            frozenTop10,
+            fixture.home.name,
+            fixture.away.name,
+          ),
         };
     rankings[mode] = {
       prediction: enrichPredictionWithMonteCarlo(frozenPrediction, fixture, top10Criteria),

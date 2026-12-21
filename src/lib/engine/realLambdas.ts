@@ -11,6 +11,7 @@ import type {
   DeepStatsFieldProvenance,
   DeepStatsProvenance,
   DeepStatsVector,
+  LambdaUncertaintyBand,
 } from "./types";
 import type { FixtureLite, MatchSummary } from "../espn";
 import type { StatDistribution, TeamStatProfile } from "./sofascore";
@@ -121,6 +122,24 @@ export interface RealLambdaResult {
   notes:        string[];
   marketProbs:  { home: number; draw: number; away: number } | null;
   deepStats:    DeepStatsVector;
+  /**
+   * Real per-family λ disagreement (relative |model − provider| / max) captured
+   * at each blend site — the SAFEST LOCK's Λ source. 0 = no second source
+   * recorded (honest absence, never synthetic jitter).
+   */
+  uncertainty:  LambdaUncertaintyBand;
+}
+
+/**
+ * Relative spread between two REAL estimates of the same quantity (the
+ * model/prior value and the provider observation it is blended with). Returns
+ * 0 when either side is missing — no disagreement is recorded rather than
+ * fabricated (anti-fabrication stance). Clamped to 0.5 so a single extreme
+ * spread cannot wipe out an otherwise clear lock on its own.
+ */
+function sourceDisagreement(model: number, observed: number): number {
+  if (!Number.isFinite(model) || !Number.isFinite(observed) || model <= 0 || observed <= 0) return 0;
+  return Math.min(0.5, Math.abs(model - observed) / Math.max(model, observed));
 }
 
 /** Which xG layer grounded the goal lambdas (highest-preference layer used). */
@@ -972,12 +991,19 @@ export function buildRealLambdas(
   // Ground the goal lambdas on real xG whenever a layer above the anchor
   // produced one (65% real / 35% model — the same blend weights the O/U
   // market anchor uses). Nulls (anchor) leave the form/anchor blend untouched.
+  // The pre-blend model value vs the provider observation is the goals-band
+  // disagreement for the SAFEST LOCK (real source spread, never jitter).
+  let uncertaintyGoals = 0;
   if (realHomeXG != null) {
+    const modelHomeGoals = homeGoals;
     homeGoals = clamp(0.35 * homeGoals + 0.65 * realHomeXG, 0.15, 5.0);
+    uncertaintyGoals = Math.max(uncertaintyGoals, sourceDisagreement(modelHomeGoals, realHomeXG));
     notes.push(`xG GROUNDED (${xgSource}): home λ blended toward real xG ${realHomeXG.toFixed(2)} → ${homeGoals.toFixed(2)}.`);
   }
   if (realAwayXG != null) {
+    const modelAwayGoals = awayGoals;
     awayGoals = clamp(0.35 * awayGoals + 0.65 * realAwayXG, 0.15, 5.0);
+    uncertaintyGoals = Math.max(uncertaintyGoals, sourceDisagreement(modelAwayGoals, realAwayXG));
     notes.push(`xG GROUNDED (${xgSource}): away λ blended toward real xG ${realAwayXG.toFixed(2)} → ${awayGoals.toFixed(2)}.`);
   }
   totalGoals = homeGoals + awayGoals;
@@ -1030,12 +1056,28 @@ export function buildRealLambdas(
       ? `${distribution.mean.toFixed(1)}±${distribution.std.toFixed(1)} (${distribution.n} samples)`
       : "N/A (not reported)";
 
+  // Provider-vs-model disagreement per secondary family, captured at the
+  // blend sites below (real profile means vs the derived model values) —
+  // feeds the SAFEST LOCK's Λ band. 0 = no usable second source recorded.
+  let uncertaintyShots = 0;
+  let uncertaintySot = 0;
+  let uncertaintyCorners = 0;
+  let uncertaintyCards = 0;
+
   if (profiles?.home?.samples) {
     const p = profiles.home;
+    const modelShots = sec.homeShots;
     sec.homeShots    = blend(sec.homeShots,    p.shots);
+    if (p.shots.n > 0) uncertaintyShots = Math.max(uncertaintyShots, sourceDisagreement(modelShots, p.shots.mean));
+    const modelSot = sec.homeSot;
     sec.homeSot      = blend(sec.homeSot,      p.sot);
+    if (p.sot.n > 0) uncertaintySot = Math.max(uncertaintySot, sourceDisagreement(modelSot, p.sot.mean));
+    const modelCorners = sec.homeCorners;
     sec.homeCorners  = shrinkCorners(sec.homeCorners, p.corners.mean, p.corners.n);
+    if (p.corners.n > 0) uncertaintyCorners = Math.max(uncertaintyCorners, sourceDisagreement(modelCorners, p.corners.mean));
+    const modelCards = sec.homeCards;
     sec.homeCards    = blend(sec.homeCards,    p.cards);
+    if (p.cards.n > 0) uncertaintyCards = Math.max(uncertaintyCards, sourceDisagreement(modelCards, p.cards.mean));
     sec.homeFouls    = blend(sec.homeFouls,    p.fouls);
     sec.homeOffsides = blend(sec.homeOffsides, p.offsides);
     sec.homeSaves    = blend(sec.homeSaves,    p.saves);
@@ -1047,10 +1089,18 @@ export function buildRealLambdas(
   }
   if (profiles?.away?.samples) {
     const p = profiles.away;
+    const modelShots = sec.awayShots;
     sec.awayShots    = blend(sec.awayShots,    p.shots);
+    if (p.shots.n > 0) uncertaintyShots = Math.max(uncertaintyShots, sourceDisagreement(modelShots, p.shots.mean));
+    const modelSot = sec.awaySot;
     sec.awaySot      = blend(sec.awaySot,      p.sot);
+    if (p.sot.n > 0) uncertaintySot = Math.max(uncertaintySot, sourceDisagreement(modelSot, p.sot.mean));
+    const modelCorners = sec.awayCorners;
     sec.awayCorners  = shrinkCorners(sec.awayCorners, p.corners.mean, p.corners.n);
+    if (p.corners.n > 0) uncertaintyCorners = Math.max(uncertaintyCorners, sourceDisagreement(modelCorners, p.corners.mean));
+    const modelCards = sec.awayCards;
     sec.awayCards    = blend(sec.awayCards,    p.cards);
+    if (p.cards.n > 0) uncertaintyCards = Math.max(uncertaintyCards, sourceDisagreement(modelCards, p.cards.mean));
     sec.awayFouls    = blend(sec.awayFouls,    p.fouls);
     sec.awayOffsides = blend(sec.awayOffsides, p.offsides);
     sec.awaySaves    = blend(sec.awaySaves,    p.saves);
@@ -1179,5 +1229,18 @@ export function buildRealLambdas(
     },
   };
 
-  return { lam, completeness, notes, marketProbs, deepStats };
+  return {
+    lam,
+    completeness,
+    notes,
+    marketProbs,
+    deepStats,
+    uncertainty: {
+      goals:   uncertaintyGoals,
+      corners: uncertaintyCorners,
+      cards:   uncertaintyCards,
+      shots:   uncertaintyShots,
+      sot:     uncertaintySot,
+    },
+  };
 }

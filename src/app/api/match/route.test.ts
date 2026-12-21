@@ -748,6 +748,91 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     expect(scheduleEnsureSettled).toHaveBeenCalledWith("event-1");
   });
 
+  /** Full-shape O/U lock candidate plus a stored display-λ map. */
+  function predictionWithLockCandidate(): EngineResult {
+    const prediction = qualifiedFrozenPrediction();
+    const lockMarket = {
+      id: "goal-ou-05",
+      name: "Total Goals O/U 0.5",
+      family: "Goals",
+      selection: "Over 0.5",
+      hitRate: 0.94,
+      grade: "A",
+      ciLower: 0.89,
+      ciUpper: 0.99,
+      rejected: false,
+    } as unknown as EngineResult["markets"][number];
+    prediction.markets = [lockMarket, ...prediction.markets];
+    prediction.top10 = [lockMarket, ...prediction.top10];
+    prediction.lambdas = { "λ Home Goals": 1.8, "λ Away Goals": 1.0 };
+    return prediction;
+  }
+
+  it("derives the SAFEST LOCK response-only from stored λ for non-E modes", async () => {
+    const prediction = predictionWithLockCandidate();
+    // Rank E keeps its own payload: the frozen loader rejects Vault rows with
+    // more than three picks, and the 4-pick lock candidate would trip it.
+    const ePrediction = qualifiedFrozenPrediction();
+    dbMocks.snapshotRows = [
+      ...["A", "B", "C", "D"].map((mode, index) => snapshotRow(mode, prediction, index + 1)),
+      snapshotRow("E", ePrediction, 5),
+    ];
+
+    const response = await POST(matchRequest(fixture(), "all"));
+    const body = await response.json() as {
+      rankings: Record<string, { prediction: EngineResult }>;
+    };
+
+    const lock = body.rankings.B.prediction.lock;
+    expect(lock).not.toBeNull();
+    const l = lock!;
+    expect(l.market.name).toBe("Total Goals O/U 0.5");
+    expect(l.lambda).toBeCloseTo(2.8, 6);
+    expect(l.buffer).toBeCloseTo(2.3, 6);
+    expect(l.sigma).toBeCloseTo(Math.sqrt(2.8), 6);
+    expect(l.band).toBe(0); // old capture: no lambdaUncertainty stored
+    expect(l.rank).toBe(1);
+    expect(l.pWorst).toBeCloseTo(1 - Math.pow(6 / 8.8, 6), 4); // NB tail guard binds
+    expect(l.pWorst).toBeGreaterThanOrEqual(0.85);
+    expect(l.calibrated).toBeGreaterThanOrEqual(0.75);
+    // Modes A–D all derive; rank E keeps the Vault contract (no lock).
+    for (const mode of ["A", "C", "D"] as const) {
+      expect(body.rankings[mode].prediction.lock).not.toBeNull();
+    }
+    expect(body.rankings.E.prediction.lock).toBeUndefined();
+
+    // Response-only overlay: no engine run, no snapshot writes (Fix A).
+    expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    expect(dbMocks.insertTables).toEqual([]);
+    expect(dbMocks.selectTables).toEqual(["snapshots", "performanceLog"]);
+  });
+
+  it("applies the stored real-disagreement band to the frozen worst case", async () => {
+    const prediction = predictionWithLockCandidate();
+    prediction.lambdaUncertainty = { goals: 0.2 };
+    dbMocks.snapshotRows = [
+      ...["A", "B", "C", "D"].map((mode, index) => snapshotRow(mode, prediction, index + 1)),
+      snapshotRow("E", qualifiedFrozenPrediction(), 5),
+    ];
+
+    const response = await POST(matchRequest(fixture(), "all"));
+    const body = await response.json() as {
+      rankings: Record<string, { prediction: EngineResult }>;
+    };
+
+    const lock = body.rankings.B.prediction.lock!;
+    expect(lock).not.toBeNull();
+    expect(lock.band).toBeCloseTo(0.2, 6);
+    // Over side stressed DOWN: worst λ = 2.8 × 0.8 = 2.24 (tail guard binds).
+    expect(lock.pWorst).toBeCloseTo(1 - Math.pow(6 / (6 + 2.24), 6), 4);
+    expect(lock.pWorst).toBeLessThan(1 - Math.pow(6 / 8.8, 6));
+    // Still above the abstention bar → the lock renders, not the abstention card.
+    expect(lock.pWorst).toBeGreaterThanOrEqual(0.85);
+    // Snapshot bytes untouched — the band lives on the payload, the overlay
+    // only reads it.
+    expect(dbMocks.insertTables).toEqual([]);
+  });
+
   it("serves the highest-quality snapshot version as the official lock", async () => {
     const stale = qualifiedFrozenPrediction();
     stale.generatedAt = "2026-12-10T07:00:00.000Z";
