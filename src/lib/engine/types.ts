@@ -11,7 +11,10 @@ export type Grade = "A" | "B" | "C" | "D" | "UNRATED";
 export type MarketGrade = Grade;
 
 /** Pick outcome for post-match verification */
-export type PickOutcome = "HIT" | "MISS" | "PENDING";
+// Settlement grades every stored pick into one of five states: the engine's
+// three plus the settlement-produced refund outcomes ("VOID" grace, "PUSH"
+// refund) that already flow into persisted top10Detail rows.
+export type PickOutcome = "HIT" | "MISS" | "PENDING" | "VOID" | "PUSH";
 
 // ─── Prediction input ─────────────────────────────────────────────────────────
 

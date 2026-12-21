@@ -1,8 +1,9 @@
-// Scope tests for the settle-on-arrival core: refreshPendingPerformanceRows
-// and voidAbandonedPendingRows must narrow their WHERE clause to a single
-// eventId when a scope is passed, stay byte-identical when it is not, and the
-// refresh's empty-scope fast path must skip the results-provider walk
-// entirely (this path fires on every match view / dashboard load).
+// Scope tests for the settle-on-arrival core: refreshPendingPerformanceRows,
+// backfillStalePerformanceOutcomes and voidAbandonedPendingRows must narrow
+// their WHERE clause to a single eventId when a scope is passed, stay
+// byte-identical when it is not, and the refresh's empty-scope fast path must
+// skip the results-provider walk entirely (this path fires on every match
+// view / dashboard load).
 //
 // Scaffold mirrors settle.grace.test.ts (chainable db proxy + providers
 // stubbed at module boundaries), plus:
@@ -110,7 +111,8 @@ vi.mock("@/lib/settlement/results", async (importOriginal) => {
   };
 });
 
-const { refreshPendingPerformanceRows, voidAbandonedPendingRows } = await import("./core");
+const { refreshPendingPerformanceRows, voidAbandonedPendingRows, backfillStalePerformanceOutcomes } =
+  await import("./core");
 const drizzle = await import("drizzle-orm");
 const { performanceLog } = await import("@/db/schema");
 
@@ -168,6 +170,27 @@ describe("voidAbandonedPendingRows — settle-on-arrival scope", () => {
     mocks.terminals = [[]];
 
     await voidAbandonedPendingRows(Date.now());
+
+    expect(
+      eqSpy.mock.calls.some(([column]) => column === performanceLog.eventId),
+    ).toBe(false);
+  });
+});
+
+describe("backfillStalePerformanceOutcomes — settle-on-arrival scope", () => {
+  it("narrows the stale-stamp repair to one eventId when scoped", async () => {
+    mocks.terminals = [[]];
+
+    const result = await backfillStalePerformanceOutcomes(false, { eventId: "E-7" });
+
+    expect(result.stamped).toBe(0);
+    expect(eqSpy).toHaveBeenCalledWith(performanceLog.eventId, "E-7");
+  });
+
+  it("keeps the unscoped WHERE clause free of any eventId predicate", async () => {
+    mocks.terminals = [[]];
+
+    await backfillStalePerformanceOutcomes(false);
 
     expect(
       eqSpy.mock.calls.some(([column]) => column === performanceLog.eventId),

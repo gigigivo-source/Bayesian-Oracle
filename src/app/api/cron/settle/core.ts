@@ -189,6 +189,41 @@ function performanceRowOutcome(
 }
 
 /**
+ * Row-level grade for a row whose picks are ALL decided but none produced a
+ * hit or miss — typically: no source ever had the stats, so the 24h grace
+ * VOIDed every pick (hits = misses = 0, pending = 0).
+ *
+ * `performanceRowOutcome` returns null for 0/0, and without this helper such a
+ * row is stranded by ALL THREE passes: the refresh can't stamp it, the
+ * backfill's 0/0 skip jumps over it, and the 48h watchdog only selects feature
+ * rows. The row then sits outcome='pending' with pending=0 forever — exactly
+ * the observed database anomaly.
+ *
+ * VOID is the honest grade (stake returned), is already in SETTLED_OUTCOMES,
+ * and is what the watchdog already writes. An all-PUSH row grades as "push"
+ * (refund, not void). Feature rows are excluded — they settle through the
+ * feature pass / watchdog by design (see backfillStalePerformanceOutcomes).
+ * Anything outside the {VOID, PUSH} world returns null so drifted rows keep
+ * their current behavior instead of being mis-graded.
+ */
+function allDecidedVoidOutcome(
+  feature: string | null,
+  detail: Array<{ outcome?: string }>,
+): "VOID" | "push" | null {
+  if (feature != null || detail.length === 0) return null;
+  let anyVoid = false;
+  for (const pick of detail) {
+    const outcome = (pick.outcome ?? "").toUpperCase();
+    if (outcome === "VOID") {
+      anyVoid = true;
+    } else if (outcome !== "PUSH") {
+      return null;
+    }
+  }
+  return anyVoid ? "VOID" : "push";
+}
+
+/**
  * How long a late-but-plausible feed still gets before the watchdog gives up.
  * Distinct from STATS_SETTLEMENT_GRACE_HOURS (24h from the final whistle): that
  * one measures "how long after the match may stats still arrive", this one
@@ -348,18 +383,31 @@ export async function voidAbandonedPendingRows(
  */
 export async function backfillStalePerformanceOutcomes(
   force = false,
-): Promise<{ stamped: number; win: number; loss: number; push: number; failed: number }> {
-  const tallies = { stamped: 0, win: 0, loss: 0, push: 0, failed: 0 };
+  scope?: { eventId?: string },
+): Promise<{ stamped: number; win: number; loss: number; push: number; VOID: number; failed: number }> {
+  const tallies = { stamped: 0, win: 0, loss: 0, push: 0, VOID: 0, failed: 0 };
   const stale = await db
     .select()
     .from(performanceLog)
-    .where(and(eq(performanceLog.outcome, "pending"), eq(performanceLog.pending, 0)))
+    .where(and(
+      eq(performanceLog.outcome, "pending"),
+      eq(performanceLog.pending, 0),
+      // Settle-on-arrival scope: repair only one match's stranded stamps.
+      // Unscoped calls (the cron sweep) keep the identical two-predicate WHERE.
+      ...(scope?.eventId ? [eq(performanceLog.eventId, scope.eventId)] : []),
+    ))
     .limit(SWEEP_LIMIT(force));
   for (const row of stale) {
-    // Feature pre-match rows (pending 0, hits 0, misses 0) settle through the
-    // feature pass instead — performanceRowOutcome returns null for 0/0, so
-    // they are deliberately left as 'pending' here.
-    const outcome = performanceRowOutcome(row.hits, row.misses);
+    const detail = Array.isArray(row.top10Detail)
+      ? (row.top10Detail as Array<{ outcome?: string }>)
+      : [];
+    // Rows with hits/misses stamp their real grade. Rows at 0/0 whose picks
+    // are ALL decided (typically every pick grace-VOIDed — no source ever had
+    // the stats) stamp VOID so they stop stranding at outcome='pending' with
+    // pending=0. Feature rows are still excluded: they settle through the
+    // feature pass / watchdog instead (allDecidedVoidOutcome returns null).
+    const outcome = performanceRowOutcome(row.hits, row.misses)
+      ?? allDecidedVoidOutcome(row.feature, detail);
     if (!outcome) continue;
     try {
       // Guarded write: only stamp rows still 'pending' so a concurrent run
@@ -401,7 +449,8 @@ export async function backfillStalePerformanceOutcomes(
   }
   console.log(
     `[Settle][backfill] Stamped ${tallies.stamped} stale outcome rows ` +
-      `(${tallies.win} win, ${tallies.loss} loss, ${tallies.push} push, ${tallies.failed} FAILED).`,
+      `(${tallies.win} win, ${tallies.loss} loss, ${tallies.push} push, ` +
+      `${tallies.VOID} VOID, ${tallies.failed} FAILED).`,
   );
   if (tallies.failed > 0) {
     console.error(
@@ -632,8 +681,12 @@ export async function refreshPendingPerformanceRows(
 
       // Once every market is settled, stamp the ROW-level outcome so the UI
       // (which reads `outcome`) stops showing the finished match as PENDING.
-      // Untouched while markets are still open or nothing was decided.
-      const rowOutcome = pending === 0 ? performanceRowOutcome(hits, misses) : null;
+      // A row whose picks are all decided but none won or lost (every pick
+      // grace-VOIDed because no source had the stats) still gets an honest
+      // row grade — otherwise pending=0 with outcome stuck at 'pending'.
+      const rowOutcome = pending === 0
+        ? performanceRowOutcome(hits, misses) ?? allDecidedVoidOutcome(row.feature, detail)
+        : null;
       const stampOutcome =
         rowOutcome && (row.outcome ?? "pending") === "pending" ? { outcome: rowOutcome } : {};
 

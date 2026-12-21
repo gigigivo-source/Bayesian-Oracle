@@ -81,10 +81,10 @@ interface MatchBacktestResult {
   score:       string;
   date:        string;
   // Tier results
-  top1:        { pick: string; selection: string; hitRate: number; outcome: "HIT" | "MISS" | "PENDING" | "EMPTY" };
-  top3:        Array<{ pick: string; selection: string; outcome: "HIT" | "MISS" | "PENDING" }>;
-  top5:        Array<{ pick: string; selection: string; outcome: "HIT" | "MISS" | "PENDING" }>;
-  top10:       Array<{ pick: string; selection: string; outcome: "HIT" | "MISS" | "PENDING" }>;
+  top1:        { pick: string; selection: string; hitRate: number; outcome: "HIT" | "MISS" | "PENDING" | "VOID" | "PUSH" | "EMPTY" };
+  top3:        Array<{ pick: string; selection: string; outcome: "HIT" | "MISS" | "PENDING" | "VOID" | "PUSH" }>;
+  top5:        Array<{ pick: string; selection: string; outcome: "HIT" | "MISS" | "PENDING" | "VOID" | "PUSH" }>;
+  top10:       Array<{ pick: string; selection: string; outcome: "HIT" | "MISS" | "PENDING" | "VOID" | "PUSH" }>;
   // Counts
   top1Hit:     boolean;
   top3Hits:    number; top3Total:   number; top3Perfect: boolean;

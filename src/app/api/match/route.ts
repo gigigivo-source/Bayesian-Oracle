@@ -1,6 +1,6 @@
 import { db } from "@/db";
-import { and, eq } from "drizzle-orm";
-import { predictions, valueBetLog } from "@/db/schema";
+import { and, eq, isNull } from "drizzle-orm";
+import { performanceLog, predictions, valueBetLog } from "@/db/schema";
 import { fetchScoreboard, fetchSummary, type FixtureLite } from "@/lib/espn";
 import type { RankingMode } from "@/lib/engine/selector";
 import { ALL_RANKING_MODES, resolveRankingMode } from "@/lib/engine/selector";
@@ -22,10 +22,10 @@ import { fetchTheOddsApiBookPrices } from "@/lib/theOddsApiMarket";
 import type { MarketBookPrice } from "@/lib/market-odds";
 import { withoutUnsupportedDoubleChance } from "@/lib/engine/unsupportedMarkets";
 import { commonBookmakerName } from "@/lib/engine/accumulatorPricing";
-import { withMonitoring } from "@/lib/monitoring";
+import { captureError, withMonitoring } from "@/lib/monitoring";
 import { simulateMatch } from "@/lib/data/monteCarlo";
 import { getRhoForLeague } from "@/lib/data/dixonColes";
-import type { DeepStatsVector } from "@/lib/engine/types";
+import type { DeepStatsVector, PickOutcome } from "@/lib/engine/types";
 import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
 
 export const dynamic = "force-dynamic";
@@ -1067,6 +1067,41 @@ function modesForRequest(rankingRequest: RankingRequest): RankingMode[] {
  * `rankings`; when no mode at all has a record this is an error, never a
  * silent fall-through to hindsight recalculation.
  */
+/**
+ * Settled per-pick grades for a match, keyed `name|selection`.
+ *
+ * Response-only overlay for frozen serving (anti-hindsight intact): the
+ * immutable snapshot keeps its captured values byte-for-byte — this map only
+ * ATTACHES the post-match observations settlement already produced by
+ * evaluating the stored picks against observed stats. No engine run, no stats
+ * fetch, no snapshot mutation: grading a frozen pick is an observation, not a
+ * recalculation. Ranking-mode rows only (feature rows carry their own
+ * vocabularies and dashboards). Best-effort — a read failure degrades to the
+ * raw frozen payload and never blocks the match view.
+ */
+async function loadSettledPickOutcomes(eventId: string): Promise<Map<string, PickOutcome>> {
+  const outcomes = new Map<string, PickOutcome>();
+  try {
+    const rows = await db
+      .select({ top10Detail: performanceLog.top10Detail })
+      .from(performanceLog)
+      .where(and(eq(performanceLog.eventId, eventId), isNull(performanceLog.feature)));
+    for (const row of rows) {
+      if (!Array.isArray(row.top10Detail)) continue;
+      for (const pick of row.top10Detail as Array<{ name?: string; selection?: string; outcome?: string }>) {
+        const outcome = (pick.outcome ?? "").toUpperCase();
+        if (!pick.name || !pick.selection) continue;
+        if (outcome !== "HIT" && outcome !== "MISS" && outcome !== "VOID" && outcome !== "PUSH") continue;
+        const key = `${pick.name}|${pick.selection}`;
+        if (!outcomes.has(key)) outcomes.set(key, outcome as PickOutcome);
+      }
+    }
+  } catch (err) {
+    await captureError("api/match:settledOutcomeOverlay", err, { context: { eventId } });
+  }
+  return outcomes;
+}
+
 async function serveFrozenMatch(
   fixture: FixtureLite,
   rankingRequest: RankingRequest,
@@ -1096,6 +1131,10 @@ async function serveFrozenMatch(
 
   const available = modes.filter((mode) => sources!.has(mode));
 
+  // Settled grades for the frozen picks — attached to the RESPONSE only
+  // (see loadSettledPickOutcomes); the snapshot rows stay untouched.
+  const settledOutcomes = await loadSettledPickOutcomes(fixture.id);
+
   // Mirror the live path's banner gate: one inspection over the default
   // mode's frozen DeepStats, evaluated in pre-match context (post-match-only
   // fields such as cleanSheet never existed at capture time).
@@ -1121,8 +1160,18 @@ async function serveFrozenMatch(
       mode,
       statsInspection,
     );
+    // Overlay settled grades where they exist; unsettled picks keep their
+    // captured PENDING value (honest: settlement has not decided them yet).
+    const frozenTop10 = source.prediction.top10.map((pick) => {
+      const decided = settledOutcomes.get(`${pick.name}|${pick.selection}`);
+      return decided ? { ...pick, outcome: decided } : pick;
+    });
     rankings[mode] = {
-      prediction: enrichPredictionWithMonteCarlo(source.prediction, fixture, top10Criteria),
+      prediction: enrichPredictionWithMonteCarlo(
+        { ...source.prediction, top10: frozenTop10 },
+        fixture,
+        top10Criteria,
+      ),
       boxscore: null,
       valueBets: [],
       rankingMode: mode,
