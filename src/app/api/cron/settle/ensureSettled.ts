@@ -12,9 +12,14 @@ import { after } from "next/server";
  *      match's pending rows through the existing multi-source walk with the
  *      existing 24h stats-grace rules, CAS-guarded writes, and per-row
  *      captureError logging;
- *   2. voidAbandonedPendingRows(now, { eventId }) — the 48h age-based
- *      watchdog, deliberately AFTER the refresh exactly as the sweep orders
- *      them, so every resolve pass gets its chance first.
+ *   2. backfillStalePerformanceOutcomes(false, { eventId }) — repair rows
+ *      already at pending=0 whose row-level outcome never got stamped
+ *      (including all-VOID rows), immediately after the refresh that may
+ *      have just created that state — the sweep orders it 4b for the same
+ *      reason;
+ *   3. voidAbandonedPendingRows(now, { eventId }) — the 48h age-based
+ *      watchdog, deliberately LAST exactly as the sweep orders it, so every
+ *      resolve pass gets its chance first.
  *
  * Repeated calls are no-ops: the refresh selects only `pending > 0` rows and
  * every write is compare-and-set, so concurrent arrivals cannot double-settle.
@@ -26,6 +31,8 @@ import { after } from "next/server";
 export interface EnsureSettledResult {
   /** Markets resolved by the scoped refresh (its `resolved` tally). */
   refreshed: number;
+  /** Stale row-level outcomes stamped by the scoped backfill. */
+  stamped: number;
   /** Feature rows VOIDed by the scoped 48h watchdog. */
   voided: number;
   /** 1 when the whole run failed (also reported to error_log), else 0. */
@@ -42,15 +49,22 @@ async function reportFailure(err: unknown, eventId: string): Promise<void> {
 }
 
 export async function ensureSettled(eventId: string): Promise<EnsureSettledResult> {
-  if (!eventId) return { refreshed: 0, voided: 0, failed: 0 };
+  if (!eventId) return { refreshed: 0, stamped: 0, voided: 0, failed: 0 };
   try {
-    const { refreshPendingPerformanceRows, voidAbandonedPendingRows } = await import("./core");
+    const { refreshPendingPerformanceRows, backfillStalePerformanceOutcomes, voidAbandonedPendingRows } =
+      await import("./core");
     const refreshed = await refreshPendingPerformanceRows(false, { eventId });
+    const backfill = await backfillStalePerformanceOutcomes(false, { eventId });
     const watchdog = await voidAbandonedPendingRows(Date.now(), { eventId });
-    return { refreshed: refreshed.resolved, voided: watchdog.voided, failed: watchdog.failed > 0 ? 1 : 0 };
+    return {
+      refreshed: refreshed.resolved,
+      stamped: backfill.stamped,
+      voided: watchdog.voided,
+      failed: watchdog.failed > 0 || backfill.failed > 0 ? 1 : 0,
+    };
   } catch (err) {
     await reportFailure(err, eventId);
-    return { refreshed: 0, voided: 0, failed: 1 };
+    return { refreshed: 0, stamped: 0, voided: 0, failed: 1 };
   }
 }
 

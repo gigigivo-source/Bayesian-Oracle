@@ -17,6 +17,10 @@ const mocks = vi.hoisted(() => ({
 const dbMocks = vi.hoisted(() => ({
   snapshotRows: [] as unknown[],
   predictionRows: [] as unknown[],
+  // Settled top-10Detail rows served by the outcome overlay (Fix A), plus a
+  // switch to make the performance_log SELECT throw (degradation test).
+  performanceRows: [] as unknown[],
+  throwOnPerformanceSelect: false,
   selectTables: [] as string[],
   insertTables: [] as string[],
 }));
@@ -27,7 +31,8 @@ vi.mock("@/db", async () => {
     table === schema.rankingForecastSnapshots ? "snapshots"
       : table === schema.predictions ? "predictions"
         : table === schema.valueBetLog ? "valueBetLog"
-          : "other";
+          : table === schema.performanceLog ? "performanceLog"
+            : "other";
 
   const selectQuery = (rows: () => unknown[]) => {
     const query: Record<string, unknown> = {};
@@ -49,6 +54,16 @@ vi.mock("@/db", async () => {
           dbMocks.selectTables.push(key);
           if (key === "snapshots") return selectQuery(() => dbMocks.snapshotRows);
           if (key === "predictions") return selectQuery(() => dbMocks.predictionRows);
+          if (key === "performanceLog") {
+            if (dbMocks.throwOnPerformanceSelect) throw new Error("performance_log read failure (test)");
+            // Emulate the overlay query's contract: the WHERE clause always
+            // carries isNull(feature) (ranking-mode rows only).
+            return selectQuery(() =>
+              dbMocks.performanceRows.filter(
+                (row) => (row as { feature?: unknown }).feature == null,
+              ),
+            );
+          }
           return selectQuery(() => []);
         },
       }),
@@ -76,6 +91,7 @@ vi.mock("@/lib/espn", () => ({
 
 vi.mock("@/lib/monitoring", () => ({
   withMonitoring: (_source: string, handler: (request: Request) => Promise<Response>) => handler,
+  captureError: vi.fn(),
 }));
 
 vi.mock("@/lib/theOddsApiMarket", () => ({
@@ -86,6 +102,7 @@ vi.mock("@/app/api/cron/settle/ensureSettled", () => ({
 }));
 
 import { scheduleEnsureSettled } from "@/app/api/cron/settle/ensureSettled";
+import * as monitoring from "@/lib/monitoring";
 import { POST } from "./route";
 
 function fixture(): FixtureLite {
@@ -267,6 +284,8 @@ describe("POST /api/match ranking mode isolation", () => {
     mocks.fetchTheOddsApiBookPrices.mockResolvedValue([]);
     dbMocks.snapshotRows = [];
     dbMocks.predictionRows = [];
+    dbMocks.performanceRows = [];
+    dbMocks.throwOnPerformanceSelect = false;
     dbMocks.selectTables = [];
     dbMocks.insertTables = [];
     mocks.loadRealEngineInputs.mockResolvedValue({
@@ -577,6 +596,8 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     });
     dbMocks.snapshotRows = [];
     dbMocks.predictionRows = [];
+    dbMocks.performanceRows = [];
+    dbMocks.throwOnPerformanceSelect = false;
     dbMocks.selectTables = [];
     dbMocks.insertTables = [];
   });
@@ -709,7 +730,8 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     expect(mocks.fetchTheOddsApiBookPrices).not.toHaveBeenCalled();
     expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
     expect(dbMocks.insertTables).toEqual([]);
-    expect(dbMocks.selectTables).toEqual(["snapshots"]);
+    // snapshots, then the settled-outcome overlay read (Fix A).
+    expect(dbMocks.selectTables).toEqual(["snapshots", "performanceLog"]);
     // Settle-on-arrival: a finished-match view schedules the shared core for
     // this match (runs after the response via after(); mocked here so no
     // settlement executes during the test).
@@ -736,8 +758,101 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     expect(body.prediction.generatedAt).toBe("2026-12-10T08:45:00.000Z");
     expect(body.prediction.top1[0].name).toBe("Match Result: Home FC Win");
     expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
-    expect(dbMocks.selectTables).toEqual(["snapshots"]);
+    expect(dbMocks.selectTables).toEqual(["snapshots", "performanceLog"]);
     expect(dbMocks.insertTables).toEqual([]);
+  });
+
+  it("attaches settled grades to frozen top-10 picks without mutating the snapshot", async () => {
+    const prediction = qualifiedFrozenPrediction();
+    // The generated Over 9.5 pick has no decided grade: it must keep its
+    // captured PENDING value untouched by the overlay.
+    prediction.top10 = prediction.top10.map((pick, index) =>
+      index === 2 ? { ...pick, outcome: "PENDING" } : pick,
+    ) as typeof prediction.top10;
+    dbMocks.snapshotRows = [snapshotRow("B", prediction, 1)];
+    // Row shape mirrors the overlay's projection: { top10Detail } only.
+    dbMocks.performanceRows = [
+      {
+        id: 11,
+        eventId: "event-1",
+        feature: null,
+        top10Detail: [
+          { name: "Match Result: Home FC Win", selection: "Home FC Win", outcome: "hit" },
+          { name: "Correct Score 2-1", selection: "2-1", outcome: "miss" },
+        ],
+      },
+    ];
+
+    const response = await POST(matchRequest(fixture(), "B"));
+    const body = await response.json() as {
+      frozen?: boolean;
+      prediction: EngineResult & { top10: Array<{ name: string; selection: string; outcome?: string }> };
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBe(true);
+    const served = body.prediction.top10;
+    expect(served[0].outcome).toBe("HIT");
+    expect(served[1].outcome).toBe("MISS");
+    expect(served[2].outcome).toBe("PENDING");
+    expect(served[0].name).toBe("Match Result: Home FC Win");
+    // The stored snapshot row is untouched — the overlay is response-only.
+    const rawTop10 = (dbMocks.snapshotRows[0] as {
+      forecastPayload: { prediction: EngineResult & { top10: Array<{ outcome?: string }> } };
+    }).forecastPayload.prediction.top10;
+    expect(rawTop10[0].outcome).toBeUndefined();
+    expect(dbMocks.selectTables).toEqual(["snapshots", "performanceLog"]);
+    expect(dbMocks.insertTables).toEqual([]);
+  });
+
+  it("ignores settled feature-row outcomes when overlaying the ranking top-10", async () => {
+    const prediction = qualifiedFrozenPrediction();
+    dbMocks.snapshotRows = [snapshotRow("B", prediction, 1)];
+    // Same pick name as the generated Over 9.5 market, but graded HIT on the
+    // CORNERS feature row — the WHERE isNull(feature) clause must keep it out
+    // of the ranking view (a leak would overlay "HIT" onto top10[2]).
+    dbMocks.performanceRows = [
+      {
+        id: 21,
+        eventId: "event-1",
+        feature: "corners",
+        top10Detail: [{ name: "Total Corners O/U 9.5", selection: "Over 9.5", outcome: "HIT" }],
+      },
+    ];
+
+    const response = await POST(matchRequest(fixture(), "B"));
+    const body = await response.json() as {
+      frozen?: boolean;
+      prediction: EngineResult & { top10: Array<{ name: string; selection: string; outcome?: string }> };
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBe(true);
+    expect(body.prediction.top10[2].outcome).toBeUndefined();
+    expect(dbMocks.selectTables).toEqual(["snapshots", "performanceLog"]);
+  });
+
+  it("degrades to the raw frozen payload when the settled-grade lookup fails", async () => {
+    const prediction = qualifiedFrozenPrediction();
+    dbMocks.snapshotRows = [snapshotRow("B", prediction, 1)];
+    dbMocks.throwOnPerformanceSelect = true;
+
+    const response = await POST(matchRequest(fixture(), "B"));
+    const body = await response.json() as {
+      frozen?: boolean;
+      prediction: EngineResult & { top10: Array<{ name: string; selection: string; outcome?: string }> };
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.frozen).toBe(true);
+    expect(body.prediction.top10[0].name).toBe("Match Result: Home FC Win");
+    expect(body.prediction.top10[0].outcome).toBeUndefined();
+    expect(dbMocks.selectTables).toEqual(["snapshots", "performanceLog"]);
+    expect(vi.mocked(monitoring.captureError)).toHaveBeenCalledWith(
+      "api/match:settledOutcomeOverlay",
+      expect.any(Error),
+      expect.objectContaining({ context: expect.objectContaining({ eventId: "event-1" }) }),
+    );
   });
 
   it("rejects a stale Rank E payload carrying more than three Vault picks", async () => {
@@ -789,7 +904,7 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     expect(body.rankingMode).toBe("B");
     expect(body.prediction.generatedAt).toBe("2026-12-10T09:00:00.000Z");
     expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
-    expect(dbMocks.selectTables).toEqual(["snapshots", "predictions"]);
+    expect(dbMocks.selectTables).toEqual(["snapshots", "predictions", "performanceLog"]);
     expect(dbMocks.insertTables).toEqual([]);
   });
 
