@@ -28,7 +28,7 @@
 
 import { db } from "@/db";
 import { dailyPicks, performanceLog, savedSlips, valueBetLog, vaTickets } from "@/db/schema";
-import { and, count, eq, isNull, isNotNull, gt, lte, sql } from "drizzle-orm";
+import { and, count, eq, isNull, isNotNull, gt, lte, or, sql } from "drizzle-orm";
 import { requireCronAuth } from "@/lib/apiAuth";
 import { settleVaTickets } from "@/lib/va/settlement";
 import { runSettlementEngine, settlementStatusLabel } from "@/lib/settlement/engine";
@@ -474,7 +474,7 @@ export async function backfillStalePerformanceOutcomes(
 /** Exported for tests — the cron sweeps it through runAllLeagueSettlement(). */
 export async function refreshPendingPerformanceRows(
   force = false,
-  scope?: { eventId?: string },
+  scope?: { eventId?: string; reopenVoid?: boolean },
 ): Promise<PerformanceRefreshResult> {
   // Feature-agnostic by design. The only gate on this pass is the per-row
   // `pending` market counter, so it sweeps EVERY row that still has unsettled
@@ -489,13 +489,31 @@ export async function refreshPendingPerformanceRows(
   // path (ensureSettled) uses it so a match view or dashboard load settles
   // exactly the rows for that match, with the identical WHERE predicate the
   // full sweep applies. Unscoped calls (the cron sweep) are unchanged.
+  //
+  // `scope.reopenVoid` is the historical-backfill mode (scripts/backfill-
+  // settlement.ts): in addition to the pending sweep it selects rows already
+  // at pending=0 whose detail still holds VOID picks — grace-voided because
+  // no provider had the stats when they first settled — and runs them through
+  // the SAME provider chain once more. Late-arriving stats flip VOID → HIT/
+  // MISS/PUSH (row grade re-stamped); rows with still-no data keep VOID and
+  // get their Phase-2 provenance stamp (settledBy = void:no-data). The mode
+  // is monotonic for already-settled picks and never runs from the cron or
+  // settle-on-arrival paths — both keep the exact pending-only predicate.
+  const reopenVoid = scope?.reopenVoid === true;
+  const pendingPredicate = gt(performanceLog.pending, 0);
+  const voidReopenPredicate = and(
+    eq(performanceLog.pending, 0),
+    sql`jsonb_typeof(${performanceLog.top10Detail}) = 'array'`,
+    sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${performanceLog.top10Detail}) AS pick WHERE pick->>'outcome' = 'VOID')`,
+  );
+  const rowPredicate = reopenVoid ? or(pendingPredicate, voidReopenPredicate) : pendingPredicate;
   const rows = await db
     .select()
     .from(performanceLog)
     .where(
       scope?.eventId
-        ? and(gt(performanceLog.pending, 0), eq(performanceLog.eventId, scope.eventId))
-        : gt(performanceLog.pending, 0),
+        ? and(rowPredicate, eq(performanceLog.eventId, scope.eventId))
+        : rowPredicate,
     )
     .limit(SWEEP_LIMIT(force));
   const result: PerformanceRefreshResult = { resolved: 0, voided: 0, win: 0, loss: 0, push: 0, matches: 0 };
@@ -509,7 +527,7 @@ export async function refreshPendingPerformanceRows(
     return acc;
   }, {});
   console.log(
-    `[Settle][refresh] Found ${rows.length} pending performance rows to refresh` +
+    `[Settle][refresh] Found ${rows.length} ${reopenVoid ? "pending + VOID-reopen" : "pending"} performance rows to refresh` +
       (rows.length > 0
         ? ` — ${Object.entries(byFeature).map(([feature, n]) => `${feature}: ${n}`).join(", ")}`
         : ""),
@@ -710,7 +728,15 @@ export async function refreshPendingPerformanceRows(
       const detail = (row.top10Detail as Array<{ name: string; selection: string; outcome?: string; marketId?: string | null; settledBy?: string }>)
         .map((p) => {
           const previous = p.outcome ?? "PENDING";
-          let outcome = fresh.get(`${p.name}|${p.selection}`) ?? previous ?? "PENDING";
+          // Re-open mode is monotonic for picks that already settled: a
+          // HIT/MISS/PUSH sibling is never downgraded when this run's boxscore
+          // walk comes back thinner than the run that settled it. Only VOID
+          // (and PENDING) picks are re-evaluated against fresh data.
+          const reopenKeepSettled =
+            reopenVoid && (previous === "HIT" || previous === "MISS" || previous === "PUSH");
+          let outcome = reopenKeepSettled
+            ? previous
+            : fresh.get(`${p.name}|${p.selection}`) ?? previous ?? "PENDING";
           let evaluation: { outcome: "won" | "lost" | "void" | "pending"; push?: boolean; reason?: "no-data" } | undefined;
           if (outcome === "PENDING") {
             evaluation = evaluateLegDetailed(
@@ -757,8 +783,16 @@ export async function refreshPendingPerformanceRows(
       const rowOutcome = pending === 0
         ? performanceRowOutcome(hits, misses) ?? allDecidedVoidOutcome(row.feature, detail)
         : null;
+      // Re-open mode also re-stamps rows whose grade must MOVE (VOID → win/
+      // loss/push when late stats arrived). Normal mode keeps the original
+      // pending-only stamp so a settled row's grade is never rewritten.
       const stampOutcome =
-        rowOutcome && (row.outcome ?? "pending") === "pending" ? { outcome: rowOutcome } : {};
+        rowOutcome &&
+        (reopenVoid
+          ? (row.outcome ?? "pending") !== rowOutcome
+          : (row.outcome ?? "pending") === "pending")
+          ? { outcome: rowOutcome }
+          : {};
 
       const homeScoreSnapshot = row.homeScore === null
         ? isNull(performanceLog.homeScore)
@@ -782,7 +816,10 @@ export async function refreshPendingPerformanceRows(
         ...stampOutcome,
       }).where(and(
         eq(performanceLog.id, row.id),
-        gt(performanceLog.pending, 0),
+        // Re-open mode intentionally drops the pending>0 guard — the row is
+        // pending=0 by definition. The complete JSON snapshot + result-status
+        // + score guards below remain the CAS core either way.
+        ...(reopenVoid ? [] : [gt(performanceLog.pending, 0)]),
         eq(performanceLog.actualResultStatus, row.actualResultStatus),
         homeScoreSnapshot,
         awayScoreSnapshot,
