@@ -42,7 +42,7 @@ beforeEach(() => {
   coreMocks.backfill.mockResolvedValue({
     stamped: 2, win: 1, loss: 0, push: 0, VOID: 1, failed: 0,
   });
-  coreMocks.voidAbandoned.mockResolvedValue({ voided: 1, failed: 0 });
+  coreMocks.voidAbandoned.mockResolvedValue({ finalized: 1, failed: 0 });
   monitorMocks.captureError.mockResolvedValue(undefined);
 });
 
@@ -60,7 +60,7 @@ describe("ensureSettled", () => {
     ];
     expect(order[0]).toBeLessThan(order[1]);
     expect(order[1]).toBeLessThan(order[2]);
-    expect(result).toEqual({ refreshed: 4, stamped: 2, voided: 1, failed: 0 });
+    expect(result).toEqual({ refreshed: 4, stamped: 2, finalized: 1, failed: 0 });
   });
 
   it("reports a core failure to error_log and never rejects", async () => {
@@ -68,7 +68,7 @@ describe("ensureSettled", () => {
 
     const result = await ensureSettled("E-2");
 
-    expect(result).toEqual({ refreshed: 0, stamped: 0, voided: 0, failed: 1 });
+    expect(result).toEqual({ refreshed: 0, stamped: 0, finalized: 0, failed: 1 });
     expect(monitorMocks.captureError).toHaveBeenCalledWith(
       "settle:ensureSettled",
       expect.any(Error),
@@ -77,17 +77,17 @@ describe("ensureSettled", () => {
   });
 
   it("counts watchdog or backfill row failures in the failed tally", async () => {
-    coreMocks.voidAbandoned.mockResolvedValue({ voided: 0, failed: 2 });
+    coreMocks.voidAbandoned.mockResolvedValue({ finalized: 0, failed: 2 });
 
     const result = await ensureSettled("E-3");
 
-    expect(result).toEqual({ refreshed: 4, stamped: 2, voided: 0, failed: 1 });
+    expect(result).toEqual({ refreshed: 4, stamped: 2, finalized: 0, failed: 1 });
   });
 
   it("treats an empty eventId as a no-op", async () => {
     const result = await ensureSettled("");
 
-    expect(result).toEqual({ refreshed: 0, stamped: 0, voided: 0, failed: 0 });
+    expect(result).toEqual({ refreshed: 0, stamped: 0, finalized: 0, failed: 0 });
     expect(coreMocks.refresh).not.toHaveBeenCalled();
     expect(coreMocks.backfill).not.toHaveBeenCalled();
     expect(coreMocks.voidAbandoned).not.toHaveBeenCalled();

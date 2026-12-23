@@ -260,8 +260,15 @@ describe("refreshPendingPerformanceRows — reopenVoid settlement semantics", ()
     expect(result).toMatchObject({ win: 1, resolved: 0 });
   });
 
-  it("keeps a still-no-data row VOID and stamps void:no-data provenance", async () => {
-    const row = makeVoidRow();
+  it("resolves a legacy no-data VOID pick to MISS with no-data provenance", async () => {
+    // Score-derived 1X2 aside (the score alone decides it), a stat market no
+    // source ever covered must land as a binary MISS past grace — never VOID.
+    const row = makeVoidRow({
+      top10Detail: [
+        { name: "Total Throw-ins O/U 30.5", selection: "Over 30.5", outcome: "VOID" },
+        { name: "Both Teams To Score", selection: "Yes", outcome: "HIT" },
+      ],
+    });
     mocks.terminals = [[row], [{ id: row.id }]];
     mocks.updates = [];
 
@@ -270,18 +277,20 @@ describe("refreshPendingPerformanceRows — reopenVoid settlement semantics", ()
     expect(mocks.updates).toHaveLength(1);
     const update = mocks.updates[0];
     const detail = update.top10Detail as Array<{ outcome: string; settledBy?: string }>;
-    expect(detail[0].outcome).toBe("VOID");
-    expect(detail[0].settledBy).toBe("void:no-data");
+    expect(detail[0].outcome).toBe("MISS");
+    expect(detail[0].settledBy).toBe("no-data");
+    expect(detail[1].outcome).toBe("HIT"); // monotonic — never downgraded
     expect(detail[1].settledBy).toBe("test-provider");
+    expect(update.hits).toBe(1);
+    expect(update.misses).toBe(1);
     expect(update.pending).toBe(0);
-    // The row's legacy grade said 'void' while its detail holds an HIT — the
-    // honest recompute (hits=1) repairs it to 'win'.
-    expect(update.outcome).toBe("win");
+    // 1 HIT / 1 MISS on a ranking row → tie grade, not VOID.
+    expect(update.outcome).toBe("push");
     expect(update.settledByBreakdown).toEqual({
-      "void:no-data": 1,
+      "no-data": 1,
       "test-provider": 1,
     });
-    expect(result).toMatchObject({ win: 0, loss: 0, resolved: 0 });
+    expect(result).toMatchObject({ win: 0, loss: 1, resolved: 0 });
   });
 
   it("leaves rows without a verified result untouched (honest skip, no forced void)", async () => {

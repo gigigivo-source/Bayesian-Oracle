@@ -7,7 +7,7 @@
 //                                 name when every side agrees, else
 //                                 "multi-source"
 //   · event-feed legs           → "espn-timeline" (goals/halftime split)
-//   · data-unavailability voids → "void:no-data"
+//   · data-unavailability voids → "no-data" (the MISS had no source)
 //   · pending picks             → null (never stamped)
 //
 // The coverage dashboard (/api/coverage) aggregates these labels.
@@ -19,7 +19,7 @@ import type { LegEvaluation } from "./evaluate";
 export const PROVENANCE = {
   score: "score",
   timeline: "espn-timeline",
-  voidNoData: "void:no-data",
+  noData: "no-data",
   multi: "multi-source",
   unknown: "unknown",
 } as const;
@@ -71,7 +71,7 @@ export interface SettledByInput {
  */
 export function settledByFor(input: SettledByInput): string | null {
   if (input.outcome === "pending") return null;
-  if (input.outcome === "void" && input.reason === "no-data") return PROVENANCE.voidNoData;
+  if (input.outcome === "void" && input.reason === "no-data") return PROVENANCE.noData;
 
   // Score-derived legs (1X2, BTTS, Correct Score, clean sheets, …) were
   // decided by the result feed itself.

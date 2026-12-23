@@ -74,7 +74,10 @@ vi.mock("@/app/api/fixtures/core", () => ({
   GET: vi.fn(async () => Response.json({ fixtures: [] })),
 }));
 
-vi.mock("@/lib/httpClient", () => ({ resilientJson: vi.fn(async () => null) }));
+vi.mock("@/lib/httpClient", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/httpClient")>();
+  return { ...actual, resilientJson: vi.fn(async () => null) };
+});
 vi.mock("@/lib/engine/oracle", () => ({ runOracleWithStandings: vi.fn() }));
 vi.mock("@/lib/engine", () => ({ evaluateFinishedMatch: vi.fn() }));
 
@@ -123,27 +126,28 @@ beforeEach(() => {
 });
 
 describe("voidAbandonedPendingRows", () => {
-  it("voids a row whose match finished well past the watchdog window", async () => {
+  it("finalizes a row whose match finished well past the watchdog window as MISS", async () => {
     mocks.terminals.push([abandonedRow()], [{ id: 900 }]);
 
     const result = await voidAbandonedPendingRows();
 
-    expect(result.voided).toBe(1);
+    expect(result.finalized).toBe(1);
     expect(result.failed).toBe(0);
     expect(mocks.updates).toHaveLength(1);
-    // VOID is an existing settled state — never a novel outcome string.
-    expect(mocks.updates[0].outcome).toBe("VOID");
+    // Binary accountability: the feature row's grade is the uppercase LOSS
+    // its analytics read — never VOID.
+    expect(mocks.updates[0].outcome).toBe("LOSS");
     expect(mocks.updates[0].settledAt).toBeInstanceOf(Date);
   });
 
-  it("never voids a row from today, however long it has been failing", async () => {
+  it("never finalizes a row from today, however long it has been failing", async () => {
     // Same stranded row, but the match is today: the settle passes still have
     // every right to resolve it, so the watchdog must leave it alone.
     mocks.terminals.push([abandonedRow({ matchDate: dayOffset(0) })], undefined);
 
     const result = await voidAbandonedPendingRows();
 
-    expect(result.voided).toBe(0);
+    expect(result.finalized).toBe(0);
     expect(mocks.updates).toHaveLength(0);
   });
 
@@ -157,26 +161,28 @@ describe("voidAbandonedPendingRows", () => {
     const marker = detail[detail.length - 1];
     expect(marker.settlementAbandoned).toBe(true);
     expect(marker.previousOutcome).toBe("pending");
-    // The original market row is preserved, not replaced.
-    expect(detail).toContainEqual({ market: "Total Corners O/U 9.5", outcome: "pending" });
+    // The market row keeps its shape (market key intact) and its pick is
+    // finalized to MISS — the marker, not a mutated original, carries the
+    // pre-finalization state for the audit trail.
+    expect(detail).toContainEqual({ market: "Total Corners O/U 9.5", outcome: "MISS" });
   });
 
-  it("ignores a malformed match_date instead of voiding on a bad parse", async () => {
+  it("ignores a malformed match_date instead of finalizing on a bad parse", async () => {
     mocks.terminals.push([abandonedRow({ matchDate: "not-a-date" })], undefined);
 
     const result = await voidAbandonedPendingRows();
 
-    expect(result.voided).toBe(0);
+    expect(result.finalized).toBe(0);
     expect(mocks.updates).toHaveLength(0);
   });
 
-  it("counts a failed void without throwing the whole sweep", async () => {
+  it("counts a failed finalization without throwing the whole sweep", async () => {
     // Select succeeds, the update rejects.
     mocks.terminals.push([abandonedRow()], Promise.reject(new Error("db down")));
 
     const result = await voidAbandonedPendingRows();
 
-    expect(result.voided).toBe(0);
+    expect(result.finalized).toBe(0);
     expect(result.failed).toBe(1);
   });
 
@@ -185,7 +191,7 @@ describe("voidAbandonedPendingRows", () => {
 
     const result = await voidAbandonedPendingRows();
 
-    expect(result).toEqual({ voided: 0, failed: 0 });
+    expect(result).toEqual({ finalized: 0, failed: 0 });
     expect(mocks.updates).toHaveLength(0);
   });
 });

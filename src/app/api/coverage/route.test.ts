@@ -56,7 +56,7 @@ describe("GET /api/coverage", () => {
         { outcome: "HIT", settledBy: "SportScore" },
         { outcome: "MISS", settledBy: "ESPN" },
         { outcome: "PENDING" }, // pending picks are never stamped
-        { outcome: "VOID", settledBy: "void:no-data" },
+        { outcome: "MISS", settledBy: "no-data" },
       ],
     });
 
@@ -70,9 +70,12 @@ describe("GET /api/coverage", () => {
     });
     const byName = Object.fromEntries(body.bySource.map((r: any) => [r.source, r]));
     expect(byName["espn-timeline"].count).toBe(9);
-    expect(byName["void:no-data"].count).toBe(5);
+    // Pre-mandate key ("void:no-data") and normalized key ("no-data") both
+    // count toward the no-data share.
+    expect(byName["void:no-data"].count).toBe(4);
+    expect(byName["no-data"].count).toBe(1);
     expect(byName.ESPN.count).toBe(1);
-    expect(body.noDataVoidPct).toBe(Math.round((5 * 1000) / body.total) / 10);
+    expect(body.noDataMissPct).toBe(Math.round((5 * 1000) / body.total) / 10);
     expect(typeof body.generatedAt).toBe("string");
   });
 
@@ -83,7 +86,7 @@ describe("GET /api/coverage", () => {
     const body = await getJson();
     expect(body.total).toBe(0);
     expect(body.bySource).toEqual([]);
-    expect(body.noDataVoidPct).toBe(0);
+    expect(body.noDataMissPct).toBe(0);
   });
 
   it("ignores malformed breakdowns instead of crashing", async () => {

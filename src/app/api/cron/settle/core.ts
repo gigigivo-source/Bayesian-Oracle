@@ -14,12 +14,14 @@
 //          zero-event proof);
 //   3. refreshes performance_log rows whose stat markets were still pending
 //      (boxscore arrives later than the final whistle) — resolving them from
-//      the FULL multi-source boxscore, and marking any market no source can
-//      provide VOID (stake returned) once the match is older than the 24h
-//      settlement grace window, so finished matches never keep markets stuck
-//      in PENDING indefinitely. This pass is feature-agnostic: it sweeps every
-//      row with unsettled markets, regular ranking-mode rows (feature IS NULL)
-//      included — the `feature` column never gates which rows get processed;
+//      the FULL multi-source boxscore. BINARY ACCOUNTABILITY (Visionary
+//      mandate): every pick ends HIT or MISS; a market no source can provide
+//      finalizes as MISS once the match is older than the 24h settlement
+//      grace window (never VOID, never a refund), so finished matches never
+//      keep markets stuck in PENDING indefinitely. This pass is
+//      feature-agnostic: it sweeps every row with unsettled markets, regular
+//      ranking-mode rows (feature IS NULL) included — the `feature` column
+//      never gates which rows get processed;
 //   4. backfills leagueSlug / competitionName on legacy performance rows so
 //      the league dashboard has full transparency across old + new data.
 //
@@ -28,7 +30,7 @@
 
 import { db } from "@/db";
 import { dailyPicks, performanceLog, savedSlips, valueBetLog, vaTickets } from "@/db/schema";
-import { and, count, eq, isNull, isNotNull, gt, lte, or, sql } from "drizzle-orm";
+import { and, count, eq, isNull, isNotNull, gt, inArray, lte, or, sql } from "drizzle-orm";
 import { requireCronAuth } from "@/lib/apiAuth";
 import { settleVaTickets } from "@/lib/va/settlement";
 import { runSettlementEngine, settlementStatusLabel } from "@/lib/settlement/engine";
@@ -161,7 +163,10 @@ function fixtureFromResult(
 export interface PerformanceRefreshResult {
   /** Markets newly resolved (PENDING → any final status) this run. */
   resolved: number;
-  /** Markets newly marked VOID because no source ever had the stat. */
+  /**
+   * Always 0 under the binary mandate — no-data markets finalize as MISS,
+   * never VOID. Kept so the run-summary math stays shape-compatible.
+   */
   voided: number;
   /** Newly HIT / newly MISS / newly PUSH entries, for the run summary line. */
   win: number;
@@ -198,38 +203,37 @@ function performanceRowOutcome(
 }
 
 /**
- * Row-level grade for a row whose picks are ALL decided but none produced a
- * hit or miss — typically: no source ever had the stats, so the 24h grace
- * VOIDed every pick (hits = misses = 0, pending = 0).
+ * Binary-accountability row grade (Visionary mandate): every pick is HIT or
+ * MISS, so a fully decided row is graded straight from the hit/miss split —
+ * there is no VOID and no all-void special case any more.
  *
- * `performanceRowOutcome` returns null for 0/0, and without this helper such a
- * row is stranded by ALL THREE passes: the refresh can't stamp it, the
- * backfill's 0/0 skip jumps over it, and the 48h watchdog only selects feature
- * rows. The row then sits outcome='pending' with pending=0 forever — exactly
- * the observed database anomaly.
+ *   · ranking rows (feature IS NULL) → lowercase win/loss (+ an even split
+ *     grades "push" as the row-level aggregate — a row grade, never a pick
+ *     grade);
+ *   · feature rows ('corners' / 'first5') → UPPERCASE WIN/LOSS — the
+ *     first-5 / corners analytics read `outcome IN ('WIN','LOSS','PUSH',
+ *     'VOID')`, so a feature row must carry their vocabulary;
+ *   · a legacy row whose detail still holds only VOID/PUSH labels (hits =
+ *     misses = 0, pending = 0) grades "loss"/"LOSS": under binary
+ *     accountability an unverifiable pick is a MISS, so its row is a loss.
  *
- * VOID is the honest grade (stake returned), is already in SETTLED_OUTCOMES,
- * and is what the watchdog already writes. An all-PUSH row grades as "push"
- * (refund, not void). Feature rows are excluded — they settle through the
- * feature pass / watchdog by design (see backfillStalePerformanceOutcomes).
- * Anything outside the {VOID, PUSH} world returns null so drifted rows keep
- * their current behavior instead of being mis-graded.
+ * Returns null only when there is nothing decided yet (empty detail), so the
+ * row keeps waiting instead of being mis-graded.
  */
-function allDecidedVoidOutcome(
+function rowGradeFor(
   feature: string | null,
-  detail: Array<{ outcome?: string }>,
-): "VOID" | "push" | null {
-  if (feature != null || detail.length === 0) return null;
-  let anyVoid = false;
-  for (const pick of detail) {
-    const outcome = (pick.outcome ?? "").toUpperCase();
-    if (outcome === "VOID") {
-      anyVoid = true;
-    } else if (outcome !== "PUSH") {
-      return null;
-    }
+  hits: number,
+  misses: number,
+  detailLength: number,
+): "win" | "loss" | "push" | "WIN" | "LOSS" | "PUSH" | null {
+  if (detailLength === 0) return null;
+  if (feature != null) {
+    if (hits > misses) return "WIN";
+    if (misses > hits) return "LOSS";
+    return hits + misses === 0 ? null : "PUSH";
   }
-  return anyVoid ? "VOID" : "push";
+  if (hits + misses === 0) return "loss";
+  return performanceRowOutcome(hits, misses);
 }
 
 /**
@@ -263,36 +267,32 @@ const STUCK_PENDING_MAX_AGE_HOURS = STATS_SETTLEMENT_GRACE_HOURS + 24;
  * every two hours forever, and on the dashboards it renders as a permanent
  * pending pick.
  *
- * WHY 'VOID' AND NOT A NEW 'failed_settlement' STATE
- * 'failed_settlement' was the obvious candidate and is the wrong tool. A new
- * outcome string is invisible to every consumer rather than honest:
- *   · SETTLED_OUTCOMES = ["WIN","LOSS","PUSH","VOID"] — analytics would drop
- *     the row entirely instead of counting it;
- *   · ~84 call sites compare outcome against those exact strings, and the
- *     TypeScript widening trick in OutcomeBadge makes 'failed_settlement'
- *     render the RED "MISS" badge (a data failure would be scored as a lost
- *     bet);
- *   · it needs a migration, and the value means something different from every
- *     existing one.
- * 'VOID' already exists, is already in every settled set, already renders as a
- * neutral badge, and already means "cannot be decided — stake returned", which
- * is exactly the truth here. It keeps the row counted rather than silently
- * dropped, and it preserves the full original state in `top10Detail` plus the
- * per-row error_log entry written by the catch that failed.
+ * BINARY ACCOUNTABILITY (Visionary mandate)
+ * An abandoned row's pending picks are finalized as MISS — never VOID. Every
+ * pick is either a HIT or a MISS; a pick no source could verify within the
+ * watchdog window is unverifiable, and unverifiable defaults to MISS. The row
+ * is graded with `rowGradeFor` from the recounted hit/miss split (uppercase
+ * WIN/LOSS for feature rows, lowercase for ranking rows), so it lands in the
+ * settled sets every analytics consumer already reads instead of stranding at
+ * 'pending' forever. The full pre-finalization state stays auditable in
+ * `top10Detail` (previous outcome per pick + the abandonment marker).
  *
  * Idempotent: only rows still 'pending' are touched, and the update is guarded
- * on the id AND the 'pending' predicate, so concurrent runs cannot double-void.
+ * on the id AND the 'pending' predicate, so concurrent runs cannot double-
+ * finalize.
  */
 export async function voidAbandonedPendingRows(
   nowMs: number = Date.now(),
   scope?: { eventId?: string },
-): Promise<{ voided: number; failed: number }> {
-  const tallies = { voided: 0, failed: 0 };
+): Promise<{ finalized: number; failed: number }> {
+  const tallies = { finalized: 0, failed: 0 };
   // Coarse pre-filter in SQL, exact age check in JS. `match_date` is TEXT
   // ('YYYY-MM-DD'), so the comparison is a string range — only rows from this
   // day or earlier can possibly be old enough. `scope.eventId` narrows the
-  // watchdog to one match for the settle-on-arrival path; the age rules and
-  // the feature-row gate are identical to the full sweep.
+  // watchdog to one match for the settle-on-arrival path. Binary accountability
+  // removed the old feature-row gate: EVERY row stuck at outcome='pending'
+  // past the window is finalized (pending picks → MISS), so no captured pick
+  // can rot in PENDING forever.
   const cutoffDay = new Date(nowMs - STUCK_PENDING_MAX_AGE_HOURS * 3_600_000)
     .toISOString()
     .slice(0, 10);
@@ -305,7 +305,6 @@ export async function voidAbandonedPendingRows(
       .where(
         and(
           eq(performanceLog.outcome, "pending"),
-          isNotNull(performanceLog.feature),
           lte(performanceLog.matchDate, cutoffDay),
           ...(scope?.eventId ? [eq(performanceLog.eventId, scope.eventId)] : []),
         ),
@@ -321,22 +320,45 @@ export async function voidAbandonedPendingRows(
   for (const row of abandoned) {
     // Exact check: a TEXT match_date can be malformed, and the SQL pre-filter
     // is deliberately coarse. statsGraceElapsed returns false for an
-    // unparseable date, so a garbage date never voids a row by accident.
+    // unparseable date, so a garbage date never finalizes a row by accident.
     if (!statsGraceElapsed({ date: row.matchDate }, nowMs)) continue;
     const ageHours = Math.round(
       (nowMs - (matchFinishedAtMs({ date: row.matchDate }) ?? nowMs)) / 3_600_000,
     );
     const detail = Array.isArray(row.top10Detail) ? (row.top10Detail as unknown[]) : [];
+    // Binary finalization: every pick entry (PENDING, and any legacy
+    // VOID/PUSH label) becomes MISS; already-final HIT/MISS is untouched.
+    // Non-pick audit markers already in the array pass through unchanged.
+    let pickCount = 0;
+    let hits = 0;
+    let misses = 0;
+    const finalizedDetail = detail.map((entry) => {
+      const isPick = !!entry && typeof entry === "object"
+        && ("name" in entry || "selection" in entry || "market" in entry)
+        && !("settlementAbandoned" in entry);
+      if (!isPick) return entry;
+      pickCount++;
+      const outcome = String((entry as { outcome?: string }).outcome ?? "PENDING").toUpperCase();
+      const label = outcome === "HIT" ? "HIT" : "MISS";
+      if (label === "HIT") hits++; else misses++;
+      return outcome === "HIT" ? entry : { ...(entry as object), outcome: "MISS" };
+    });
+    if (pickCount === 0) continue;
+    const grade = rowGradeFor(row.feature, hits, misses, finalizedDetail.length);
+    if (!grade) continue;
     try {
       const changed = await db
         .update(performanceLog)
         .set({
-          outcome: "VOID",
+          outcome: grade,
+          hits,
+          misses,
+          accuracy: hits + misses > 0 ? hits / (hits + misses) : row.accuracy,
           settledAt: new Date(nowMs),
           // Keep the original state auditable — the row is no longer 'pending'
           // but nothing about what it held is destroyed.
           top10Detail: [
-            ...detail,
+            ...finalizedDetail,
             {
               settlementAbandoned: true,
               abandonedAfterHours: ageHours,
@@ -344,7 +366,8 @@ export async function voidAbandonedPendingRows(
               previousPendingMarkets: row.pending,
               reason:
                 "Row remained outcome='pending' past the settlement watchdog window; " +
-                "no source could resolve it. Voided so it stops being re-swept.",
+                "no source could resolve it. Every pending pick finalized as MISS " +
+                "under binary accountability so it stops being re-swept.",
             },
           ],
         })
@@ -356,11 +379,11 @@ export async function voidAbandonedPendingRows(
         ))
         .returning({ id: performanceLog.id });
       if (!changed[0]) continue;
-      tallies.voided++;
+      tallies.finalized++;
       console.warn(
-        `[Settle][watchdog] VOIDED ${row.matchLabel} — ${row.market ?? "unknown market"} ` +
-          `(feature=${row.feature}, pending ${ageHours}h after the match). ` +
-          `No source resolved it within ${STUCK_PENDING_MAX_AGE_HOURS}h.`,
+        `[Settle][watchdog] FINALIZED ${row.matchLabel} — ${row.market ?? "unknown market"} ` +
+          `(feature=${row.feature}, pending ${ageHours}h after the match) as ${grade}: ` +
+          `pending picks → MISS, no source resolved them within ${STUCK_PENDING_MAX_AGE_HOURS}h.`,
       );
     } catch (err) {
       tallies.failed++;
@@ -372,10 +395,10 @@ export async function voidAbandonedPendingRows(
     }
   }
 
-  if (tallies.voided > 0 || tallies.failed > 0) {
+  if (tallies.finalized > 0 || tallies.failed > 0) {
     console.warn(
-      `[Settle][watchdog] ${tallies.voided} abandoned row(s) VOIDED, ` +
-        `${tallies.failed} could not be voided.`,
+      `[Settle][watchdog] ${tallies.finalized} abandoned row(s) finalized as MISS, ` +
+        `${tallies.failed} could not be finalized.`,
     );
   }
   return tallies;
@@ -410,20 +433,35 @@ export async function backfillStalePerformanceOutcomes(
     const detail = Array.isArray(row.top10Detail)
       ? (row.top10Detail as Array<{ outcome?: string }>)
       : [];
-    // Rows with hits/misses stamp their real grade. Rows at 0/0 whose picks
-    // are ALL decided (typically every pick grace-VOIDed — no source ever had
-    // the stats) stamp VOID so they stop stranding at outcome='pending' with
-    // pending=0. Feature rows are still excluded: they settle through the
-    // feature pass / watchdog instead (allDecidedVoidOutcome returns null).
-    const outcome = performanceRowOutcome(row.hits, row.misses)
-      ?? allDecidedVoidOutcome(row.feature, detail);
+    // Binary accountability: recount the hit/miss split from the detail
+    // (the stored columns can be stale — legacy VOID/PUSH picks counted
+    // neither) and stamp the row's grade from it — uppercase WIN/LOSS for
+    // feature rows (the corners/first5 analytics read that vocabulary),
+    // lowercase for ranking rows. A legacy row whose picks were all VOID/PUSH
+    // (no source ever had the stats) grades as a loss: unverifiable picks are
+    // MISSes, so its row is a loss — it stops stranding at outcome='pending'
+    // with pending=0.
+    let hits = 0;
+    let misses = 0;
+    for (const p of detail) {
+      const label = String(p.outcome ?? "PENDING").toUpperCase();
+      if (label === "HIT") hits++;
+      else if (label !== "PENDING") misses++; // MISS/VOID/PUSH → binary MISS
+    }
+    const outcome = rowGradeFor(row.feature, hits, misses, detail.length);
     if (!outcome) continue;
     try {
+      const countersChanged = hits !== row.hits || misses !== row.misses;
       // Guarded write: only stamp rows still 'pending' so a concurrent run
       // can never settle the same row twice.
       const changed = await db
         .update(performanceLog)
-        .set({ outcome })
+        .set({
+          outcome,
+          ...(countersChanged
+            ? { hits, misses, accuracy: hits + misses > 0 ? hits / (hits + misses) : row.accuracy }
+            : {}),
+        })
         .where(and(
           eq(performanceLog.id, row.id),
           eq(performanceLog.outcome, "pending"),
@@ -435,7 +473,7 @@ export async function backfillStalePerformanceOutcomes(
         .returning({ id: performanceLog.id });
       if (!changed[0]) continue;
       tallies.stamped++;
-      tallies[outcome]++;
+      tallies[outcome.toLowerCase() as "win" | "loss" | "push"]++;
     } catch (err) {
       // This used to be a silent catch. The consequence was silent data
       // corruption, not a lost log line: the row's outcome column never moved
@@ -459,7 +497,7 @@ export async function backfillStalePerformanceOutcomes(
   console.log(
     `[Settle][backfill] Stamped ${tallies.stamped} stale outcome rows ` +
       `(${tallies.win} win, ${tallies.loss} loss, ${tallies.push} push, ` +
-      `${tallies.VOID} VOID, ${tallies.failed} FAILED).`,
+      `${tallies.failed} FAILED).`,
   );
   if (tallies.failed > 0) {
     console.error(
@@ -468,6 +506,220 @@ export async function backfillStalePerformanceOutcomes(
         `${tallies.failed > CAPTURE_LIMIT ? `, ${tallies.failed - CAPTURE_LIMIT} suppressed to avoid a write storm` : ""}.`,
     );
   }
+  return tallies;
+}
+
+/**
+ * Historical normalization to BINARY outcomes (Visionary mandate).
+ *
+ * Picks settled before the mandate stored VOID and PUSH labels; the mandate
+ * says every pick is either a HIT or a MISS, with unverifiable → MISS. This
+ * idempotent pass rewrites the stored history so no VOID/PUSH survives:
+ *
+ *   · performance_log: VOID/PUSH picks in top10_detail → MISS (row recounted
+ *     and re-graded with rowGradeFor; settled_by_breakdown key
+ *     "void:no-data" → "no-data"; per-pick settledBy label renamed too),
+ *   · daily_picks: VOID/PICKS picks → MISS (hits/misses recounted; settledBy
+ *     "void:no-data" → "no-data"),
+ *   · value_bet_log: outcome "void" → "lost" (the refund is reversed:
+ *     actualReturn 0, pnl = −stake).
+ *
+ * Saved-slip (accumulator) HISTORY is deliberately untouched: those statuses
+ * were settled as financial records under the old refund rules — going
+ * forward, processAccumulator maps void legs to lost, so no new slip can
+ * settle with a void leg.
+ *
+ * Selects only rows that still contain a legacy label, so re-runs find zero
+ * work once normalized.
+ */
+export async function normalizeBinaryOutcomes(force = false): Promise<{
+  performanceRows: number;
+  dailyRows: number;
+  valueBets: number;
+  failed: number;
+}> {
+  const tallies = { performanceRows: 0, dailyRows: 0, valueBets: 0, failed: 0 };
+  const CAP = CAPTURE_LIMIT;
+
+  // ── performance_log ────────────────────────────────────────────────────────
+  const legacyDetail = sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${performanceLog.top10Detail}) AS pick WHERE pick->>'outcome' IN ('VOID','PUSH'))`;
+  const legacyBreakdown = sql`EXISTS (SELECT 1 FROM jsonb_each_text(${performanceLog.settledByBreakdown}) AS entry WHERE entry.key = 'void:no-data')`;
+  const legacyGrade = inArray(performanceLog.outcome, ["VOID", "void", "PUSH", "push"]);
+  let perfRows: Array<typeof performanceLog.$inferSelect> = [];
+  try {
+    perfRows = await db
+      .select()
+      .from(performanceLog)
+      .where(or(legacyDetail, legacyBreakdown, legacyGrade))
+      .limit(SWEEP_LIMIT(force));
+  } catch (err) {
+    await captureError("cron/settle:normalizeBinaryOutcomes:select", err, {});
+    return tallies;
+  }
+
+  for (const row of perfRows) {
+    try {
+      const detail = Array.isArray(row.top10Detail)
+        ? (row.top10Detail as Array<Record<string, unknown>>)
+        : [];
+      let detailChanged = false;
+      let hits = 0;
+      let misses = 0;
+      let pendingCount = 0;
+      const mapped = detail.map((entry) => {
+        const isPick = !!entry && typeof entry === "object"
+          && ("name" in entry || "selection" in entry || "market" in entry)
+          && !("settlementAbandoned" in entry);
+        if (!isPick) return entry;
+        let next = entry;
+        if (next.settledBy === "void:no-data") {
+          next = { ...next, settledBy: "no-data" };
+          detailChanged = true;
+        }
+        const label = String(next.outcome ?? "PENDING").toUpperCase();
+        if (label === "HIT") {
+          hits++;
+          return next;
+        }
+        if (label === "PENDING") {
+          pendingCount++;
+          return next;
+        }
+        // VOID / PUSH / anything else non-binary → MISS.
+        detailChanged = true;
+        misses++;
+        return { ...next, outcome: "MISS" };
+      });
+
+      let breakdown = row.settledByBreakdown as Record<string, number> | null;
+      let breakdownChanged = false;
+      if (breakdown && typeof breakdown === "object" && breakdown["void:no-data"] != null) {
+        const { ["void:no-data"]: noData, ...rest } = breakdown;
+        breakdown = { ...rest, "no-data": (rest["no-data"] ?? 0) + noData };
+        breakdownChanged = true;
+      }
+
+      const grade = pendingCount === 0
+        ? rowGradeFor(row.feature, hits, misses, mapped.length)
+        : null;
+      if (!detailChanged && !breakdownChanged && (grade ?? row.outcome) === row.outcome) {
+        continue;
+      }
+      const changed = await db
+        .update(performanceLog)
+        .set({
+          top10Detail: mapped,
+          ...(pendingCount === 0
+            ? {
+                hits,
+                misses,
+                accuracy: hits + misses > 0 ? hits / (hits + misses) : row.accuracy,
+                ...(grade && grade !== row.outcome ? { outcome: grade } : {}),
+              }
+            : {}),
+          ...(breakdownChanged ? { settledByBreakdown: breakdown } : {}),
+        })
+        .where(and(
+          eq(performanceLog.id, row.id),
+          sql`${performanceLog.outcome} IS NOT DISTINCT FROM ${row.outcome}`,
+          sql`${performanceLog.top10Detail} = ${JSON.stringify(row.top10Detail)}::jsonb`,
+        ))
+        .returning({ id: performanceLog.id });
+      if (changed[0]) tallies.performanceRows++;
+    } catch (err) {
+      tallies.failed++;
+      if (tallies.failed <= CAP) {
+        await captureError("cron/settle:normalizeBinaryOutcomes:performance", err, {
+          context: { performanceLogId: row.id, eventId: row.eventId },
+        });
+      }
+    }
+  }
+
+  // ── daily_picks ────────────────────────────────────────────────────────────
+  const legacyDaily = sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${dailyPicks.picks}) AS pick WHERE pick->>'outcome' IN ('VOID','PUSH') OR pick->>'settledBy' = 'void:no-data')`;
+  let dailyRows: Array<typeof dailyPicks.$inferSelect> = [];
+  try {
+    dailyRows = await db.select().from(dailyPicks).where(legacyDaily).limit(SWEEP_LIMIT(force));
+  } catch (err) {
+    await captureError("cron/settle:normalizeBinaryOutcomes:dailySelect", err, {});
+    return tallies;
+  }
+  for (const row of dailyRows) {
+    try {
+      const picks = Array.isArray(row.picks) ? (row.picks as Array<Record<string, unknown>>) : [];
+      let hits = 0;
+      let misses = 0;
+      const mapped = picks.map((pick) => {
+        let next = pick;
+        if (next.settledBy === "void:no-data") next = { ...next, settledBy: "no-data" };
+        const label = String(next.outcome ?? "PENDING").toUpperCase();
+        if (label === "HIT") {
+          hits++;
+          return next;
+        }
+        if (label === "PENDING") return next;
+        misses++;
+        return { ...next, outcome: "MISS" };
+      });
+      const changed = await db
+        .update(dailyPicks)
+        .set({ picks: mapped, hits, misses })
+        .where(and(
+          eq(dailyPicks.id, row.id),
+          sql`${dailyPicks.picks} = ${JSON.stringify(row.picks)}::jsonb`,
+        ))
+        .returning({ id: dailyPicks.id });
+      if (changed[0]) tallies.dailyRows++;
+    } catch (err) {
+      tallies.failed++;
+      if (tallies.failed <= CAP) {
+        await captureError("cron/settle:normalizeBinaryOutcomes:daily", err, {
+          context: { dailyPicksId: row.id },
+        });
+      }
+    }
+  }
+
+  // ── value_bet_log ──────────────────────────────────────────────────────────
+  let voidBets: Array<typeof valueBetLog.$inferSelect> = [];
+  try {
+    voidBets = await db
+      .select()
+      .from(valueBetLog)
+      .where(eq(valueBetLog.outcome, "void"))
+      .limit(SWEEP_LIMIT(force));
+  } catch (err) {
+    await captureError("cron/settle:normalizeBinaryOutcomes:valueBetSelect", err, {});
+    return tallies;
+  }
+  for (const bet of voidBets) {
+    try {
+      const stake = Number(bet.stake ?? 0);
+      const changed = await db
+        .update(valueBetLog)
+        .set({ outcome: "lost", actualReturn: 0, pnl: -stake })
+        .where(and(
+          eq(valueBetLog.id, bet.id),
+          eq(valueBetLog.outcome, "void"),
+        ))
+        .returning({ id: valueBetLog.id });
+      if (changed[0]) tallies.valueBets++;
+    } catch (err) {
+      tallies.failed++;
+      if (tallies.failed <= CAP) {
+        await captureError("cron/settle:normalizeBinaryOutcomes:valueBet", err, {
+          context: { valueBetId: bet.id },
+        });
+      }
+    }
+  }
+
+  console.log(
+    `[Settle][normalize] Binary outcomes: ${tallies.performanceRows} performance row(s), ` +
+      `${tallies.dailyRows} daily-pick row(s), ${tallies.valueBets} value bet(s) rewritten; ` +
+      `${tallies.failed} FAILED.`,
+  );
   return tallies;
 }
 
@@ -492,12 +744,14 @@ export async function refreshPendingPerformanceRows(
   //
   // `scope.reopenVoid` is the historical-backfill mode (scripts/backfill-
   // settlement.ts): in addition to the pending sweep it selects rows already
-  // at pending=0 whose detail still holds VOID picks — grace-voided because
-  // no provider had the stats when they first settled — and runs them through
-  // the SAME provider chain once more. Late-arriving stats flip VOID → HIT/
-  // MISS/PUSH (row grade re-stamped); rows with still-no data keep VOID and
-  // get their Phase-2 provenance stamp (settledBy = void:no-data). The mode
-  // is monotonic for already-settled picks and never runs from the cron or
+  // at pending=0 whose detail still holds legacy VOID picks — grace-voided
+  // under the pre-mandate rules because no provider had the stats when they
+  // first settled — and runs them through the SAME provider chain once more.
+  // BINARY ACCOUNTABILITY: late-arriving stats flip the pick to HIT; still-
+  // no-data picks past grace become MISS with the no-data provenance stamp
+  // (settledBy = no-data); pre-grace they reopen as transient PENDING. A
+  // stored VOID can never survive the pass. The mode is monotonic for
+  // already-settled HIT/MISS picks and never runs from the cron or
   // settle-on-arrival paths — both keep the exact pending-only predicate.
   const reopenVoid = scope?.reopenVoid === true;
   const pendingPredicate = gt(performanceLog.pending, 0);
@@ -684,11 +938,11 @@ export async function refreshPendingPerformanceRows(
       // kicks, saves …) get a second resolution pass through the settlement
       // evaluator against the canonical multi-source stats. Whatever still
       // cannot be resolved is decided by the 24h grace window: recent games
-      // wait for late data (PENDING), older ones VOID — stake returned — so
-      // no finished match can keep a market pending forever.
+      // wait for late data (PENDING), older ones finalize as MISS — binary
+      // accountability, never VOID — so no finished match can keep a market
+      // pending forever.
       const graceElapsed = statsGraceElapsed(matchResult);
       const newlyResolved: string[] = [];
-      let voidedHere = 0;
       const rowTallies = { win: 0, loss: 0, push: 0 };
       // Per-pick provenance (Phase 2): which source decided each outcome.
       const registryResult = {
@@ -702,21 +956,22 @@ export async function refreshPendingPerformanceRows(
       const fieldSources = canonicalStats?.metadata.fieldSources ?? null;
       const stampSettledBy = (
         p: { name: string; selection: string; marketId?: string | null },
-        label: "HIT" | "MISS" | "PUSH" | "VOID",
+        label: "HIT" | "MISS",
         evaluation?: { outcome: "won" | "lost" | "void" | "pending"; push?: boolean; reason?: "no-data" },
       ): string | undefined => {
         const definition = resolveMarketDefinition(
           { marketId: p.marketId ?? null, marketName: p.name, selection: p.selection },
           registryResult,
         );
-        const labelOutcome =
-          label === "HIT" ? "won" : label === "MISS" ? "lost" : "void";
+        const labelOutcome = label === "HIT" ? "won" : "lost";
         return settledByFor({
           requiredStats: definition?.requiredStats ?? [],
           outcome: evaluation?.outcome ?? labelOutcome,
-          // A stored VOID without a push is a grace no-data void (pushes are
-          // labelled PUSH; determinable voids are vanishingly rare).
-          reason: evaluation?.reason ?? (label === "VOID" ? "no-data" : undefined),
+          // The evaluation (run for PENDING and legacy VOID/PUSH picks alike)
+          // carries "no-data" when the MISS is a grace no-data miss; picks the
+          // fresh result map resolved carry no reason, so provenance falls
+          // through to the deciding source.
+          reason: evaluation?.reason,
           stats: canonicalStats,
           fieldSources,
           resultSource: matchResult.resultSource,
@@ -728,38 +983,44 @@ export async function refreshPendingPerformanceRows(
       const detail = (row.top10Detail as Array<{ name: string; selection: string; outcome?: string; marketId?: string | null; settledBy?: string }>)
         .map((p) => {
           const previous = p.outcome ?? "PENDING";
-          // Re-open mode is monotonic for picks that already settled: a
-          // HIT/MISS/PUSH sibling is never downgraded when this run's boxscore
-          // walk comes back thinner than the run that settled it. Only VOID
-          // (and PENDING) picks are re-evaluated against fresh data.
-          const reopenKeepSettled =
-            reopenVoid && (previous === "HIT" || previous === "MISS" || previous === "PUSH");
-          let outcome = reopenKeepSettled
+          // Monotonic binary grades: a pick already stamped HIT or MISS is
+          // never re-graded — a thinner boxscore walk on a later sweep must
+          // not downgrade a settled pick (this downgrade was how HITs turned
+          // into VOIDs on re-sweeps). PENDING and legacy VOID/PUSH labels are
+          // re-evaluated against fresh data every run.
+          const keepSettled = previous === "HIT" || previous === "MISS";
+          let outcome = keepSettled
             ? previous
             : fresh.get(`${p.name}|${p.selection}`) ?? previous ?? "PENDING";
           let evaluation: { outcome: "won" | "lost" | "void" | "pending"; push?: boolean; reason?: "no-data" } | undefined;
-          if (outcome === "PENDING") {
+          if (outcome === "PENDING" || outcome === "VOID" || outcome === "PUSH") {
             evaluation = evaluateLegDetailed(
               { marketId: p.marketId ?? null, marketName: p.name, selection: p.selection },
               matchResult,
               canonicalStats,
             );
+            // Binary accountability: won → HIT; lost, line-push void and
+            // no-data past grace → MISS. No-data BEFORE the grace window is
+            // transient PENDING (the window is what lets late stats arrive);
+            // a kernel "pending" likewise reopens the pick rather than ever
+            // writing a stored VOID/PUSH back out.
             if (evaluation.outcome === "won") outcome = "HIT";
             else if (evaluation.outcome === "lost") outcome = "MISS";
-            else if (evaluation.outcome === "void") outcome = evaluation.push ? "PUSH" : "VOID";
-            if (outcome === "PENDING" && graceElapsed) outcome = "VOID";
-            if (outcome === "VOID") voidedHere++;
+            else if (evaluation.outcome === "void") {
+              outcome = evaluation.reason === "no-data" && !graceElapsed ? "PENDING" : "MISS";
+            } else {
+              outcome = "PENDING";
+            }
+            if (outcome === "PENDING" && graceElapsed) outcome = "MISS";
           }
           if (outcome !== previous) {
             newlyResolved.push(`${p.name}: ${performanceStatusLabel(outcome)}`);
             if (outcome === "HIT") rowTallies.win++;
             else if (outcome === "MISS") rowTallies.loss++;
-            else if (outcome === "PUSH") rowTallies.push++;
           }
-          const terminal =
-            outcome === "HIT" || outcome === "MISS" || outcome === "PUSH" || outcome === "VOID";
+          const terminal = outcome === "HIT" || outcome === "MISS";
           const settledBy = terminal && (outcome !== previous || p.settledBy === undefined)
-            ? stampSettledBy(p, outcome as "HIT" | "MISS" | "PUSH" | "VOID", evaluation)
+            ? stampSettledBy(p, outcome as "HIT" | "MISS", evaluation)
             : p.settledBy;
           return { ...p, outcome, ...(settledBy ? { settledBy } : {}) };
         });
@@ -777,14 +1038,16 @@ export async function refreshPendingPerformanceRows(
 
       // Once every market is settled, stamp the ROW-level outcome so the UI
       // (which reads `outcome`) stops showing the finished match as PENDING.
-      // A row whose picks are all decided but none won or lost (every pick
-      // grace-VOIDed because no source had the stats) still gets an honest
-      // row grade — otherwise pending=0 with outcome stuck at 'pending'.
+      // Binary accountability: the grade comes straight from the hit/miss
+      // split (uppercase for feature rows, lowercase for ranking rows) —
+      // including legacy detail whose picks were all VOID (hits = misses = 0),
+      // which grades as a loss because unverifiable picks are MISSes.
       const rowOutcome = pending === 0
-        ? performanceRowOutcome(hits, misses) ?? allDecidedVoidOutcome(row.feature, detail)
+        ? rowGradeFor(row.feature, hits, misses, detail.length)
         : null;
-      // Re-open mode also re-stamps rows whose grade must MOVE (VOID → win/
-      // loss/push when late stats arrived). Normal mode keeps the original
+      // Re-open mode also re-stamps rows whose grade must MOVE (a legacy
+      // VOID row → win/loss/push once its picks are re-graded binary).
+      // Normal mode keeps the original
       // pending-only stamp so a settled row's grade is never rewritten.
       const stampOutcome =
         rowOutcome &&
@@ -838,7 +1101,6 @@ export async function refreshPendingPerformanceRows(
 
       const resolved = Math.max(0, row.pending - pending);
       result.resolved += resolved;
-      result.voided += voidedHere;
       result.win += rowTallies.win;
       result.loss += rowTallies.loss;
       result.push += rowTallies.push;
@@ -1494,6 +1756,7 @@ interface FeatureSettlePass {
   won: number;
   lost: number;
   push: number;
+  /** Always 0 under the binary mandate — feature passes never void. */
   voided: number;
   stillPending: number;
   failed: number;
@@ -1502,9 +1765,11 @@ interface FeatureSettlePass {
   resolvedByLeague: Record<string, number>;
 }
 
-/** Stamp a settled detail entry: WIN → HIT, LOSS → MISS, pushes/voids kept. */
+/** Stamp a settled detail entry: WIN → HIT, everything else → MISS (binary). */
 function detailOutcomeForUpdate(outcome: string): string {
-  return outcome === "WIN" ? "HIT" : outcome === "LOSS" ? "MISS" : outcome;
+  // Binary accountability: only WIN maps to HIT — LOSS, and any resolver
+  // PUSH/VOID, are MISSes.
+  return outcome === "WIN" ? "HIT" : "MISS";
 }
 
 export async function settleFeaturePicks(force = false): Promise<FeatureSettlePass> {
@@ -1628,33 +1893,39 @@ export async function settleFeaturePicks(force = false): Promise<FeatureSettlePa
           // rows, feature IS NULL) must never be settled as a feature pick: it
           // belongs to the ranking-mode passes and the performance refresh, and
           // letting it fall through below would leave `outcome` unresolved and
-          // wrongly VOID it once the stats grace elapsed.
+          // stuck in 'pending' once the stats grace elapsed.
           if (pick.feature !== "corners" && pick.feature !== "first5") continue;
           const market = pick.market ?? "";
           const selection = pick.selection ?? "";
-          let outcome: "WIN" | "LOSS" | "PUSH" | "VOID" | null = null;
+          let resolved: "WIN" | "LOSS" | "PUSH" | "VOID" | null = null;
           if (pick.feature === "corners") {
-            outcome = resolveSureCornerOutcome(market, selection, result, stats);
+            resolved = resolveSureCornerOutcome(market, selection, result, stats);
           } else if (pick.feature === "first5") {
-            outcome = resolveFirst5Outcome(market, selection, result, stats, timeline);
+            resolved = resolveFirst5Outcome(market, selection, result, stats, timeline);
           }
-          if (outcome === null || outcome === undefined) {
+          // Binary accountability: feature grades are strictly WIN/LOSS —
+          // a resolver PUSH/VOID (line-push, determinable void) and a
+          // grace-expired no-data pick are all MISSes, never VOIDs.
+          let outcome: "WIN" | "LOSS";
+          if (resolved === null || resolved === undefined) {
             // The match has a confirmed final result but the data this feature
             // needs (corner counts / first-5 event timeline) is still missing.
             // Inside the 24h grace the pick waits — feeds publish late; once
             // the grace elapsed, no future run can honestly resolve it, so
-            // the market is VOIDED (stake returned) instead of rotting in
-            // 'pending' forever.
+            // the pick finalizes as MISS instead of rotting in 'pending'
+            // forever (binary accountability: unverifiable → MISS).
             if (statsGraceElapsed(result)) {
-              outcome = "VOID";
+              outcome = "LOSS";
               console.log(
-                `[Settle] ${pick.matchLabel} — ${market || "Unknown market"}: VOID ` +
+                `[Settle] ${pick.matchLabel} — ${market || "Unknown market"}: MISS ` +
                 `(no stats after ${STATS_SETTLEMENT_GRACE_HOURS}h grace)`,
               );
             } else {
               pass.stillPending++;
               continue;
             }
+          } else {
+            outcome = resolved === "WIN" ? "WIN" : "LOSS";
           }
 
           // Guarded update: only settle rows still 'pending' so a concurrent
@@ -1681,7 +1952,7 @@ export async function settleFeaturePicks(force = false): Promise<FeatureSettlePa
               actualResultVerifiedAt: new Date(),
               actualResultReason: null,
               hits: outcome === "WIN" ? 1 : 0,
-              misses: outcome === "LOSS" ? 1 : 0,
+              misses: outcome === "WIN" ? 0 : 1,
               pending: 0,
               accuracy: outcome === "WIN" ? 1 : 0,
               top10Detail: previousDetail.map((entry) =>
@@ -1711,9 +1982,7 @@ export async function settleFeaturePicks(force = false): Promise<FeatureSettlePa
           pass.matches++;
           recordResolved(pick.leagueSlug);
           if (outcome === "WIN") pass.won++;
-          else if (outcome === "LOSS") pass.lost++;
-          else if (outcome === "PUSH") pass.push++;
-          else pass.voided++;
+          else pass.lost++;
           console.log(
             `[Settle] Feature ${pick.feature} · ${pick.matchLabel}: ${market} → ${selection} ${outcome}`,
           );
@@ -1816,9 +2085,9 @@ export interface SettleSweepSummary {
   /** Pending markets past the 24h grace — the escalation keeps this at 0. */
   stuckPending: number;
   /**
-   * Rows voided by the abandonment watchdog because they stayed 'pending' far
-   * past the grace window. Anything above 0 means settlement could not resolve
-   * a finished match and gave the stake back rather than leaving it pending.
+   * Rows finalized as MISS by the abandonment watchdog because they stayed
+   * 'pending' far past the grace window. Binary accountability: an
+   * unverifiable pick defaults to MISS — never a VOID, never a refund.
    */
   abandonedVoided: number;
   legacyBackfill: { performanceRows: number; valueBetRows: number; slipRows: number };
@@ -1960,14 +2229,15 @@ async function runAllLeagueSettlement(force = false): Promise<SettleSweepSummary
     pending: (engine?.markets.pending ?? 0) + multiSource.markets.pending + featurePicks.stillPending,
   };
   // 5) Abandonment watchdog — rows still 'pending' long after their match
-  //    finished are voided so they stop being re-swept every two hours and stop
-  //    rendering as a live pick on the dashboards. Deliberately LAST: every
+  //    finished are finalized as MISS (binary accountability) so they stop
+  //    being re-swept every two hours and stop rendering as a live pick on
+  //    the dashboards. Deliberately LAST: every
   //    resolve pass above (multi-source, feature, late-boxscore refresh, VA)
   //    must have had its chance before a row is declared unresolvable.
   let abandonedVoided = 0;
   try {
     const watchdog = await voidAbandonedPendingRows();
-    abandonedVoided = watchdog.voided;
+    abandonedVoided = watchdog.finalized;
   } catch (err) {
     failures.push(`abandoned-pending watchdog: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1981,7 +2251,7 @@ async function runAllLeagueSettlement(force = false): Promise<SettleSweepSummary
     `[Settle] Run complete: ${matches} matches, ${markets.resolved} markets resolved ` +
     `(WIN ${markets.win}, LOSS ${markets.loss}, PUSH ${markets.push}, VOID ${markets.void}), ` +
     `${stuckPending} stuck pending` +
-    (abandonedVoided > 0 ? `, ${abandonedVoided} abandoned row(s) voided by the watchdog` : ""),
+    (abandonedVoided > 0 ? `, ${abandonedVoided} abandoned row(s) finalized as MISS by the watchdog` : ""),
   );
 
   return {

@@ -53,11 +53,15 @@ export function evaluateFinishedMatch(
           graceElapsed: false,
         },
       );
-      // HIT/MISS come straight from the kernel; void (push / no-data) and
-      // pending defer to the settlement pass, which owns the VOID/PUSH
-      // vocabulary and the 24h grace escalation.
+      // Binary accountability: HIT/MISS come straight from the kernel and a
+      // kernel void (line-push / determinable) is a MISS too — the original
+      // engine's `ou()` never had a push branch, equality fell through to
+      // MISS. Only genuine no-data PENDING (result present, stat missing,
+      // inside the 24h grace) stays PENDING for the settlement pass, which
+      // escalates it to MISS once the grace elapses.
       if (evaluation.outcome === "won") outcome = "HIT";
       else if (evaluation.outcome === "lost") outcome = "MISS";
+      else if (evaluation.outcome === "void") outcome = "MISS";
     }
 
     m.outcome = outcome;

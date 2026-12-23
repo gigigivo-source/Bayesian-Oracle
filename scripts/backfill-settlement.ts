@@ -45,7 +45,8 @@ async function main(): Promise<void> {
       `void-reopen: ${result.reopened.matches} row(s) re-walked ` +
       `(win ${result.reopened.win}, loss ${result.reopened.loss}, push ${result.reopened.push}, void ${result.reopened.voided}); ` +
       `stale outcome stamps: ${result.stamped.stamped}; ` +
-      `watchdog voided: ${result.watchdog.voided}; ` +
+      `binary normalize: ${result.normalized.performanceRows}perf/${result.normalized.dailyRows}daily/${result.normalized.valueBets}vb; ` +
+      `watchdog finalized as MISS: ${result.watchdog.finalized}; ` +
       `failed: ${result.stamped.failed + result.watchdog.failed}`,
   );
 

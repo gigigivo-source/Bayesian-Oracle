@@ -33,8 +33,8 @@ export interface EnsureSettledResult {
   refreshed: number;
   /** Stale row-level outcomes stamped by the scoped backfill. */
   stamped: number;
-  /** Feature rows VOIDed by the scoped 48h watchdog. */
-  voided: number;
+  /** Stuck rows finalized as MISS by the scoped 48h watchdog. */
+  finalized: number;
   /** 1 when the whole run failed (also reported to error_log), else 0. */
   failed: number;
 }
@@ -49,7 +49,7 @@ async function reportFailure(err: unknown, eventId: string): Promise<void> {
 }
 
 export async function ensureSettled(eventId: string): Promise<EnsureSettledResult> {
-  if (!eventId) return { refreshed: 0, stamped: 0, voided: 0, failed: 0 };
+  if (!eventId) return { refreshed: 0, stamped: 0, finalized: 0, failed: 0 };
   try {
     const { refreshPendingPerformanceRows, backfillStalePerformanceOutcomes, voidAbandonedPendingRows } =
       await import("./core");
@@ -59,12 +59,12 @@ export async function ensureSettled(eventId: string): Promise<EnsureSettledResul
     return {
       refreshed: refreshed.resolved,
       stamped: backfill.stamped,
-      voided: watchdog.voided,
+      finalized: watchdog.finalized,
       failed: watchdog.failed > 0 || backfill.failed > 0 ? 1 : 0,
     };
   } catch (err) {
     await reportFailure(err, eventId);
-    return { refreshed: 0, stamped: 0, voided: 0, failed: 1 };
+    return { refreshed: 0, stamped: 0, finalized: 0, failed: 1 };
   }
 }
 
