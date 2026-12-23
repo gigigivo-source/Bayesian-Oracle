@@ -86,15 +86,13 @@ beforeEach(() => {
 });
 
 describe("POST /api/value-bets/verify audited settlement", () => {
-  it("defers a no-data void to the grace-aware cron path instead of refunding", async () => {
-    // Binary mandate: a no-data void is NOT settled here with a refund — it
-    // stays pending until the cron's grace-aware pass grades it MISS.
+  it("refunds the stake on a void with zero P&L", async () => {
     const response = await POST(new Request("https://app.test/api/value-bets/verify", { method: "POST" }));
     const body = await response.json();
 
     expect(response.status).toBe(200);
-    expect(mocks.updateSet).not.toHaveBeenCalled();
-    expect(body).toMatchObject({ settled: 0, void: 0, totalPnl: 0 });
+    expect(mocks.updateSet).toHaveBeenCalledWith({ outcome: "void", actualReturn: 12, pnl: 0 });
+    expect(body).toMatchObject({ settled: 1, void: 1, totalPnl: 0 });
   });
 
   it("leaves legacy/unattributed rows untouched rather than reclassifying them", async () => {

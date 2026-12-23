@@ -10,7 +10,6 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "slips:recover:legacy": "tsx scripts/recover-legacy-accumulator-provenance.ts",
-    "backfill:settlement": "tsx scripts/backfill-settlement.ts",
     "validate:stats": "tsx scripts/validate-stats.ts",
     "verify:prematch": "tsx scripts/verify-prematch.ts",
     "build:verify": "next build --webpack",

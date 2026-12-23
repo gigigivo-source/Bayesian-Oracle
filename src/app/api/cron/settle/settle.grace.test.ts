@@ -93,10 +93,7 @@ vi.mock("@/app/api/fixtures/core", () => ({
   GET: vi.fn(async () => Response.json({ fixtures: [] })),
 }));
 
-vi.mock("@/lib/httpClient", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/httpClient")>();
-  return { ...actual, resilientJson: mocks.espnJson };
-});
+vi.mock("@/lib/httpClient", () => ({ resilientJson: mocks.espnJson }));
 
 vi.mock("@/lib/engine/oracle", () => ({
   runOracleWithStandings: mocks.runOracle,
@@ -168,7 +165,7 @@ describe("settleFeaturePicks — 24h stats-void grace", () => {
     vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(" ")); });
   });
 
-  it("MISSes a stale pick whose boxscore never arrived (binary, guarded write)", async () => {
+  it("VOIDs a stale pick whose boxscore never arrived (stake returned, guarded write)", async () => {
     const row = makeFeatureRow({});
     mocks.terminals = [{ rowCount: 0 }, [row], [{ id: row.id }]];
     mocks.updates = [];
@@ -182,23 +179,23 @@ describe("settleFeaturePicks — 24h stats-void grace", () => {
 
     const pass = await settleFeaturePicks(false);
 
-    expect(pass.voided).toBe(0); // binary mandate — the pass never voids
+    expect(pass.voided).toBe(1);
     expect(pass.corners).toBe(1);
     expect(pass.stillPending).toBe(0);
     expect(pass.won).toBe(0);
-    expect(pass.lost).toBe(1);
+    expect(pass.lost).toBe(0);
 
-    // The update finalizes the pick as MISS: zero hits, one loss, pending 0.
+    // The VOID update returns the stake: zero hits, zero losses, pending 0.
     const update = mocks.updates[1] as Record<string, unknown>;
-    expect(update.outcome).toBe("LOSS");
+    expect(update.outcome).toBe("VOID");
     expect(update.hits).toBe(0);
-    expect(update.misses).toBe(1);
+    expect(update.misses).toBe(0);
     expect(update.pending).toBe(0);
     const detail = update.top10Detail as Array<{ outcome: string }>;
-    expect(detail[0].outcome).toBe("MISS");
+    expect(detail[0].outcome).toBe("VOID");
 
     expect(logs.some((l) =>
-      l.includes("Arsenal vs Chelsea — Total Corners O/U 9.5: MISS (no stats after 24h grace)"),
+      l.includes("Arsenal vs Chelsea — Total Corners O/U 9.5: VOID (no stats after 24h grace)"),
     )).toBe(true);
   });
 
@@ -244,7 +241,7 @@ describe("settleFeaturePicks — 24h stats-void grace", () => {
 
 // ─── Performance refresh: stale PENDING Top-10 markets → HIT/MISS/VOID ────────
 
-describe("refreshPendingPerformanceRows — finishes what the boxscore can, MISSes the rest", () => {
+describe("refreshPendingPerformanceRows — finishes what the boxscore can, voids the rest", () => {
   let logs: string[] = [];
 
   beforeEach(() => {
@@ -314,7 +311,7 @@ describe("refreshPendingPerformanceRows — finishes what the boxscore can, MISS
     expect(mocks.updates).toEqual([]);
   });
 
-  it("resolves stat families from canonical stats and MISSes what no source has", async () => {
+  it("resolves stat families from canonical stats and VOIDs what no source has", async () => {
     const stale = makePerfRow({});
     const fresh = makePerfRow({
       id: 402,
@@ -334,25 +331,24 @@ describe("refreshPendingPerformanceRows — finishes what the boxscore can, MISS
     const refresh = await refreshPendingPerformanceRows(false);
 
     // Corners settle from the real boxscore (11 > 9.5 → HIT); throw-ins have
-    // no source → binary MISS past grace; the fresh match keeps its pending
-    // market PENDING.
+    // no source → VOID; the fresh match keeps its pending market PENDING.
     const staleUpdate = mocks.updates[0] as Record<string, unknown>;
     const detail = staleUpdate.top10Detail as Array<{ outcome: string }>;
-    expect(detail.map((d) => d.outcome)).toEqual(["HIT", "MISS", "HIT"]);
+    expect(detail.map((d) => d.outcome)).toEqual(["HIT", "VOID", "HIT"]);
     expect(staleUpdate.hits).toBe(2);
-    expect(staleUpdate.misses).toBe(1);
+    expect(staleUpdate.misses).toBe(0);
     expect(staleUpdate.pending).toBe(0);
-    // Accuracy is over decided markets — the no-data MISS counts as a miss.
-    expect(staleUpdate.accuracy).toBeCloseTo(2 / 3);
+    // VOID is stake return — NOT a loss — accuracy is over decided markets only.
+    expect(staleUpdate.accuracy).toBe(1);
 
     const freshUpdate = mocks.updates[1] as Record<string, unknown>;
     expect((freshUpdate.top10Detail as Array<{ outcome: string }>)[0].outcome).toBe("PENDING");
     expect(freshUpdate.pending).toBe(1);
 
-    expect(refresh).toMatchObject({ resolved: 2, voided: 0, win: 1, loss: 1, push: 0, matches: 1 });
+    expect(refresh).toMatchObject({ resolved: 2, voided: 1, win: 1, loss: 0, push: 0, matches: 1 });
 
     expect(logs.some((l) =>
-      l.includes("[Settle] Arsenal vs Chelsea — Total Corners O/U 9.5: WIN, Total Throw-ins O/U 30.5: LOSS"),
+      l.includes("[Settle] Arsenal vs Chelsea — Total Corners O/U 9.5: WIN, Total Throw-ins O/U 30.5: VOID (no stats)"),
     )).toBe(true);
   });
 

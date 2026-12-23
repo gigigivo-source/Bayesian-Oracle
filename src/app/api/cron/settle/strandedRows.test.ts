@@ -1,17 +1,14 @@
-// Stranded-row repair under the BINARY MANDATE: a row whose picks are ALL
-// decided but none produced a hit or miss — typically every pick was a
-// legacy VOID/PUSH because no source ever had the stats — must still
-// receive a row-level grade, and unverifiable picks are MISSes:
+// Stranded-row repair (Fix B): a row whose picks are ALL decided but none
+// produced a hit or miss — typically every pick grace-VOIDed because no
+// source ever had the stats — must still receive a row-level grade:
 //
-//   · refreshPendingPerformanceRows converts legacy VOID/PUSH picks to MISS
-//     (re-evaluated against fresh data each run; no-data past grace → MISS,
-//     pre-grace → transient PENDING) and stamps the binary row grade;
-//   · feature rows are stamped by the same pass with the uppercase WIN/LOSS
-//     vocabulary their analytics read;
-//   · backfillStalePerformanceOutcomes recounts the binary split from the
-//     detail and repairs the stranded grade after the fact — an all-PUSH
-//     (refund) row is a loss under the mandate, and the hits/misses grading
-//     path stays untouched.
+//   · refreshPendingPerformanceRows stamps "VOID" on such a ranking row
+//     (previously: pending=0 with outcome stuck at 'pending' forever);
+//   · feature rows are deliberately NOT stamped by these passes — they
+//     settle through the feature pass / watchdog (documented design);
+//   · backfillStalePerformanceOutcomes repairs the same 0/0 state after the
+//     fact, grades all-PUSH rows as "push", and keeps the existing hits/misses
+//     grading untouched.
 //
 // Scaffold mirrors settle.grace.test.ts (chainable db proxy + providers
 // stubbed at module boundaries), except @/lib/httpClient is mocked VIA
@@ -168,7 +165,7 @@ beforeEach(() => {
 });
 
 describe("refreshPendingPerformanceRows — all-VOID ranking rows get an honest row grade", () => {
-  it("stamps MISS (row loss) when every pick is unverifiable past grace", async () => {
+  it("stamps outcome VOID when every pick grace-VOIDed and nothing won or lost", async () => {
     const row = makeRankingRow();
     mocks.terminals = [[row], [{ id: row.id }]];
     mocks.updates = [];
@@ -178,19 +175,17 @@ describe("refreshPendingPerformanceRows — all-VOID ranking rows get an honest 
     expect(mocks.updates).toHaveLength(1);
     const update = mocks.updates[0];
     const detail = update.top10Detail as Array<{ outcome: string }>;
-    // Binary mandate: the two no-data picks are MISSes, never VOID.
-    expect(detail.map((pick) => pick.outcome)).toEqual(["MISS", "MISS"]);
+    expect(detail.map((pick) => pick.outcome)).toEqual(["VOID", "VOID"]);
     expect(update.pending).toBe(0);
     expect(update.hits).toBe(0);
-    expect(update.misses).toBe(2);
+    expect(update.misses).toBe(0);
     // The Fix B regression guard: without the all-decided fallback this key
     // was never written and the row stranded at outcome='pending' forever.
-    // Binary: an all-missed row is a loss, not a VOID.
-    expect(update.outcome).toBe("loss");
-    expect(result).toMatchObject({ resolved: 2, voided: 0 });
+    expect(update.outcome).toBe("VOID");
+    expect(result).toMatchObject({ resolved: 2, voided: 2 });
   });
 
-  it("stamps a feature row with the uppercase binary grade its analytics read", async () => {
+  it("does not stamp a feature row — it settles through the feature pass / watchdog", async () => {
     const row = makeRankingRow({
       feature: "corners",
       rankingMode: "S",
@@ -204,17 +199,14 @@ describe("refreshPendingPerformanceRows — all-VOID ranking rows get an honest 
 
     expect(mocks.updates).toHaveLength(1);
     const update = mocks.updates[0];
-    // Unverifiable past grace → MISS, and the feature row's grade is the
-    // uppercase LOSS the corners analytics read.
-    expect((update.top10Detail as Array<{ outcome: string }>)[0].outcome).toBe("MISS");
+    expect((update.top10Detail as Array<{ outcome: string }>)[0].outcome).toBe("VOID");
     expect(update.pending).toBe(0);
-    expect(update.misses).toBe(1);
-    expect(update.outcome).toBe("LOSS");
+    expect(update).not.toHaveProperty("outcome");
   });
 });
 
 describe("backfillStalePerformanceOutcomes — stranded stamp repair", () => {
-  it("stamps a binary loss on a ranking row stranded at pending=0 with legacy VOID picks", async () => {
+  it("stamps VOID on a ranking row stranded at pending=0, hits=0, misses=0 with all picks decided", async () => {
     const row = makeRankingRow({
       pending: 0,
       top10Detail: [
@@ -228,38 +220,21 @@ describe("backfillStalePerformanceOutcomes — stranded stamp repair", () => {
     const tallies = await backfillStalePerformanceOutcomes(false);
 
     expect(mocks.updates).toHaveLength(1);
-    // Recounted from detail: the two VOID picks are MISSes → 0/2 → loss.
-    expect(mocks.updates[0].outcome).toBe("loss");
-    expect(mocks.updates[0].misses).toBe(2);
-    expect(tallies).toMatchObject({ stamped: 1, loss: 1, VOID: 0, failed: 0 });
+    expect(mocks.updates[0].outcome).toBe("VOID");
+    expect(tallies).toMatchObject({ stamped: 1, VOID: 1, failed: 0 });
   });
 
-  it("stamps a feature row from its binary split, but never from an all-pending detail", async () => {
-    // Decided legacy picks (VOID → binary MISS) → the recount grades the row.
-    const decided = makeRankingRow({
+  it("leaves feature rows at 0/0 for the feature pass / watchdog (documented design)", async () => {
+    const row = makeRankingRow({
       feature: "corners",
       pending: 0,
       top10Detail: [{ name: "Total Corners O/U 9.5", selection: "Over 9.5", outcome: "VOID" }],
     });
-    mocks.terminals = [[decided], [{ id: decided.id }]];
+    mocks.terminals = [[row]];
     mocks.updates = [];
 
-    let tallies = await backfillStalePerformanceOutcomes(false);
-    expect(mocks.updates).toHaveLength(1);
-    expect(mocks.updates[0].outcome).toBe("LOSS");
-    expect(tallies).toMatchObject({ stamped: 1, loss: 1 });
+    const tallies = await backfillStalePerformanceOutcomes(false);
 
-    // Nothing decided (all PENDING detail at 0/0) → still deferred: there is
-    // no binary split to grade from yet.
-    mocks.updates = [];
-    const undecided = makeRankingRow({
-      feature: "corners",
-      pending: 0,
-      top10Detail: [{ name: "Total Corners O/U 9.5", selection: "Over 9.5", outcome: "PENDING" }],
-    });
-    mocks.terminals = [[undecided]];
-
-    tallies = await backfillStalePerformanceOutcomes(false);
     expect(mocks.updates).toHaveLength(0);
     expect(tallies.stamped).toBe(0);
   });
@@ -280,7 +255,7 @@ describe("backfillStalePerformanceOutcomes — stranded stamp repair", () => {
     expect(tallies).toMatchObject({ stamped: 1, win: 1, VOID: 0 });
   });
 
-  it("grades an all-PUSH (refund) row as a loss — refunds are gone under the mandate", async () => {
+  it("grades an all-PUSH row as push (refund), not VOID", async () => {
     const row = makeRankingRow({
       pending: 0,
       top10Detail: [
@@ -293,8 +268,7 @@ describe("backfillStalePerformanceOutcomes — stranded stamp repair", () => {
 
     const tallies = await backfillStalePerformanceOutcomes(false);
 
-    expect(mocks.updates[0].outcome).toBe("loss");
-    expect(mocks.updates[0].misses).toBe(2);
-    expect(tallies).toMatchObject({ stamped: 1, loss: 1, push: 0, VOID: 0 });
+    expect(mocks.updates[0].outcome).toBe("push");
+    expect(tallies).toMatchObject({ stamped: 1, push: 1, VOID: 0 });
   });
 });
