@@ -14,6 +14,26 @@ export function isDoubleChanceMarket(market: Pick<Market, "name"> | string): boo
   return /double\s+chance/i.test(name);
 }
 
+/**
+ * Player-level props (anytime scorer, brace, player shots/assists …) are
+ * withheld from lockable and captured bets. No registered canonical source
+ * publishes player-level match stats — all 14 handlers are team-level — so a
+ * captured player-prop leg can never be settled and would only ride the 24h
+ * grace window to a silent no-data VOID. The decision record is
+ * docs/PLAYER_PROPS_DECISION.md; a dedicated player-stat feed is the
+ * precondition for lifting this.
+ */
+export const PLAYER_PROP_WITHHELD_REASON =
+  "Player props are withheld: no registered stats source publishes player-level match data, so they cannot be settled.";
+
+export function isPlayerPropMarket(market: Pick<Market, "name"> | string): boolean {
+  const name = typeof market === "string" ? market : market.name;
+  // Explicit player markers only — team markets such as "Both Teams To Score"
+  // or "{team} Total Shots O/U" must never match. ("scorer" matches inside
+  // "goalscorer" on purpose — there is no word boundary before it.)
+  return /scorer|\bbrace\b|player props?|player to\b|assists o\/u|to assist/i.test(name);
+}
+
 /** Filter serialized pick rows without changing their order or other fields. */
 export function withoutDoubleChancePicks<T extends { name?: string | null }>(picks: readonly T[]): T[] {
   return picks.filter((pick) => !isDoubleChanceMarket(pick.name ?? ""));

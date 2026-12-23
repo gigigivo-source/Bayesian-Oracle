@@ -66,6 +66,12 @@ export interface MatchResult {
    * returned) — never guessed from the final score alone.
    */
   goals?: GoalEvent[];
+  /**
+   * First-half score derived from the event timeline (Phase 2). Supplies the
+   * 1H/2H O/U lines when the canonical stats carry no half split; absent on
+   * results that were never enriched with a trusted feed.
+   */
+  halftime?: { home: number; away: number } | null;
 }
 
 // ─── Late-arriving stats: the 24-hour settlement grace window ────────────────
@@ -136,6 +142,7 @@ function toRegistryResult(result: MatchResult): RegistryResult {
     homeScore: result.homeScore,
     awayScore: result.awayScore,
     goals: result.goals,
+    halftime: result.halftime ?? null,
   };
 }
 

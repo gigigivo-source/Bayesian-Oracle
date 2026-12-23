@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { commonBookmakerName, isVerifiedBookmakerTrackingKey } from "./accumulatorPricing";
-import { isDoubleChanceMarket } from "./unsupportedMarkets";
+import { isDoubleChanceMarket, isPlayerPropMarket } from "./unsupportedMarkets";
 import { normalizeAccumulatorOutcome } from "../settlement/accumulator";
 import type { RankingMode } from "./selector";
 
@@ -276,6 +276,7 @@ export function assessLegacySlipForRecovery(row: LegacySlipRecord): LegacySlipRe
     if (fixtureIds.has(fixtureId)) return reject(`leg_${index + 1}_duplicates_a_fixture`);
     fixtureIds.add(fixtureId);
     if (isDoubleChanceMarket(marketName)) return reject(`leg_${index + 1}_uses_withheld_double_chance`);
+    if (isPlayerPropMarket(marketName)) return reject(`leg_${index + 1}_uses_player_prop`);
     if (rawLeg.rankingMode !== mode) return reject(`leg_${index + 1}_ranking_mode_mismatch`);
     if (rawLeg.oddsSource !== "book") return reject(`leg_${index + 1}_is_not_tagged_as_a_direct_book_quote`);
     if (!validDecimalOdds(rawLeg.bookOdds)) return reject(`leg_${index + 1}_has_no_valid_book_odds`);

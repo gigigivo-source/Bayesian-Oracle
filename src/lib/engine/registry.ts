@@ -368,9 +368,13 @@ def({
   family: "Goals",
   requiredStats: ["halfGoals"],
   matcher: (mk) => m(mk).startsWith("1st half goals o/u"),
-  evaluate: (stats, _result, ctx) => {
-    if (!stats) return PENDING;
-    const half = sumOrNull(stats.home.halfGoals, stats.away.halfGoals);
+  evaluate: (stats, result, ctx) => {
+    // Prefer the canonical half split; fall back to the event-timeline
+    // halftime score that settlement enriches onto the result (Phase 2).
+    const homeHalf = stats?.home.halfGoals ?? result.halftime?.home ?? null;
+    const awayHalf = stats?.away.halfGoals ?? result.halftime?.away ?? null;
+    if (!stats && result.halftime == null) return PENDING;
+    const half = sumOrNull(homeHalf, awayHalf);
     if (half === null) return noData(ctx.graceElapsed);
     return ouDecision(half, ctx.marketName, ctx.selection);
   },
@@ -382,9 +386,9 @@ def({
   requiredStats: ["halfGoals"],
   matcher: (mk) => m(mk).startsWith("2nd half goals o/u"),
   evaluate: (stats, result, ctx) => {
-    if (!stats) return PENDING;
-    const homeHalf = stats.home.halfGoals;
-    const awayHalf = stats.away.halfGoals;
+    const homeHalf = stats?.home.halfGoals ?? result.halftime?.home ?? null;
+    const awayHalf = stats?.away.halfGoals ?? result.halftime?.away ?? null;
+    if (!stats && result.halftime == null) return PENDING;
     if (homeHalf === null || awayHalf === null) return noData(ctx.graceElapsed);
     // Second half = full-time total minus what was scored before the break.
     const second = (result.homeScore - homeHalf) + (result.awayScore - awayHalf);

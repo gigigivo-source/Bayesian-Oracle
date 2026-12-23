@@ -81,3 +81,32 @@ StatsBomb remains completed-match-only. Before kickoff, Understat may contribute
 - `StrikerAPI`: `STRIKER_API_KEY` (or `STRIKERAPI_API_KEY`, `STRIKERAPI_KEY`, `STRIKER_API_TOKEN`)
 - `PitchAPI`: `PITCH_API_KEY`
 - TheSportsDB's separate fixture/profile/crest consumers: optional `THESPORTSDB_KEY` replaces the rate-limited public test-key fallback; it does not enable canonical stats fetching.
+
+## Phase 2 settlement coverage
+
+Fix C closes the loop between this matrix and the settlement kernel.
+
+- **Contract test:** `src/lib/data/sourceCoverageMatrix.test.ts` fails CI when
+  this doc and the code drift apart — every keyed provider is registered with
+  non-empty capabilities, every environment key its handler reads is documented
+  here, every registered source is named here, and (cross-phase contract with
+  the Market Registry) **every stat a registry entry declares in
+  `requiredStats` has at least one registered capable provider**. Stats settled
+  from the event timeline (`goalEvents`, `halfGoals`) are the only exempt
+  inputs.
+- **Event-feed settlement** (`src/lib/settlement/eventFeed.ts`): half-splits,
+  consecutive-goal orders and first-5-minute windows settle from the ESPN
+  timeline with full granularity — goal minutes are folded (45+2′ → 47′) for
+  ordering while the halftime split counts base minutes (≤45′), a feed is
+  discarded entirely unless its goal count equals the trusted final score, and
+  team attribution fails safe to the legacy pending/void path.
+- **Player props are excluded from lockable picks** — no registered source
+  normalizes player-level fields, so they are rejected explicitly instead of
+  settling as silent no-data VOIDs. See `docs/PLAYER_PROPS_DECISION.md`.
+- **Per-pick provenance (`settledBy`)** stamps every resolved pick with the
+  source that decided it — provider name via field-level attribution,
+  `espn-timeline` for feed-derived legs, `score`/result feed for score legs,
+  `void:no-data` for data-unavailability voids, `multi-source` when providers
+  disagree. Aggregated at `GET /api/coverage` (page: `/coverage`), with
+  migration `0018_settled_by_provenance` adding the
+  `performance_log.settled_by_breakdown` rollup column.
