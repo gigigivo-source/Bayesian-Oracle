@@ -78,9 +78,7 @@ async function resolveStats(result: MatchResult): Promise<CanonicalMatchStats | 
 }
 
 function detailOutcomeForUpdate(outcome: SureCornerOutcome): string {
-  // Binary accountability: only WIN maps to HIT — LOSS, and any resolver
-  // PUSH/VOID, are MISSes.
-  return outcome === "WIN" ? "HIT" : "MISS";
+  return outcome === "WIN" ? "HIT" : outcome === "LOSS" ? "MISS" : outcome;
 }
 
 // ─── The verification pass ───────────────────────────────────────────────────
@@ -145,14 +143,11 @@ export async function runSureCornersVerify(): Promise<VerifySummary> {
         for (const pick of picks) {
           const market = pick.market ?? "";
           const selection = pick.selection ?? "";
-          const resolved = resolveSureCornerOutcome(market, selection, result, stats);
-          if (resolved === null) {
+          const outcome = resolveSureCornerOutcome(market, selection, result, stats);
+          if (outcome === null) {
             details.push({ eventId, match: pick.matchLabel, market, outcome: "PENDING" });
             continue;
           }
-          // Binary accountability: feature grades are strictly WIN/LOSS —
-          // a resolver PUSH/VOID (line-push, determinable void) is a MISS.
-          const outcome: "WIN" | "LOSS" = resolved === "WIN" ? "WIN" : "LOSS";
 
           // Guarded update: only settle rows still 'pending' so a concurrent
           // verify run can never settle the same pick twice.

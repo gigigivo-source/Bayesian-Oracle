@@ -162,7 +162,7 @@ describe("voidAbandonedPendingRows — settle-on-arrival scope", () => {
 
     const result = await voidAbandonedPendingRows(Date.now(), { eventId: "E-7" });
 
-    expect(result).toEqual({ finalized: 0, failed: 0 });
+    expect(result).toEqual({ voided: 0, failed: 0 });
     expect(eqSpy).toHaveBeenCalledWith(performanceLog.eventId, "E-7");
   });
 

@@ -99,17 +99,12 @@ function evaluateValueBet(
   if (selection.includes("X2") || (selection.includes(awayName) && selection.includes("Draw")))
     return aScore >= hScore ? "won" : "lost";
   if (selection.includes("12")) return hScore !== aScore ? "won" : "lost";
-  // Generic O/U — equality (a line push) resolves as a loss under binary
-  // accountability: every final grade is won/lost.
+  // Generic O/U
   if (!isNaN(line)) {
     return (isOver ? total > line : total < line) ? "won" : "lost";
   }
 
-  // Unrecognised by this score-only evaluator (stat markets, exotic names):
-  // defer instead of refunding — the grace-aware engine path
-  // (settlement/engine.ts processValueBet) settles it HIT/MISS once stats
-  // arrive, or MISS once the 24h stats grace elapses.
-  return "pending";
+  return "void";
 }
 
 export async function POST(request: Request) {

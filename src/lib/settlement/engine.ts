@@ -24,7 +24,6 @@ import {
 import {
   evaluateLegDetailed,
   statsGraceElapsed,
-  toBinaryPickLabel,
   type LegEvaluation,
   type MatchResult,
 } from "./evaluate";
@@ -131,9 +130,7 @@ async function processAccumulator(
   );
   const decision = settleAccumulatorOutcomes({
     legs: legs.map((leg) => ({
-      // Binary accountability: a void/push leg is a MISS leg, so a slip with
-      // any unverifiable or pushed leg loses instead of refunding.
-      outcome: leg.evaluation.outcome === "void" ? "lost" : leg.evaluation.outcome,
+      outcome: leg.evaluation.outcome,
       odds: storedAccumulatorLegOdds(leg),
       oddsSource: leg.oddsSource,
       bookProvider: leg.bookProvider,
@@ -185,22 +182,23 @@ async function processDailyPick(
       stats,
     );
     recordTally(tally, evaluation);
-    // Binary accountability: stored grades are strictly HIT/MISS — a kernel
-    // void (line-push or no-data past grace) is a MISS, never a VOID.
-    const storedOutcome = toBinaryPickLabel(evaluation);
+    const storedOutcome =
+      evaluation.outcome === "won" ? "HIT" :
+      evaluation.outcome === "lost" ? "MISS" :
+      evaluation.push ? "PUSH" : evaluation.outcome.toUpperCase();
     return { pick: { ...pick, outcome: storedOutcome }, evaluation };
   });
-  const labels = evaluated.map(({ pick }) => pick.outcome as string);
+  const outcomes = evaluated.map(({ evaluation }) => evaluation.outcome);
   matches.add(`${result.leagueSlug}|${result.eventId}`);
   logMatchMarkets(
     `${result.homeName} vs ${result.awayName}`,
     evaluated.map(({ pick, evaluation }) => `${legMarketLabel(pick)}: ${settlementStatusLabel(evaluation)}`),
   );
-  if (labels.includes("PENDING")) return false;
+  if (outcomes.includes("pending")) return false;
   return settleDailyPick(row, {
-    hits: labels.filter((x) => x === "HIT").length,
-    misses: labels.filter((x) => x === "MISS").length,
-    voids: 0,
+    hits: outcomes.filter((x) => x === "won").length,
+    misses: outcomes.filter((x) => x === "lost").length,
+    voids: outcomes.filter((x) => x === "void").length,
     homeScore: result.homeScore, awayScore: result.awayScore, pickResults: evaluated.map(({ pick }) => pick),
   });
 }
@@ -222,11 +220,11 @@ async function processValueBet(
   // (pending → returns null; the caller decides awaiting-vs-stuck below)
   if (evaluation.outcome === "pending") return null;
   matches.add(`${result.leagueSlug}|${result.eventId}`);
-  // Binary accountability: the ledger only ever stores won/lost — a line-push
-  // or a no-data void is a MISS (stake lost), never a refund. The [Settle]
-  // log above and the per-run tally still show WHY via settlementStatusLabel.
-  const dbOutcome = evaluation.outcome === "won" ? "won" : "lost";
-  const actualReturn = dbOutcome === "won" ? row.stake * row.bookOdds : 0;
+  // The value-bet ledger stores the refundable outcome as "void" whether it is
+  // a line-push or a data-void (both return the stake); PUSH vs VOID shows in
+  // the [Settle] log above and the per-run tally.
+  const dbOutcome = evaluation.outcome === "won" ? "won" : evaluation.outcome === "lost" ? "lost" : "void";
+  const actualReturn = dbOutcome === "won" ? row.stake * row.bookOdds : dbOutcome === "void" ? row.stake : 0;
   const changed = await settleValueBet(row, { outcome: dbOutcome, actualReturn, pnl: actualReturn - row.stake });
   return changed ? evaluation : null;
 }
