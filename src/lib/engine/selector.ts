@@ -240,6 +240,9 @@ const UNVERIFIABLE_PATTERNS = [
   "Comeback Win", "Win to Nil",
   "At Least 3 Goals After", "Goal in Both Halves",
   "BTTS & Over",
+  // Player props: no registered source publishes player-level match stats,
+  // so they can never be verified or locked (docs/PLAYER_PROPS_DECISION.md).
+  "Scorer", "Brace", "Player Props", "Assists O/U", "Player To", "To Assist",
 ];
 
 const VERIFIABLE = new Set([
@@ -315,7 +318,10 @@ const GIANT_CLUB_ALIASES: Record<string, string> = {
 };
 
 function isVerifiable(m: Market): boolean {
-  if (UNVERIFIABLE_PATTERNS.some((p) => m.name.includes(p) || m.family === p)) return false;
+  // Case-insensitive: book-style names ("Anytime goalscorer") must hit the
+  // same exclusions as engine-style names ("Anytime Goalscorer").
+  const name = m.name.toLowerCase();
+  if (UNVERIFIABLE_PATTERNS.some((p) => name.includes(p.toLowerCase()) || m.family === p)) return false;
   if (m.name === "Both Teams To Score") return true;
   if (m.name.includes("Clean Sheet")) return true;
   if (m.name.startsWith("Match Result")) return true;

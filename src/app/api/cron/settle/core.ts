@@ -42,6 +42,15 @@ import {
   evaluateLegDetailed, statsGraceElapsed, matchFinishedAtMs, STATS_SETTLEMENT_GRACE_HOURS, type MatchResult,
 } from "@/lib/settlement/evaluate";
 import { resolveSureCornerOutcome } from "@/lib/settlement/sureCornerOutcomes";
+import {
+  deriveEventFeed,
+  feedMatchesScore,
+  marketNeedsEventFeed,
+  type EspnTimelineEvent,
+  type EventFeed,
+} from "@/lib/settlement/eventFeed";
+import { settledByFor } from "@/lib/settlement/provenance";
+import { resolveMarketDefinition } from "@/lib/engine/registry";
 import type { CanonicalMatchStats } from "@/lib/data/types";
 import { resilientJson } from "@/lib/httpClient";
 import {
@@ -631,7 +640,21 @@ export async function refreshPendingPerformanceRows(
       // memo-cached, so repeated settlement runs never re-fetch). FBref and
       // TheSportsDB stats are not registered; TheSportsDB's separate fixture,
       // profile, and crest consumers remain untouched.
-      const canonicalStats = (await getSettlementBoxscore(matchResult)).stats;
+      const boxscoreOutcome = await getSettlementBoxscore(matchResult);
+      const canonicalStats = boxscoreOutcome.stats;
+      // Event-feed enrichment (Phase 2): half-split and consecutive-goals
+      // detail rows settle from the real timeline when it agrees with the
+      // final score; otherwise the registry keeps its grace-window contract.
+      const feedNeeded = (row.top10Detail as Array<{ name?: string }>)
+        .some((p) => marketNeedsEventFeed(p.name));
+      if (feedNeeded) {
+        const raw = await fetchEspnEventFeed(matchResult.leagueSlug, matchResult.eventId);
+        const derived = raw ? deriveEventFeed(raw.events, raw.teamSideById) : null;
+        if (feedMatchesScore(derived, matchResult.homeScore, matchResult.awayScore)) {
+          matchResult.goals = derived.goals;
+          matchResult.halftime = derived.halftime;
+        }
+      }
       const boxscore = statsToBoxscore(canonicalStats);
       evaluateFinishedMatch(fx, pred, boxscore);
 
@@ -649,12 +672,48 @@ export async function refreshPendingPerformanceRows(
       const newlyResolved: string[] = [];
       let voidedHere = 0;
       const rowTallies = { win: 0, loss: 0, push: 0 };
-      const detail = (row.top10Detail as Array<{ name: string; selection: string; outcome?: string; marketId?: string | null }>)
+      // Per-pick provenance (Phase 2): which source decided each outcome.
+      const registryResult = {
+        homeName: matchResult.homeName,
+        awayName: matchResult.awayName,
+        homeScore: matchResult.homeScore,
+        awayScore: matchResult.awayScore,
+        goals: matchResult.goals,
+        halftime: matchResult.halftime ?? null,
+      };
+      const fieldSources = canonicalStats?.metadata.fieldSources ?? null;
+      const stampSettledBy = (
+        p: { name: string; selection: string; marketId?: string | null },
+        label: "HIT" | "MISS" | "PUSH" | "VOID",
+        evaluation?: { outcome: "won" | "lost" | "void" | "pending"; push?: boolean; reason?: "no-data" },
+      ): string | undefined => {
+        const definition = resolveMarketDefinition(
+          { marketId: p.marketId ?? null, marketName: p.name, selection: p.selection },
+          registryResult,
+        );
+        const labelOutcome =
+          label === "HIT" ? "won" : label === "MISS" ? "lost" : "void";
+        return settledByFor({
+          requiredStats: definition?.requiredStats ?? [],
+          outcome: evaluation?.outcome ?? labelOutcome,
+          // A stored VOID without a push is a grace no-data void (pushes are
+          // labelled PUSH; determinable voids are vanishingly rare).
+          reason: evaluation?.reason ?? (label === "VOID" ? "no-data" : undefined),
+          stats: canonicalStats,
+          fieldSources,
+          resultSource: matchResult.resultSource,
+          goalsFromFeed: matchResult.goals !== undefined,
+          halftimeFromFeed: matchResult.halftime != null,
+          fallbackSource: boxscoreOutcome.source,
+        }) ?? undefined;
+      };
+      const detail = (row.top10Detail as Array<{ name: string; selection: string; outcome?: string; marketId?: string | null; settledBy?: string }>)
         .map((p) => {
           const previous = p.outcome ?? "PENDING";
           let outcome = fresh.get(`${p.name}|${p.selection}`) ?? previous ?? "PENDING";
+          let evaluation: { outcome: "won" | "lost" | "void" | "pending"; push?: boolean; reason?: "no-data" } | undefined;
           if (outcome === "PENDING") {
-            const evaluation = evaluateLegDetailed(
+            evaluation = evaluateLegDetailed(
               { marketId: p.marketId ?? null, marketName: p.name, selection: p.selection },
               matchResult,
               canonicalStats,
@@ -671,8 +730,19 @@ export async function refreshPendingPerformanceRows(
             else if (outcome === "MISS") rowTallies.loss++;
             else if (outcome === "PUSH") rowTallies.push++;
           }
-          return { ...p, outcome };
+          const terminal =
+            outcome === "HIT" || outcome === "MISS" || outcome === "PUSH" || outcome === "VOID";
+          const settledBy = terminal && (outcome !== previous || p.settledBy === undefined)
+            ? stampSettledBy(p, outcome as "HIT" | "MISS" | "PUSH" | "VOID", evaluation)
+            : p.settledBy;
+          return { ...p, outcome, ...(settledBy ? { settledBy } : {}) };
         });
+
+      // Row-level rollup for the coverage dashboard (/api/coverage).
+      const settledByBreakdown: Record<string, number> = {};
+      for (const p of detail) {
+        if (p.settledBy) settledByBreakdown[p.settledBy] = (settledByBreakdown[p.settledBy] ?? 0) + 1;
+      }
 
       const hits    = detail.filter((p) => p.outcome === "HIT").length;
       const misses  = detail.filter((p) => p.outcome === "MISS").length;
@@ -698,6 +768,7 @@ export async function refreshPendingPerformanceRows(
         : eq(performanceLog.awayScore, row.awayScore);
       const updated = await db.update(performanceLog).set({
         top10Detail: detail,
+        settledByBreakdown: Object.keys(settledByBreakdown).length > 0 ? settledByBreakdown : null,
         hits, misses, pending,
         homeScore: matchResult.homeScore,
         awayScore: matchResult.awayScore,
@@ -866,6 +937,33 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
     return (await getSettlementBoxscore(result)).stats;
   };
 
+  // Event-feed enrichment (Phase 2): consecutive-goals, Goal-in-Both-Halves
+  // and 1H/2H legs need the real goal sequence plus the halftime split;
+  // without them they ride the 24h grace window to a no-data VOID. Fetched at
+  // most once per match, only when a market in the batch declares the input.
+  const eventFeedCache = new Map<string, EventFeed | null>();
+  const resolveEventFeed = async (result: MatchResult): Promise<EventFeed | null> => {
+    const key = `${result.leagueSlug}|${result.eventId}`;
+    if (!eventFeedCache.has(key)) {
+      const raw = await fetchEspnEventFeed(result.leagueSlug, result.eventId);
+      const derived = raw ? deriveEventFeed(raw.events, raw.teamSideById) : null;
+      eventFeedCache.set(
+        key,
+        feedMatchesScore(derived, result.homeScore, result.awayScore) ? derived : null,
+      );
+    }
+    return eventFeedCache.get(key) ?? null;
+  };
+  /** A copy of the result enriched with goals/halftime when a market needs it. */
+  const withEventFeed = async (
+    result: MatchResult,
+    markets: Array<string | null | undefined>,
+  ): Promise<MatchResult> => {
+    if (!markets.some(marketNeedsEventFeed)) return result;
+    const feed = await resolveEventFeed(result);
+    return feed ? { ...result, goals: feed.goals, halftime: feed.halftime } : result;
+  };
+
   const pass: SettlePass = {
     dailyPicks: 0, valueBets: 0, accumulators: 0, won: 0, lost: 0, void: 0, push: 0,
     stillPending: 0, failed: 0, stuckPending: 0, matches: 0,
@@ -907,12 +1005,20 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
       const result = await resolve(row.eventId, row.leagueSlug, row.match, row.pickDate);
       if (!result || !Array.isArray(row.picks) || row.picks.length === 0) { pass.stillPending++; continue; }
       const stats = await resolveStats(result);
+      const settledResult = await withEventFeed(
+        result,
+        row.picks.map((raw) => {
+          const pick = raw as { name?: string; marketName?: string };
+          return pick.marketName ?? pick.name;
+        }),
+      );
 
       const picks = row.picks.map((raw) => {
         const pick = raw as { name?: string; marketName?: string; selection?: string; outcome?: string };
+        const marketName = pick.marketName ?? pick.name;
         const evaluation = evaluateLegDetailed(
-          { marketName: pick.marketName ?? pick.name, selection: pick.selection },
-          result,
+          { marketName, selection: pick.selection },
+          settledResult,
           stats,
         );
         countMarket(result, evaluation);
@@ -920,7 +1026,32 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
           evaluation.outcome === "won" ? "HIT" :
           evaluation.outcome === "lost" ? "MISS" :
           evaluation.push ? "PUSH" : evaluation.outcome.toUpperCase();
-        return { pick: { ...pick, outcome: stored }, evaluation };
+        // Per-pick provenance: null while pending (kernel contract).
+        const definition = resolveMarketDefinition(
+          { marketName, selection: pick.selection },
+          {
+            homeName: settledResult.homeName,
+            awayName: settledResult.awayName,
+            homeScore: settledResult.homeScore,
+            awayScore: settledResult.awayScore,
+            goals: settledResult.goals,
+            halftime: settledResult.halftime ?? null,
+          },
+        );
+        const settledBy = settledByFor({
+          requiredStats: definition?.requiredStats ?? [],
+          outcome: evaluation.outcome,
+          reason: evaluation.reason,
+          stats,
+          fieldSources: stats?.metadata.fieldSources ?? null,
+          resultSource: settledResult.resultSource,
+          goalsFromFeed: settledResult.goals !== undefined,
+          halftimeFromFeed: settledResult.halftime != null,
+        });
+        return {
+          pick: { ...pick, outcome: stored, ...(settledBy ? { settledBy } : {}) },
+          evaluation,
+        };
       });
       // One log line per match listing every market's status (Part 4).
       logMarkets(
@@ -963,7 +1094,8 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
       const result = await resolve(row.eventId, row.leagueSlug, row.match, row.matchDate);
       if (!result) { pass.stillPending++; continue; }
       const stats = await resolveStats(result);
-      const evaluation = evaluateLegDetailed({ marketName: row.marketName, selection: row.selection }, result, stats);
+      const settledResult = await withEventFeed(result, [row.marketName]);
+      const evaluation = evaluateLegDetailed({ marketName: row.marketName, selection: row.selection }, settledResult, stats);
       countMarket(result, evaluation);
       logMarkets(`${result.homeName} vs ${result.awayName}`, [
         `${(row.marketName ?? "Unknown market").trim()}: ${settlementStatusLabel(evaluation)}`,
@@ -1029,7 +1161,8 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
           continue;
         }
         const stats = await resolveStats(result);
-        const evaluation = evaluateLegDetailed({ marketName: leg.marketName, selection: leg.selection }, result, stats);
+        const legResult = await withEventFeed(result, [leg.marketName]);
+        const evaluation = evaluateLegDetailed({ marketName: leg.marketName, selection: leg.selection }, legResult, stats);
         countMarket(result, evaluation);
         legLabels.push(
           `${(leg.matchLabel ?? `${result.homeName} vs ${result.awayName}`)} · ${(leg.marketName ?? "Unknown market").trim()}: ${settlementStatusLabel(evaluation)}`,
@@ -1113,12 +1246,6 @@ async function settlePendingAcrossAllSources(force = false): Promise<SettlePass>
 const FIRST5_WINDOW_MINUTES = 5;
 
 type First5Family = "goal" | "corner" | "card" | "penalty";
-
-/** One entry of the ESPN summary `details` event timeline. */
-interface EspnTimelineEvent {
-  type?: { text?: string } | null;
-  clock?: { displayValue?: string; value?: number } | null;
-}
 
 /** Which First 5 Minutes family a stored market label belongs to. */
 export function first5FamilyOf(market: string): First5Family | null {
@@ -1261,20 +1388,24 @@ export function resolveFirst5Outcome(
 }
 
 /**
- * ESPN's event timeline (`details` array of the summary endpoint — the same
- * payload fetchEspnBoxscore reads). Returns null for non-ESPN events (their
- * ids are provider-namespaced with a colon) or when no timeline exists.
+ * ESPN's event feed from the summary endpoint — the `details` timeline plus
+ * the header team map (provider team id → home/away) that attributes each
+ * goal to a side. Returns null for non-ESPN events (ids are provider-
+ * namespaced with a colon) or when no summary payload exists.
  */
-async function fetchEspnEventTimeline(
+async function fetchEspnEventFeed(
   leagueSlug: string | null | undefined,
   eventId: string,
-): Promise<EspnTimelineEvent[] | null> {
+): Promise<{ events: EspnTimelineEvent[]; teamSideById: Map<string, "home" | "away"> } | null> {
   if (!leagueSlug || leagueSlug.includes(":") || !eventId || eventId.includes(":")) return null;
 
   const data = await resilientJson<{
     details?: EspnTimelineEvent[];
     header?: {
-      competitions?: Array<{ details?: EspnTimelineEvent[] }>;
+      competitions?: Array<{
+        details?: EspnTimelineEvent[];
+        teams?: Array<{ id?: string | number; homeAway?: string }>;
+      }>;
     };
   }>(
     `https://site.api.espn.com/apis/site/v2/sports/soccer/${leagueSlug}/summary?event=${eventId}`,
@@ -1285,15 +1416,33 @@ async function fetchEspnEventTimeline(
 
   // ESPN puts the event timeline at header.competitions[0].details.
   // Some responses also expose a top-level details array — check both.
-  const nested = data.header?.competitions?.[0]?.details;
+  const competition = data.header?.competitions?.[0];
+  const nested = competition?.details;
   const topLevel = data.details;
   const details = Array.isArray(nested) && nested.length > 0
     ? nested
     : Array.isArray(topLevel) && topLevel.length > 0
       ? topLevel
-      : null;
+      : [];
 
-  return details;
+  const teamSideById = new Map<string, "home" | "away">();
+  for (const team of competition?.teams ?? []) {
+    if (team.id === undefined || team.id === null) continue;
+    if (team.homeAway === "home" || team.homeAway === "away") {
+      teamSideById.set(String(team.id), team.homeAway);
+    }
+  }
+
+  return { events: details, teamSideById };
+}
+
+/** Timeline-only view of the feed (first-5 resolver). Null when empty. */
+async function fetchEspnEventTimeline(
+  leagueSlug: string | null | undefined,
+  eventId: string,
+): Promise<EspnTimelineEvent[] | null> {
+  const feed = await fetchEspnEventFeed(leagueSlug, eventId);
+  return feed && feed.events.length > 0 ? feed.events : null;
 }
 
 interface FeatureSettlePass {

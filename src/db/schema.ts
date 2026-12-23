@@ -180,6 +180,10 @@ export const performanceLog = pgTable("performance_log", {
   pending:         integer("pending").notNull(),
   accuracy:        real("accuracy").notNull(),       // hits / (hits+misses)
   top10Detail:     jsonb("top10_detail").notNull(),  // full top10 with outcomes
+  // Phase-2 provenance rollup: { "<source>": count } over the row's settled
+  // detail picks (settledBy labels) — feeds GET /api/coverage. Null on rows
+  // settled before provenance existed or with no stamped pick.
+  settledByBreakdown: jsonb("settled_by_breakdown"),
   lowConfidence:   boolean("low_confidence").notNull().default(false), // confidence gate flag
   rankingMode:     text("ranking_mode").notNull().default("B"),
   // True only when this exact ranking snapshot was stored before kickoff.
