@@ -171,7 +171,7 @@ afterEach(() => {
 });
 
 describe("runSettlementEngine — every market on a finished match resolves", () => {
-  it("settles the full Top-10 (score + stat + no-data-VOID) in one run", async () => {
+  it("settles the full Top-10 (score + stat + no-data → binary MISS) in one run", async () => {
     const summary = await runSettlementEngine();
 
     // Daily pick row: all four picks resolved → row settled.
@@ -181,18 +181,21 @@ describe("runSettlementEngine — every market on a finished match resolves", ()
     >)[0];
     const pickSettlement = dailyCall[1];
     expect(pickSettlement.hits).toBe(2);   // Match Winner + Total Corners (real stats)
-    expect(pickSettlement.misses).toBe(1); // Total Goals 3 over < 3.5 line
-    expect(pickSettlement.voids).toBe(1);  // Throw-ins: no source has the stat → VOID
-    expect(pickSettlement.pickResults.map((p) => p.outcome)).toEqual(["HIT", "MISS", "HIT", "VOID"]);
+    // Binary mandate: Total Goals 3 over < 3.5 line lost, and the no-data
+    // Throw-ins pick is a MISS (voids is always 0 — no refunds, no VOID).
+    expect(pickSettlement.misses).toBe(2);
+    expect(pickSettlement.voids).toBe(0);
+    expect(pickSettlement.pickResults.map((p) => p.outcome)).toEqual(["HIT", "MISS", "HIT", "MISS"]);
 
-    // Value bets: resolved from stats / voided past grace.
+    // Value bets: resolved from stats; the no-data one is a binary MISS
+    // (stake lost — never a refund).
     const vbCalls = mocks.settleValueBet.mock.calls as unknown as Array<[{ id: number }, { outcome: string; actualReturn: number }]>;
     const settledVb = vbCalls.map((c) => c[1]);
     expect(settledVb).toHaveLength(2);
     expect(settledVb[0].outcome).toBe("won");   // SOT 7 < 8.5
     expect(settledVb[0].actualReturn).toBeCloseTo(19);
-    expect(settledVb[1].outcome).toBe("void");  // goal kicks: no source → stake back
-    expect(settledVb[1].actualReturn).toBe(10);
+    expect(settledVb[1].outcome).toBe("lost");  // goal kicks: no source → MISS
+    expect(settledVb[1].actualReturn).toBe(0);
 
     // Accumulator: both legs resolved from the shared boxscore → won slip.
     expect(mocks.settleAccumulator).toHaveBeenCalledTimes(1);

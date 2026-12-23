@@ -94,9 +94,10 @@ vi.mock("@/app/api/fixtures/core", () => ({
   GET: vi.fn(async () => Response.json({ fixtures: [] })),
 }));
 
-vi.mock("@/lib/httpClient", () => ({
-  resilientJson: mocks.espnJson,
-}));
+vi.mock("@/lib/httpClient", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/httpClient")>();
+  return { ...actual, resilientJson: mocks.espnJson };
+});
 
 const {
   eventMatchesFamily,

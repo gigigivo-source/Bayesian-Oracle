@@ -3,7 +3,7 @@
 // ĞIGI GIVØ — Settlement Coverage dashboard (Phase 2 provenance).
 //
 // Shows exactly which sources decided settled picks:
-//   "87% SportScore, 9% API-Football, 4% VOID no-data".
+//   "87% SportScore, 9% API-Football, 4% no-data MISS".
 // Data comes from GET /api/coverage (performance_log rollups + daily-picks
 // per-pick settledBy labels).
 
@@ -19,13 +19,14 @@ interface CoverageData {
   generatedAt: string;
   total: number;
   bySource: CoverageRow[];
-  noDataVoidPct: number;
+  noDataMissPct: number;
 }
 
 /** One horizontal bar: source name, count, percentage. */
 function SourceBar({ row, max }: { row: CoverageRow; max: number }) {
   const width = max > 0 ? Math.max(2, Math.round((row.count / max) * 100)) : 0;
-  const isVoid = row.source === "void:no-data";
+  // "void:no-data" = pre-mandate key, "no-data" = normalized key.
+  const isVoid = row.source === "no-data" || row.source === "void:no-data";
   return (
     <div className="flex items-center gap-3 py-2">
       <div className="w-44 shrink-0 truncate text-sm" title={row.source}>
@@ -132,7 +133,7 @@ export default function CoveragePage() {
           )}
           <footer className="mt-4 flex justify-between text-sm text-white/60">
             <span>
-              VOID no-data: <strong className="text-amber-300">{data.noDataVoidPct}%</strong>
+              no-data MISS: <strong className="text-amber-300">{data.noDataMissPct}%</strong>
             </span>
             <span>Generated {new Date(data.generatedAt).toLocaleString()}</span>
           </footer>

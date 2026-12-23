@@ -86,16 +86,18 @@ export async function POST(request: Request) {
         const evaluation = matched
           ? evaluateLegDetailed({ marketName: pick.marketName, selection: pick.selection }, matched, null)
           : { outcome: "pending" as const, push: false };
+        // Binary accountability: stored leg grades are strictly HIT/MISS —
+        // a kernel void (line-push or no-data) is a MISS, never a VOID.
         const outcome = evaluation.outcome === "won" ? "HIT"
-          : evaluation.outcome === "lost" ? "MISS"
-            : evaluation.push ? "PUSH"
-              : evaluation.outcome === "void" ? "VOID" : "PENDING";
+          : evaluation.outcome === "lost" || evaluation.outcome === "void" ? "MISS"
+            : "PENDING";
         return { pick, matched, evaluation, outcome };
       });
 
       const decision = settleAccumulatorOutcomes({
         legs: evaluated.map(({ pick, evaluation }) => ({
-          outcome: evaluation.outcome,
+          // Binary: a void/push leg is a losing leg for slip settlement.
+          outcome: evaluation.outcome === "void" ? "lost" : evaluation.outcome,
           odds: storedAccumulatorLegOdds(pick),
           oddsSource: pick.oddsSource,
           bookProvider: pick.bookProvider,

@@ -232,3 +232,31 @@ export function evaluateLeg(
 
 /** Compatibility alias used by older verification code. */
 export const evaluatePick = evaluateLeg;
+
+/**
+ * Binary accountability: every FINAL stored pick grade is HIT or MISS.
+ *
+ * The kernel keeps its internal `won | lost | void | pending` vocabulary —
+ * void carries WHY (line-push vs no-data grace) for logs and provenance —
+ * but every write path maps through here before storing a grade:
+ *
+ *   won               → HIT
+ *   lost              → MISS
+ *   void (push/no-data/determinable) → MISS
+ *   pending           → PENDING (transient only: result not yet in, or inside
+ *                       the stats grace window — every escalation path
+ *                       (grace, 48h watchdog, historical backfill) terminates
+ *                       it as MISS, never VOID)
+ *
+ * Restores the original engine contract (initial commit's `settlePick` /
+ * `evaluateFinishedMatch`, which could only ever emit HIT or MISS) after the
+ * settlement refactors introduced the VOID/PUSH storage vocabulary.
+ */
+export function toBinaryPickLabel(evaluation: {
+  outcome: LegOutcome;
+  push?: boolean;
+}): "HIT" | "MISS" | "PENDING" {
+  if (evaluation.outcome === "won") return "HIT";
+  if (evaluation.outcome === "pending") return "PENDING";
+  return "MISS";
+}

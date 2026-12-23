@@ -42,7 +42,7 @@ describe("settledByFor", () => {
         reason: "no-data",
         stats: null,
       }),
-    ).toBe(PROVENANCE.voidNoData);
+    ).toBe(PROVENANCE.noData);
   });
 
   it("labels push voids by the deciding source, not as no-data", () => {

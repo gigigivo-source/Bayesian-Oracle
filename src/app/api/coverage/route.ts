@@ -6,7 +6,7 @@
 //   · daily_picks.picks — per-pick settledBy inside the JSONB array.
 // Returns the exact breakdown the Visionary asked to see, e.g.
 //   { total: 1000, bySource: [{ source: "SportScore", count: 870, pct: 87 }, …],
-//     noDataVoidPct: 4 }.
+//     noDataMissPct: 4 }.
 
 import { db } from "@/db";
 import { dailyPicks, performanceLog } from "@/db/schema";
@@ -57,11 +57,11 @@ export async function GET(): Promise<Response> {
     .map(([source, count]) => ({ source, count, pct: pct(count) }))
     .sort((a, b) => b.count - a.count);
 
-  const noData = totals["void:no-data"] ?? 0;
+  const noData = (totals["no-data"] ?? 0) + (totals["void:no-data"] ?? 0);
   return Response.json({
     generatedAt: new Date().toISOString(),
     total: stamped,
     bySource,
-    noDataVoidPct: pct(noData),
+    noDataMissPct: pct(noData),
   });
 }

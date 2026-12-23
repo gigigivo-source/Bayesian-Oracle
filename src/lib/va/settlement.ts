@@ -110,9 +110,11 @@ export async function settleVaTickets(): Promise<{ settled: number; win: number;
     if (!allKickoffsPast) continue;
 
     let hasLoss = false;
-    let hasVoid = false;
     let hasPending = false;
-    const legOutcomes: Array<"won" | "lost" | "void" | "pending"> = [];
+    // Binary accountability: every final leg grade is won/lost — an
+    // unverifiable leg (no result past grace, kernel void, missing stat past
+    // grace) is a LOSS, never a void/refund.
+    const legOutcomes: Array<"won" | "lost" | "pending"> = [];
 
     for (const leg of legs) {
       try {
@@ -122,8 +124,8 @@ export async function settleVaTickets(): Promise<{ settled: number; win: number;
           // No result yet
           const kickoffForGrace = { date: leg.kickoff.slice(0, 10), kickoffAt: leg.kickoff };
           if (statsGraceElapsed(kickoffForGrace)) {
-            legOutcomes.push("void");
-            hasVoid = true;
+            legOutcomes.push("lost");
+            hasLoss = true;
           } else {
             legOutcomes.push("pending");
             hasPending = true;
@@ -155,12 +157,12 @@ export async function settleVaTickets(): Promise<{ settled: number; win: number;
           legOutcomes.push("lost");
           hasLoss = true;
         } else if (evalRes.outcome === "void") {
-          legOutcomes.push("void");
-          hasVoid = true;
+          legOutcomes.push("lost");
+          hasLoss = true;
         } else {
           if (statsGraceElapsed(result)) {
-            legOutcomes.push("void");
-            hasVoid = true;
+            legOutcomes.push("lost");
+            hasLoss = true;
           } else {
             legOutcomes.push("pending");
             hasPending = true;
@@ -174,11 +176,7 @@ export async function settleVaTickets(): Promise<{ settled: number; win: number;
 
     if (hasPending) continue;
 
-    const finalStatus: "win" | "loss" | "partial" = hasLoss
-      ? "loss"
-      : hasVoid
-        ? "partial"
-        : "win";
+    const finalStatus: "win" | "loss" | "partial" = hasLoss ? "loss" : "win";
 
     try {
       // A second cron may finish while these provider calls are in flight.
