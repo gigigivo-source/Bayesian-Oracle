@@ -99,6 +99,15 @@ vi.mock("@/lib/httpClient", async (importOriginal) => {
   return { ...actual, resilientJson: mocks.espnJson };
 });
 
+// The zero-coverage diagnostic in settlement/results writes ONE error_log row
+// through @/db whenever a match yields no boxscore stats — stub the
+// monitoring boundary so that write can never consume this harness's queued
+// terminals (same module-boundary rule as the provider stubs above).
+vi.mock("@/lib/monitoring", () => ({
+  captureError: vi.fn(async () => {}),
+  withMonitoring: (_source: unknown, handler: unknown) => handler,
+}));
+
 vi.mock("@/lib/engine/oracle", () => ({
   runOracleWithStandings: mocks.runOracle,
 }));

@@ -13,13 +13,6 @@ import type { PartialTeamStats, SourcePayload, StatField } from "../types";
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 
-export const ESPN_CAPABILITIES: StatField[] = [
-  "goals", "goalsConceded", "cleanSheet",
-  "shots", "shotsOnTarget", "shotsOffTarget", "blockedShots", "corners",
-  "yellowCards", "redCards", "fouls", "offsides", "possession", "passes",
-  "passAccuracy", "saves", "tackles", "clearances", "interceptions",
-];
-
 interface EspnStatistic {
   name?: unknown;
   displayValue?: unknown;
@@ -39,7 +32,19 @@ interface EspnCompetitor {
 
 type EspnNumericStatField = Exclude<keyof PartialTeamStats, "cleanSheet">;
 
-const STAT_FIELDS_BY_NAME: Readonly<Record<string, EspnNumericStatField>> = {
+/**
+ * Normalised ESPN boxscore statistic name → canonical numeric stat field.
+ *
+ * SINGLE SOURCE OF TRUTH for both consumers of ESPN's boxscore:
+ *   · this handler's normaliser (`normaliseEspnSummary`), and
+ *   · the settlement boxscore gap-filler (`settlement/results.ts`), which
+ *     fills whatever the registered 14-source chain left null.
+ * Both sides must resolve names through `espnStatField` so the two maps can
+ * never drift (a capability the handler declares but the gap-filler cannot
+ * read — or vice versa — silently widens the no-data window before the 24h
+ * stats-void grace).
+ */
+export const ESPN_STAT_NAME_FIELDS: Readonly<Record<string, EspnNumericStatField>> = {
   totalshots: "shots",
   shots: "shots",
   shotsontarget: "shotsOnTarget",
@@ -63,6 +68,7 @@ const STAT_FIELDS_BY_NAME: Readonly<Record<string, EspnNumericStatField>> = {
   saves: "saves",
   goalkeepersaves: "saves",
   wontackles: "tackles",
+  tackleswon: "tackles",
   tackles: "tackles",
   clearances: "clearances",
   interceptions: "interceptions",
@@ -71,6 +77,24 @@ const STAT_FIELDS_BY_NAME: Readonly<Record<string, EspnNumericStatField>> = {
 function normalizedKey(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
+
+/** Resolve an ESPN boxscore statistic name (any casing/punctuation) to its canonical field. */
+export function espnStatField(name: string): EspnNumericStatField | undefined {
+  return ESPN_STAT_NAME_FIELDS[normalizedKey(name)];
+}
+
+/** Fields synthesised from the match header score, not from `boxscore.teams[].statistics`. */
+const ESPN_SCORE_DERIVED_FIELDS: readonly StatField[] = ["goals", "goalsConceded", "cleanSheet"];
+
+/**
+ * Declared capabilities = every field the shared stat-name map can fill plus
+ * the score-derived trio. DERIVED (never hand-listed) so `ESPN_CAPABILITIES`
+ * and `ESPN_STAT_NAME_FIELDS` cannot drift apart.
+ */
+export const ESPN_CAPABILITIES: StatField[] = [
+  ...new Set<EspnNumericStatField>(Object.values(ESPN_STAT_NAME_FIELDS)),
+  ...ESPN_SCORE_DERIVED_FIELDS,
+];
 
 /** Accept scalar counts/percentages only; blank and compound display strings stay missing. */
 function statNumber(value: unknown): number | null {
@@ -109,7 +133,7 @@ function statsForTeam(team: EspnTeamBoxscore | null): PartialTeamStats {
   for (const raw of team.statistics) {
     const item = asRecord(raw) as EspnStatistic | null;
     if (!item || typeof item.name !== "string") continue;
-    const field = STAT_FIELDS_BY_NAME[normalizedKey(item.name)];
+    const field = espnStatField(item.name);
     if (!field || out[field] !== undefined) continue;
     const value = statNumber(item.displayValue) ?? statNumber(item.value);
     // Zero is a real observation. Only absent/unparseable values remain missing.

@@ -105,6 +105,25 @@ const REGISTRY_STAT_TO_FIELD: Record<string, StatField> = {
 /** Inputs settled from the event timeline, not from a stats provider. */
 const EVENT_FEED_INPUTS = new Set(["goalEvents", "halfGoals"]);
 
+/**
+ * Fields Visionary-approved onto an explicit thin-provider allowlist
+ * (decision 2026-12-20): they keep the ≥1 floor below but are exempt from
+ * the ≥2 redundancy rule, with the reason recorded here so the exemption
+ * cannot silently outlive its rationale.
+ *
+ * Both fields resolve through API-Football (key-gated) + StatsBomb
+ * (league-gated to the top five — see LEAGUE_COMPETITIONS in statsbomb.ts).
+ * Outside those gates a finished match effectively depends on ONE provider,
+ * and the deliberately-deregistered FBref/TheSportsDB normalizers stay
+ * disabled until a later review re-opens that decision. The settlement-side
+ * mitigations are the forced re-walk + coverage diagnostics in
+ * settlement/results.ts.
+ */
+const THIN_FIELD_ALLOWLIST: Readonly<Record<string, string>> = {
+  goalKicks: "API-Football (key) + StatsBomb (top-five leagues only); ESPN does not report goal kicks — single effective provider elsewhere.",
+  penalties: "API-Football (key) + StatsBomb (top-five leagues only); single effective provider outside the gated leagues.",
+};
+
 describe("Market Registry ↔ provider coverage (no settle-able stat without a source)", () => {
   it("maps every declared registry input to a canonical stat field", () => {
     for (const definition of MARKET_REGISTRY) {
@@ -139,5 +158,45 @@ describe("Market Registry ↔ provider coverage (no settle-able stat without a s
   it("covers both card fields the unified cards definition reads", () => {
     expect(STAT_SOURCES.yellowCards?.length ?? 0).toBeGreaterThan(0);
     expect(STAT_SOURCES.redCards?.length ?? 0).toBeGreaterThan(0);
+  });
+
+  it("has at least two registered providers for every registry stat input (or an allowlist entry)", () => {
+    const violations: string[] = [];
+    for (const definition of MARKET_REGISTRY) {
+      for (const input of definition.requiredStats) {
+        if (EVENT_FEED_INPUTS.has(input)) continue;
+        const field = REGISTRY_STAT_TO_FIELD[input];
+        const providers = field ? STAT_SOURCES[field] ?? [] : [];
+        // Allowlisted thin fields keep a hard ≥1 floor; everything else needs
+        // real redundancy so one provider outage cannot strand a market.
+        const required = input in THIN_FIELD_ALLOWLIST ? 1 : 2;
+        if (providers.length < required) {
+          violations.push(
+            `${definition.id}:${input} → ${providers.length} provider(s) ` +
+            `[${providers.join(", ") || "none"}] (requires ${required})`,
+          );
+        }
+      }
+    }
+    expect(
+      violations,
+      `registry stats below the provider-redundancy floor: ${violations.join("; ")}`,
+    ).toEqual([]);
+  });
+
+  it("keeps every allowlisted thin field a real, mapped registry input with at least one provider", () => {
+    for (const [input, rationale] of Object.entries(THIN_FIELD_ALLOWLIST)) {
+      expect(EVENT_FEED_INPUTS.has(input), `${input} must be a stats input`).toBe(false);
+      const field = REGISTRY_STAT_TO_FIELD[input];
+      expect(field, `${input} must map to a canonical field`).toBeDefined();
+      expect((STAT_SOURCES[field!] ?? []).length, `${input} must keep ≥1 provider`).toBeGreaterThanOrEqual(1);
+      // The exemption must stay documented — no bare entries.
+      expect(rationale.length, `${input} needs its rationale recorded`).toBeGreaterThan(40);
+      // And the field must still be demanded by at least one live market.
+      expect(
+        MARKET_REGISTRY.some((d) => d.requiredStats.some((s) => s === input)),
+        `${input} allowlist entry is stale — no registry entry requires it`,
+      ).toBe(true);
+    }
   });
 });
