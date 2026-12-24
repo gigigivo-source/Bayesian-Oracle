@@ -103,6 +103,15 @@ vi.mock("@/lib/engine", () => ({
   evaluateFinishedMatch: mocks.evaluateFinished,
 }));
 
+// This file keeps the REAL settlement/results (partial mock below), whose
+// zero-coverage diagnostic writes one error_log row through @/db — stub the
+// monitoring boundary so that write can never consume this harness's queued
+// terminals.
+vi.mock("@/lib/monitoring", () => ({
+  captureError: vi.fn(async () => {}),
+  withMonitoring: (_source: unknown, handler: unknown) => handler,
+}));
+
 vi.mock("@/lib/settlement/results", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/settlement/results")>();
   return {

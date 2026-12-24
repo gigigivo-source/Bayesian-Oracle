@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import type { SourceContext } from "./context";
 import type { MatchStatsQuery } from "../types";
-import { ESPN_CAPABILITIES, espnSource, normaliseEspnSummary } from "./espn";
+import {
+  ESPN_CAPABILITIES,
+  ESPN_STAT_NAME_FIELDS,
+  espnSource,
+  espnStatField,
+  normaliseEspnSummary,
+} from "./espn";
 
 const MATCH: MatchStatsQuery = {
   leagueSlug: "eng.1",
@@ -57,6 +63,27 @@ describe("ESPN canonical stats source", () => {
     expect(espnSource.available(MATCH, contextFor({}))).toBe(true);
     expect(espnSource.available({ ...MATCH, eventId: "apif:401879288" }, contextFor({}))).toBe(false);
     expect(espnSource.available({ ...MATCH, state: "pre" }, contextFor({}))).toBe(false);
+  });
+
+  it("derives capabilities from the shared stat-name map so handler and settlement gap-filler cannot drift", () => {
+    // Every field the map can fill is declared as a capability…
+    for (const field of new Set(Object.values(ESPN_STAT_NAME_FIELDS))) {
+      expect(ESPN_CAPABILITIES, `capability missing for mapped field ${field}`).toContain(field);
+    }
+    // …plus the score-derived trio synthesised from the match header.
+    expect(ESPN_CAPABILITIES).toContain("goals");
+    expect(ESPN_CAPABILITIES).toContain("goalsConceded");
+    expect(ESPN_CAPABILITIES).toContain("cleanSheet");
+
+    // The settlement gap-filler resolves names through this same map
+    // (normalised lookup: any casing/punctuation ESPN emits).
+    expect(espnStatField("wonCorners")).toBe("corners");
+    expect(espnStatField("Total Shots")).toBe("shots");
+    expect(espnStatField("possessionPct")).toBe("possession");
+    expect(espnStatField("tacklesWon")).toBe("tackles");
+    // ESPN's boxscore does not carry these — the gap-filler must not pretend.
+    expect(espnStatField("goalKicks")).toBeUndefined();
+    expect(espnStatField("throwIns")).toBeUndefined();
   });
 
   it("preserves observed zeroes, leaves omitted fields absent, and maps score/boxscore by side", () => {

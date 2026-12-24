@@ -37,6 +37,14 @@
 //                             suppresses the network within its 2h TTL),
 //        · partial/negative → 10 minutes, so late-arriving feeds can still
 //                             fill the gaps before the 24h void grace elapses.
+//      A CACHED result still missing settlement-critical fields (corners,
+//      cards, shots, throw-ins …) forces ONE provider-chain re-walk per match
+//      per 10 minutes while inside the 24h grace: the aggregator's 2h cache
+//      otherwise freezes a gap that formed while a provider was rate-limited
+//      long past the point that provider recovered. And every partial or
+//      missing boxscore logs exactly which fields are absent and why each
+//      provider could not fill them:
+//        [Settle][coverage] Arsenal vs Chelsea — missing throwIns, goalKicks; provider skips — API-Football: rate-limited
 //      Every cache miss logs which source provided the boxscore:
 //        [Settle] Arsenal vs Chelsea — boxscore from API-Football (corners 12, cards 3, shots 18).
 
@@ -50,8 +58,10 @@ import {
   STAT_FIELDS, emptyCanonicalMatchStats,
   type CanonicalMatchStats, type StatKey, type TeamStats,
 } from "@/lib/data/types";
+import type { SourceAttempt } from "@/lib/data/aggregator";
+import { espnStatField } from "@/lib/data/sources/espn";
 import { resilientJson } from "@/lib/httpClient";
-import type { MatchResult } from "./evaluate";
+import { statsGraceElapsed, type MatchResult } from "./evaluate";
 import { captureError } from "@/lib/monitoring";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 
@@ -317,13 +327,117 @@ const boxscoreMemo = new Map<string, BoxscoreEntry>();
  */
 const boxscoreInflight = new Map<string, Promise<BoxscoreOutcome>>();
 
+// ─── Settlement-critical stat coverage (forced re-walk + diagnostics) ────────
+
+/**
+ * Canonical stat fields the Market Registry requires beyond the final score —
+ * the exact inputs of every `requiredStats` entry, minus the event-feed
+ * inputs (goalEvents / halfGoals), which settle from the match timeline and
+ * never from a stats provider. A persistent gap in ANY of these fields leaves
+ * at least one stats market unable to verify before the 24h grace elapses.
+ */
+export const SETTLEMENT_CRITICAL_STAT_FIELDS: readonly StatKey[] = [
+  "corners", "yellowCards", "redCards", "shots", "shotsOnTarget", "fouls",
+  "offsides", "saves", "throwIns", "goalKicks", "possession", "penalties",
+  "interceptions", "dribbling", "aerialBattlesWon",
+] as const;
+
+/**
+ * The critical fields still null on either side (all of them when `stats` is
+ * null). This is the completeness contract for the boxscore: a result missing
+ * any of these is "partial", gets the short memo TTL, and — while inside the
+ * grace window — triggers a forced provider re-walk (see `fetchBoxscore`).
+ */
+export function hasSettlementCriticalGaps(stats: CanonicalMatchStats | null): StatKey[] {
+  if (!stats) return [...SETTLEMENT_CRITICAL_STAT_FIELDS];
+  return SETTLEMENT_CRITICAL_STAT_FIELDS.filter(
+    (field) => stats.home[field] === null || stats.away[field] === null,
+  );
+}
+
+/**
+ * Merge a forced re-walk into cached stats WITHOUT overwriting anything the
+ * cache (or the ESPN safety net) already filled: same first-wins, nulls-only
+ * policy the rest of the chain uses. Returns `keep` untouched when the re-walk
+ * contributed nothing new.
+ */
+function fillNullStatFields(keep: CanonicalMatchStats, incoming: CanonicalMatchStats): CanonicalMatchStats {
+  const home = { ...keep.home };
+  const away = { ...keep.away };
+  const homeKeep = home as Record<StatKey, number | null>;
+  const awayKeep = away as Record<StatKey, number | null>;
+  const homeIn = incoming.home as Record<StatKey, number | null>;
+  const awayIn = incoming.away as Record<StatKey, number | null>;
+  const added: StatKey[] = [];
+  for (const field of STAT_FIELDS) {
+    if (homeKeep[field] === null && homeIn[field] !== null) { homeKeep[field] = homeIn[field]; added.push(field); }
+    if (awayKeep[field] === null && awayIn[field] !== null) { awayKeep[field] = awayIn[field]; added.push(field); }
+  }
+  if (added.length === 0) return keep;
+
+  // Extend provenance: union the contributing source lists and carry the
+  // per-field attribution of every field this walk newly supplied.
+  const fieldSources: NonNullable<CanonicalMatchStats["metadata"]["fieldSources"]> = {
+    home: { ...keep.metadata.fieldSources?.home },
+    away: { ...keep.metadata.fieldSources?.away },
+  };
+  const incomingSources = incoming.metadata.fieldSources;
+  if (incomingSources) {
+    for (const field of added) {
+      const homeField = field as keyof typeof incomingSources.home;
+      const awayField = field as keyof typeof incomingSources.away;
+      if (fieldSources.home[homeField] === undefined && incomingSources.home[homeField] !== undefined) {
+        fieldSources.home[homeField] = incomingSources.home[homeField];
+      }
+      if (fieldSources.away[awayField] === undefined && incomingSources.away[awayField] !== undefined) {
+        fieldSources.away[awayField] = incomingSources.away[awayField];
+      }
+    }
+  }
+  const sources = [...new Set([
+    ...(keep.metadata.sources ?? (keep.metadata.source ? [keep.metadata.source] : [])),
+    ...(incoming.metadata.sources ?? (incoming.metadata.source ? [incoming.metadata.source] : [])),
+  ])];
+  return {
+    home,
+    away,
+    metadata: {
+      ...keep.metadata,
+      ...(sources.length > 0 ? { sources } : {}),
+      fieldSources,
+    },
+  };
+}
+
+/**
+ * Forced re-walks are bounded: one per match per 10 minutes, and only while
+ * the match is inside the 24h stats-void grace (after grace no late-arriving
+ * data can change an outcome, so walking again would only burn quota).
+ */
+const FORCE_WALK_BACKOFF_MS = 10 * 60_000;
+const forceWalkAt = new Map<string, number>();
+/** Zero-coverage is reported to error_log once per match, not once per sweep. */
+const zeroCoverageReported = new Set<string>();
+
 /** Drop the settlement caches (tests / forced re-sweeps). */
 export function clearSettlementBoxscoreCache(): void {
   boxscoreMemo.clear();
   boxscoreInflight.clear();
+  forceWalkAt.clear();
+  zeroCoverageReported.clear();
   espnSummaryMemo.clear();
   espnSummaryInflight.clear();
   espnSlugRecoveryMemo.clear();
+}
+
+/**
+ * Test hook: expire the boxscore memo WITHOUT resetting the force-walk
+ * backoff state, so a test can re-enter `fetchBoxscore` while the per-match
+ * backoff clock is still running (precedent: resetOracleStatsServiceForTests).
+ */
+export function clearSettlementBoxscoreMemoForTests(): void {
+  boxscoreMemo.clear();
+  boxscoreInflight.clear();
 }
 
 function boxscoreTotals(stats: CanonicalMatchStats): { corners: number; cards: number; shots: number } {
@@ -611,18 +725,10 @@ async function espnSummarySlugsFor(match: EspnMatchRef): Promise<string[]> {
 
 // ─── ESPN summary fetch + parsing ────────────────────────────────────────────
 
-/** ESPN summary-stat name → canonical per-team stat. */
-const ESPN_STAT_KEYS: Record<string, StatKey> = {
-  totalShots: "shots",
-  shotsOnTarget: "shotsOnTarget",
-  wonCorners: "corners",
-  yellowCards: "yellowCards",
-  redCards: "redCards",
-  foulsCommitted: "fouls",
-  offsides: "offsides",
-  saves: "saves",
-  interceptions: "interceptions",
-};
+// ESPN's boxscore statistic names resolve through the SHARED map exported by
+// the ESPN source handler (`espnStatField`): the handler normaliser and this
+// gap-filler read one map, so a field ESPN reports can never be capability the
+// chain declares while the safety net cannot fill it.
 
 /** A final score read out of an ESPN summary payload. */
 export interface EspnSummaryResult {
@@ -765,7 +871,7 @@ async function fetchEspnBoxscoreStats(
   const parse = (stats: EspnStatEntry[] | undefined): Partial<Record<StatKey, number>> => {
     const partial: Partial<Record<StatKey, number>> = {};
     for (const entry of stats ?? []) {
-      const field = entry?.name ? ESPN_STAT_KEYS[entry.name] : undefined;
+      const field = entry?.name ? espnStatField(entry.name) : undefined;
       if (!field) continue;
       const value = Number.parseFloat(entry?.displayValue ?? "");
       if (Number.isFinite(value)) partial[field] = value;
@@ -813,9 +919,23 @@ async function fetchBoxscore(result: MatchResult, key: string): Promise<Boxscore
   };
 
   let stats: CanonicalMatchStats | null = null;
+  let attempts: readonly SourceAttempt[] = [];
+  let fromCache = false;
   try {
-    stats = peekOracleStats(query)?.stats ??
-      (await fetchOracleStats(query).then((result) => result.stats).catch(() => null));
+    const cached = peekOracleStats(query);
+    if (cached?.stats) {
+      // The aggregator's "complete" gate covers the six canonical lifecycle
+      // metrics only — legacy fields (cards, shots, throw-ins …) can be null
+      // on a cached result. `fromCache` marks that case for the forced
+      // re-walk below instead of trusting the 2h cache blindly.
+      stats = cached.stats;
+      attempts = cached.attempts;
+      fromCache = true;
+    } else {
+      stats = await fetchOracleStats(query)
+        .then((walked) => { attempts = walked.attempts; return walked.stats; })
+        .catch(() => null);
+    }
   } catch {
     stats = null; // fail-soft — a broken aggregator never blocks a settlement run
   }
@@ -847,6 +967,56 @@ async function fetchBoxscore(result: MatchResult, key: string): Promise<Boxscore
     });
   }
 
+  // Fallback-chain hardening: a CACHED result that is still missing
+  // settlement-critical fields after the ESPN safety net means the walk that
+  // produced it ran while a provider was rate-limited/unreachable — and the
+  // 2h aggregator cache would otherwise freeze that gap long past the point
+  // the provider recovered. Force one re-walk of the provider chain, bounded
+  // per match (10-minute backoff) and only inside the 24h grace window
+  // (after grace, late data can no longer change any outcome).
+  if (fromCache && stats && !statsGraceElapsed(result)) {
+    const gaps = hasSettlementCriticalGaps(stats);
+    const lastForce = forceWalkAt.get(key) ?? 0;
+    if (gaps.length > 0 && Date.now() - lastForce >= FORCE_WALK_BACKOFF_MS) {
+      forceWalkAt.set(key, Date.now());
+      try {
+        const refetched = await fetchOracleStats(query, { force: true });
+        if (refetched.attempts.length > 0) attempts = refetched.attempts;
+        if (refetched.stats) stats = fillNullStatFields(stats, refetched.stats);
+      } catch {
+        // fail-soft: keep the partial stats; the next sweep retries.
+      }
+    }
+  }
+
+  // Coverage diagnostics: when any registry-critical field is still missing,
+  // say WHICH fields and WHY each provider could not fill them — the attempts
+  // report already carries per-source reasons (credential-unavailable,
+  // circuit-open, empty-payload, identity-mismatch, not-applicable …).
+  const gaps = stats ? hasSettlementCriticalGaps(stats) : [...SETTLEMENT_CRITICAL_STAT_FIELDS];
+  if (gaps.length > 0) {
+    const skips = attempts
+      .filter((attempt) => attempt.status !== "ok")
+      .map((attempt) => `${attempt.source}: ${attempt.reason ?? attempt.status}`)
+      .join(", ");
+    console.log(
+      `[Settle][coverage] ${label} — missing ${gaps.join(", ")}; ` +
+      (skips
+        ? `provider skips — ${skips}`
+        : "no per-source skip detail recorded (cache hit or aggregator error)"),
+    );
+    if (!stats && !zeroCoverageReported.has(key)) {
+      // Zero providers produced anything at all — persistent enough to be an
+      // operator signal, reported ONCE per match (not once per sweep).
+      zeroCoverageReported.add(key);
+      await captureError(
+        "settlement/results:zeroCoverage",
+        new Error(`no registered source produced boxscore stats for ${label}`),
+        { context: { eventId: result.eventId, leagueSlug: result.leagueSlug, missing: gaps } },
+      );
+    }
+  }
+
   const primarySource = stats?.metadata?.source ?? null;
   const sourceLabel = stats
     ? (espnFilled > 0
@@ -869,7 +1039,13 @@ async function fetchBoxscore(result: MatchResult, key: string): Promise<Boxscore
 
   boxscoreMemo.set(key, {
     outcome,
-    expires: Date.now() + (stats ? BOXSCORE_HIT_TTL_MS : BOXSCORE_MISS_TTL_MS),
+    // Complete boxscores memo for 30 minutes; anything still missing a
+    // settlement-critical field (or absent entirely) retries on the 10-minute
+    // late-data cadence — the same pace as the forced re-walk backoff, so
+    // partial matches keep converging until the grace window closes.
+    expires: Date.now() + (stats && hasSettlementCriticalGaps(stats).length === 0
+      ? BOXSCORE_HIT_TTL_MS
+      : BOXSCORE_MISS_TTL_MS),
   });
   return outcome;
 }
