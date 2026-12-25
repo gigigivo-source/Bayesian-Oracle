@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { BOTTOM_5, CHAOS_DRAW_MAX_XG_GAP, CHAOS_TEAMS, CHAOS_VISITOR_XG_EDGE, MID_DEADLOCK_MAX_XG_GAP, MID_FAVOURITE_BIG_WIN_XG, MID_TABLE, STANDARD_AWAY_DRAW_MAX_XG_GAP, STANDARD_BLOWOUT_GAP, STANDARD_DRAW_XG, TOP4_DERBY_AWAY_TOLERANCE, TOP4_DERBY_MAX_AWAY_EDGE, TOP4_DERBY_MIN_XG_EDGE, TOP_4, blowoutGoals, buildPredictions, calculateScore, generateV2Predictions, getScorelineOutcome, isScoreline, translateTeamName, LEGACY_V4_CONFIG, V4_LIVE_CONFIG, americanToDecimal, applyMarketBlend, MARKET_BLEND_CONFIG, impliedProbabilities, type TeamForm, type XgPair } from "@/lib/v4-predictor";
+import { BOTTOM_5, CHAOS_DRAW_MAX_XG_GAP, CHAOS_TEAMS, CHAOS_VISITOR_XG_EDGE, MID_DEADLOCK_MAX_XG_GAP, MID_FAVOURITE_BIG_WIN_XG, MID_TABLE, STANDARD_AWAY_DRAW_MAX_XG_GAP, STANDARD_BLOWOUT_GAP, STANDARD_DRAW_XG, TOP4_DERBY_AWAY_TOLERANCE, TOP4_DERBY_MAX_AWAY_EDGE, TOP4_DERBY_MIN_XG_EDGE, TOP_4, blowoutGoals, buildPredictions, calculateScore, generateV2Predictions, generateGlobalEvPredictions, globalEvExpectedValue, pickGlobalEv, HistoricalLambdaUnavailableError, getScorelineOutcome, isScoreline, translateTeamName, LEGACY_V4_CONFIG, V4_LIVE_CONFIG, americanToDecimal, applyMarketBlend, MARKET_BLEND_CONFIG, impliedProbabilities, type TeamForm, type XgPair } from "@/lib/v4-predictor";
 import { buildFormTable, createMatchXgResolver } from "@/lib/v4-predictor-server";
+import { dixonColesGrid, dixonColesTau } from "@/lib/data/dixonColes";
 
 describe("V2 team classifications", () => {
   it("exports the exact hardcoded V2 team arrays", () => {
@@ -416,7 +417,7 @@ describe("generateV2Predictions — V2 Strict 3-Snipe System", () => {
     expect(createMatchXgResolver({ history: [] })).toBeNull();
   });
 
-  it("validates scorelines and scores exact (20), outcome (10), and miss (0)", () => {
+  it("validates scorelines, 20/10/0 scoring, and normalized global EV math", () => {
     expect(isScoreline("2-1")).toBe(true);
     expect(isScoreline("10-0")).toBe(true);
     expect(isScoreline("2-")).toBe(false);
@@ -436,11 +437,32 @@ describe("generateV2Predictions — V2 Strict 3-Snipe System", () => {
       "❌ MISS: Wrong Score",
       "❌ MISS: Wrong Outcome",
     ]);
+
+    const grid = dixonColesGrid(1.4, 1.1, -0.1, 10);
+    expect(grid.cells.reduce((sum, cell) => sum + cell.probability, 0)).toBeCloseTo(1, 12);
+    // Crossed one-goal factors: (1,0) uses away λ; (0,1) uses home λ.
+    expect(dixonColesTau(1, 0, 1.4, 1.1, -0.1)).toBeCloseTo(0.89, 12);
+    expect(dixonColesTau(0, 1, 1.4, 1.1, -0.1)).toBeCloseTo(0.86, 12);
+    const outcome = { H: 0, D: 0, A: 0 } as Record<"H" | "D" | "A", number>;
+    for (const cell of grid.cells) {
+      const side = cell.homeGoals > cell.awayGoals ? "H" : cell.homeGoals < cell.awayGoals ? "A" : "D";
+      outcome[side] += cell.probability;
+    }
+    const bestEv = Math.max(...grid.cells.map((cell) => {
+      const side = cell.homeGoals > cell.awayGoals ? "H" : cell.homeGoals < cell.awayGoals ? "A" : "D";
+      return globalEvExpectedValue(cell.probability, outcome[side]);
+    }));
+    const pick = pickGlobalEv(1.4, 1.1);
+    expect(pick?.expectedPoints).toBeCloseTo(bestEv, 12);
+    expect(generateGlobalEvPredictions([{ home: "Arsenal", away: "Chelsea" }], () => [1.4, 1.1]))
+      .toEqual([{ Match: "Arsenal vs Chelsea", Category: "GLOBAL EV", Prediction: pick!.scoreline, Target_Pts: 20 }]);
+    expect(() => generateGlobalEvPredictions([{ home: "Arsenal", away: "Chelsea" }], null))
+      .toThrow(HistoricalLambdaUnavailableError);
   });
 });
 
 describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
-  it("fetches fixtures, passes them directly to generateV2Predictions, and never loads the Engine", async () => {
+  it("fetches fixtures, uses global EV picks, and never loads the Engine", async () => {
     const fixtures = [
       {
         id: "m1",
@@ -530,8 +552,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
           state: "post",
           actual: [2, 1],
           prediction: "2-1",
-          category: "LOCK: Chaos Rule",
-          targetPts: 10,
+          category: "GLOBAL EV",
+          targetPts: 20,
           form: { home: null, away: null },
           market: null,
         },
@@ -540,8 +562,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
           away: { name: "Coventry", logo: null },
           state: "post",
           actual: [2, 0],
-          prediction: "2-0",
-          category: "SNIPE: Home Fortress",
+          prediction: "2-1",
+          category: "GLOBAL EV",
           targetPts: 20,
           form: { home: null, away: null },
           market: null,
@@ -551,8 +573,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
           away: { name: "Fulham", logo: null },
           state: "pre",
           actual: null,
-          prediction: "1-1",
-          category: "SNIPE: Mid-Table Deadlock",
+          prediction: "2-1",
+          category: "GLOBAL EV",
           targetPts: 20,
           form: { home: null, away: null },
           market: null,
@@ -598,7 +620,16 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
     ) => [...predictions]);
     const originalBzooIroKey = process.env.BZOOIRO_KEY;
     const originalTypoKey = process.env.BZZOIRO_KEY;
-    const loadOpenfootballMock = vi.fn().mockResolvedValue({ matches: [], notes: ["mocked"] });
+    const loadOpenfootballMock = vi.fn().mockResolvedValue({
+      matches: [{
+        homeTeam: "Arsenal",
+        awayTeam: "Chelsea",
+        matchDate: "2026-08-01T00:00:00Z",
+        homeGoals: 1,
+        awayGoals: 0,
+      }],
+      notes: [],
+    });
     const fetchMock = vi.fn<typeof fetch>();
     process.env.BZOOIRO_KEY = "test-key";
     delete process.env.BZZOIRO_KEY;
@@ -623,7 +654,7 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
       seasonCodes: vi.fn(() => ["2022-23", "2023-24", "2024-25", "2025-26", "2026-27"]),
     }));
     vi.doMock("@/lib/v4-predictor-server", () => ({
-      createMatchXgResolver: () => null,
+      createMatchXgResolver: () => () => [1.8, 1.4] as XgPair,
       buildFormTable: () => new Map(),
       formResolverFrom: () => () => null,
     }));
@@ -641,6 +672,9 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
       const run = async () => {
         const response = await GET(new Request("http://localhost/api/v4-predictor/auto?week=8"));
         expect(response.status).toBe(200);
+        const body = await response.json();
+        expect(body.fixtures[0].prediction).toBe("2-1");
+        expect(body.fixtures[0].category).toBe("GLOBAL EV");
       };
 
       // The Odds API missed: Bzzoiro wins even though ESPN already has a price.
@@ -651,11 +685,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
         home: { name: "Arsenal FC" },
         away: { name: "Coventry City FC" },
       });
-      expect(applyMarketBlendMock).toHaveBeenLastCalledWith(
-        expect.any(Array),
-        [{ home: 2.1, draw: 3.3, away: 4.2 }],
-        expect.any(Object),
-      );
+      // Prices are informational only; they cannot overwrite the EV pick.
+      expect(applyMarketBlendMock).not.toHaveBeenCalled();
 
       // A complete same-book API line outranks both Bzzoiro and ESPN.
       fetchLeagueRealOddsMock.mockResolvedValue([
@@ -667,22 +698,14 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe route", () => {
       applyMarketBlendMock.mockClear();
       await run();
       expect(priceFromBzzoiroMock).not.toHaveBeenCalled();
-      expect(applyMarketBlendMock).toHaveBeenLastCalledWith(
-        expect.any(Array),
-        [{ home: 1.9, draw: 3.2, away: 4.1 }],
-        expect.any(Object),
-      );
+      expect(applyMarketBlendMock).not.toHaveBeenCalled();
 
       // If both approved API and Bzzoiro lack a price, use ESPN's embedded moneyline.
       fetchLeagueRealOddsMock.mockResolvedValue([]);
       priceFromBzzoiroMock.mockResolvedValue(null);
       applyMarketBlendMock.mockClear();
       await run();
-      expect(applyMarketBlendMock).toHaveBeenLastCalledWith(
-        expect.any(Array),
-        [{ home: 2, draw: 4, away: 5 }],
-        expect.any(Object),
-      );
+      expect(applyMarketBlendMock).not.toHaveBeenCalled();
 
       // Current-season form comes from OpenFootball; the route performs no
       // implicit remote CSV request for Football-Data data.

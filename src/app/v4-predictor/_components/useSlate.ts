@@ -40,7 +40,7 @@ export interface SlateRow {
   state: "pre" | "in" | "post";
   /** Final score, only when the fixture is played. */
   actual: [number, number] | null;
-  /** Points at stake for this pick: 20 for a Snipe, 10 otherwise. */
+  /** Exact-score target: 20 for Snipes/global EV, 10 for legacy locks. */
   targetPts: number;
   /** Non-null when the fixture is flagged for manual review. */
   reviewReason: string | null;
@@ -149,7 +149,7 @@ export function useSlate(week: number | null, onResolvedWeek?: (week: number) =>
             targetPts:
               typeof fx.targetPts === "number" && Number.isFinite(fx.targetPts)
                 ? fx.targetPts
-                : prediction.startsWith("SNIPE") || category.startsWith("SNIPE:")
+                : prediction.startsWith("SNIPE") || category.startsWith("SNIPE:") || category === "GLOBAL EV"
                   ? 20
                   : 10,
             reviewReason: null,

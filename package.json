@@ -23,7 +23,8 @@
     "fetch:historical": "tsx scripts/fetch-historical.ts",
     "backtest:historical:archive": "tsx scripts/backtest-historical-archive.ts",
     "fetch:historical:xg": "tsx scripts/fetchHistoricalXG.ts",
-    "backtest:historical:xg": "tsx scripts/backtest-historical-xg.ts"
+    "backtest:historical:xg": "tsx scripts/backtest-historical-xg.ts",
+    "backtest:v4": "tsx scripts/backtest-v4.ts --require-improvement"
   },
   "dependencies": {
     "@sindicuab/sofascore-api": "^0.1.7",

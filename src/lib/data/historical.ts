@@ -51,6 +51,10 @@ export interface HistoricalMatch {
   leagueSlug: string;
   /** ISO-8601 kickoff. Date-only sources normalise to `YYYY-MM-DDT00:00:00Z`. */
   matchDate: string;
+  /** Source timestamp when one is available; `matchDate` remains the date-only key. */
+  kickoffAt?: string;
+  /** OpenFootball matchday/round number, when supplied by the source. */
+  matchweek?: number;
   homeGoals: number;
   awayGoals: number;
   /** Human-readable competition name when the source supplies one. */
@@ -769,6 +773,7 @@ export async function loadMatchesFromCsvSources(
 interface OpenfootballMatch {
   date?: string;
   time?: string;
+  round?: string;
   team1?: string;
   team2?: string;
   /**
@@ -799,6 +804,28 @@ export function fullTimeScore(score: unknown): [number, number] | null {
   if (Array.isArray(score)) return fromArray(score);
   if (score && typeof score === "object") return fromArray((score as { ft?: unknown }).ft);
   return null;
+}
+
+/** Combine OpenFootball's date and optional UTC time without changing date-only rows. */
+function openfootballKickoff(dateValue: string, timeValue: string | undefined): string | null {
+  const date = parseHistoricalDate(dateValue);
+  if (!date) return null;
+  const time = timeValue?.trim();
+  if (!time) return date;
+  const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(time);
+  if (!match) return date;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  const second = Number(match[3] ?? 0);
+  if (hour > 23 || minute > 59 || second > 59) return date;
+  return `${date.slice(0, 10)}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:${String(second).padStart(2, "0")}Z`;
+}
+
+function openfootballMatchweek(value: string | undefined): number | null {
+  const match = /(\d+)/.exec(value ?? "");
+  if (!match) return null;
+  const week = Number(match[1]);
+  return Number.isInteger(week) && week >= 1 && week <= 38 ? week : null;
 }
 
 /** openfootball/football.json — small per-league/per-season JSON via api.github.com. */
@@ -839,18 +866,22 @@ export async function loadMatchesFromOpenfootball(
       const home = nonEmpty(row.team1);
       const away = nonEmpty(row.team2);
       const matchDate = parseHistoricalDate(nonEmpty(row.date));
-      if (!home || !away || !matchDate) continue;
+      const kickoffAt = openfootballKickoff(nonEmpty(row.date) ?? "", row.time);
+      if (!home || !away || !matchDate || !kickoffAt) continue;
       // Scheduled fixtures carry no score at all and are dropped rather than
       // silently read as 0-0; see `fullTimeScore` for the two result encodings.
       const ft = fullTimeScore(row.score);
       if (!ft) continue;
       const [homeGoals, awayGoals] = ft;
+      const matchweek = openfootballMatchweek(row.round);
       matches.push({
         id: makeMatchId(leagueSlug, home, away, matchDate),
         homeTeam: home,
         awayTeam: away,
         leagueSlug,
         matchDate,
+        ...(kickoffAt !== matchDate ? { kickoffAt } : {}),
+        ...(matchweek !== null ? { matchweek } : {}),
         homeGoals,
         awayGoals,
         competitionName: `${leagueSlug} ${season}`,

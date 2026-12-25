@@ -1,33 +1,78 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GET } from "./route";
+import { settleAutoRouteResults, syncAutoRoutePredictions, type AutoSyncInput } from "@/lib/v4-predictor/autoPersistence";
 
 const queryState = vi.hoisted(() => ({
   rows: [] as Array<Record<string, unknown>>,
   projection: null as Record<string, unknown> | null,
   orderBy: null as unknown,
   limit: null as number | null,
+  inserted: [] as Array<Record<string, unknown>>,
+  updated: [] as Array<Record<string, unknown>>,
+  locks: 0,
 }));
 
-vi.mock("@/db", () => ({
-  db: {
-    select: (projection: Record<string, unknown>) => {
-      queryState.projection = projection;
-      return {
-        from: () => ({
-          orderBy: (orderBy: unknown) => {
-            queryState.orderBy = orderBy;
-            return {
-              limit: async (limit: number) => {
-                queryState.limit = limit;
-                return queryState.rows;
-              },
-            };
-          },
+vi.mock("@/db", () => {
+  const select = (projection?: Record<string, unknown>) => {
+    if (projection) queryState.projection = projection;
+    return {
+      from: () => ({
+        orderBy: (orderBy: unknown) => {
+          queryState.orderBy = orderBy;
+          return {
+            limit: async (limit: number) => {
+              queryState.limit = limit;
+              return queryState.rows;
+            },
+          };
+        },
+        where: () => ({
+          limit: async () => queryState.rows,
         }),
-      };
+      }),
+    };
+  };
+  const insert = () => ({
+    values: (values: Record<string, unknown>) => ({
+      returning: async () => {
+        queryState.inserted.push(values);
+        const row = {
+          id: queryState.rows.length + 1,
+          createdAt: new Date("2026-01-01T00:00:00Z"),
+          ...values,
+        };
+        queryState.rows.push(row);
+        return [{ id: row.id }];
+      },
+    }),
+  });
+  const update = () => ({
+    set: (values: Record<string, unknown>) => ({
+      where: async () => {
+        queryState.updated.push(values);
+        if (queryState.rows[0]) Object.assign(queryState.rows[0], values);
+        return [];
+      },
+    }),
+  });
+  const tx = {
+    execute: async () => {
+      queryState.locks += 1;
+      return [];
     },
-  },
-}));
+    select,
+    insert,
+    update,
+  };
+  return {
+    db: {
+      select,
+      insert,
+      update,
+      transaction: async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx),
+    },
+  };
+});
 
 vi.mock("@/db/schema", () => ({
   v4Predictions: {
@@ -43,18 +88,23 @@ vi.mock("@/db/schema", () => ({
 
 vi.mock("drizzle-orm", () => ({
   desc: (column: unknown) => ({ direction: "desc", column }),
+  eq: (left: unknown, right: unknown) => ({ left, right }),
+  sql: (strings: TemplateStringsArray, ...values: unknown[]) => ({ strings, values }),
 }));
 
-describe("GET /api/v4-predictor history", () => {
+describe("V4 prediction persistence API", () => {
   beforeEach(() => {
     queryState.rows = [];
     queryState.projection = null;
     queryState.orderBy = null;
     queryState.limit = null;
+    queryState.inserted = [];
+    queryState.updated = [];
+    queryState.locks = 0;
   });
 
-  it("returns a newest-first, 50-row metadata projection without JSONB fields", async () => {
-    const createdAt = new Date("2026-12-05T12:00:00.000Z");
+  it("returns history and persists/settles only server-generated auto snapshots", async () => {
+    const createdAt = new Date("2026-12-05T12:00:00Z");
     queryState.rows = [{ id: 7, matchweek: "MW 15", totalScore: 22, createdAt }];
 
     const response = await GET();
@@ -77,5 +127,63 @@ describe("GET /api/v4-predictor history", () => {
     expect(Object.keys(queryState.projection ?? {})).not.toContain("fixtures");
     expect(queryState.orderBy).toEqual({ direction: "desc", column: "createdAt" });
     expect(queryState.limit).toBe(50);
+
+    const originalDatabaseUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = "postgresql://offline-test";
+    try {
+      queryState.rows = [];
+      const prediction = {
+        Match: "Arsenal vs Chelsea",
+        Category: "GLOBAL EV",
+        Prediction: "2-1",
+        Target_Pts: 20,
+      };
+      const input: AutoSyncInput = {
+        week: 1,
+        fixtures: [{
+          home: "Arsenal",
+          away: "Chelsea",
+          kickoffAt: "2026-02-01T15:00:00Z",
+          state: "pre",
+        }],
+        predictions: [prediction],
+        actuals: [null],
+        now: new Date("2026-01-01T00:00:00Z"),
+      };
+
+      const saved = await syncAutoRoutePredictions(input);
+      expect(saved).toMatchObject({ status: "persisted", id: 1 });
+      expect(queryState.inserted).toHaveLength(1);
+      expect(queryState.inserted[0]).toMatchObject({
+        matchweek: "2025-26:MW1",
+        actuals: null,
+        totalScore: null,
+        predictions: [prediction],
+      });
+      expect(queryState.inserted[0].fixtures).toEqual([{
+        home: "Arsenal",
+        away: "Chelsea",
+        kickoffAt: "2026-02-01T15:00:00.000Z",
+      }]);
+
+      const repeated = await syncAutoRoutePredictions(input);
+      expect(repeated).toMatchObject({ status: "existing", id: 1 });
+      expect(queryState.inserted).toHaveLength(1);
+
+      const settled = await settleAutoRouteResults({
+        week: input.week,
+        fixtures: [{ ...input.fixtures[0], state: "post" }],
+        actuals: [[2, 1]],
+        now: input.now,
+      });
+      expect(settled).toMatchObject({ status: "settled", id: 1, totalScore: 20 });
+      expect(queryState.rows[0].predictions).toEqual([prediction]);
+      expect(queryState.rows[0].actuals).toEqual([[2, 1]]);
+      expect(queryState.rows[0].totalScore).toBe(20);
+      expect(queryState.locks).toBe(3);
+    } finally {
+      if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = originalDatabaseUrl;
+    }
   });
 });

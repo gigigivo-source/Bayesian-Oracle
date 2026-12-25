@@ -2,8 +2,8 @@
  * Design tokens for both competition views.
  *
  * Colour encodes *score*, not decoration:
- *   SNIPE  20 pts — gold. The only pick that pays double.
- *   LOCK   10 pts — cyan. Confident, quiet, scannable in a column.
+ *   SNIPE / GLOBAL EV  20-point exact-score target — gold.
+ *   LOCK   10-point target — cyan. Confident, quiet, scannable in a column.
  *   REVIEW       — orange-red. A question for the human, not an error.
  *
  * Every state also carries a text label, so the hierarchy survives greyscale,
@@ -68,8 +68,9 @@ export interface TierDecision {
  */
 export function tierFor(category: string, reviewReason?: string | null): TierDecision {
   const isSnipe = category.startsWith("SNIPE:");
-  const pts = isSnipe ? 20 : 10;
-  const label = category.replace(/^(LOCK|SNIPE):\s*/, "");
+  const isGlobalEv = category === "GLOBAL EV";
+  const pts = isSnipe || isGlobalEv ? 20 : 10;
+  const label = isGlobalEv ? "Global EV" : category.replace(/^(LOCK|SNIPE):\s*/, "");
   if (reviewReason) return { tier: "review", pts, label };
-  return { tier: isSnipe ? "snipe" : "lock", pts, label };
+  return { tier: isSnipe || isGlobalEv ? "snipe" : "lock", pts, label };
 }

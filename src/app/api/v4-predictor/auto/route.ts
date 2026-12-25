@@ -9,13 +9,13 @@ import {
 } from "@/lib/data/historical";
 import {
   americanToDecimal,
-  applyMarketBlend,
-  generateV2Predictions,
+  generateGlobalEvPredictions,
+  HistoricalLambdaUnavailableError,
   translateTeamName,
   MARKET_BLEND_CONFIG,
-  V4_LIVE_CONFIG,
   type MatchOdds,
   type MatchXgResolver,
+  type Prediction,
 } from "@/lib/v4-predictor";
 import {
   buildFormTable,
@@ -32,6 +32,7 @@ import {
 } from "@/lib/v4-predictor-sources";
 import { NextResponse } from "next/server";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
+import { settleAutoRouteResults, syncAutoRoutePredictions } from "@/lib/v4-predictor/autoPersistence";
 
 export const dynamic = "force-dynamic";
 
@@ -56,6 +57,15 @@ function parseWeekParam(raw: string | null): number | null {
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 38) return NaN;
   return parsed;
+}
+
+/** Only a provider post state with two valid scores is a verified result. */
+function postActual(fx: espn.FixtureLite): [number, number] | null {
+  const homeScore = parseNonNegativeIntegerScore(fx.home.score);
+  const awayScore = parseNonNegativeIntegerScore(fx.away.score);
+  return fx.state === "post" && homeScore !== null && awayScore !== null
+    ? [homeScore, awayScore]
+    : null;
 }
 
 const SEASONS_BACK = 4;
@@ -85,8 +95,8 @@ async function loadOpenfootballSeason(season: string): Promise<HistoricalMatch[]
 
 /**
  * Engine xG for the slate: the Maher-style attack/defence model rebuilt from
- * completed matches before the first kickoff. Missing history degrades the
- * xG-aware Locks back to their flat V2 lines — never to fabricated odds.
+ * completed matches before the first kickoff. Production global EV fails closed
+ * when this resolver is unavailable; it never substitutes flat V2 picks.
  */
 async function buildMatchXgResolver(cutoffIso: string): Promise<MatchXgResolver | null> {
   const built = await buildSlateContext(cutoffIso);
@@ -132,8 +142,8 @@ async function buildSlateContext(cutoffIso: string): Promise<SlateContext | null
   // because form is per-side and needs far less data than the λ model.
   const form = formResolverFrom(buildFormTable({ history, window: FORM_WINDOW_MATCHES }));
 
-  // If a prior season is missing, fall back to the flat V2 xG path (as before)
-  // rather than fitting λ to an incomplete window.
+  // If a prior season is missing, do not fit λ to an incomplete window. The
+  // global-EV caller will surface xg_unavailable instead of restoring tier picks.
   if (priorHistory.some((matches) => matches.length === 0)) return { xg: null, form };
 
   const xg = createMatchXgResolver({
@@ -302,38 +312,50 @@ export async function GET(request: Request) {
       away: translateTeamName(fx.away.name),
     }));
     const context = sorted.length ? await buildSlateContext(sorted[0].date) : null;
-    const enginePredictions = generateV2Predictions(
-      v2Fixtures,
-      context?.xg ?? null,
-      V4_LIVE_CONFIG,
-      context?.form ?? null,
-    );
-    // Market overlay — gated on MARKET_BLEND_CONFIG.enabled.
-    //
-    // Measured: the blend is worth +810 points across four held-out seasons but
-    // -230 on 2026-27, the season the competition is scored on, so it ships
-    // OFF. The gate is deliberate rather than a bare `enabled: false` because
-    // the odds lookup is a network call: skipping it entirely keeps a disabled
-    // blend free at runtime instead of paying for prices nothing reads.
-    //
-    // Re-enabling is one flag in `MARKET_BLEND_CONFIG` — the plumbing below is
-    // live and covered by tests, not dead code waiting to rot.
-    let v2Predictions = enginePredictions;
+    // Production is the normalized global-EV model, not the legacy tier tree.
+    // If historical λ cannot be built, fail closed rather than silently
+    // restoring the old picks (which would make the leaderboard unauditable).
+    let predictions: Prediction[];
+    try {
+      predictions = generateGlobalEvPredictions(
+        v2Fixtures,
+        context?.xg ?? null,
+      );
+    } catch (error) {
+      if (error instanceof HistoricalLambdaUnavailableError) {
+        // A saved forecast is still scoreable even if a later λ rebuild is
+        // unavailable. Settle from provider results, never from a tier fallback.
+        await settleAutoRouteResults({
+          week,
+          fixtures: sorted.map((fx, index) => ({
+            home: v2Fixtures[index].home,
+            away: v2Fixtures[index].away,
+            kickoffAt: fx.date,
+            state: fx.state,
+          })),
+          actuals: sorted.map(postActual),
+          now: new Date(),
+        });
+        return NextResponse.json(
+          { error: "xg_unavailable", message: error.message },
+          { status: 503 },
+        );
+      }
+      throw error;
+    }
+
+    // Market prices are informational only on this route. In particular, an
+    // enabled legacy blend must never overwrite the global-EV choice.
+    let slateOdds: (MatchOdds | null)[] = sorted.map(() => null);
     if (MARKET_BLEND_CONFIG.enabled) {
-      const slateOdds = await resolveSlateOdds(sorted, v2Fixtures);
-      v2Predictions = applyMarketBlend(enginePredictions, slateOdds, MARKET_BLEND_CONFIG);
+      slateOdds = await resolveSlateOdds(sorted, v2Fixtures);
     }
 
     const result = sorted.map((fx, index) => {
       const { home: homeName, away: awayName } = v2Fixtures[index];
-      const pick = v2Predictions[index];
+      const pick = predictions[index];
 
-      const homeScore = parseNonNegativeIntegerScore(fx.home.score);
-      const awayScore = parseNonNegativeIntegerScore(fx.away.score);
-      const actual =
-        fx.state === "post" && homeScore !== null && awayScore !== null
-          ? [homeScore, awayScore]
-          : null;
+      const actual = postActual(fx);
 
       // Per-side form. The resolvers are already built above for the engine, so
       // exposing them costs nothing and lets the UI show the evidence behind a
@@ -362,16 +384,34 @@ export async function GET(request: Request) {
         category: pick.Category,
         targetPts: pick.Target_Pts,
         form: { home: formOf(homeName), away: formOf(awayName) },
-        // The market overlay is gated off (`MARKET_BLEND_CONFIG.enabled`), so no
-        // prices are fetched and there is genuinely nothing to show. Reported
-        // explicitly as null-with-reason rather than omitted, so the UI can
-        // state why the column is empty instead of silently dropping it.
-        market: null,
+        // Prices are display-only here; they never replace the EV pick.
+        market: slateOdds[index] ?? null,
       };
+    });
+
+    // The route is the trusted writer: only server-generated predictions and
+    // provider-verified post-match scores are passed to this synchronizer.
+    await syncAutoRoutePredictions({
+      week,
+      fixtures: sorted.map((fx, index) => ({
+        home: v2Fixtures[index].home,
+        away: v2Fixtures[index].away,
+        kickoffAt: fx.date,
+        state: fx.state,
+      })),
+      predictions,
+      actuals: result.map((row) => row.actual),
+      now: new Date(),
     });
 
     return NextResponse.json({ week, fixtures: result });
   } catch (error) {
+    if (error instanceof HistoricalLambdaUnavailableError) {
+      return NextResponse.json(
+        { error: "xg_unavailable", message: error.message },
+        { status: 503 },
+      );
+    }
     console.error("V4 auto predictor failed", error);
     return NextResponse.json({ error: "Failed to fetch" }, { status: 500 });
   }

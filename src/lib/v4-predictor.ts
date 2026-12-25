@@ -24,7 +24,13 @@
 // `generateV2Predictions` stays synchronous and engine-free; callers hand it an
 // optional `xg` resolver (see `createMatchXgResolver`) when they can build one.
 
-import { dixonColesGrid, DEFAULT_RHO, type DixonColesCell } from "./data/dixonColes";
+import {
+  dixonColesGrid,
+  dixonColesTau,
+  legacyDixonColesTau,
+  DEFAULT_RHO,
+  type DixonColesCell,
+} from "./data/dixonColes";
 
 export const TOP_4 = ["Arsenal", "Liverpool", "Man City", "Brighton"];
 export const MID_TABLE = ["Fulham", "Brentford", "Everton", "Leeds", "Crystal Palace", "Newcastle", "Aston Villa"];
@@ -826,7 +832,12 @@ export function generateV2Predictions(
     // locked winner, otherwise take the Engine's #1 grid cell. Fall back to
     // the flat V2 line when the Engine is unavailable.
     const exact =
-      xg === null ? null : pickCorrectScoreHybrid(xg[0], xg[1], outcome, fallback);
+      xg === null
+        ? null
+        : pickCorrectScoreHybrid(
+            xg[0], xg[1], outcome, fallback,
+            CORRECT_SCORE_MAX_GOALS, DEFAULT_RHO, legacyDixonColesTau,
+          );
 
     return {
       Match: `${home} vs ${away}`,
@@ -865,8 +876,9 @@ export function pickCorrectScore(
   outcome: "H" | "D" | "A",
   maxGoals: number = CORRECT_SCORE_MAX_GOALS,
   rho: number = DEFAULT_RHO,
+  tauFunction: typeof dixonColesTau = dixonColesTau,
 ): string | null {
-  const grid = dixonColesGrid(homeXg, awayXg, rho, maxGoals);
+  const grid = dixonColesGrid(homeXg, awayXg, rho, maxGoals, tauFunction);
   let best: DixonColesCell | null = null;
   for (const cell of grid.cells) {
     const cellOutcome =
@@ -900,8 +912,9 @@ export function pickCorrectScoreHybrid(
   flatScore: string,
   maxGoals: number = CORRECT_SCORE_MAX_GOALS,
   rho: number = DEFAULT_RHO,
+  tauFunction: typeof dixonColesTau = dixonColesTau,
 ): string | null {
-  const grid = dixonColesGrid(homeXg, awayXg, rho, maxGoals);
+  const grid = dixonColesGrid(homeXg, awayXg, rho, maxGoals, tauFunction);
   const eligible: DixonColesCell[] = [];
   for (const cell of grid.cells) {
     const cellOutcome =
@@ -920,6 +933,152 @@ export function pickCorrectScoreHybrid(
   );
   if (flatRank !== -1 && flatRank < 3) return flatScore;
   return `${eligible[0].homeGoals}-${eligible[0].awayGoals}`;
+}
+
+// ─── Global expected-value predictor ─────────────────────────────────────────
+//
+// The legacy rule tree above is retained as the old-model baseline. Production
+// uses this separate generator instead: no tier, snipe budget, or locked
+// outcome participates in the choice. Every cell on the normalized Dixon–Coles
+// grid is valued under the same flat 20/10/0 scoring rule used by
+// `calculateScore`.
+
+export const GLOBAL_EV_CATEGORY = "GLOBAL EV";
+export const GLOBAL_EV_TARGET_PTS = 20;
+export const GLOBAL_EV_MAX_GOALS = 10;
+
+export interface GlobalEvOptions {
+  rho?: number;
+  maxGoals?: number;
+}
+
+export interface GlobalEvPick {
+  scoreline: string;
+  outcome: "H" | "D" | "A";
+  expectedPoints: number;
+  exactProbability: number;
+  /** Inclusive P(outcome), including the exact scoreline itself. */
+  outcomeProbability: number;
+  homeLambda: number;
+  awayLambda: number;
+  rho: number;
+}
+
+/** The 20/10/0 expected value of predicting one exact scoreline. */
+export function globalEvExpectedValue(
+  exactProbability: number,
+  inclusiveOutcomeProbability: number,
+): number {
+  // P_outcome = Q_o - p_s, so 20p_s + 10(Q_o-p_s) = 10Q_o + 10p_s.
+  return 10 * inclusiveOutcomeProbability + 10 * exactProbability;
+}
+
+/** A missing or invalid historical λ is never replaced by a tier-tree pick. */
+export class HistoricalLambdaUnavailableError extends Error {
+  constructor(home: string, away: string) {
+    super(`Historical λ unavailable for ${home} vs ${away}; global EV requires pre-kickoff data.`);
+    this.name = "HistoricalLambdaUnavailableError";
+  }
+}
+
+/**
+ * maximise EV over every valid scoreline on the normalized grid.
+ *
+ * The inclusive outcome probability Q_o is summed from the same grid as p_s.
+ * Ties are resolved deterministically toward fewer total goals and then fewer
+ * home goals; no outcome is locked in advance.
+ */
+export function pickGlobalEv(
+  homeLambda: number,
+  awayLambda: number,
+  rho: number = DEFAULT_RHO,
+  maxGoals: number = GLOBAL_EV_MAX_GOALS,
+): GlobalEvPick | null {
+  if (
+    !Number.isFinite(homeLambda) || !Number.isFinite(awayLambda) ||
+    homeLambda <= 0 || awayLambda <= 0 || !Number.isFinite(rho)
+  ) return null;
+  const grid = dixonColesGrid(homeLambda, awayLambda, rho, maxGoals);
+  if (grid.cells.length === 0) return null;
+
+  const outcomeProbability: Record<"H" | "D" | "A", number> = { H: 0, D: 0, A: 0 };
+  for (const cell of grid.cells) {
+    const outcome = cell.homeGoals > cell.awayGoals ? "H" : cell.homeGoals < cell.awayGoals ? "A" : "D";
+    outcomeProbability[outcome] += cell.probability;
+  }
+
+  let best: GlobalEvPick | null = null;
+  for (const cell of grid.cells) {
+    const outcome = cell.homeGoals > cell.awayGoals ? "H" : cell.homeGoals < cell.awayGoals ? "A" : "D";
+    const expectedPoints = globalEvExpectedValue(
+      cell.probability,
+      outcomeProbability[outcome],
+    );
+    const candidate: GlobalEvPick = {
+      scoreline: `${cell.homeGoals}-${cell.awayGoals}`,
+      outcome,
+      expectedPoints,
+      exactProbability: cell.probability,
+      outcomeProbability: outcomeProbability[outcome],
+      homeLambda,
+      awayLambda,
+      rho,
+    };
+    const totalGoals = cell.homeGoals + cell.awayGoals;
+    const bestParts = best?.scoreline.split("-").map(Number) ?? null;
+    const bestTotalGoals = bestParts
+      ? bestParts[0] + bestParts[1]
+      : Number.POSITIVE_INFINITY;
+    const bestHomeGoals = bestParts?.[0] ?? Number.POSITIVE_INFINITY;
+    if (
+      best === null ||
+      expectedPoints > best.expectedPoints + 1e-12 ||
+      (Math.abs(expectedPoints - best.expectedPoints) <= 1e-12 &&
+        (totalGoals < bestTotalGoals ||
+          (totalGoals === bestTotalGoals && cell.homeGoals < bestHomeGoals)))
+    ) best = candidate;
+  }
+  return best;
+}
+
+/**
+ * Generate production picks with the global EV optimiser.
+ *
+ * `xg` is index-aligned with `fixtures`. A null resolver, a thrown resolver, or
+ * a null/non-finite pair is an explicit error, not a request to run the legacy
+ * rule tree. This fail-closed behavior is important for leaderboard provenance.
+ */
+export function generateGlobalEvPredictions(
+  fixtures: readonly V2FixtureInput[],
+  xg?: MatchXgResolver | null,
+  options: GlobalEvOptions | number = {},
+): Prediction[] {
+  const pairs = fixtures.map(normalizeFixturePair);
+  const resolvedOptions = typeof options === "number" ? { rho: options } : options;
+  const rho = resolvedOptions.rho ?? DEFAULT_RHO;
+  const maxGoals = resolvedOptions.maxGoals ?? GLOBAL_EV_MAX_GOALS;
+  return pairs.map(([home, away], index) => {
+    let pair: XgPair | null = null;
+    if (xg) {
+      try {
+        pair = xg(index, home, away);
+      } catch {
+        pair = null;
+      }
+    }
+    if (
+      !pair || !Number.isFinite(pair[0]) || !Number.isFinite(pair[1]) ||
+      pair[0] <= 0 || pair[1] <= 0
+    ) throw new HistoricalLambdaUnavailableError(home, away);
+    const pick = pickGlobalEv(pair[0], pair[1], rho, maxGoals);
+    if (!pick) throw new HistoricalLambdaUnavailableError(home, away);
+    return {
+      Match: `${home} vs ${away}`,
+      Category: GLOBAL_EV_CATEGORY,
+      Prediction: pick.scoreline,
+      Target_Pts: GLOBAL_EV_TARGET_PTS,
+    };
+  });
 }
 
 export const generatePredictions = generateV2Predictions;
@@ -946,7 +1105,7 @@ export function buildPredictions(fixtures: Fixture[]): Prediction[] {
     const targetPts =
       typeof row.targetPts === "number" && Number.isFinite(row.targetPts) && row.targetPts > 0
         ? row.targetPts
-        : label.startsWith("SNIPE:")
+        : label.startsWith("SNIPE:") || label === GLOBAL_EV_CATEGORY
           ? 20
           : 10;
     return {
