@@ -691,6 +691,31 @@ interface CachedRankings {
   frozenCapturedAt: string | null;
 }
 
+interface StoredVerificationResponse {
+  eventId: string;
+  rankingMode: RankingMode;
+  total: number;
+  hits: number;
+  misses: number;
+  pending: number;
+  unresolved: number;
+  push: number;
+  void: number;
+  accuracy: number;
+  status: "final" | "provisional" | "pending";
+  early: boolean;
+  provisional: boolean;
+  actualResultStatus?: string;
+  picks: Array<{ name: string; selection: string; outcome: string; early: boolean }>;
+}
+
+interface VerificationRequestState {
+  key: string;
+  status: "loading" | "success" | "error";
+  data: StoredVerificationResponse | null;
+  error: string | null;
+}
+
 /** A source lookup can remain pending even when a partial ranking is otherwise usable. */
 function rankingsHavePendingSources(rankings: CachedRankings["rankings"]): boolean {
   return Object.values(rankings).some(({ prediction }) => {
@@ -874,10 +899,75 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
   const multiBookOdds = cached?.multiBookOdds ?? [];
   const valueBets = activePayload?.valueBets ?? [];
   const boxscore = activePayload?.boxscore ?? null;
-  const hasFinalFixtureScore =
-    fixture.state === "post" &&
+  const hasValidFixtureScore =
     parseNonNegativeIntegerScore(fixture.home.score) !== null &&
     parseNonNegativeIntegerScore(fixture.away.score) !== null;
+  const hasFinalFixtureScore = fixture.state === "post" && hasValidFixtureScore;
+  // Early proofs are useful while a match is live too; never infer a score
+  // for a pre-match fixture just to enable the read-only verification view.
+  const hasVerificationScore = (fixture.state === "in" || fixture.state === "post") && hasValidFixtureScore;
+
+  const verificationKey = `${fixture.id}:${selectedMode}`;
+  const [verificationRequest, setVerificationRequest] = useState<VerificationRequestState | null>(null);
+  const verificationAbortRef = useRef<AbortController | null>(null);
+  const currentVerificationRequest = verificationRequest?.key === verificationKey
+    ? verificationRequest
+    : null;
+  const verificationStatus = currentVerificationRequest?.status ?? "idle";
+  const verificationData = currentVerificationRequest?.status === "success"
+    ? currentVerificationRequest.data
+    : null;
+  const verificationError = currentVerificationRequest?.status === "error"
+    ? currentVerificationRequest.error
+    : null;
+  const verificationSummary = verificationData
+    ? `${verificationData.status === "provisional" ? "Provisional — " : verificationData.status === "final" ? "Verified — " : "Stored — "}${verificationData.total} picks: ${verificationData.hits} HIT / ${verificationData.misses} MISS / ${verificationData.unresolved} unresolved`
+    : null;
+
+  const verifyStoredPicks = useCallback(async () => {
+    const key = verificationKey;
+    verificationAbortRef.current?.abort();
+    const controller = new AbortController();
+    verificationAbortRef.current = controller;
+    setVerificationRequest({ key, status: "loading", data: null, error: null });
+    try {
+      const response = await fetch(
+        `/api/match/verification?eventId=${encodeURIComponent(fixture.id)}&rankingMode=${selectedMode}`,
+        { cache: "no-store", credentials: "same-origin", signal: controller.signal },
+      );
+      const payload = await response.json() as StoredVerificationResponse & { error?: string };
+      if (controller.signal.aborted) return;
+      if (!response.ok) {
+        let message = payload.error ?? "Verification failed; settlement may still be running. Retry.";
+        if (response.status === 401 || response.status === 403) {
+          message = "Verification unavailable: operator authentication required.";
+        } else if (response.status === 409) {
+          message = "The verification row changed; reload and retry.";
+        } else if (response.status === 404) {
+          message = payload.error ?? "No stored verification row for this event and mode.";
+        }
+        throw new Error(message);
+      }
+      if (payload.error) throw new Error(payload.error);
+      setVerificationRequest({ key, status: "success", data: payload, error: null });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setVerificationRequest({
+        key,
+        status: "error",
+        data: null,
+        error: error instanceof TypeError
+          ? "Verification unavailable: network request failed. Check your connection and retry."
+          : error instanceof Error
+            ? error.message
+            : "Verification failed; settlement may still be running. Retry.",
+      });
+    }
+  }, [fixture.id, selectedMode, verificationKey]);
+
+  useEffect(() => {
+    return () => verificationAbortRef.current?.abort();
+  }, [fixture.id, selectedMode]);
 
   const families = useMemo(() => (result ? Object.keys(result.familyCounts).sort() : []), [result]);
   const registry: Market[] = useMemo(() => {
@@ -1044,12 +1134,18 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                   Live Match Centre
                 </button>
               )}
-              {hasFinalFixtureScore && (
+              {hasVerificationScore && (
                 <button
-                  onClick={() => scrollToSection("sec-verified")}
-                  className={`${CHIP} ${CHIP_ON_EMERALD} animate-pulse px-3 py-1 text-xs`}
+                  onClick={() => {
+                    scrollToSection("sec-verified");
+                    if (verificationStatus !== "loading") void verifyStoredPicks();
+                  }}
+                  disabled={verificationStatus === "loading"}
+                  className={`${CHIP} ${CHIP_ON_EMERALD} ${verificationStatus === "loading" ? "" : "animate-pulse"} px-3 py-1 text-xs disabled:opacity-60`}
                 >
-                  Post-Match Verification
+                  {verificationStatus === "loading"
+                    ? "Verifying…"
+                    : fixture.state === "in" ? "Live Stored Verification" : "Post-Match Verification"}
                 </button>
               )}
             </div>
@@ -1064,6 +1160,63 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             never differ from the pre-match prediction.
             {cached.frozenCapturedAt ? ` Captured ${formatUtcDateTime(cached.frozenCapturedAt)}.` : ""}
           </div>
+        ) : null}
+
+        {/* Stored verification status — always has a real scroll target. */}
+        {hasVerificationScore ? (
+          <Section
+            id="sec-verified"
+            title="STORED PICK VERIFICATION"
+            subtitle="Read-only counts from the stored pre-match performance projection"
+          >
+            <div
+              data-testid="stored-verification"
+              role="status"
+              aria-live="polite"
+              className="rounded-lg border border-slate-700 bg-slate-900/70 p-4 text-sm"
+            >
+              {verificationStatus === "loading" ? (
+                <p className="font-mono text-amber-200">Checking stored verification…</p>
+              ) : verificationStatus === "error" ? (
+                <div className="space-y-3">
+                  <p className="text-rose-300">{verificationError ?? "Verification failed; retry."}</p>
+                  <button
+                    type="button"
+                    onClick={() => void verifyStoredPicks()}
+                    className={`${OUTLINE_NEUTRAL} px-3 py-1 text-xs`}
+                  >
+                    Retry verification
+                  </button>
+                </div>
+              ) : verificationData && verificationSummary ? (
+                <div className="space-y-2">
+                  <p className="font-mono font-bold text-emerald-300">{verificationSummary}</p>
+                  <p className="text-xs text-slate-300">
+                    {verificationData.hits + verificationData.misses > 0
+                      ? `Accuracy: ${(verificationData.accuracy * 100).toFixed(0)}% across HIT/MISS picks.`
+                      : "No HIT/MISS picks yet; accuracy is not available."}
+                  </p>
+                  {verificationData.status === "provisional" ? (
+                    <p className="text-xs text-amber-200">
+                      Live mathematical proofs are provisional until the final settlement sweep.
+                    </p>
+                  ) : null}
+                  {verificationData.unresolved > 0 ? (
+                    <p className="text-xs text-slate-400">{verificationData.unresolved} pick(s) remain explicitly pending.</p>
+                  ) : null}
+                  {verificationData.push + verificationData.void > 0 ? (
+                    <p className="text-xs text-slate-400">
+                      Refund outcomes: {verificationData.push} PUSH / {verificationData.void} VOID.
+                    </p>
+                  ) : null}
+                </div>
+              ) : (
+                <p className="text-slate-300">
+                  Stored verification has not been checked yet. Select the verification button to load it.
+                </p>
+              )}
+            </div>
+          </Section>
         ) : null}
 
         {loading ? (
@@ -1414,7 +1567,7 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             {/* POST-MATCH TOP 10 VERIFICATION */}
             {hasFinalFixtureScore && result.evaluatedCount && result.evaluatedCount > 0 ? (
               <Section
-                id="sec-verified"
+                id="sec-verified-detail"
                 title="POST-MATCH TOP 10 VERIFICATION"
                 subtitle={`Oracle predictions verified against real ESPN boxscore · Final Score: ${fixture.home.name} ${formatFixtureScore(fixture)} ${fixture.away.name}`}
               >

@@ -48,8 +48,16 @@ async function reportFailure(err: unknown, eventId: string): Promise<void> {
   }
 }
 
-export async function ensureSettled(eventId: string): Promise<EnsureSettledResult> {
-  if (!eventId) return { refreshed: 0, stamped: 0, voided: 0, failed: 0 };
+const globalForEnsureSettled = globalThis as typeof globalThis & {
+  __gigiEnsureSettledInflight?: Map<string, Promise<EnsureSettledResult>>;
+};
+
+/** One scoped run per event across request after() callbacks and the worker. */
+function ensureInflight(): Map<string, Promise<EnsureSettledResult>> {
+  return (globalForEnsureSettled.__gigiEnsureSettledInflight ??= new Map());
+}
+
+async function runEnsureSettled(eventId: string): Promise<EnsureSettledResult> {
   try {
     const { refreshPendingPerformanceRows, backfillStalePerformanceOutcomes, voidAbandonedPendingRows } =
       await import("./core");
@@ -65,6 +73,21 @@ export async function ensureSettled(eventId: string): Promise<EnsureSettledResul
   } catch (err) {
     await reportFailure(err, eventId);
     return { refreshed: 0, stamped: 0, voided: 0, failed: 1 };
+  }
+}
+
+export async function ensureSettled(eventId: string): Promise<EnsureSettledResult> {
+  if (!eventId) return { refreshed: 0, stamped: 0, voided: 0, failed: 0 };
+  const inflight = ensureInflight();
+  const existing = inflight.get(eventId);
+  if (existing) return existing;
+
+  const pending = runEnsureSettled(eventId);
+  inflight.set(eventId, pending);
+  try {
+    return await pending;
+  } finally {
+    if (inflight.get(eventId) === pending) inflight.delete(eventId);
   }
 }
 

@@ -28,7 +28,7 @@
 
 import { db } from "@/db";
 import { dailyPicks, performanceLog, savedSlips, valueBetLog, vaTickets } from "@/db/schema";
-import { and, count, eq, isNull, isNotNull, gt, lte, sql } from "drizzle-orm";
+import { and, count, eq, isNull, isNotNull, gt, lte, or, sql } from "drizzle-orm";
 import { requireCronAuth } from "@/lib/apiAuth";
 import { settleVaTickets } from "@/lib/va/settlement";
 import { runSettlementEngine, settlementStatusLabel } from "@/lib/settlement/engine";
@@ -50,6 +50,7 @@ import {
   type EventFeed,
 } from "@/lib/settlement/eventFeed";
 import { settledByFor } from "@/lib/settlement/provenance";
+import { hasEarlyProof } from "@/lib/settlement/early";
 import { resolveMarketDefinition } from "@/lib/engine/registry";
 import type { CanonicalMatchStats } from "@/lib/data/types";
 import { resilientJson } from "@/lib/httpClient";
@@ -471,6 +472,24 @@ export async function backfillStalePerformanceOutcomes(
   return tallies;
 }
 
+/**
+ * Early proofs can make a row's pending counter reach zero before the final
+ * provider result has supplied provenance. Select only those zero-pending rows
+ * again until every live-proof pick has a final settledBy stamp. The CASE
+ * guard keeps malformed legacy JSON from making jsonb_array_elements fail.
+ */
+const EARLY_PROOF_AWAITING_FINAL = sql`EXISTS (
+  SELECT 1
+  FROM jsonb_array_elements(
+    CASE WHEN jsonb_typeof(${performanceLog.top10Detail}) = 'array'
+      THEN ${performanceLog.top10Detail}
+      ELSE '[]'::jsonb
+    END
+  ) AS early_pick(value)
+  WHERE early_pick.value->'earlyProof'->>'kind' = 'live-score-proof'
+    AND (early_pick.value->>'settledBy' IS NULL OR early_pick.value->>'settledBy' = '')
+)`;
+
 /** Exported for tests — the cron sweeps it through runAllLeagueSettlement(). */
 export async function refreshPendingPerformanceRows(
   force = false,
@@ -489,13 +508,17 @@ export async function refreshPendingPerformanceRows(
   // path (ensureSettled) uses it so a match view or dashboard load settles
   // exactly the rows for that match, with the identical WHERE predicate the
   // full sweep applies. Unscoped calls (the cron sweep) are unchanged.
+  const pendingOrEarlyProof = or(
+    gt(performanceLog.pending, 0),
+    and(eq(performanceLog.pending, 0), isNull(performanceLog.feature), EARLY_PROOF_AWAITING_FINAL),
+  );
   const rows = await db
     .select()
     .from(performanceLog)
     .where(
       scope?.eventId
-        ? and(gt(performanceLog.pending, 0), eq(performanceLog.eventId, scope.eventId))
-        : gt(performanceLog.pending, 0),
+        ? and(pendingOrEarlyProof, eq(performanceLog.eventId, scope.eventId))
+        : pendingOrEarlyProof,
     )
     .limit(SWEEP_LIMIT(force));
   const result: PerformanceRefreshResult = { resolved: 0, voided: 0, win: 0, loss: 0, push: 0, matches: 0 };
@@ -551,10 +574,11 @@ export async function refreshPendingPerformanceRows(
   }
 
   for (const row of rows) {
-    // Feature products use their dedicated resolver and are never ranked A/B/C/D;
-    // the refresh's generic evaluator uses B only to reconstruct market metadata.
-    // Regular ranking rows must carry an explicit known A/B/C/D mode.
-    const rankingMode = row.feature != null ? "B" : toMode(row.rankingMode);
+    // Early-only reconciliation uses stored picks and needs no engine mode.
+    // Feature products and ordinary pending rows retain the existing B fallback
+    // and A–E validation before any Oracle call.
+    const earlyOnly = row.pending === 0;
+    const rankingMode = earlyOnly || row.feature != null ? "B" : toMode(row.rankingMode);
     if (!rankingMode) {
       console.warn(
         `[Settle][refresh] Skipped ${row.matchLabel} (event ${row.eventId}) — ` +
@@ -591,8 +615,12 @@ export async function refreshPendingPerformanceRows(
         );
         continue;
       }
-      const pred = await runOracleWithStandings(fx, { rankingMode });
-      if (!pred) {
+      // Zero-pending rows in this pass are early-proof reconciliation only.
+      // Reuse their stored picks; never regenerate a forecast just to attach
+      // final provenance. Rows with ordinary pending markets keep the existing
+      // engine-backed refresh path.
+      const pred = earlyOnly ? null : await runOracleWithStandings(fx, { rankingMode });
+      if (!earlyOnly && !pred) {
         console.log(
           `[Settle][refresh] Skipped ${row.matchLabel} (event ${row.eventId}) — oracle returned no prediction`,
         );
@@ -656,11 +684,12 @@ export async function refreshPendingPerformanceRows(
         }
       }
       const boxscore = statsToBoxscore(canonicalStats);
-      evaluateFinishedMatch(fx, pred, boxscore);
+      if (pred) evaluateFinishedMatch(fx, pred, boxscore);
 
       // Merge fresh outcomes into the stored detail, keeping original fields.
+      // Early-only reconciliation deliberately has no regenerated prediction.
       const fresh = new Map(
-        pred.top10.map((m) => [`${m.name}|${m.selection}`, m.outcome ?? "PENDING"]),
+        (pred?.top10 ?? []).map((m) => [`${m.name}|${m.selection}`, m.outcome ?? "PENDING"]),
       );
       // Markets the ESPN boxscore key space cannot see (throw-ins, goal
       // kicks, saves …) get a second resolution pass through the settlement
@@ -709,20 +738,53 @@ export async function refreshPendingPerformanceRows(
       };
       const detail = (row.top10Detail as Array<{ name: string; selection: string; outcome?: string; marketId?: string | null; settledBy?: string }>)
         .map((p) => {
-          const previous = p.outcome ?? "PENDING";
+          const previous = typeof p.outcome === "string" ? p.outcome.toUpperCase() : "PENDING";
+          const liveProof = hasEarlyProof(p);
           let outcome = fresh.get(`${p.name}|${p.selection}`) ?? previous ?? "PENDING";
           let evaluation: { outcome: "won" | "lost" | "void" | "pending"; push?: boolean; reason?: "no-data" } | undefined;
-          if (outcome === "PENDING") {
-            evaluation = evaluateLegDetailed(
+          let preserveEarlyWithoutFinalProvenance = false;
+          let finalReconciliation: Record<string, unknown> | undefined;
+          if (outcome === "PENDING" || liveProof) {
+            const nextEvaluation = evaluateLegDetailed(
               { marketId: p.marketId ?? null, marketName: p.name, selection: p.selection },
               matchResult,
               canonicalStats,
             );
-            if (evaluation.outcome === "won") outcome = "HIT";
-            else if (evaluation.outcome === "lost") outcome = "MISS";
-            else if (evaluation.outcome === "void") outcome = evaluation.push ? "PUSH" : "VOID";
-            if (outcome === "PENDING" && graceElapsed) outcome = "VOID";
-            if (outcome === "VOID") voidedHere++;
+            if (liveProof) {
+              // Never erase a proof merely because the final feed is late or
+              // the regenerated forecast no longer contains this stored pick.
+              outcome = previous;
+              const finalOutcome = nextEvaluation.outcome === "won"
+                ? "HIT"
+                : nextEvaluation.outcome === "lost"
+                  ? "MISS"
+                  : nextEvaluation.outcome === "void"
+                    ? nextEvaluation.push ? "PUSH" : "VOID"
+                    : "PENDING";
+              const usableFinal = nextEvaluation.outcome === "won" ||
+                nextEvaluation.outcome === "lost" ||
+                (nextEvaluation.outcome === "void" && nextEvaluation.push === true);
+              if (usableFinal) {
+                evaluation = nextEvaluation;
+                outcome = finalOutcome;
+                if (outcome !== previous) {
+                  finalReconciliation = {
+                    from: previous,
+                    to: outcome,
+                    reason: "verified-final-provider-reconciliation",
+                  };
+                }
+              } else {
+                preserveEarlyWithoutFinalProvenance = true;
+              }
+            } else {
+              evaluation = nextEvaluation;
+              if (evaluation.outcome === "won") outcome = "HIT";
+              else if (evaluation.outcome === "lost") outcome = "MISS";
+              else if (evaluation.outcome === "void") outcome = evaluation.push ? "PUSH" : "VOID";
+              if (outcome === "PENDING" && graceElapsed) outcome = "VOID";
+              if (outcome === "VOID") voidedHere++;
+            }
           }
           if (outcome !== previous) {
             newlyResolved.push(`${p.name}: ${performanceStatusLabel(outcome)}`);
@@ -732,10 +794,16 @@ export async function refreshPendingPerformanceRows(
           }
           const terminal =
             outcome === "HIT" || outcome === "MISS" || outcome === "PUSH" || outcome === "VOID";
-          const settledBy = terminal && (outcome !== previous || p.settledBy === undefined)
+          const settledBy = terminal && !preserveEarlyWithoutFinalProvenance &&
+            (outcome !== previous || p.settledBy === undefined)
             ? stampSettledBy(p, outcome as "HIT" | "MISS" | "PUSH" | "VOID", evaluation)
             : p.settledBy;
-          return { ...p, outcome, ...(settledBy ? { settledBy } : {}) };
+          return {
+            ...p,
+            outcome,
+            ...(finalReconciliation ? { finalReconciliation } : {}),
+            ...(settledBy ? { settledBy } : {}),
+          };
         });
 
       // Row-level rollup for the coverage dashboard (/api/coverage).
@@ -782,13 +850,16 @@ export async function refreshPendingPerformanceRows(
         ...stampOutcome,
       }).where(and(
         eq(performanceLog.id, row.id),
-        gt(performanceLog.pending, 0),
+        // Match the exact selected counter as well as the JSON snapshot. The
+        // early-proof branch permits zero pending only while its proof still
+        // awaits final provenance; ordinary rows retain the pending>0 gate.
+        eq(performanceLog.pending, row.pending),
+        or(gt(performanceLog.pending, 0), EARLY_PROOF_AWAITING_FINAL),
         eq(performanceLog.actualResultStatus, row.actualResultStatus),
         homeScoreSnapshot,
         awayScoreSnapshot,
         // The provider calls above may take minutes. Compare the complete JSON
-        // snapshot as well as pending>0 so a concurrent resolver's detail edits
-        // cannot be overwritten by this stale selection.
+        // snapshot so a concurrent resolver's detail edits cannot be overwritten.
         sql`${performanceLog.top10Detail} = ${JSON.stringify(row.top10Detail)}::jsonb`,
       )).returning({ id: performanceLog.id });
       if (!updated[0]) {

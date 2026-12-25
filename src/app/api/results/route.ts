@@ -1,5 +1,6 @@
 import { fetchScoreboard, type FixtureLite } from "@/lib/espn";
 import { TOP_FEED_SLUGS } from "@/lib/leagues";
+import { observeFinalFixtures } from "@/lib/settlement/proactive";
 
 export const dynamic = "force-dynamic";
 
@@ -19,6 +20,7 @@ export async function GET(req: Request) {
   // ── Single league requested ───────────────────────────────────────────────────
   if (league) {
     const fixtures = await fetchScoreboard(league, dateRange);
+    observeFinalFixtures(fixtures);
     const results = fixtures
       .filter((f) => f.state === "post")
       .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
@@ -37,6 +39,7 @@ export async function GET(req: Request) {
   const slugs = [...new Set([...extraSlugs, ...baseSlugs])];
 
   const all = await Promise.all(slugs.map((s) => fetchScoreboard(s, dateRange)));
+  observeFinalFixtures(all.flat());
 
   const results: FixtureLite[] = all
     .flat()

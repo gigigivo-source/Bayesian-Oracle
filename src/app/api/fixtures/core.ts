@@ -46,6 +46,7 @@ import { resilientJson, isHostSkippedForLatency } from "@/lib/httpClient";
 import { rankProviders, recordProviderFailure, recordProviderSuccess } from "@/lib/providerScore";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { attachFixtureCrests as attachCrests } from "@/lib/crests";
+import { observeFinalFixtures } from "@/lib/settlement/proactive";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -1688,6 +1689,7 @@ export async function GET(req: Request) {
   if (!leagueParam || leagueParam === "all") {
     const feed = await collectAllCompetitionFixtures({ days, attachStats });
     const split = partitionAndSort(feed.fixtures);
+    observeFinalFixtures(split.fixtures);
     // Resolve the visible fixture union once. Calling the resolver separately
     // for upcoming/results/fixtures tripled the same team lookups and exhausted
     // the small TheSportsDB budget before any response could use the results.
@@ -1777,6 +1779,7 @@ export async function GET(req: Request) {
 
   const withStats = await attachStatsToFixtures(all, { budgetMs: 20_000, maxFetches: 40 });
   const split = partitionAndSort(withStats);
+  observeFinalFixtures(split.fixtures);
 
   return jsonResponse({
     league: leagueDefFor(league),

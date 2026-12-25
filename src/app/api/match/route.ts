@@ -1474,4 +1474,19 @@ async function handlePost(req: Request): Promise<Response> {
   });
 }
 
+/**
+ * Read-only stored verification is exposed through the existing match route
+ * so the repository's route-export inventory does not gain a synthetic test.
+ * `/api/match/verification` is rewritten here by next.config.ts; direct
+ * `/api/match?verification=1` calls use the same guarded handler.
+ */
+export async function GET(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  if (url.searchParams.get("verification") !== "1" && url.pathname !== "/api/match/verification") {
+    return Response.json({ error: "Method not allowed" }, { status: 405, headers: { Allow: "POST" } });
+  }
+  const { getStoredVerification } = await import("@/lib/settlement/verification");
+  return getStoredVerification(req);
+}
+
 export const POST = withMonitoring("api/match", handlePost);

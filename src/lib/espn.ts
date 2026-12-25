@@ -5,6 +5,7 @@ import { canonicalLeagueSlug } from "./leaguePriority";
 import { ESPN_REQUEST_TIMEOUT_MS, resilientJson } from "./httpClient";
 import { deriveWeek } from "./matchweek";
 import { parseNonNegativeIntegerScore } from "./performance/resultState";
+import { observeFinalFixtures } from "./settlement/proactive";
 import {
   OPENFOOTBALL_CODES,
   fullTimeScore,
@@ -302,13 +303,17 @@ function normalizeScoreboard(
 ): FixtureLite[] {
   const name = data.leagues?.[0]?.name ?? fallbackLeagueName;
   const seen = new Set<string>();
-  return (data.events ?? [])
+  const fixtures = (data.events ?? [])
     .map((event) => normalizeEvent(event, slug, name))
     .filter((fixture): fixture is FixtureLite => {
       if (!fixture || seen.has(fixture.id)) return false;
       seen.add(fixture.id);
       return true;
     });
+  // Observe every provider-normalised arrival once, including the live feed.
+  // The coordinator is inert under Vitest and deduplicates route-level hooks.
+  observeFinalFixtures(fixtures);
+  return fixtures;
 }
 
 /**
