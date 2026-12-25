@@ -14,6 +14,14 @@ const nextConfig: NextConfig = {
       "./scripts/bypass_qiuxiaoce.py",
     ],
   },
+  async rewrites() {
+    return [
+      {
+        source: "/api/match/verification",
+        destination: "/api/match?verification=1",
+      },
+    ];
+  },
   images: {
     remotePatterns: [
       { protocol: "https", hostname: "a.espncdn.com" },

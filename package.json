@@ -5,6 +5,7 @@
     "dev": "next dev --webpack",
     "build": "next build",
     "start": "next start",
+    "settlement:worker": "tsx scripts/settlement-worker.ts",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

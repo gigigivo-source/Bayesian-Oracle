@@ -10,6 +10,7 @@ import {
   compareHomeFeedFixtures,
 } from "@/lib/homeFeedPriority";
 import { canonicalLeagueSlug } from "@/lib/leaguePriority";
+import { observeFinalFixtures } from "@/lib/settlement/proactive";
 
 export const dynamic = "force-dynamic";
 
@@ -288,6 +289,7 @@ async function buildTopFeed(): Promise<TopPayload> {
     day,
     fixtures: await fetchAllScoreboard(day).catch(() => null),
   })));
+  observeFinalFixtures(dayBoards.flatMap((result) => result.fixtures ?? []));
   const unavailableDays = dayBoards
     .filter((result) => result.fixtures === null)
     .map((result) => result.day);
