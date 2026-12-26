@@ -87,6 +87,24 @@ describe("market-odds — price selection", () => {
     expect(priceForFixture(rows, "Arsenal", "Chelsea", FIXTURE_KICKOFF)).toBeNull();
   });
 
+  it("rejects duplicate selections and wrong-fixture rows instead of overwriting them", () => {
+    const duplicate = line("Arsenal", "Chelsea", "Bet365", 2.1, 3.6, 3.4);
+    duplicate.push({ ...duplicate[0]!, odds: 9.9 });
+    expect(priceForFixture(duplicate, "Arsenal", "Chelsea", FIXTURE_KICKOFF)).toBeNull();
+
+    const wrongFixture = line("Liverpool", "Everton", "Bet365", 2.1, 3.6, 3.4);
+    expect(priceForFixture(wrongFixture, "Arsenal", "Chelsea", FIXTURE_KICKOFF)).toBeNull();
+  });
+
+  it("rejects blank, aggregate, and non-finite bookmaker inputs", () => {
+    for (const bookmaker of ["", "Consensus", "average"]) {
+      expect(priceForFixture(line("Arsenal", "Chelsea", bookmaker, 2.1, 3.6, 3.4), "Arsenal", "Chelsea", FIXTURE_KICKOFF)).toBeNull();
+    }
+    const malformed = line("Arsenal", "Chelsea", "Bet365", 2.1, 3.6, 3.4);
+    malformed[1]!.odds = Number.NaN;
+    expect(priceForFixture(malformed, "Arsenal", "Chelsea", FIXTURE_KICKOFF)).toBeNull();
+  });
+
   it("prefers the book with the shortest overround", () => {
     // Sharp book: 2.15/3.55/3.35 (sum 1.042) vs soft book 2.10/3.60/3.40 (sum 1.048)
     const rows = [

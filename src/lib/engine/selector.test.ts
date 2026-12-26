@@ -17,6 +17,7 @@ import {
 } from "./selector";
 import type { Market } from "./types";
 import type { LambdaSet } from "./lambdas";
+import { poissonCdf, poissonOver } from "./stats";
 import {
   emptyCanonicalMatchStats,
   STAT_FIELDS,
@@ -194,6 +195,30 @@ describe("12-factor balanced weights", () => {
     ]) {
       expect(labels).toContain(expected);
     }
+  });
+});
+
+describe("integer-line Poisson pricing", () => {
+  it("excludes equality mass while preserving half-point tails", () => {
+    const lam = baseLam();
+    const lambda = lam.homeGoals + lam.awayGoals;
+    const integer = scoreMarket(
+      market("Total Goals O/U 2", "goals", "Over 2"), lam, HOME, AWAY,
+    );
+    const halfPoint = scoreMarket(
+      market("Total Goals O/U 2.5", "goals", "Over 2.5"), lam, HOME, AWAY,
+    );
+    const integerUnder = scoreMarket(
+      market("Total Goals O/U 2", "goals", "Under 2"), lam, HOME, AWAY,
+    );
+    const halfPointUnder = scoreMarket(
+      market("Total Goals O/U 2.5", "goals", "Under 2.5"), lam, HOME, AWAY,
+    );
+
+    expect(integer.breakdown.poisson).toBeCloseTo(poissonOver(2, lambda), 10);
+    expect(halfPoint.breakdown.poisson).toBeCloseTo(poissonOver(2.5, lambda), 10);
+    expect(integerUnder.breakdown.poisson).toBeCloseTo(poissonCdf(1, lambda), 10);
+    expect(halfPointUnder.breakdown.poisson).toBeCloseTo(poissonCdf(2, lambda), 10);
   });
 });
 

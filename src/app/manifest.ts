@@ -4,7 +4,7 @@ import type { MetadataRoute } from "next";
  * Web App Manifest — for the whole platform, not one route.
  *
  * `/` is the app hub: a header, the league chips, and the match grid. Every
- * feature (`/v4-predictor`, `/arbitrage`, `/performance`, …) is reached from
+ * feature (`/v8-predictor`, `/arbitrage`, `/performance`, …) is reached from
  * there, so the installed icon opens the platform, and the features are one tap
  * deeper exactly as they are in the browser.
  *
@@ -83,8 +83,8 @@ export default function manifest(): MetadataRoute.Manifest {
       {
         name: "Matchweek Commander",
         short_name: "Predictor",
-        description: "V4 slate for the current matchweek",
-        url: "/v4-predictor",
+        description: "V8 ensemble slate for the current matchweek",
+        url: "/v8-predictor",
       },
       {
         name: "Value Accumulator",

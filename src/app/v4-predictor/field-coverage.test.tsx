@@ -73,6 +73,26 @@ const SLATE = {
   ],
 };
 
+const V8_SLATE = {
+  ...SLATE,
+  engine: "v8",
+  fixtures: SLATE.fixtures.map((row) => ({
+    ...row,
+    category: "V8: NO-CHEAT ENSEMBLE",
+    targetPts: 20,
+    status: "ready",
+    insufficientReason: null,
+    v8: {
+      expectedPoints: 12.5,
+      outcomeProbability: 0.56,
+      exactProbability: 0.2,
+      homeMean: 1.4,
+      awayMean: 0.8,
+      ensembleWeight: 0.5,
+    },
+  })),
+};
+
 let root: Root | null = null;
 
 /**
@@ -95,6 +115,9 @@ function stubFetch(payload: unknown = SLATE) {
       // Only the bare endpoint derives a week; a `?week=` request wants the slate.
       if (url.endsWith("/api/v4-predictor/auto")) {
         return { ok: true, status: 200, json: async () => ({ week: 11 }) } as unknown as Response;
+      }
+      if (url.includes("/api/v8-predictor/auto")) {
+        return { ok: true, status: 200, json: async () => payload === SLATE ? V8_SLATE : payload } as unknown as Response;
       }
       return { ok: true, status: 200, json: async () => payload } as unknown as Response;
     }),
@@ -145,11 +168,15 @@ function assertCommonFields(container: HTMLElement, view: string) {
   expect(body, `${view}: home team`).toContain("Man City");
   expect(body, `${view}: away team`).toContain("Fulham");
 
-  // Category / pick — the decision itself. Both views show the category with
-  // its LOCK:/SNIPE: prefix stripped (the tier badge already carries it).
-  expect(body, `${view}: category`).toContain("Mid-Table Favourite");
+  // Category / pick — the decision itself. Analytics is deliberately V4;
+  // the default commander must be a V8 response, not a relabelled V4 slate.
+  if (view === "commander") {
+    expect(body, `${view}: category`).toContain("V8 Ensemble");
+  } else {
+    expect(body, `${view}: category`).toContain("Mid-Table Favourite");
+    expect(body, `${view}: snipe category`).toContain("Home Fortress");
+  }
   expect(body, `${view}: engine scoreline`).toContain("2-1");
-  expect(body, `${view}: snipe category`).toContain("Home Fortress");
 
   // Status badges: one played, one upcoming. Queried as elements rather than
   // matched in the body text, because adjacent text nodes concatenate and
@@ -252,6 +279,16 @@ describe("Commander view — minimal, but nothing deleted", () => {
     const select = container.querySelector<HTMLSelectElement>('select[aria-label="Select matchweek"]');
     expect(select, "commander: dropdown present").not.toBeNull();
     expect(select!.options.length, "commander: 38 weeks").toBe(38);
+  });
+
+  it("rejects a non-V8 response instead of relabelling another engine's pick", async () => {
+    stubFetch({ ...SLATE, engine: "v4" });
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    expect(text(container)).toContain("V8 engine unavailable");
+    expect(text(container)).not.toContain("2-1");
   });
 
   it("carries form and xG into the override sheet rather than dropping them", async () => {

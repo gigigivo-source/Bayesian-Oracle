@@ -439,6 +439,28 @@ describe("buildRealLambdas — real-input provenance and betting evidence", () =
     }
   });
 
+  it("preserves rolling-average basis and sample counts without treating them as target-match observations", () => {
+    const stats = attributedAdvancedStats();
+    stats.metadata.fieldMeasurementBasis = {
+      home: { xg: "rolling_average", xga: "rolling_average", shots: "rolling_average" },
+      away: { xg: "rolling_average", xga: "rolling_average", shots: "rolling_average" },
+    };
+    stats.metadata.fieldSampleSizes = {
+      home: { xg: 10, xga: 10, shots: 10 },
+      away: { xg: 10, xga: 10, shots: 10 },
+    };
+
+    const { deepStats } = buildRealLambdas(engFixture(), null, undefined, stats);
+
+    expect(deepStats.provenance?.advancedEvidence.qualified).toBe(true);
+    expect(deepStats.provenance?.fields.home.xg?.sampleSize).toBe(10);
+    expect(deepStats.provenance?.fields.home.xg?.note).toContain("rolling average");
+    expect(deepStats.provenance?.fields.home.xga?.basis).toBe("historical_average");
+    expect(deepStats.provenance?.fields.home.xga?.sampleSize).toBe(10);
+    expect(deepStats.provenance?.fields.home.shots?.basis).toBe("historical_average");
+    expect(deepStats.provenance?.fields.home.shots?.sampleSize).toBe(10);
+  });
+
   it("uses attributed canonical shots when cached profile samples lack field lineage", () => {
     const home = statProfile("home-id");
     const away = statProfile("away-id");

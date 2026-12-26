@@ -7,9 +7,13 @@
 // cells:
 //
 //   τ(0,0) = 1 − λ·μ·ρ      (ρ < 0 ⇒ > 1, so 0-0 is *more* likely)
-//   τ(1,0) = 1 + λ·ρ        (ρ < 0 ⇒ < 1, so 1-0 is *less* likely)
-//   τ(0,1) = 1 + μ·ρ        (ρ < 0 ⇒ < 1, so 0-1 is *less* likely)
+//   τ(0,1) = 1 + λ·ρ        (ρ < 0 ⇒ < 1, so 0-1 is *less* likely)
+//   τ(1,0) = 1 + μ·ρ        (ρ < 0 ⇒ < 1, so 1-0 is *less* likely)
 //   τ(1,1) = 1 − ρ          (ρ < 0 ⇒ > 1, so 1-1 is *more* likely)
+//
+// The one-goal terms are deliberately crossed: (0,1) uses the home λ and
+// (1,0) uses the away λ. Using the same-side λ here transposes the correction
+// whenever the two expected-goals rates differ.
 //   τ(x,y) = 1 everywhere else
 //
 // ρ is estimated from the same historical matches as everything else, by
@@ -68,9 +72,33 @@ export function dixonColesTau(
   const clamped = effectiveRho(homeLambda, awayLambda, rho);
   let tau: number;
   if (homeGoals === 0 && awayGoals === 0) tau = 1 - homeLambda * awayLambda * clamped;
+  else if (homeGoals === 0 && awayGoals === 1) tau = 1 + homeLambda * clamped;
+  else if (homeGoals === 1 && awayGoals === 0) tau = 1 + awayLambda * clamped;
+  else tau = 1 - clamped; // 1-1
+  return Math.max(TAU_FLOOR, tau);
+}
+
+/**
+ * The pre-overhaul transposed one-goal assignment, retained only so the legacy
+ * rule-tree baseline can be replayed byte-for-byte. Production must use
+ * `dixonColesTau` above instead.
+ *
+ * @deprecated Legacy baseline replay only.
+ */
+export function legacyDixonColesTau(
+  homeGoals: number,
+  awayGoals: number,
+  homeLambda: number,
+  awayLambda: number,
+  rho: number,
+): number {
+  if (rho === 0 || !isLowScoreCell(homeGoals, awayGoals)) return 1;
+  const clamped = effectiveRho(homeLambda, awayLambda, rho);
+  let tau: number;
+  if (homeGoals === 0 && awayGoals === 0) tau = 1 - homeLambda * awayLambda * clamped;
   else if (homeGoals === 1 && awayGoals === 0) tau = 1 + homeLambda * clamped;
   else if (homeGoals === 0 && awayGoals === 1) tau = 1 + awayLambda * clamped;
-  else tau = 1 - clamped; // 1-1
+  else tau = 1 - clamped;
   return Math.max(TAU_FLOOR, tau);
 }
 
@@ -118,8 +146,10 @@ export interface DixonColesCell {
   /** Independent-Poisson probability, before the correction. */
   poisson: number;
   tau: number;
-  /** Poisson × τ, unnormalised. */
+  /** Normalised probability across the finite grid; callers can use this directly. */
   probability: number;
+  /** Poisson × τ before normalisation, retained for diagnostics and likelihood work. */
+  rawProbability: number;
 }
 
 export interface DixonColesGrid {
@@ -128,9 +158,11 @@ export interface DixonColesGrid {
   awayLambda: number;
   rho: number;
   cells: DixonColesCell[];
-  /** Σ of `probability` across the grid. */
+  /** Σ of the published, normalized `probability` values (normally 1). */
   gridProbability: number;
-  /** Probability mass outside the grid, before renormalisation. */
+  /** Σ of the raw, unnormalised probabilities across the grid. */
+  rawGridProbability: number;
+  /** Raw probability mass outside the finite grid, before renormalisation. */
   tailProbability: number;
 }
 
@@ -143,6 +175,7 @@ export function dixonColesGrid(
   awayLambda: number,
   rho: number,
   maxGoals: number,
+  tauFunction: typeof dixonColesTau = dixonColesTau,
 ): DixonColesGrid {
   const size = Math.max(0, Math.floor(maxGoals));
   const homePmf: number[] = [];
@@ -156,12 +189,24 @@ export function dixonColesGrid(
   let gridProbability = 0;
   for (let homeGoals = 0; homeGoals <= size; homeGoals++) {
     for (let awayGoals = 0; awayGoals <= size; awayGoals++) {
-      const tau = dixonColesTau(homeGoals, awayGoals, homeLambda, awayLambda, rho);
-      const probability = homePmf[homeGoals] * awayPmf[awayGoals] * tau;
-      gridProbability += probability;
-      cells.push({ homeGoals, awayGoals, poisson: homePmf[homeGoals] * awayPmf[awayGoals], tau, probability });
+      const tau = tauFunction(homeGoals, awayGoals, homeLambda, awayLambda, rho);
+      const rawProbability = homePmf[homeGoals] * awayPmf[awayGoals] * tau;
+      gridProbability += rawProbability;
+      cells.push({
+        homeGoals,
+        awayGoals,
+        poisson: homePmf[homeGoals] * awayPmf[awayGoals],
+        tau,
+        probability: 0,
+        rawProbability,
+      });
     }
   }
+
+  // τ changes the total mass slightly. Publish probabilities on one common
+  // scale so outcome sums and exact-score EV use the same distribution.
+  const normaliser = gridProbability > 0 && Number.isFinite(gridProbability) ? gridProbability : 1;
+  for (const cell of cells) cell.probability = cell.rawProbability / normaliser;
 
   return {
     maxGoals: size,
@@ -169,7 +214,8 @@ export function dixonColesGrid(
     awayLambda,
     rho,
     cells,
-    gridProbability,
+    gridProbability: cells.reduce((sum, cell) => sum + cell.probability, 0),
+    rawGridProbability: gridProbability,
     tailProbability: Math.max(0, 1 - gridProbability),
   };
 }
@@ -287,8 +333,8 @@ export function estimateRhoDetailed(
       const safeRho = Math.max(rho, -0.99 / Math.max(lambdaHome, lambdaAway, Number.EPSILON));
 
       const cell00 = Math.max(TAU_FLOOR, 1 - lambdaHome * lambdaAway * safeRho);
-      const cell10 = Math.max(TAU_FLOOR, 1 + lambdaHome * safeRho);
-      const cell01 = Math.max(TAU_FLOOR, 1 + lambdaAway * safeRho);
+      const cell01 = Math.max(TAU_FLOOR, 1 + lambdaHome * safeRho);
+      const cell10 = Math.max(TAU_FLOOR, 1 + lambdaAway * safeRho);
       const cell11 = Math.max(TAU_FLOOR, 1 - safeRho);
 
       const normaliser =

@@ -52,9 +52,9 @@ export const fixtureKey = (home: string, away: string) => `${home}|${away}`;
 
 const KEY = "v4.competition.overrides.v1";
 
-export function useOverrides(week: number) {
+export function useOverrides(week: number, model: "v4" | "v5" | "v6" | "v8" = "v8") {
   const [overrides, setOverrides] = useState<OverrideMap>({});
-  const storageKey = `${KEY}.${week}`;
+  const storageKey = `${model === "v4" ? KEY : `${model}.competition.overrides.v1`}.${week}`;
 
   useEffect(() => {
     const loadOverrides = window.setTimeout(() => {

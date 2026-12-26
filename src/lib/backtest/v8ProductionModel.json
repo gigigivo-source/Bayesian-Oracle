@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "protocolVersion": "v8-no-cheat-1",
+  "selectedRidgeLambda": 10,
+  "trainingData": "non-EPL only",
+  "trainingArchive": "data/historical/phase10/merged-historical-xg.json.gz",
+  "trainingArchiveSha256": "b9e918880b839293b866ac414114b499d279d972b33e95bd3f69755274dad218",
+  "freshEplExamUsedForFit": false,
+  "status": "training_complete_fresh_exam_pending",
+  "productionDeploymentApproved": false,
+  "championQualified": false,
+  "model": {
+    "home": {
+      "coefficients": [
+        0.3744556606530622,
+        0.019530917389224436,
+        0.0029043683790468057,
+        0.04152808296429052,
+        0.04872018128226592,
+        0.023108736763799587,
+        0.011702843731159438,
+        0.014616728284036649,
+        0.011459316785477012,
+        -0.008562900964562331,
+        -0.014551414801388721,
+        0.2675790002233489,
+        -0.08217373741497237,
+        0.005257009081431611
+      ],
+      "size": 6,
+      "ridgeLambda": 10,
+      "iterations": 5,
+      "converged": true,
+      "objective": 4001.979223095272
+    },
+    "away": {
+      "coefficients": [
+        0.19763155648871422,
+        0.03218171645247861,
+        0.024782586882084585,
+        0.04257430805826924,
+        0.05190283528154277,
+        0.02038368858822533,
+        0.05141218072294681,
+        0.017132541150290184,
+        -0.009890410430851643,
+        0.002352799720161945,
+        0.0031420554450471063,
+        -0.022286823775031626,
+        -0.07763878383976075,
+        0.3055188870488105
+      ],
+      "size": 6,
+      "ridgeLambda": 10,
+      "iterations": 5,
+      "converged": true,
+      "objective": 3723.665675439006
+    },
+    "scaler": {
+      "mean": [
+        1.391425486200375,
+        1.4138662578449912,
+        1.4055992438563347,
+        1.3911342155009438,
+        4.942835538752358,
+        1.418368801134215,
+        1.3905354359168245,
+        1.411017013232518,
+        1.381712665406427,
+        4.961716446124761,
+        -0.9509146392442412,
+        -1.4119273819803366,
+        -1.3043669543552563
+      ],
+      "scale": [
+        0.524758784593116,
+        0.47187607148398253,
+        0.4864620239606144,
+        0.3941457937294731,
+        0.9057639710225167,
+        0.5285237165926322,
+        0.471597887945998,
+        0.48641482433124994,
+        0.390562040039944,
+        0.9217484469451315,
+        0.5019399928115226,
+        0.23816505664795126,
+        0.6113328401382182
+      ]
+    },
+    "featureNames": [
+      "home_rolling_xg",
+      "home_rolling_xga",
+      "home_goals_scored",
+      "home_goals_conceded",
+      "home_corners_per_game",
+      "away_rolling_xg",
+      "away_rolling_xga",
+      "away_goals_scored",
+      "away_goals_conceded",
+      "away_corners_per_game",
+      "market_log_home_probability",
+      "market_log_draw_probability",
+      "market_log_away_probability"
+    ],
+    "rho": -0.1,
+    "maxGoals": 10,
+    "trainingFixtures": 2645
+  }
+}

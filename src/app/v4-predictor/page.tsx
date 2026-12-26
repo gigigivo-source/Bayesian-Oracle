@@ -3,17 +3,18 @@ import { CommanderView } from "./_components/CommanderView";
 import { ErrorBoundary } from "@/app/_components/ErrorBoundary";
 
 export const metadata = {
-  title: "V4 Predictor — Matchweek Commander",
+  title: "V8 Ensemble — Matchweek Commander",
 };
 
 /**
- * Paradigm B lives at /v4-predictor.
+ * This is a compatibility URL for the canonical /v8-predictor view. Its active
+ * engine is V8; V4 output is not used as a fallback.
  *
  * The whole view is client-side because it depends on localStorage (overrides)
  * and a live clock (countdown). `Suspense` is required around `useSearchParams`
  * so Next can prerender the shell.
  */
-export default function V4PredictorPage() {
+export default function V8PredictorPage() {
   return (
     <Suspense
       fallback={
@@ -30,7 +31,7 @@ export default function V4PredictorPage() {
       }
     >
       <ErrorBoundary>
-        <CommanderView />
+        <CommanderView model="v8" />
       </ErrorBoundary>
     </Suspense>
   );

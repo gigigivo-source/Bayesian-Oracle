@@ -28,7 +28,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/db", () => ({ db: {}, pool: {} }));
 
-import { runEngineFromReal, runEngineFromRealWithProfiles, type RealEngineInputs } from "./engine";
+import { runEngineFromReal, runEngineFromRealWithProfiles, buildSourceQuality, type RealEngineInputs } from "./engine";
 import { buildRealLambdas } from "./realLambdas";
 import { MarketEngine } from "./markets";
 import { calibrateAgainstBacktest } from "./calibration";
@@ -216,6 +216,25 @@ describe("assemble() — scanner path emits raw probabilities (no backtest calib
     expect(cornersJson(again)).toBe(cornersJson(result));
     expect(again.markets.filter((m) => m.family === "Corners").length)
       .toBe(corners.length);
+  });
+});
+
+describe("buildSourceQuality — provider attribution", () => {
+  it("does not relabel explicitly attributed non-ESPN form as ESPN", () => {
+    const summary = formBackedSummary();
+    summary.homeForm!.source = "historical-csv";
+    summary.awayForm!.source = "historical-csv";
+
+    const quality = buildSourceQuality(summary, null);
+
+    expect(quality.contributingSources).toEqual(["historical-csv"]);
+    expect(quality.contributingSources).not.toContain("ESPN");
+  });
+
+  it("retains ESPN attribution for an ordinary unattributed summary", () => {
+    const quality = buildSourceQuality(formBackedSummary(), null);
+
+    expect(quality.contributingSources).toContain("ESPN");
   });
 });
 

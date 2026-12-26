@@ -1,7 +1,7 @@
 import { AnalyticsView } from "./_components/AnalyticsView";
 
 export const metadata = {
-  title: "V4 Predictor — Pro Analytics",
+  title: "V4 Analytics — historical predictor view",
 };
 
 /**

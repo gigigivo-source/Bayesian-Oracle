@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FixtureLite } from "@/lib/espn";
 import {
   TEAM_NAME_MAP,
-  generateV2Predictions,
+  generateGlobalEvPredictions,
+  pickGlobalEv,
   translateTeamName,
 } from "@/lib/v4-predictor";
 
@@ -16,6 +17,14 @@ const getCurrentMatchweekMock = vi.fn();
 vi.mock("@/lib/espn", () => ({
   fetchScoreboard: (...args: unknown[]) => fetchScoreboardMock(...args),
   getCurrentMatchweek: (...args: unknown[]) => getCurrentMatchweekMock(...args),
+}));
+
+// Keep the route's historical resolver deterministic in these integration
+// tests. The production generator still performs the real grid optimization.
+vi.mock("@/lib/v4-predictor-server", () => ({
+  createMatchXgResolver: () => () => [1.8, 1.4],
+  buildFormTable: () => new Map(),
+  formResolverFrom: () => () => null,
 }));
 
 /**
@@ -42,6 +51,7 @@ vi.mock("next/link", () => ({
 
 /** A fixed instant inside MW11 so week-derivation tests never depend on wall time. */
 const DATE_STUB = "2026-11-24T12:00:00Z";
+const GLOBAL_PICK = pickGlobalEv(1.8, 1.4)!.scoreline;
 
 let root: Root | null = null;
 /** Stubbed global fetch for the route's Engine history loaders (keeps these tests deterministic and off the network). */
@@ -97,14 +107,22 @@ beforeEach(() => {
   getCurrentMatchweekMock.mockReset();
   getCurrentMatchweekMock.mockResolvedValue(11);
 
-  // Deterministic, off-network Engine history: no openfootball seasons and no
-  // CSV results ⇒ the route's xG resolver is null ⇒ the route falls back to
-  // the flat V2 lines, which is what this test file's fixtures assert.
+  // A small non-empty history keeps the route's pre-kickoff resolver available
+  // without any network access. The resolver itself is mocked above.
   routeFetchMock = vi.fn((url: string) => {
     const s = String(url);
     if (s.includes("api.github.com/repos/openfootball/football.json/contents/")) {
       return Promise.resolve(
-        new Response(JSON.stringify({ matches: [] }), {
+        new Response(JSON.stringify({
+          matches: [{
+            round: "Matchday 1",
+            date: "2026-08-01",
+            time: "15:00",
+            team1: "Arsenal FC",
+            team2: "Chelsea FC",
+            score: { ft: [1, 0] },
+          }],
+        }), {
           status: 200,
           headers: { "content-type": "application/json" },
         }),
@@ -113,7 +131,7 @@ beforeEach(() => {
     if (s.includes("E0_2627.csv")) {
       return Promise.resolve(new Response(null, { status: 404 }));
     }
-    return (globalThis as unknown as { fetch: typeof fetch }).fetch(url);
+    return Promise.resolve(new Response(null, { status: 404 }));
   });
   vi.stubGlobal("fetch", routeFetchMock);
 });
@@ -143,8 +161,8 @@ describe("V4 team name translation", () => {
   });
 });
 
-describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
-  it("accepts ?week=X, passes week to fetchScoreboard, translates names, and applies exact V2 rules", async () => {
+describe("GET /api/v4-predictor/auto — global EV production route", () => {
+  it("accepts ?week=X, passes week to fetchScoreboard, translates names, and applies global EV", async () => {
     fetchScoreboardMock.mockResolvedValue([
       makeFixture("other", "2026-11-21T15:00:00Z", "Arsenal FC", "Chelsea FC", "pre", null, null, 11, "https://example.com/arsenal.png", "https://example.com/chelsea.png"),
       makeFixture("m2", "2026-11-08T16:30:00Z", "Tottenham Hotspur FC", "Brighton & Hove Albion FC", "post", "0", "0", 10, "https://example.com/spurs.png", "https://example.com/brighton.png"),
@@ -165,10 +183,9 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
         away: { name: "Hull", logo: "https://example.com/hull.png" },
         state: "post",
         actual: [2, 0],
-        prediction: "2-0",
-        // Hull is a Standard side, so a Top 4 host takes the Lock, not the Snipe.
-        category: "LOCK: Smart Top 4 Home",
-        targetPts: 10,
+        prediction: GLOBAL_PICK,
+        category: "GLOBAL EV",
+        targetPts: 20,
         form: { home: null, away: null },
         market: null,
       },
@@ -177,9 +194,9 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
         away: { name: "Brighton", logo: "https://example.com/brighton.png" },
         state: "post",
         actual: [0, 0],
-        prediction: "1-2",
-        category: "LOCK: Chaos Rule",
-        targetPts: 10,
+        prediction: GLOBAL_PICK,
+        category: "GLOBAL EV",
+        targetPts: 20,
         form: { home: null, away: null },
         market: null,
       },
@@ -188,9 +205,9 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
         away: { name: "Newcastle", logo: null },
         state: "pre",
         actual: null,
-        prediction: "0-1",
-        category: "LOCK: Standard Away",
-        targetPts: 10,
+        prediction: GLOBAL_PICK,
+        category: "GLOBAL EV",
+        targetPts: 20,
         form: { home: null, away: null },
         market: null,
       },
@@ -235,16 +252,16 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
         away: { name: "Man City", logo: "https://example.com/mancity.png" },
         state: "pre",
         actual: null,
-        category: "LOCK: Smart Top 4 Home",
-        prediction: "2-0",
-        targetPts: 10,
+        category: "GLOBAL EV",
+        prediction: GLOBAL_PICK,
+        targetPts: 20,
         form: { home: null, away: null },
         market: null,
       },
     ]);
   });
 
-  it("matches generateV2Predictions exactly across a 10-fixture matchweek slate", async () => {
+  it("matches generateGlobalEvPredictions across a 10-fixture matchweek slate", async () => {
     const names: Array<[string, string]> = [
       ["Arsenal FC", "Chelsea FC"],
       ["Manchester City FC", "Hull City AFC"],
@@ -268,11 +285,12 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
     expect(response.status).toBe(200);
     const body = await response.json();
 
-    const expected = generateV2Predictions(
+    const expected = generateGlobalEvPredictions(
       names.map(([home, away]) => ({
         home: translateTeamName(home),
         away: translateTeamName(away),
       })),
+      () => [1.8, 1.4],
     );
     expect(body.fixtures).toHaveLength(10);
     body.fixtures.forEach((row: { prediction: string; category: string; targetPts: number }, i: number) => {
@@ -281,8 +299,8 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
       expect(row.targetPts).toBe(expected[i].Target_Pts);
     });
     expect(
-      body.fixtures.filter((r: { category: string }) => r.category.startsWith("SNIPE:")),
-    ).toHaveLength(3);
+      body.fixtures.every((r: { category: string }) => r.category === "GLOBAL EV"),
+    ).toBe(true);
   });
 
   it("returns 400 when week parameter is invalid", async () => {
@@ -297,6 +315,13 @@ describe("GET /api/v4-predictor/auto — V2 Strict 3-Snipe System", () => {
     // With no readable schedule and no completed results, the route must refuse
     // to name a week. Previously it returned a hardcoded 11 here, which the UI
     // pinned into the URL and never updated.
+    vi.resetModules();
+    routeFetchMock.mockImplementation(() => Promise.resolve(
+      new Response(JSON.stringify({ matches: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    ));
     fetchScoreboardMock.mockResolvedValue([]);
     const { GET } = await import("@/app/api/v4-predictor/auto/route");
     const response = await GET(new Request("http://localhost:3000/api/v4-predictor/auto"));
@@ -358,6 +383,7 @@ describe("V4PredictorPage — Paradigm B (mobile commander)", () => {
 
     expect(tierFor("SNIPE: Home Fortress")).toMatchObject({ tier: "snipe", pts: 20 });
     expect(tierFor("LOCK: Chaos Rule")).toMatchObject({ tier: "lock", pts: 10 });
+    expect(tierFor("GLOBAL EV")).toMatchObject({ tier: "snipe", pts: 20, label: "Global EV" });
     // A flag wins even on a Snipe: the decision matters more than the points.
     expect(tierFor("SNIPE: Home Fortress", "Palace are 20th")).toMatchObject({
       tier: "review",

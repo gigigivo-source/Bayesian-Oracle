@@ -168,14 +168,16 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
     [weekFromUrl],
   );
 
-  const { rows, resolvedWeek, loading, error, reload } = useSlate(week, onResolvedWeek);
+  // The analytics page is explicitly a V4 historical view; the main commander
+  // defaults to V8 and must not reroute this page.
+  const { rows, resolvedWeek, loading, error, reload } = useSlate(week, onResolvedWeek, "v4");
 
   const selectWeek = useCallback(
     (next: number) => goToWeek(next === currentWeek ? null : next),
     [goToWeek, currentWeek],
   );
   const activeWeek = resolvedWeek ?? week ?? 0;
-  const { overrides, set, clear } = useOverrides(activeWeek);
+  const { overrides, set, clear } = useOverrides(activeWeek, "v4");
   const [editing, setEditing] = useState<string | null>(null);
   const remaining = useCountdown(COMPETITION_CONFIG.deadlineIso);
 
@@ -277,7 +279,7 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
                 </span>
               )}
               <Link
-                href="/v4-predictor"
+                href="/v8-predictor"
                 className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-[11px] font-bold text-slate-300 ring-1 ring-inset ring-white/10 hover:bg-white/[0.10]"
               >
                 Commander view →

@@ -64,6 +64,8 @@ export interface Market {
   family:            string;
   selection:         string;
   hitRate:           number;
+  /** Unrounded MarketEngine probability for EV math; hitRate remains the display value. */
+  rawHitRate?:       number;
   /** Legacy interval fields stay present but are null until empirically estimated. */
   ciLower:           number | null;
   ciUpper:           number | null;

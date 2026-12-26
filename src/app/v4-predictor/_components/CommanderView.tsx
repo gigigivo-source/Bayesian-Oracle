@@ -29,7 +29,7 @@ import { useSlate } from "./useSlate";
 import { Scorecard } from "./Scorecard";
 import { tierFor } from "./tokens";
 
-export function CommanderView() {
+export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "v8" } = {}) {
   const { weekFromUrl, goToWeek } = useWeekNav();
 
   /** Anchor week for "jump back to now" — see `onResolvedWeek` below. */
@@ -51,9 +51,9 @@ export function CommanderView() {
     setCurrentWeek((prev) => (prev === null ? resolved : prev));
   }, []);
 
-  const { rows, resolvedWeek, loading, error, reload } = useSlate(week, onResolvedWeek);
+  const { rows, resolvedWeek, loading, error, reload } = useSlate(week, onResolvedWeek, model);
   const activeWeek = resolvedWeek ?? week ?? 0;
-  const { overrides, set, clear } = useOverrides(activeWeek);
+  const { overrides, set, clear } = useOverrides(activeWeek, model);
 
   /**
    * Selecting the live week clears `?week=` instead of pinning it, so control
@@ -67,17 +67,18 @@ export function CommanderView() {
   const [editing, setEditing] = useState<string | null>(null);
 
   const slate = useMemo(() => {
-    const flagged = REVIEW_FLAGS[activeWeek] ?? {};
+    const flagged = model === "v4" ? REVIEW_FLAGS[activeWeek] ?? {} : {};
     return rows.map((row) => {
       const key = fixtureKey(row.home, row.away);
       return { ...row, key, reviewReason: flagged[key] ?? null };
     });
-  }, [rows, activeWeek]);
+  }, [rows, activeWeek, model]);
 
   const stats = useMemo(() => {
     let total = 0;
     let outstanding = 0;
     for (const row of slate) {
+      if (row.status === "data_insufficient") continue;
       const { pts } = tierFor(row.category, row.reviewReason);
       const changed = overrides[row.key] !== undefined;
       total += pts;
@@ -86,7 +87,7 @@ export function CommanderView() {
     return { total, outstanding };
   }, [slate, overrides]);
 
-  const editingRow = slate.find((r) => r.key === editing) ?? null;
+  const editingRow = slate.find((r) => r.key === editing && r.status !== "data_insufficient") ?? null;
 
   const jumpToReview = () => {
     document.querySelector('[data-tier="review"]')?.scrollIntoView({
@@ -101,6 +102,7 @@ export function CommanderView() {
         week={resolvedWeek}
         reviewsOutstanding={stats.outstanding}
         total={stats.total}
+        model={model}
         nav={
           <WeekNav
             week={activeWeek || null}
@@ -124,7 +126,9 @@ export function CommanderView() {
 
         {!loading && error && (
           <div className="rounded-2xl border border-red-400/30 bg-red-500/10 p-4 text-sm text-red-200">
-            <p className="font-semibold">Could not load this matchweek.</p>
+            <p className="font-semibold">
+              {/data insufficient/i.test(error) ? "Data insufficient." : "Could not load this matchweek."}
+            </p>
             <p className="mt-1 text-[12px] text-red-300/80">{error}</p>
             <button
               type="button"
@@ -148,6 +152,7 @@ export function CommanderView() {
               <CommanderCard
                 key={row.key}
                 index={i}
+                model={model}
                 home={row.home}
                 away={row.away}
                 homeLogo={row.homeLogo}
@@ -156,9 +161,14 @@ export function CommanderView() {
                 actual={row.actual}
                 category={row.category}
                 engineLine={row.prediction}
+                status={row.status}
+                insufficientReason={row.insufficientReason}
+                v8={row.v8}
                 reviewReason={row.reviewReason}
                 override={overrides[row.key] ?? null}
-                onChange={() => setEditing(row.key)}
+                onChange={() => {
+                  if (row.status !== "data_insufficient") setEditing(row.key);
+                }}
                 onRevert={() => clear(row.key)}
               />
             ))}

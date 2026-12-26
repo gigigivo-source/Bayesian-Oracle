@@ -1,0 +1,220 @@
+// Pure paired replay for the experimental V8 No-Cheat ensemble.
+// Actual scores are used only after prediction, never by the ensemble input.
+
+import { wilsonInterval } from "../engine/stats";
+import {
+  calculateScore,
+  type Actual,
+  type Prediction,
+} from "../v4-predictor";
+import type { V6Outcome, V6Pick } from "../v6-predictor";
+import type { ArchivedDecisionMarket } from "./v6Archive";
+import {
+  exactMcNemarPValue,
+  pairedComparison,
+  type PairedComparison,
+} from "./v5Replay";
+import type { ConstitutionFeatureSet } from "./constitutionGuardedFeatures";
+import type { ConstitutionGuardedModel } from "./constitutionGuardedModel";
+import {
+  predictV8Ensemble,
+  V8_CATEGORY,
+  type V8Pick,
+} from "./v8Ensemble";
+
+export type V8Split = "non_epl_train" | "non_epl_validation" | "fresh_epl_holdout";
+
+export interface V8ReplayRow {
+  id: string;
+  home: string;
+  away: string;
+  kickoffAt: string;
+  predictionAt: string;
+  actual: Actual;
+  homeXg: number;
+  awayXg: number;
+  market: ArchivedDecisionMarket;
+  features: ConstitutionFeatureSet;
+  split: V8Split;
+}
+
+export interface V8ScoredRow {
+  row: V8ReplayRow;
+  v6: V6Pick;
+  v8: V8Pick;
+  v6Prediction: Prediction;
+  v8Prediction: Prediction;
+  v6Points: number;
+  v8Points: number;
+  v6OutcomeHit: boolean;
+  v8OutcomeHit: boolean;
+}
+
+export interface V8ArmSummary {
+  fixtures: number;
+  totalPoints: number;
+  exactHits: number;
+  outcomeOnlyHits: number;
+  misses: number;
+  correctOutcomes: number;
+  exactHitRate: number;
+  exactHitRateCi95: [number, number];
+  outcomeHitRate: number;
+  outcomeHitRateCi95: [number, number];
+}
+
+export interface V8BinaryPairedComparison {
+  fixtures: number;
+  v8OnlyCorrect: number;
+  v6OnlyCorrect: number;
+  /** V8 minus V6, in percentage points. */
+  differencePercentagePoints: number;
+  ci95PercentagePoints: [number, number] | null;
+  mcNemarPValue: number;
+  pairedT: PairedComparison;
+}
+
+export interface V8PairedReport {
+  fixtures: number;
+  fixtureIds: string[];
+  v6: V8ArmSummary;
+  v8: V8ArmSummary;
+  /** V8 minus V6 points. */
+  points: PairedComparison;
+  exact: V8BinaryPairedComparison;
+  outcome: V8BinaryPairedComparison;
+}
+
+function outcomeOfActual(actual: Actual): V6Outcome {
+  return actual[0] > actual[1] ? "H" : actual[0] < actual[1] ? "A" : "D";
+}
+
+function outcomeOfPrediction(prediction: Prediction): V6Outcome {
+  const [home, away] = prediction.Prediction.split("-").map(Number);
+  return home > away ? "H" : home < away ? "A" : "D";
+}
+
+function pointsFor(prediction: Prediction, actual: Actual): number {
+  return calculateScore([prediction], [actual])[0][0]?.Points ?? 0;
+}
+
+function rateInterval(hits: number, fixtures: number): [number, number] {
+  if (fixtures === 0) return [0, 0];
+  const interval = wilsonInterval(hits / fixtures, fixtures, 1.96);
+  return [interval.lower * 100, interval.upper * 100];
+}
+
+function emptySummary(): V8ArmSummary {
+  return {
+    fixtures: 0,
+    totalPoints: 0,
+    exactHits: 0,
+    outcomeOnlyHits: 0,
+    misses: 0,
+    correctOutcomes: 0,
+    exactHitRate: 0,
+    exactHitRateCi95: [0, 0],
+    outcomeHitRate: 0,
+    outcomeHitRateCi95: [0, 0],
+  };
+}
+
+function addResult(summary: V8ArmSummary, points: number, outcomeHit: boolean): void {
+  summary.fixtures += 1;
+  summary.totalPoints += points;
+  if (points === 20) summary.exactHits += 1;
+  else if (points === 10) summary.outcomeOnlyHits += 1;
+  else summary.misses += 1;
+  if (outcomeHit) summary.correctOutcomes += 1;
+}
+
+function finishSummary(summary: V8ArmSummary): V8ArmSummary {
+  summary.exactHitRate = summary.fixtures > 0 ? summary.exactHits / summary.fixtures * 100 : 0;
+  summary.outcomeHitRate = summary.fixtures > 0 ? summary.correctOutcomes / summary.fixtures * 100 : 0;
+  summary.exactHitRateCi95 = rateInterval(summary.exactHits, summary.fixtures);
+  summary.outcomeHitRateCi95 = rateInterval(summary.correctOutcomes, summary.fixtures);
+  return summary;
+}
+
+function binaryComparison(
+  scored: readonly V8ScoredRow[],
+  hit: (row: V8ScoredRow, arm: "v8" | "v6") => boolean,
+): V8BinaryPairedComparison {
+  const v8OnlyCorrect = scored.filter((row) => hit(row, "v8") && !hit(row, "v6")).length;
+  const v6OnlyCorrect = scored.filter((row) => !hit(row, "v8") && hit(row, "v6")).length;
+  const pairedT = pairedComparison(scored.map((row) =>
+    (Number(hit(row, "v8")) - Number(hit(row, "v6"))) * 100));
+  return {
+    fixtures: scored.length,
+    v8OnlyCorrect,
+    v6OnlyCorrect,
+    differencePercentagePoints: pairedT.meanDifference,
+    ci95PercentagePoints: pairedT.ci95,
+    mcNemarPValue: exactMcNemarPValue(v6OnlyCorrect, v8OnlyCorrect),
+    pairedT,
+  };
+}
+
+export function compareV8Rows(scored: readonly V8ScoredRow[]): V8PairedReport {
+  const v6 = emptySummary();
+  const v8 = emptySummary();
+  for (const row of scored) {
+    addResult(v6, row.v6Points, row.v6OutcomeHit);
+    addResult(v8, row.v8Points, row.v8OutcomeHit);
+  }
+  finishSummary(v6);
+  finishSummary(v8);
+  return {
+    fixtures: scored.length,
+    fixtureIds: scored.map((row) => row.row.id),
+    v6,
+    v8,
+    points: pairedComparison(scored.map((row) => row.v8Points - row.v6Points)),
+    exact: binaryComparison(scored, (row, arm) =>
+      (arm === "v8" ? row.v8Points : row.v6Points) === 20),
+    outcome: binaryComparison(scored, (row, arm) =>
+      arm === "v8" ? row.v8OutcomeHit : row.v6OutcomeHit),
+  };
+}
+
+/** Score a prepared set with one already-fitted non-EPL model. */
+export function scoreV8Rows(
+  rows: readonly V8ReplayRow[],
+  model: ConstitutionGuardedModel,
+): V8ScoredRow[] {
+  return rows.map((row) => {
+    const v8 = predictV8Ensemble(model, {
+      homeXg: row.homeXg,
+      awayXg: row.awayXg,
+      features: row.features.values,
+      market: row.market.odds,
+    });
+    if (!v8) throw new Error(`V8 prediction unavailable for ${row.id}.`);
+    const v6 = v8.v6;
+    const v6Prediction: Prediction = {
+      Match: `${row.home} vs ${row.away}`,
+      Category: "V6: HYBRID MARKET",
+      Prediction: v6.scoreline,
+      Target_Pts: 20,
+    };
+    const v8Prediction: Prediction = {
+      Match: `${row.home} vs ${row.away}`,
+      Category: V8_CATEGORY,
+      Prediction: v8.scoreline,
+      Target_Pts: 20,
+    };
+    const v6Points = pointsFor(v6Prediction, row.actual);
+    const v8Points = pointsFor(v8Prediction, row.actual);
+    return {
+      row,
+      v6,
+      v8,
+      v6Prediction,
+      v8Prediction,
+      v6Points,
+      v8Points,
+      v6OutcomeHit: outcomeOfPrediction(v6Prediction) === outcomeOfActual(row.actual),
+      v8OutcomeHit: outcomeOfPrediction(v8Prediction) === outcomeOfActual(row.actual),
+    };
+  });
+}

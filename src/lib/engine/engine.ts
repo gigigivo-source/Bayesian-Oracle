@@ -56,7 +56,7 @@ function isActionablePick(m: Market): boolean {
   return true;
 }
 
-function rankByHit(qualified: Market[], size: number): Market[] {
+export function rankByHit(qualified: Market[], size: number): Market[] {
   const actionable = qualified.filter(isActionablePick);
   const sorted = [...actionable].sort((a, b) => {
     if (b.hitRate !== a.hitRate) return b.hitRate - a.hitRate;
@@ -138,6 +138,42 @@ export function runEngine(input: PredictInput): EngineResult {
   return assemble(match, lam, input, lam.calibrationNotes);
 }
 
+/**
+ * Build the locked match consumed by MarketEngine from the same real fixture,
+ * summary, completeness and evidence state used by runEngineFromReal().
+ * Exported so standalone diagnostics can use the identical engine input.
+ */
+export function buildRealMatchContext(
+  fx:            FixtureLite,
+  sum:           MatchSummary | null,
+  completeness:  number,
+  deepStats:     DeepStatsVector,
+): LockedMatchObject {
+  const stage = /final/i.test(fx.statusDetail ?? "")
+    ? "Final"
+    : /cup|copa|champions|europa|libertadores|world|euro|nations/i.test(fx.leagueName)
+      ? "Knockout / Group"
+      : "League Match";
+  const injuryFlags = sum?.lineupAvailable
+    ? ["Confirmed lineups available in feed"]
+    : ["Lineups not yet released — predicted XI (pre-match window)"];
+
+  return {
+    homeTeam:  fx.home.name,
+    awayTeam:  fx.away.name,
+    venue:     sum?.venue ?? fx.venue ?? (fx.neutralSite ? "Neutral Venue" : `${fx.home.name} (Home)`),
+    venueType: fx.neutralSite ? "NEUTRAL" : "HOME",
+    date:      fx.date.slice(0, 10),
+    timeUtc:   new Date(fx.date).toISOString().slice(11, 16) + " UTC",
+    tournamentStage:       stage,
+    refereeName:           "Assigned near kickoff",
+    weatherForecast:       "Live venue conditions applied at kickoff",
+    keyInjuryFlags:        injuryFlags,
+    dataCompletenessScore: Math.round(completeness),
+    fallbackMode:          completeness < 45 || !deepStats.provenance?.hasUsableEvidence,
+  };
+}
+
 /** Real-data entry — grounds oracle in ESPN form + market odds. */
 export function runEngineFromReal(
   fx:       FixtureLite,
@@ -153,31 +189,7 @@ export function runEngineFromReal(
   // SAFEST LOCK's Λ source (never synthetic jitter; absent → band 0).
   const lambdaUncertainty = opts?.lambdaUncertainty ?? uncertainty;
 
-  const stage = /final/i.test(fx.statusDetail ?? "")
-    ? "Final"
-    : /cup|copa|champions|europa|libertadores|world|euro|nations/i.test(fx.leagueName)
-      ? "Knockout / Group"
-      : "League Match";
-
-  const injuryFlags = sum?.lineupAvailable
-    ? ["Confirmed lineups available in feed"]
-    : ["Lineups not yet released — predicted XI (pre-match window)"];
-
-  const match: LockedMatchObject = {
-    homeTeam:  fx.home.name,
-    awayTeam:  fx.away.name,
-    venue:     sum?.venue ?? fx.venue ?? (fx.neutralSite ? "Neutral Venue" : `${fx.home.name} (Home)`),
-    venueType: fx.neutralSite ? "NEUTRAL" : "HOME",
-    date:      fx.date.slice(0, 10),
-    timeUtc:   new Date(fx.date).toISOString().slice(11, 16) + " UTC",
-    tournamentStage:       stage,
-    refereeName:           "Assigned near kickoff",
-    weatherForecast:       "Live venue conditions applied at kickoff",
-    keyInjuryFlags:        injuryFlags,
-    dataCompletenessScore: Math.round(completeness),
-    fallbackMode:          completeness < 45 || !deepStats.provenance?.hasUsableEvidence,
-  };
-
+  const match = buildRealMatchContext(fx, sum, completeness, deepStats);
   const input: PredictInput = {
     auto:   true,
     match:  `${fx.home.name} vs ${fx.away.name}`,
@@ -634,7 +646,7 @@ function h2hGoalsAvg(sum: MatchSummary | null): number | null {
 }
 
 /** Build the ranking context from the fixture + ESPN summary (real data only). */
-function buildRankingContext(fx: FixtureLite, sum: MatchSummary | null): RankingContext {
+export function buildRankingContext(fx: FixtureLite, sum: MatchSummary | null): RankingContext {
   return {
     homeForm: teamFormSignal(fx.home.name, sum?.homeForm ?? null),
     awayForm: teamFormSignal(fx.away.name, sum?.awayForm ?? null),
@@ -656,21 +668,32 @@ function buildRankingContext(fx: FixtureLite, sum: MatchSummary | null): Ranking
 }
 
 /** Source provenance for the confidence gate + all-data-mesh factor. */
-function buildSourceQuality(
+export function buildSourceQuality(
   sum:      MatchSummary | null,
   stats:    CanonicalMatchStats | null,
   profiles?: RealProfiles,
 ): SourceQualityContext {
   const sources = new Set<string>();
-  const summaryHasData = Boolean(
-    sum?.homeForm?.games.length || sum?.awayForm?.games.length || sum?.odds ||
-    sum?.h2h?.length || sum?.lineupAvailable || sum?.homeFormation || sum?.awayFormation,
-  );
   const isUsableSource = (source: string) => {
     const normalized = source.trim().toLowerCase();
     return Boolean(normalized) && !normalized.includes("unknown") && !normalized.includes("synthetic");
   };
-  if (summaryHasData) sources.add("ESPN");
+  // A MatchSummary is not inherently an ESPN payload: the read-only historical
+  // adapter supplies the same shape with explicitly attributed CSV form. Keep
+  // those providers separate instead of inventing an ESPN contribution.
+  const forms = [sum?.homeForm, sum?.awayForm].filter((form) => form?.games.length);
+  const explicitFormSources = forms
+    .map((form) => form?.source)
+    .filter((source): source is string => typeof source === "string" && isUsableSource(source));
+  for (const source of explicitFormSources) sources.add(source);
+  const hasNonFormSummaryData = Boolean(
+    sum?.odds || sum?.h2h?.length || sum?.lineupAvailable ||
+    sum?.homeFormation || sum?.awayFormation,
+  );
+  if ((forms.length > 0 && explicitFormSources.length < forms.length) ||
+      (forms.length === 0 && hasNonFormSummaryData)) {
+    sources.add("ESPN");
+  }
   for (const source of stats?.metadata.sources ?? []) if (isUsableSource(source)) sources.add(source);
   for (const source of [
     ...Object.values(stats?.metadata.fieldSources?.home ?? {}),

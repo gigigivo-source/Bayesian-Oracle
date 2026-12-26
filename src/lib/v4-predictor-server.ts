@@ -190,8 +190,9 @@ function fixtureReadsXg(home: string, away: string): boolean {
  * the short V2 names ("Man Utd", "Spurs") resolve against the long feed names
  * ("Manchester United", "Tottenham Hotspur").
  *
- * Returns `null` when there is no usable history — the caller then runs the
- * flat V2 tree, which is the documented fallback.
+ * Returns `null` when there is no usable history. Legacy callers may retain
+ * their flat V2 baseline; the global-EV production path treats `null` as an
+ * explicit `xg_unavailable` error instead of silently restoring tier picks.
  */
 export function createMatchXgResolver(
   options: MatchXgResolverOptions,

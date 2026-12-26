@@ -99,7 +99,17 @@
 //   calibration factor and the loss-probability tiebreak, so the engine stops
 //   overvaluing their extreme probabilities.
 
-import { poissonPmf, poissonOver, negBinomOver, betaBinomOver, clamp, round } from "./stats";
+import {
+  poissonPmf,
+  poissonOver,
+  poissonUnder,
+  negBinomOver,
+  negBinomUnder,
+  betaBinomOver,
+  betaBinomUnder,
+  clamp,
+  round,
+} from "./stats";
 import { marketReliability, calibrateAgainstBacktest, type MatchVolatility } from "./calibration";
 import type { Market, RankEVaultStatus, SafestLock, LambdaUncertaintyBand } from "./types";
 import type { LambdaSet } from "./lambdas";
@@ -589,11 +599,16 @@ function tailRisk(m: Market, lambda: number): number {
   if (!lineMatch) return 1 - m.hitRate;
   const line      = Number(lineMatch[1]);
   const isOver    = m.selection.startsWith("Over");
-  const threshold = Math.ceil(line);
+  // The first integer strictly above the line; equality is a push, not an Over win.
+  const threshold = Math.floor(line) + 1;
   let overMass = 0;
   for (let k = threshold; k <= threshold + 40; k++) overMass += poissonPmf(k, lambda);
   overMass = Math.max(0, Math.min(1, overMass));
-  return isOver ? 1 - overMass : overMass;
+  if (isOver) return 1 - overMass;
+  // Under wins only below the line. At an integer line, equality belongs to
+  // the push mass and must remain in Under's risk (not its win probability).
+  const equalityMass = Number.isInteger(line) ? poissonPmf(line, lambda) : 0;
+  return Math.max(0, Math.min(1, overMass + equalityMass));
 }
 
 function sigmaCushion(lambda: number, line: number): number {
@@ -4083,10 +4098,15 @@ function lockSideProbability(
   line:   number,
   lambda: number,
   n:      number,
+  side:   "Over" | "Under",
 ): number {
-  if (model === "poisson")  return poissonOver(line, lambda);
-  if (model === "negbinom") return negBinomOver(line, lambda);
-  return betaBinomOver(line, lambda, n);
+  if (model === "poisson") {
+    return side === "Over" ? poissonOver(line, lambda) : poissonUnder(line, lambda);
+  }
+  if (model === "negbinom") {
+    return side === "Over" ? negBinomOver(line, lambda) : negBinomUnder(line, lambda);
+  }
+  return side === "Over" ? betaBinomOver(line, lambda, n) : betaBinomUnder(line, lambda, n);
 }
 
 /**
@@ -4096,11 +4116,9 @@ function lockSideProbability(
 function lockWorstCaseProbability(d: LockDerivation, band: number): number {
   const u = clamp(band, 0, 0.5);
   const worstLambda = Math.max(0, d.side === "Over" ? d.lambda * (1 - u) : d.lambda * (1 + u));
-  const over = lockSideProbability(d.model, d.line, worstLambda, d.n);
-  let p = d.side === "Over" ? over : 1 - over;
+  let p = lockSideProbability(d.model, d.line, worstLambda, d.n, d.side);
   if (d.model === "poisson") {
-    const nbOver = negBinomOver(d.line, worstLambda, 6);
-    const nb = d.side === "Over" ? nbOver : 1 - nbOver;
+    const nb = lockSideProbability("negbinom", d.line, worstLambda, 6, d.side);
     p = Math.min(p, nb);
   }
   return p;
