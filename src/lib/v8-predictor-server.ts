@@ -11,13 +11,12 @@ import type {
   HistoricalFixture,
   HistoricalOddsQuote,
 } from "@/lib/backtest/ingestion";
-import {
-  constitutionCausalViolations,
-  extractConstitutionFeatures,
-} from "@/lib/backtest/constitutionGuardedFeatures";
+import { constitutionCausalViolations } from "@/lib/backtest/constitutionGuardedFeatures";
+import { extractLiveConstitutionFeatures } from "@/lib/backtest/liveConstitutionFeatures";
 import type { V8PredictionInput } from "@/lib/backtest/v8Ensemble";
 import {
   resolveV6SlateMarkets,
+  V6_LIVE_ODDS_TIMESTAMP_BASIS,
   type V6LiveMarket,
 } from "./v6-predictor-server";
 import { isRealBookmakerName } from "./market-odds";
@@ -76,9 +75,12 @@ export function v8LiveInputFromResolved(
 ): V8LiveInput | null {
   const predictionMs = predictionAt.getTime();
   const kickoffMs = Date.parse(fixture.date);
+  const observedMs = Date.parse(market?.observedAt ?? "");
   if (!market || !isRealBookmakerName(market.bookmaker) || !stats ||
       fixture.state !== "pre" || !Number.isFinite(predictionMs) ||
-      !Number.isFinite(kickoffMs) || predictionMs >= kickoffMs) return null;
+      !Number.isFinite(kickoffMs) || predictionMs >= kickoffMs ||
+      market.timestampBasis !== V6_LIVE_ODDS_TIMESTAMP_BASIS ||
+      !Number.isFinite(observedMs) || observedMs > predictionMs || observedMs >= kickoffMs) return null;
 
   try {
     const historicalFixture: HistoricalFixture = {
@@ -92,9 +94,10 @@ export function v8LiveInputFromResolved(
       neutral_site: fixture.neutralSite,
       pre_match_observations: observationsFromResult(stats),
     };
-    const features = extractConstitutionFeatures(
+    const features = extractLiveConstitutionFeatures(
       historicalFixture,
       marketQuotes(fixture, market),
+      historicalFixture.pre_match_observations ?? [],
     );
     if (!features || constitutionCausalViolations(historicalFixture, features).length > 0) return null;
     return {
@@ -112,9 +115,10 @@ export function v8LiveInputFromResolved(
 
 /**
  * Resolve V8's complete causal input set for a slate. The market adapter keeps
- * same-book, pre-kickoff provenance; the canonical stats lifecycle supplies the
- * exact Understat/Oracle Academy observations used by the frozen feature
- * extractor. Every failure returns null for that fixture, never a guess.
+ * same-book, pre-kickoff provenance; the canonical stats lifecycle supplies
+ * real provider averages. The live-only extractor accepts those averages with
+ * their original source/basis while the frozen archive extractor remains
+ * unchanged. Every failure returns null for that fixture, never a guess.
  */
 export async function resolveV8SlateInputs(
   fixtures: readonly FixtureLite[],

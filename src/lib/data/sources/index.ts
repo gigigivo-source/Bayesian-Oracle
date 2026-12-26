@@ -34,11 +34,11 @@ import { footballDataOrgSource } from "./footballDataOrg";
 export const SOURCE_HANDLERS: Partial<Record<StatSourceName, SourceHandler>> = {
   "SportScore": sportscoreSource,
   "API-Football": apiFootballSource,
-  // Bzzoiro supplies post-match xG/xGA only; live and pre-match rolling xG
-  // remain in the existing, separately attributed enrichment paths.
+  // Bzzoiro supplies post-match xG/xGA and pre-match rolling team xG/xGA;
+  // every historical event is checked against the target kickoff.
   "Bzzoiro": bzzoiroSource,
-  // ESPN summary boxscore fallback: accepts only ESPN-native event IDs and
-  // skips pre-match fixtures; all contributed fields retain ESPN attribution.
+  // ESPN summary fallback: accepts ESPN-native event IDs, post-match boxscores,
+  // and pre-match last-five goal averages with explicit rolling provenance.
   "ESPN": espnSource,
   // Active xG/shots fallback for completed top-five-league matches. Open data
   // is primarily historical; available() gates upcoming fixtures before fetch.

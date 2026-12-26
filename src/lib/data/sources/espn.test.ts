@@ -57,12 +57,14 @@ function contextFor(data: unknown): SourceContext {
 }
 
 describe("ESPN canonical stats source", () => {
-  it("declares measured boxscore capabilities and only accepts ESPN-native non-pregame IDs", () => {
+  it("declares measured boxscore capabilities and gates ESPN-native pre/post fixtures", () => {
     expect(ESPN_CAPABILITIES).toContain("corners");
     expect(ESPN_CAPABILITIES).toContain("goalsConceded");
     expect(espnSource.available(MATCH, contextFor({}))).toBe(true);
     expect(espnSource.available({ ...MATCH, eventId: "apif:401879288" }, contextFor({}))).toBe(false);
-    expect(espnSource.available({ ...MATCH, state: "pre" }, contextFor({}))).toBe(false);
+    const preContext = { ...contextFor({}), now: () => Date.parse("2026-08-21T18:00:00Z") };
+    expect(espnSource.available({ ...MATCH, state: "pre" }, preContext)).toBe(true);
+    expect(espnSource.available({ ...MATCH, state: "pre", date: "2026-08-21T17:00:00Z" }, preContext)).toBe(false);
   });
 
   it("derives capabilities from the shared stat-name map so handler and settlement gap-filler cannot drift", () => {
@@ -135,5 +137,52 @@ describe("ESPN canonical stats source", () => {
       { timeoutMs: 3000 },
     );
     expect(payload?.home.goals).toBe(0);
+  });
+
+  it("maps dated pre-match last-five scores to rolling goal averages with samples", async () => {
+    const preMatch = { ...MATCH, state: "pre" as const };
+    const summary = {
+      lastFiveGames: [
+        {
+          team: { id: "home-id", displayName: "Arsenal FC" },
+          events: [
+            { gameDate: "2026-08-10", gameResult: "W", homeTeamId: "home-id", awayTeamId: "opp-1", homeTeamScore: "2", awayTeamScore: "1" },
+            { gameDate: "2026-08-17T15:00:00Z", gameResult: "L", homeTeamId: "opp-2", awayTeamId: "home-id", homeTeamScore: "3", awayTeamScore: "1" },
+            { gameDate: "2026-08-20T15:00:00Z", homeTeamId: "home-id", awayTeamId: "opp-scheduled", homeTeamScore: "0", awayTeamScore: "0" },
+            { gameDate: "2026-08-21", gameResult: "W", homeTeamId: "home-id", awayTeamId: "opp-date-only", homeTeamScore: "9", awayTeamScore: "9" },
+            { gameDate: "2026-08-21T18:30:00Z", gameResult: "W", homeTeamId: "home-id", awayTeamId: "opp-late", homeTeamScore: "9", awayTeamScore: "9" },
+            { gameDate: preMatch.date, gameResult: "W", homeTeamId: "home-id", awayTeamId: "opp-3", homeTeamScore: "9", awayTeamScore: "9" },
+            { homeTeamId: "home-id", awayTeamId: "opp-4", homeTeamScore: "9", awayTeamScore: "9" },
+          ],
+        },
+        {
+          team: { id: "away-id", displayName: "Chelsea" },
+          events: [
+            { gameDate: "2026-08-11T15:00:00Z", gameResult: "W", homeTeamId: "away-id", awayTeamId: "opp-5", homeTeamScore: "1", awayTeamScore: "0" },
+            { gameDate: "2026-08-18T15:00:00Z", gameResult: "L", homeTeamId: "opp-6", awayTeamId: "away-id", homeTeamScore: "2", awayTeamScore: "0" },
+          ],
+        },
+      ],
+    };
+    const basis = vi.fn();
+    const samples = vi.fn();
+    const context: SourceContext = {
+      ...contextFor(summary),
+      now: () => Date.parse("2026-08-21T18:00:00Z"),
+      reportMeasurementBasis: basis,
+      reportFieldSampleSizes: samples,
+    };
+
+    expect(espnSource.available(preMatch, context)).toBe(true);
+    const payload = await espnSource.fetch(preMatch, context);
+    expect(payload).toEqual({
+      home: { goals: 1.5, goalsConceded: 2 },
+      away: { goals: 0.5, goalsConceded: 1 },
+    });
+    expect(basis).toHaveBeenCalledWith("rolling_average");
+    expect(samples).toHaveBeenCalledWith({
+      home: { goals: 2, goalsConceded: 2 },
+      away: { goals: 2, goalsConceded: 2 },
+    });
   });
 });

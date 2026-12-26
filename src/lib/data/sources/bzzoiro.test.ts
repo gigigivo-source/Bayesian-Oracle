@@ -59,13 +59,17 @@ function context(options: { key?: string; eventNames?: [string, string]; stats?:
 }
 
 describe("Bzzoiro canonical xG handler", () => {
-  it("is key-gated and only applies to completed fixtures", async () => {
+  it("is key-gated and separates completed and future pre-match fixtures", async () => {
     const noKey = context({ key: "" });
     expect(bzzoiroSource.available(MATCH, noKey)).toBe(false);
     await expect(bzzoiroSource.fetch(MATCH, noKey)).resolves.toBeNull();
     expect(noKey.http).not.toHaveBeenCalled();
 
     const preMatch = context();
+    expect(bzzoiroSource.available({ ...MATCH, state: "pre" }, {
+      ...preMatch,
+      now: () => Date.parse("2026-12-09T00:00:00Z"),
+    })).toBe(true);
     expect(bzzoiroSource.available({ ...MATCH, state: "pre" }, preMatch)).toBe(false);
   });
 
@@ -118,5 +122,106 @@ describe("Bzzoiro canonical xG handler", () => {
 
     await expect(bzzoiroSource.fetch(MATCH, ctx)).resolves.toBeNull();
     expect(ctx.http).toHaveBeenCalledTimes(2);
+  });
+
+  it("builds pre-match rolling xG only from dated events before kickoff", async () => {
+    const preMatch: MatchStatsQuery = {
+      ...MATCH,
+      date: "2026-12-20T17:30:00Z",
+      state: "pre",
+    };
+    const statsById: Record<string, { home: number; away: number }> = {
+      "101": { home: 1, away: 0.5 },
+      "102": { home: 0.4, away: 0.8 },
+      "201": { home: 0.6, away: 1.2 },
+      "202": { home: 0.7, away: 0.3 },
+      // These would change the averages if the causal date filter failed.
+      "103": { home: 9, away: 9 },
+      "203": { home: 9, away: 9 },
+      "104": { home: 9, away: 9 },
+      "204": { home: 9, away: 9 },
+      "105": { home: 9, away: 9 },
+      "106": { home: 9, away: 9 },
+    };
+    const targetEvent = {
+      id: 77,
+      event_date: preMatch.date.slice(0, 10),
+      status: "scheduled",
+      home_team: { name: "Arsenal FC" },
+      away_team: { name: "Chelsea" },
+    };
+    const unlabelledTarget = {
+      ...targetEvent,
+      id: 78,
+      status: undefined,
+    };
+    const http = vi.fn(async (url: string, init?: HttpRequestOptions) => {
+      void init;
+      const parsed = new URL(url);
+      if (parsed.pathname === "/api/v2/events/" && parsed.searchParams.has("date_from")) {
+        return { status: "ok" as const, httpStatus: 200, data: { results: [targetEvent, unlabelledTarget] } };
+      }
+      if (parsed.pathname === "/api/v2/events/77/") {
+        return {
+          status: "ok" as const,
+          httpStatus: 200,
+          data: {
+            ...targetEvent,
+            home_team_id: 1,
+            away_team_id: 2,
+          },
+        };
+      }
+      if (parsed.pathname === "/api/v2/events/" && parsed.searchParams.has("team_id")) {
+        const teamId = parsed.searchParams.get("team_id");
+        const rows = teamId === "1" ? [
+          { id: 101, event_date: "2026-12-01", status: "finished", home_team_id: 1, away_team_id: 9 },
+          { id: 102, event_date: "2026-12-10T17:30:00Z", status: "finished", home_team_id: 9, away_team_id: 1 },
+          { id: 104, event_date: "2026-12-15T17:30:00Z", status: "finished", home_team_id: 1, away_team_id: 9 },
+          { id: 105, event_date: "2026-12-11T17:30:00Z", home_team_id: 1, away_team_id: 9 },
+          { id: 106, event_date: "2026-12-12", status: "finished", home_team_id: 1, away_team_id: 9 },
+          { id: 103, event_date: preMatch.date, status: "finished", home_team_id: 1, away_team_id: 9 },
+        ] : [
+          { id: 201, event_date: "2026-12-02T17:30:00Z", status: "finished", home_team_id: 9, away_team_id: 2 },
+          { id: 202, event_date: "2026-12-11T17:30:00Z", status: "finished", home_team_id: 2, away_team_id: 9 },
+          { id: 204, event_date: "2026-12-15T17:30:00Z", status: "finished", home_team_id: 9, away_team_id: 2 },
+          { id: 203, event_date: preMatch.date, status: "finished", home_team_id: 9, away_team_id: 2 },
+        ];
+        return { status: "ok" as const, httpStatus: 200, data: { results: rows } };
+      }
+      const match = parsed.pathname.match(/\/events\/(\d+)\/stats\/$/);
+      const values = match ? statsById[match[1]!] : undefined;
+      if (!values) return { status: "not-found" as const, httpStatus: 404, data: null };
+      return {
+        status: "ok" as const,
+        httpStatus: 200,
+        data: { stats: { home: { xg: { actual: values.home } }, away: { xg: { actual: values.away } } } },
+      };
+    });
+    const samples = vi.fn();
+    const ctx = {
+      ...context(),
+      http,
+      timeoutMs: 10_000,
+      now: () => Date.parse("2026-12-12T00:00:00Z"),
+      reportFieldSampleSizes: samples,
+    };
+
+    expect(bzzoiroSource.available(preMatch, ctx)).toBe(true);
+    await expect(bzzoiroSource.fetch(preMatch, ctx)).resolves.toEqual({
+      home: { xg: 0.9, xga: 0.45 },
+      away: { xg: 0.95, xga: 0.45 },
+    });
+    expect(ctx.reportMeasurementBasis).toHaveBeenCalledWith("rolling_average");
+    expect(samples).toHaveBeenCalledWith({
+      home: { xg: 2, xga: 2 },
+      away: { xg: 2, xga: 2 },
+    });
+    expect(http.mock.calls.some(([url]) => String(url).includes("/events/77/stats/"))).toBe(false);
+    expect(http.mock.calls.every(([, init]) => (init?.timeoutMs ?? 0) <= 3_000)).toBe(true);
+    expect(http.mock.calls.some(([url]) =>
+      ["/events/103/stats/", "/events/203/stats/", "/events/104/stats/", "/events/204/stats/", "/events/105/stats/", "/events/106/stats/"]
+        .some((path) => String(url).includes(path)),
+    )).toBe(false);
   });
 });

@@ -159,6 +159,10 @@ function normalizedKey(value: unknown): string {
   return text ? text.toLowerCase().replace(/[^a-z0-9]/g, "") : "";
 }
 
+const UPCOMING_FIXTURE_STATUSES = new Set([
+  "scheduled", "upcoming", "notstarted", "notplayed", "notfinished", "pre", "prematch", "pending",
+]);
+
 function utcDay(value: unknown): string | null {
   const text = asString(value);
   if (!text) return null;
@@ -259,12 +263,14 @@ export function resolvePitchApiFixtureForAverage(
     const awayName = rowTeamName(awayNode);
     const rowDay = utcDay(row.time_utc ?? row.date ?? body.date ?? targetDay);
     const kickoffMs = utcTimestampMs(row.time_utc);
+    const status = normalizedKey(row.status);
     const leagueNode = asRecord(row.league) ?? asRecord(body.league);
     const leagueId = asString(leagueNode?.id ?? row.league_id);
     const homeTeamId = asString(homeNode?.id ?? homeNode?.team_id);
     const awayTeamId = asString(awayNode?.id ?? awayNode?.team_id);
     if (
       !id || !homeName || !awayName || rowDay !== targetDay || kickoffMs !== expectedKickoffMs ||
+      !UPCOMING_FIXTURE_STATUSES.has(status) ||
       !leagueId || !homeTeamId || !awayTeamId ||
       !teamNamesMatch(homeName, match.homeTeam) ||
       !teamNamesMatch(awayName, match.awayTeam)
@@ -560,6 +566,11 @@ async function fetchSeasonToDateAverages(
   }
 
   const { season, rows } = leagueMatchRows(leagueResult.data);
+  const availableBeforeMs = Math.min(target.kickoffMs, ctx.now());
+  if (!Number.isFinite(availableBeforeMs) || availableBeforeMs >= target.kickoffMs) {
+    ctx.reportFailure?.("provider-no-data");
+    return null;
+  }
   const targetRows = rows.filter((row) => asString(row.id ?? row.match_id) === target.id);
   const seasonTarget = targetRows.length === 1 ? targetRows[0] : null;
   const seasonTargetHome = seasonTarget && asRecord(seasonTarget.home_team);
@@ -567,6 +578,7 @@ async function fetchSeasonToDateAverages(
   const seasonTargetKickoff = seasonTarget && utcTimestampMs(seasonTarget.time_utc);
   if (
     !season || (target.season !== null && target.season !== season) || !seasonTarget ||
+    !UPCOMING_FIXTURE_STATUSES.has(normalizedKey(seasonTarget.status)) ||
     asString(seasonTargetHome?.id) !== target.homeTeamId ||
     asString(seasonTargetAway?.id) !== target.awayTeamId ||
     seasonTargetKickoff !== target.kickoffMs ||
@@ -597,7 +609,7 @@ async function fetchSeasonToDateAverages(
       : awayId === target.awayTeamId && teamNamesMatch(awayName, match.awayTeam);
     if (
       !id || id === target.id || !homeId || !awayId || !homeName || !awayName ||
-      kickoff === null || kickoff >= target.kickoffMs ||
+      kickoff === null || kickoff >= availableBeforeMs ||
       (rowSeason !== null && rowSeason !== season) || !isCompletedMatch(row) ||
       (!involvesTargetHome && !involvesTargetAway)
     ) continue;
