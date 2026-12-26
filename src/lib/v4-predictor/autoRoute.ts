@@ -34,6 +34,7 @@ import { NextResponse } from "next/server";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { settleAutoRouteResults, syncAutoRoutePredictions } from "@/lib/v4-predictor/autoPersistence";
 import type { V8PredictionResult } from "@/lib/v8-predictor";
+import type { V8IntakeDiagnostic } from "@/lib/v8-predictor-server";
 import type { ConstitutionGuardedModel } from "@/lib/backtest/constitutionGuardedModel";
 
 export const dynamic = "force-dynamic";
@@ -319,6 +320,7 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
     const context = sorted.length && !isV5 && !isV6 && !isV8 ? await buildSlateContext(sorted[0].date) : null;
     let predictions: (Prediction | null)[];
     let v8Results: V8PredictionResult[] = [];
+    const v8Diagnostics: V8IntakeDiagnostic[] = [];
     let slateOdds: (MatchOdds | null)[] = sorted.map(() => null);
     if (isV5) {
       // Load v5 lazily: the legacy V4 route and its regression tests must not
@@ -403,7 +405,7 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
         import("@/lib/v8-predictor"),
         import("@/lib/v8-predictor-server"),
       ]);
-      const inputs = await resolveV8SlateInputs(sorted, v2Fixtures, new Date());
+      const inputs = await resolveV8SlateInputs(sorted, v2Fixtures, new Date(), v8Diagnostics);
       slateOdds = inputs.map((input) => input?.market ?? null);
       let model: ConstitutionGuardedModel | null = null;
       try {
@@ -458,6 +460,7 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
       const { home: homeName, away: awayName } = v2Fixtures[index];
       const pick = predictions[index];
       const v8Result = isV8 ? v8Results[index] : undefined;
+      const selectedBookmaker = (slateOdds[index] as { bookmaker?: string } | null | undefined)?.bookmaker ?? null;
       const insufficient = isV8 && (!pick || !v8Result?.prediction);
       const status = insufficient ? "data_insufficient" : "ready";
 
@@ -499,6 +502,12 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
             ? v8Result?.reason ?? "input_unavailable"
             : null,
           v8: v8Result?.diagnostics ?? null,
+          marketDiagnostics: v8Diagnostics[index] ?? {
+            fixtureId: fx.id,
+            selectedBookmaker,
+            skippedBookmakers: [],
+            issues: [],
+          },
         } : {}),
       };
     });

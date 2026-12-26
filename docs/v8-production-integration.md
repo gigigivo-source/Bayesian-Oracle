@@ -93,13 +93,19 @@ odds time.
 
 The live-only bridge admits explicitly mapped canonical observations while
 preserving their source, measurement basis, timestamps, and sample sizes:
-ESPN supplies rolling goals for/against, Bzzoiro supplies rolling xG/xGA, and
-PitchAPI retains its `season_average` basis and sample counts. It does not relabel
-those inputs as Understat `rolling_average` or Oracle Academy historical averages.
-Unsupported provider/metric combinations fail closed. The archived extractor and
-`v8-no-cheat-1` protocol are unchanged; a new training arm would require explicit
-versioning. Only timestamped decision-phase lines from named books are eligible;
-closing prices, ESPN Pickcenter, and Bzzoiro consensus are not executable-book inputs.
+ESPN supplies rolling goals for/against and can supply an already-canonical
+`season_average` goals observation without relabelling it, Bzzoiro supplies
+rolling xG/xGA, and PitchAPI retains its `season_average` basis and sample counts.
+It does not relabel those inputs as Understat `rolling_average` or Oracle Academy
+historical averages. Unsupported provider/metric combinations fail closed. The
+archived extractor and `v8-no-cheat-1` protocol are unchanged; a new training arm
+would require explicit versioning. Only timestamped decision-phase lines from
+named books are eligible; closing prices, ESPN Pickcenter, and Bzzoiro consensus
+are not executable-book inputs. Incomplete named-book lines are skipped in favor
+of another complete same-book H/D/A line; no leg is imputed and the overround gate
+remains strict. V8 responses include per-fixture `marketDiagnostics` with the
+selected and skipped bookmakers, and development logs include the blocking
+metric, basis, or market constraint.
 
 ## Verification and safe PR steps
 

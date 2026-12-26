@@ -92,6 +92,29 @@ describe("V8 live causal input bridge", () => {
     expect(input?.market.timestampBasis).toBe("client-observed-response");
   });
 
+  it("reports the rejected observation basis in intake diagnostics", () => {
+    const stats = statsResult();
+    const xg = stats.lifecycle.team_xG;
+    if (xg?.status === "observed") {
+      const home = xg.observations[0] as CanonicalMetricObservation;
+      home.measurement_basis = "season_average";
+      home.provenance.measurement_basis = "season_average";
+    }
+    const issues: string[] = [];
+
+    expect(v8LiveInputFromResolved(
+      fixture(),
+      market,
+      stats,
+      PREDICTION_AT,
+      (issue) => issues.push(issue),
+    )).toBeNull();
+    expect(issues).toContain("live_feature_extraction_failed");
+    expect(issues.some((issue) =>
+      issue.startsWith("no_valid_home_team_xG") && issue.includes("Understat:season_average")
+    )).toBe(true);
+  });
+
   it("fails closed for late, missing, wrong-state, or post-kickoff inputs", () => {
     const late = statsResult();
     const xg = late.lifecycle.team_xG;

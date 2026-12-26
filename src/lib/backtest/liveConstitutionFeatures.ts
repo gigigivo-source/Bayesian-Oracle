@@ -62,7 +62,10 @@ function sourcePolicy(
  */
 const LIVE_SOURCE_POLICIES: Readonly<Record<string, LiveSourcePolicy>> = {
   Bzzoiro: sourcePolicy(["team_xG", "team_xGA"], ["rolling_average"]),
-  ESPN: sourcePolicy(["goals_scored", "goals_conceded"], ["rolling_average"]),
+  // ESPN's native last-five handler reports rolling_average. The live extractor
+  // also accepts an already-canonical season_average goals observation when the
+  // upstream contract explicitly supplies that tag; neither basis is rewritten.
+  ESPN: sourcePolicy(["goals_scored", "goals_conceded"], ["rolling_average", "season_average"]),
   PitchAPI: sourcePolicy(ALL_LIVE_METRICS, ["season_average"]),
   Understat: sourcePolicy(["team_xG", "team_xGA"], ["rolling_average"], "python_scraper"),
   "Oracle Academy": sourcePolicy(
@@ -140,6 +143,7 @@ function readLiveObservation(
   cutoffMs: number,
   kickoffMs: number,
   predictionDate: string,
+  onIssue?: (issue: string) => void,
 ): ReadResult | null {
   const relevantBySource = new Map<string, CanonicalMetricObservation[]>();
   for (const observation of observations) {
@@ -190,7 +194,16 @@ function readLiveObservation(
 
   candidates.sort((left, right) => left.priority - right.priority);
   const selected = candidates[0]?.observation;
-  if (!selected) return null;
+  if (!selected) {
+    const observed = observations
+      .filter((observation) => observation.metric === rule.metric &&
+        observation.subject?.home_away_orientation === side)
+      .map((observation) =>
+        `${observation.provenance?.source_name ?? "unknown"}:${observation.measurement_basis}`);
+    const detail = observed.length > 0 ? ` [${[...new Set(observed)].join(", ")}]` : "";
+    onIssue?.(`no_valid_${side}_${rule.metric}${detail}`);
+    return null;
+  }
   return {
     value: selected.value,
     audit: {
@@ -212,10 +225,14 @@ export function extractLiveConstitutionFeatures(
   fixture: HistoricalFixture,
   quotes: readonly HistoricalOddsQuote[],
   observations: readonly CanonicalMetricObservation[],
+  onIssue?: (issue: string) => void,
 ): ConstitutionFeatureSet | null {
   const cutoffMs = Date.parse(fixture.prediction_at);
   const kickoffMs = Date.parse(fixture.kickoff_at);
-  if (!Number.isFinite(cutoffMs) || !Number.isFinite(kickoffMs) || cutoffMs >= kickoffMs) return null;
+  if (!Number.isFinite(cutoffMs) || !Number.isFinite(kickoffMs) || cutoffMs >= kickoffMs) {
+    onIssue?.("invalid_fixture_cutoff");
+    return null;
+  }
   const predictionDate = new Date(cutoffMs).toISOString().slice(0, 10);
   const identity = canonicalIdentityForStatsQuery({
     leagueSlug: fixture.league_slug,
@@ -231,7 +248,10 @@ export function extractLiveConstitutionFeatures(
   const markets = archivedDecisionMarkets(fixture, quotes)
     .filter((market) => isRealBookmakerName(market.bookmaker));
   const market = bestArchivedDecisionMarket(markets);
-  if (!market) return null;
+  if (!market) {
+    onIssue?.("no_complete_named_book_decision_line");
+    return null;
+  }
 
   const read = (side: ConstitutionSide, metric: ConstitutionMetric): ReadResult | null =>
     readLiveObservation(
@@ -242,6 +262,7 @@ export function extractLiveConstitutionFeatures(
       cutoffMs,
       kickoffMs,
       predictionDate,
+      onIssue,
     );
 
   const home: Record<ConstitutionMetric, ReadResult | null> = {
@@ -278,7 +299,10 @@ export function extractLiveConstitutionFeatures(
     away.corner_average_per_game!.value,
     ...marketProbabilities.map((probability) => Math.log(Math.max(probability, 1e-12))),
   ];
-  if (values.length !== 13 || values.some((value) => !Number.isFinite(value))) return null;
+  if (values.length !== 13 || values.some((value) => !Number.isFinite(value))) {
+    onIssue?.("invalid_live_feature_vector");
+    return null;
+  }
 
   return {
     values,

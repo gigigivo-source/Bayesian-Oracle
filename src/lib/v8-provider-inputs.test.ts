@@ -116,6 +116,22 @@ describe("V8 live provider input mapping", () => {
     expect(input?.features.slice(0, 10)).toEqual([1.4, 1.1, 1.5, 1.2, 5.2, 1.2, 0.9, 1.3, 1, 4.8]);
   });
 
+  it("accepts explicitly tagged ESPN season_average goals without rewriting the basis", () => {
+    const stats = structuredClone(providerStats());
+    for (const metric of ["goals_scored", "goals_conceded"] as const) {
+      const state = stats.lifecycle[metric];
+      if (!state || state.status !== "observed") throw new Error(`missing ${metric} fixture state`);
+      for (const observation of state.observations) {
+        observation.measurement_basis = "season_average";
+        observation.provenance.measurement_basis = "season_average";
+      }
+    }
+
+    const input = v8LiveInputFromResolved(fixture, market, stats, PREDICTION_AT);
+    expect(input).not.toBeNull();
+    expect(input?.features.slice(2, 4)).toEqual([1.5, 1.2]);
+  });
+
   it("does not turn a current-match observation into a pre-match average", () => {
     const stats = structuredClone(providerStats());
     const state = stats.lifecycle.team_xG;

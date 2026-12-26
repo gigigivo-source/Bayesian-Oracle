@@ -18,11 +18,19 @@ import {
   resolveV6SlateMarkets,
   V6_LIVE_ODDS_TIMESTAMP_BASIS,
   type V6LiveMarket,
+  type V6MarketDiagnostics,
 } from "./v6-predictor-server";
-import { isRealBookmakerName } from "./market-odds";
+import { isRealBookmakerName, type MarketBookSkip } from "./market-odds";
 
 export interface V8LiveInput extends V8PredictionInput {
   market: V6LiveMarket;
+}
+
+export interface V8IntakeDiagnostic {
+  fixtureId: string;
+  selectedBookmaker: string | null;
+  skippedBookmakers: MarketBookSkip[];
+  issues: string[];
 }
 
 const REQUIRED_METRICS = [
@@ -72,15 +80,28 @@ export function v8LiveInputFromResolved(
   market: V6LiveMarket | null,
   stats: OracleStatsFetchResult | null,
   predictionAt: Date,
+  onIssue?: (issue: string) => void,
 ): V8LiveInput | null {
+  const reject = (issue: string): null => {
+    onIssue?.(issue);
+    return null;
+  };
   const predictionMs = predictionAt.getTime();
   const kickoffMs = Date.parse(fixture.date);
   const observedMs = Date.parse(market?.observedAt ?? "");
-  if (!market || !isRealBookmakerName(market.bookmaker) || !stats ||
-      fixture.state !== "pre" || !Number.isFinite(predictionMs) ||
-      !Number.isFinite(kickoffMs) || predictionMs >= kickoffMs ||
-      market.timestampBasis !== V6_LIVE_ODDS_TIMESTAMP_BASIS ||
-      !Number.isFinite(observedMs) || observedMs > predictionMs || observedMs >= kickoffMs) return null;
+  if (!market) return reject("missing_market");
+  if (!isRealBookmakerName(market.bookmaker)) return reject("non_bookmaker_market");
+  if (!stats) return reject("missing_stats");
+  if (fixture.state !== "pre") return reject("fixture_not_pre");
+  if (!Number.isFinite(predictionMs) || !Number.isFinite(kickoffMs) || predictionMs >= kickoffMs) {
+    return reject("invalid_or_post_kickoff_forecast_cutoff");
+  }
+  if (market.timestampBasis !== V6_LIVE_ODDS_TIMESTAMP_BASIS) {
+    return reject("invalid_market_timestamp_basis");
+  }
+  if (!Number.isFinite(observedMs)) return reject("invalid_market_observation_time");
+  if (observedMs > predictionMs) return reject("market_after_forecast_cutoff");
+  if (observedMs >= kickoffMs) return reject("market_after_kickoff");
 
   try {
     const historicalFixture: HistoricalFixture = {
@@ -98,8 +119,14 @@ export function v8LiveInputFromResolved(
       historicalFixture,
       marketQuotes(fixture, market),
       historicalFixture.pre_match_observations ?? [],
+      onIssue,
     );
-    if (!features || constitutionCausalViolations(historicalFixture, features).length > 0) return null;
+    if (!features) return reject("live_feature_extraction_failed");
+    const violations = constitutionCausalViolations(historicalFixture, features);
+    if (violations.length > 0) {
+      for (const violation of violations) onIssue?.(violation);
+      return reject("causal_validation_failed");
+    }
     return {
       homeXg: features.homeXg,
       awayXg: features.awayXg,
@@ -109,7 +136,7 @@ export function v8LiveInputFromResolved(
   } catch {
     // Provider payloads are untrusted at this boundary. Malformed lifecycle
     // rows are unavailable causal inputs, not a reason to invent a prediction.
-    return null;
+    return reject("malformed_provider_input");
   }
 }
 
@@ -124,10 +151,27 @@ export async function resolveV8SlateInputs(
   fixtures: readonly FixtureLite[],
   names: readonly { home: string; away: string }[],
   now: Date = new Date(),
+  diagnostics?: V8IntakeDiagnostic[],
 ): Promise<(V8LiveInput | null)[]> {
-  if (fixtures.length !== names.length) return fixtures.map(() => null);
+  if (diagnostics) {
+    for (let index = 0; index < fixtures.length; index += 1) {
+      diagnostics[index] = {
+        fixtureId: fixtures[index]?.id ?? "",
+        selectedBookmaker: null,
+        skippedBookmakers: [],
+        issues: [],
+      };
+    }
+  }
+  if (fixtures.length !== names.length) {
+    if (diagnostics) {
+      for (const diagnostic of diagnostics) diagnostic.issues = ["fixture_name_count_mismatch"];
+    }
+    return fixtures.map(() => null);
+  }
+  const marketDiagnostics: V6MarketDiagnostics[] = [];
   const [markets, stats] = await Promise.all([
-    resolveV6SlateMarkets(fixtures, names, now).catch(() => fixtures.map(() => null)),
+    resolveV6SlateMarkets(fixtures, names, now, marketDiagnostics).catch(() => fixtures.map(() => null)),
     Promise.all(fixtures.map(async (fixture) => {
       if (fixture.state !== "pre") return null;
       try {
@@ -145,6 +189,19 @@ export async function resolveV8SlateInputs(
     })),
   ]);
 
+  if (diagnostics) {
+    for (let index = 0; index < fixtures.length; index += 1) {
+      const fixture = fixtures[index]!;
+      const marketDiagnostic = marketDiagnostics[index];
+      diagnostics[index] = {
+        ...diagnostics[index]!,
+        fixtureId: fixture.id,
+        selectedBookmaker: marketDiagnostic?.selectedBookmaker ?? markets[index]?.bookmaker ?? null,
+        skippedBookmakers: marketDiagnostic?.skippedBookmakers ?? [],
+      };
+    }
+  }
+
   // This timestamp is deliberately taken after both provider operations. It is
   // the actual forecast cutoff, not an earlier time chosen to make a row pass.
   // Use one cutoff for the whole slate so a slow row cannot change the causal
@@ -153,7 +210,25 @@ export async function resolveV8SlateInputs(
   // There is deliberately no fallback branch here. Missing or invalid live
   // inputs remain null so the route returns DATA INSUFFICIENT; it must not
   // invoke the SuperSport CSV adapter or substitute another engine's pick.
-  return fixtures.map((fixture, index) =>
-    v8LiveInputFromResolved(fixture, markets[index] ?? null, stats[index] ?? null, predictionAt),
-  );
+  return fixtures.map((fixture, index) => {
+    const issues: string[] = [];
+    const input = v8LiveInputFromResolved(
+      fixture,
+      markets[index] ?? null,
+      stats[index] ?? null,
+      predictionAt,
+      (issue) => issues.push(issue),
+    );
+    if (!input && issues.length === 0) issues.push("input_unavailable");
+    if (diagnostics) diagnostics[index] = { ...diagnostics[index]!, issues };
+    if (!input && process.env.NODE_ENV === "development") {
+      const skipped = marketDiagnostics[index]?.skippedBookmakers
+        .map((skip) => `${skip.bookmaker}:${skip.reason}${skip.missingSelections?.length
+          ? `(${skip.missingSelections.join("/")})`
+          : ""}`)
+        .join(", ") ?? "";
+      console.warn(`[V8 intake] ${fixture.id}: ${issues.join("; ")}${skipped ? `; skipped=${skipped}` : ""}`);
+    }
+    return input;
+  });
 }
