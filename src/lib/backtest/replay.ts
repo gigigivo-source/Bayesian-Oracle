@@ -1,5 +1,12 @@
-import type { CanonicalMatchStats, MatchStatsQuery, StatKey } from "../data/types";
+import type {
+  CanonicalMatchStats,
+  MatchStatsQuery,
+  StatKey,
+  StatsFieldMeasurementBases,
+  StatsFieldSampleSizes,
+} from "../data/types";
 import { emptyCanonicalMatchStats } from "../data/types";
+import { ORACLE_ACADEMY_SOURCE } from "../data/oracleAcademy";
 import {
   ORACLE_TEAM_METRIC_FIELDS,
   canonicalIdentityForStatsQuery,
@@ -19,6 +26,7 @@ import type { StatsFieldSources } from "../data/aggregator";
 import type { FixtureLite } from "../espn";
 import type { RankingMode } from "../engine/selector";
 import type { Market } from "../engine/types";
+import { canonicalStatsAdvancedEvidence } from "../engine/advancedEvidence";
 import { runOracle } from "../engine/oracle";
 import type {
   BacktestFinancialMetrics,
@@ -271,16 +279,52 @@ function localHistoricalAdapters(
   return adapters;
 }
 
+/** Archived provider snapshots are eligible for the historical evidence gate;
+ * local dataset averages remain rank-only even when they have a provider-like label. */
+function isArchivedProviderObservation(observation: CanonicalMetricObservation): boolean {
+  return observation.provenance.fetch_method === "python_scraper" &&
+    observation.provenance.source_name !== LOCAL_HISTORICAL_SOURCE &&
+    observation.provenance.source_name !== ORACLE_ACADEMY_SOURCE;
+}
+
+function historicalSourcePriority(lifecycle: OracleVersionedResult): string[] {
+  const archived: string[] = [];
+  const other: string[] = [];
+  const seen = new Set<string>();
+  for (const state of Object.values(lifecycle.fields)) {
+    if (!state || (state.status !== "observed" && state.status !== "conflicting")) continue;
+    for (const observation of state.observations) {
+      const source = observation.provenance.source_name;
+      if (seen.has(source)) continue;
+      seen.add(source);
+      (isArchivedProviderObservation(observation) ? archived : other).push(source);
+    }
+  }
+  // Provider snapshots take precedence over local fallback averages. The
+  // lifecycle order within each class is retained for deterministic conflicts.
+  return [...archived, ...other];
+}
+
+interface HistoricalStatsOptions {
+  /** Build the stricter view used only for historical betting qualification. */
+  archivedProviderOnly?: boolean;
+  priority?: readonly string[];
+}
+
 function oracleStatsFromLifecycle(
   fixture: HistoricalFixture,
   lifecycle: OracleVersionedResult,
+  options: HistoricalStatsOptions = {},
 ): { stats: CanonicalMatchStats | null; field_sources: StatsFieldSources } {
   const query = statsQueryForFixture(fixture);
   const stats = emptyCanonicalMatchStats(query);
-  stats.metadata.source = LOCAL_HISTORICAL_SOURCE;
   stats.metadata.fetchedAt = fixture.pre_match_stats?.as_of ?? fixture.prediction_at;
   const fieldSources: StatsFieldSources = { home: {}, away: {} };
-  const contributingSources = new Set<string>();
+  const fieldMeasurementBasis: StatsFieldMeasurementBases = { home: {}, away: {} };
+  const fieldSampleSizes: StatsFieldSampleSizes = { home: {}, away: {} };
+  const selectedSources = new Map<string, number>();
+  const priority = options.priority?.length ? options.priority : historicalSourcePriority(lifecycle);
+  const priorityIndex = new Map(priority.map((source, index) => [source, index]));
 
   for (const [metric, state] of Object.entries(lifecycle.fields) as [
     CanonicalMetricKey,
@@ -289,17 +333,44 @@ function oracleStatsFromLifecycle(
     if (!state || (state.status !== "observed" && state.status !== "conflicting")) continue;
     const statKey = METRIC_TO_STAT_KEY[metric];
     if (!statKey) continue;
-    for (const observation of state.observations) {
+    const observations = [...state.observations].sort((first, second) =>
+      (priorityIndex.get(first.provenance.source_name) ?? Number.MAX_SAFE_INTEGER) -
+      (priorityIndex.get(second.provenance.source_name) ?? Number.MAX_SAFE_INTEGER),
+    );
+    for (const observation of observations) {
+      if (options.archivedProviderOnly && !isArchivedProviderObservation(observation)) continue;
       const side = observation.subject.home_away_orientation;
       if (side !== "home" && side !== "away") continue;
+      // Match the production aggregator's first-wins rule. In particular, a
+      // lower-priority local average must not erase an archived provider value.
+      if (stats[side][statKey] !== null) continue;
       stats[side][statKey] = observation.value;
       fieldSources[side][statKey] = observation.provenance.source_name;
-      contributingSources.add(observation.provenance.source_name);
+      fieldMeasurementBasis[side][statKey] = observation.measurement_basis;
+      if (observation.provenance.sample_size !== null) {
+        fieldSampleSizes[side][statKey] = observation.provenance.sample_size;
+      }
+      selectedSources.set(
+        observation.provenance.source_name,
+        (selectedSources.get(observation.provenance.source_name) ?? 0) + 1,
+      );
     }
   }
 
-  if (contributingSources.size === 0) return { stats: null, field_sources: fieldSources };
-  stats.metadata.sources = [...contributingSources];
+  if (selectedSources.size === 0) return { stats: null, field_sources: fieldSources };
+  const sources = [...selectedSources.keys()].sort((first, second) =>
+    (priorityIndex.get(first) ?? Number.MAX_SAFE_INTEGER) -
+    (priorityIndex.get(second) ?? Number.MAX_SAFE_INTEGER) || first.localeCompare(second),
+  );
+  stats.metadata.source = sources[0] ?? LOCAL_HISTORICAL_SOURCE;
+  stats.metadata.sources = sources;
+  stats.metadata.fieldSources = fieldSources;
+  if (Object.keys(fieldMeasurementBasis.home).length > 0 || Object.keys(fieldMeasurementBasis.away).length > 0) {
+    stats.metadata.fieldMeasurementBasis = fieldMeasurementBasis;
+  }
+  if (Object.keys(fieldSampleSizes.home).length > 0 || Object.keys(fieldSampleSizes.away).length > 0) {
+    stats.metadata.fieldSampleSizes = fieldSampleSizes;
+  }
   return { stats, field_sources: fieldSources };
 }
 
@@ -364,6 +435,53 @@ function asMarket(pick: BacktestPick): Pick<Market, "name" | "selection" | "fami
 }
 
 /**
+ * Adapt the legacy synchronous Oracle to the replay contract without changing
+ * its public result shape. Archived provider observations can satisfy the
+ * existing advanced-evidence gate; local dataset averages remain rank-only.
+ */
+function runHistoricalOracle(
+  fixture: HistoricalFixture,
+  lifecycle: OracleVersionedResult,
+  stats: CanonicalMatchStats | null,
+  rankingMode: RankingMode | undefined,
+): BacktestPrediction {
+  const { stats: archivedStats } = oracleStatsFromLifecycle(fixture, lifecycle, {
+    archivedProviderOnly: true,
+  });
+  const evidence = canonicalStatsAdvancedEvidence(archivedStats);
+  const hasUsableEvidence = stats !== null;
+  const qualified = evidence.qualified;
+  const status = qualified ? "betting-qualified" : hasUsableEvidence ? "rank-only" : "no-data";
+  const reason = qualified
+    ? "Archived provider observations satisfy the advanced-evidence threshold with exact field lineage."
+    : hasUsableEvidence
+      ? `Rank-only: ${evidence.observedTotal}/${evidence.requiredTotal} archived provider advanced-evidence slots were available. Local dataset averages are not upgraded to provider provenance. Missing: ${evidence.missing.join(", ") || "none"}.`
+      : "No source-backed pre-match observations were available.";
+  const prediction = runOracle(
+    asFixtureLite(fixture), undefined, null, stats, { rankingMode },
+  );
+  const annotate = (pick: Market): BacktestPick => ({
+    ...pick,
+    qualification: pick.rejected
+      ? { status: "rank-only", reason: "The Oracle market was rejected by its ranking gate." }
+      : { status, reason },
+  });
+  const annotated = {
+    ...prediction,
+    qualification: { status, reason },
+    markets: prediction.markets.map(annotate),
+    top1: prediction.top1.map(annotate),
+    top3: prediction.top3.map(annotate),
+    top5: prediction.top5.map(annotate),
+    top10: prediction.top10.map(annotate),
+    safeMode: prediction.safeMode.map(annotate),
+    ultraSafe: prediction.ultraSafe.map(annotate),
+    rejected: prediction.rejected.map(annotate),
+  };
+  return annotated;
+}
+
+/**
  * Replay a point-in-time local dataset. Every fixture is first sent through the
  * existing Universal Ask `oracleOrchestrator` with a local-only historical
  * adapter, then ranked in pre-match mode. Closing prices and final results are
@@ -411,9 +529,7 @@ export async function runBacktest(
           stats_lifecycle: lifecycle,
           decision_market_prices: decisionQuotes,
         })
-      : runOracle(oracleFixture, undefined, null, stats, {
-          rankingMode: options.ranking_mode,
-        });
+      : runHistoricalOracle(fixture, lifecycle, stats, options.ranking_mode);
 
     const picks = qualifiedPicks(prediction);
     if (picks.length > 0) fixturesWithQualifiedPicks += 1;

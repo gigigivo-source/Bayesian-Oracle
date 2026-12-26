@@ -72,9 +72,17 @@ export function poissonCdf(k: number, lambda: number): number {
   return Math.max(0, Math.min(1, cdf));
 }
 
-/** P(X > line) for a .5 line: P(X ≥ ceil(line)). */
+/** P(X > line) for a count line. The first winning count is floor(line) + 1;
+ *  unlike ceil(line), this excludes equality when line is an integer. */
 export function poissonOver(line: number, lambda: number): number {
-  return poissonSf(Math.ceil(line), lambda);
+  return poissonSf(Math.floor(line) + 1, lambda);
+}
+
+/** P(X < line). Equality at an integer line is a push, not an Under win. */
+export function poissonUnder(line: number, lambda: number): number {
+  // ceil(line) - 1 is the last count strictly below the line. Writing Under
+  // as the complement keeps it identical to the existing half-point formula.
+  return Math.max(0, Math.min(1, 1 - poissonOver(Math.ceil(line) - 1, lambda)));
 }
 
 /** Alias: P(X ≥ k) for callers using the old poissonGe name. */
@@ -97,10 +105,15 @@ export function negBinomPmf(k: number, mean: number, size: number): number {
 
 /** P(X > line) for Negative Binomial(mean, size). */
 export function negBinomOver(line: number, mean: number, size = 6): number {
-  const target = Math.ceil(line);
+  const target = Math.floor(line) + 1;
   let cdf = 0;
   for (let i = 0; i < target; i++) cdf += negBinomPmf(i, mean, size);
   return Math.max(0, Math.min(1, 1 - cdf));
+}
+
+/** P(X < line) for Negative Binomial(mean, size), excluding an integer-line push. */
+export function negBinomUnder(line: number, mean: number, size = 6): number {
+  return Math.max(0, Math.min(1, 1 - negBinomOver(Math.ceil(line) - 1, mean, size)));
 }
 
 // ─── Beta-Binomial ────────────────────────────────────────────────────────────
@@ -119,7 +132,7 @@ export function betaBinomOver(
   const pMean = Math.min(0.98, Math.max(0.02, mean / n));
   const alpha = pMean * conc;
   const beta  = (1 - pMean) * conc;
-  const target = Math.ceil(line);
+  const target = Math.floor(line) + 1;
   let cdf = 0;
   for (let i = 0; i < target && i <= n; i++) {
     const logPmf =
@@ -129,6 +142,16 @@ export function betaBinomOver(
     cdf += Math.exp(logPmf);
   }
   return Math.max(0, Math.min(1, 1 - cdf));
+}
+
+/** P(X < line) for the bounded count model, excluding an integer-line push. */
+export function betaBinomUnder(
+  line: number,
+  mean: number,
+  n:    number,
+  conc = 8,
+): number {
+  return Math.max(0, Math.min(1, 1 - betaBinomOver(Math.ceil(line) - 1, mean, n, conc)));
 }
 
 // ─── Wilson Score CI ──────────────────────────────────────────────────────────

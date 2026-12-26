@@ -347,6 +347,30 @@ function canonicalFieldSources(
     : [];
 }
 
+function isHistoricalMeasurementBasis(value: unknown): boolean {
+  return value === "average" || value === "season_average" ||
+    value === "rolling_average" || value === "historical_average";
+}
+
+function canonicalFieldBasis(
+  stats: CanonicalMatchStats | null | undefined,
+  side: "home" | "away",
+  field: "xg" | "xga" | "shots",
+): "provider_stat" | "historical_average" {
+  return isHistoricalMeasurementBasis(stats?.metadata.fieldMeasurementBasis?.[side]?.[field])
+    ? "historical_average"
+    : "provider_stat";
+}
+
+function canonicalFieldSampleSize(
+  stats: CanonicalMatchStats | null | undefined,
+  side: "home" | "away",
+  field: "xg" | "xga" | "shots",
+): number | null {
+  const value = stats?.metadata.fieldSampleSizes?.[side]?.[field];
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 interface ResolvedShotsInput {
   value: number | null;
   basis: "historical_average" | "provider_stat" | "model_estimate";
@@ -376,7 +400,12 @@ function resolveShotsInput(
     };
   }
   if (canonicalValue !== null && canonicalSourceNames.length > 0) {
-    return { value: canonicalValue, basis: "provider_stat", sourceNames: canonicalSourceNames, sampleSize: null };
+    return {
+      value: canonicalValue,
+      basis: canonicalFieldBasis(stats, side, "shots"),
+      sourceNames: canonicalSourceNames,
+      sampleSize: canonicalFieldSampleSize(stats, side, "shots"),
+    };
   }
   if (profileValue !== null) {
     return {
@@ -387,7 +416,12 @@ function resolveShotsInput(
     };
   }
   if (canonicalValue !== null) {
-    return { value: canonicalValue, basis: "provider_stat", sourceNames: [], sampleSize: null };
+    return {
+      value: canonicalValue,
+      basis: canonicalFieldBasis(stats, side, "shots"),
+      sourceNames: [],
+      sampleSize: canonicalFieldSampleSize(stats, side, "shots"),
+    };
   }
   return { value: null, basis: "model_estimate", sourceNames: [], sampleSize: null };
 }
@@ -473,17 +507,23 @@ function buildDeepStatsProvenance(
           ? canonicalFieldSources(stats, side, "xg")
           : [];
     const attachedSampleSize = (side === "home" ? attachedXg?.__homeXgSamples : attachedXg?.__awayXgSamples) ?? null;
+    const canonicalBasis = stats?.metadata.fieldMeasurementBasis?.[side]?.xg;
     const sampleSize = source === "bzzoiro-match"
       ? 1
       : source === "bzzoiro-team-avg" || source === "bzzoiro" || source === "summary"
         ? attachedSampleSize
-        : null;
+        : source === "aggregator"
+          ? canonicalFieldSampleSize(stats, side, "xg")
+          : null;
     const sampleNote = sampleSize !== null
       ? ` Source sample: ${sampleSize} completed match${sampleSize === 1 ? "" : "es"}.`
       : "";
+    const historicalNote = source === "aggregator" && isHistoricalMeasurementBasis(canonicalBasis)
+      ? ` The input is a ${String(canonicalBasis).replaceAll("_", " ")} from completed team matches, not target-match xG.`
+      : "";
     const attributionNote = names.length > 0
-      ? `Grounded by provider-reported xG from ${names.join(" + ")} (${source}); the displayed value is a model forecast, not observed target-match xG.${sampleNote}`
-      : `A non-null xG input was returned by ${source}, but field-level provider attribution is unavailable; the displayed value is a model forecast and does not count as source-qualified xG.${sampleNote}`;
+      ? `Grounded by provider-reported xG from ${names.join(" + ")} (${source}); the displayed value is a model forecast, not observed target-match xG.${historicalNote}${sampleNote}`
+      : `A non-null xG input was returned by ${source}, but field-level provider attribution is unavailable; the displayed value is a model forecast and does not count as source-qualified xG.${historicalNote}${sampleNote}`;
     return fieldLineage(
       "model_estimate",
       names,
@@ -502,15 +542,15 @@ function buildDeepStatsProvenance(
     const rawStatXga = stats?.[side].xga;
     const statXga = isFiniteNonnegative(rawStatXga) ? rawStatXga : null;
     const xgaSources = statXga === null ? [] : canonicalFieldSources(stats, side, "xga");
+    const xgaBasis = canonicalFieldBasis(stats, side, "xga");
+    const xgaSampleSize = statXga === null ? null : canonicalFieldSampleSize(stats, side, "xga");
+    const xgaNote = xgaSources.length > 0
+      ? xgaBasis === "historical_average"
+        ? `Historical ${String(stats?.metadata.fieldMeasurementBasis?.[side]?.xga).replaceAll("_", " ")} xGA from completed team matches; not a target-fixture observation. Source: ${xgaSources.join(" + ")}.`
+        : "Provider-supplied xGA statistic; measurement basis follows the source feed."
+      : "An xGA value was returned, but field-level source attribution is unavailable; it is not counted as verified advanced evidence.";
     fields[side].xga = statXga !== null
-      ? fieldLineage(
-          "provider_stat",
-          xgaSources,
-          null,
-          xgaSources.length > 0
-            ? "Provider-supplied xGA statistic; measurement basis follows the source feed."
-            : "An xGA value was returned, but field-level source attribution is unavailable; it is not counted as verified advanced evidence.",
-        )
+      ? fieldLineage(xgaBasis, xgaSources, xgaSampleSize, xgaNote)
       : fieldLineage("model_estimate", [], null, "No valid source-backed xGA value was available; xGA is not inferred here.");
     if (statXga !== null) addLineageSources(fields[side].xga!, `${side} xGA`);
 
@@ -599,15 +639,15 @@ function buildDeepStatsProvenance(
     home: {
       xg: hasQualifiedXg("home", xg.homeXgSource, xg.realHomeXG),
       xga: isFiniteNonnegative(stats?.home.xga) &&
-        fields.home.xga!.basis === "provider_stat" && fields.home.xga!.sourceNames.length > 0 &&
-        hasQualifiedCanonicalBasis("home", "xga"),
+        (fields.home.xga!.basis === "provider_stat" || fields.home.xga!.basis === "historical_average") &&
+        fields.home.xga!.sourceNames.length > 0 && hasQualifiedCanonicalBasis("home", "xga"),
       shots: sourceBackedShots("home", resolvedShots.home),
     },
     away: {
       xg: hasQualifiedXg("away", xg.awayXgSource, xg.realAwayXG),
       xga: isFiniteNonnegative(stats?.away.xga) &&
-        fields.away.xga!.basis === "provider_stat" && fields.away.xga!.sourceNames.length > 0 &&
-        hasQualifiedCanonicalBasis("away", "xga"),
+        (fields.away.xga!.basis === "provider_stat" || fields.away.xga!.basis === "historical_average") &&
+        fields.away.xga!.sourceNames.length > 0 && hasQualifiedCanonicalBasis("away", "xga"),
       shots: sourceBackedShots("away", resolvedShots.away),
     },
   });

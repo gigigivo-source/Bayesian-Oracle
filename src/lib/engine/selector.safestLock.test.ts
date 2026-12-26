@@ -19,7 +19,13 @@ import {
   LOCK_MIN_WORST_CASE_P,
 } from "./selector";
 import { calibrateAgainstBacktest } from "./calibration";
-import { negBinomOver, betaBinomOver, poissonOver } from "./stats";
+import {
+  negBinomOver,
+  negBinomUnder,
+  betaBinomOver,
+  poissonOver,
+  poissonUnder,
+} from "./stats";
 import type { LambdaSet } from "./lambdas";
 import type { Market, SafestLock } from "./types";
 
@@ -157,6 +163,16 @@ describe("selectTop1Lock — derivation", () => {
     expect(underBanded.pWorst).toBeLessThan(under0.pWorst);
     expect(under0.buffer).toBeCloseTo(3.5 - 1.0, 6); // Under buffer = line − λ
     expect(under0.model).toBe("negbinom");
+  });
+
+  it("excludes integer-line push mass from Under lock probabilities", () => {
+    const under = market("Total Goals O/U 6", "Under 6", 0.99);
+    const result = lock([under])!;
+    const expected = Math.min(poissonUnder(6, 2.8), negBinomUnder(6, 2.8, 6));
+
+    expect(result).not.toBeNull();
+    expect(result.pWorst).toBeCloseTo(expected, 6);
+    expect(result.pWorst).toBeLessThan(1 - negBinomOver(6, 2.8, 6));
   });
 
   it("prices corners with the as-priced Beta-Binomial family model", () => {

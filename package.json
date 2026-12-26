@@ -23,7 +23,13 @@
     "fetch:historical": "tsx scripts/fetch-historical.ts",
     "backtest:historical:archive": "tsx scripts/backtest-historical-archive.ts",
     "fetch:historical:xg": "tsx scripts/fetchHistoricalXG.ts",
-    "backtest:historical:xg": "tsx scripts/backtest-historical-xg.ts"
+    "backtest:historical:xg": "tsx scripts/backtest-historical-xg.ts",
+    "backtest:v4": "tsx scripts/backtest-v4.ts --require-improvement",
+    "backtest:v5": "tsx scripts/backtest-v5.ts",
+    "backtest:v6": "tsx scripts/backtest-v6.ts",
+    "backtest:v7": "tsx scripts/backtest-v7.ts",
+    "backtest:global-ep": "tsx scripts/backtest-global-ep.ts",
+    "backtest:v8:export-model": "tsx scripts/export-v8-production-model.ts"
   },
   "dependencies": {
     "@sindicuab/sofascore-api": "^0.1.7",

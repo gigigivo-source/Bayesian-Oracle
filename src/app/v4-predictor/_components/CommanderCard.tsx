@@ -17,6 +17,7 @@
 import { TeamBadge } from "@/app/_components/ui";
 import { TIER, tierFor } from "./tokens";
 import { OUTCOME_LABEL, outcomeOf, type Override } from "./useOverrides";
+import type { SlateRow } from "./useSlate";
 
 export function CommanderCard({
   home,
@@ -27,13 +28,18 @@ export function CommanderCard({
   actual,
   category,
   engineLine,
+  status,
+  insufficientReason,
+  v8,
   reviewReason,
   override,
   onChange,
   onRevert,
   index,
+  model = "v8",
 }: {
   home: string;
+  model?: "v4" | "v5" | "v6" | "v8";
   away: string;
   /** Crest URL from the feed; null renders initials (see `TeamBadge`). */
   homeLogo: string | null;
@@ -44,6 +50,9 @@ export function CommanderCard({
   actual: [number, number] | null;
   category: string;
   engineLine: string;
+  status?: SlateRow["status"];
+  insufficientReason?: string | null;
+  v8?: SlateRow["v8"];
   reviewReason: string | null;
   override: Override | null;
   onChange: () => void;
@@ -52,9 +61,27 @@ export function CommanderCard({
 }) {
   const { tier, pts, label } = tierFor(category, reviewReason);
   const style = TIER[tier];
-  const submitted = override?.scoreline ?? engineLine;
-  const changed = Boolean(override) && override!.scoreline !== engineLine;
-  const submittedOutcome = outcomeOf(submitted);
+  const insufficient = status === "data_insufficient";
+  const submitted = insufficient ? "—" : override?.scoreline ?? engineLine;
+  const changed = !insufficient && Boolean(override) && override!.scoreline !== engineLine;
+  const submittedOutcome = submitted === "—" ? null : outcomeOf(submitted);
+  const badgeLabel = insufficient
+    ? "DATA INSUFFICIENT"
+    : model === "v5"
+      ? category === "V5: SAFETY NET" ? "SAFETY NET" : "XG GRID"
+      : model === "v6"
+        ? "HYBRID"
+        : model === "v8"
+          ? "V8 ENSEMBLE"
+          : tier === "review" ? "REVIEW" : tier === "snipe" ? "SNIPE" : "LOCK";
+  const insufficientDetail = insufficientReason === "model_unavailable"
+    ? "frozen V8 model unavailable"
+    : insufficientReason === "prediction_unavailable"
+      ? "V8 could not produce a valid prediction"
+      : "required causal features, xG, or odds are unavailable";
+  const displayReason = insufficient
+    ? `Data insufficient — ${insufficientDetail}`
+    : reviewReason;
 
   return (
     <li
@@ -85,9 +112,11 @@ export function CommanderCard({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className={`rounded px-1.5 py-0.5 text-[9px] font-black uppercase tracking-[0.10em] ${style.badge}`}>
-              {tier === "review" ? "REVIEW" : tier === "snipe" ? "SNIPE" : "LOCK"}
+              {badgeLabel}
             </span>
-            <span className={`text-[11px] font-bold tabular-nums ${style.score}`}>{pts} pts</span>
+            <span className={`text-[11px] font-bold tabular-nums ${style.score}`}>
+              {insufficient ? "No pick" : `${pts} pts`}
+            </span>
             {changed && (
               <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-[0.10em] text-orange-200 ring-1 ring-inset ring-orange-400/40">
                 Manual
@@ -106,6 +135,11 @@ export function CommanderCard({
           </div>
 
           <p className={`mt-0.5 truncate text-[11px] leading-tight ${style.sub}`}>{label}</p>
+          {model === "v8" && v8 && !insufficient && (
+            <p className="mt-0.5 font-mono text-[10px] leading-tight text-cyan-200/70">
+              Expected pts {v8.expectedPoints.toFixed(2)} · P(outcome) {(v8.outcomeProbability * 100).toFixed(1)}%
+            </p>
+          )}
 
           {/* Status and the real result. The original dashboard exposed both;
               hiding them turned a reviewable pick into an unverifiable one. */}
@@ -134,17 +168,21 @@ export function CommanderCard({
             </p>
           )}
 
-          {reviewReason && !changed && (
-            <p className="mt-2 flex items-start gap-1.5 rounded-md bg-orange-500/10 px-2 py-1.5 text-[11px] leading-snug text-orange-200 ring-1 ring-inset ring-orange-400/20">
-              <span aria-hidden className="mt-px shrink-0">⚠</span>
-              <span className="min-w-0">{reviewReason}</span>
+          {displayReason && !changed && (
+            <p className={`mt-2 flex items-start gap-1.5 rounded-md px-2 py-1.5 text-[11px] leading-snug ring-1 ring-inset ${insufficient ? "bg-slate-700/20 text-slate-300 ring-white/10" : "bg-orange-500/10 text-orange-200 ring-orange-400/20"}`}>
+              <span aria-hidden className="mt-px shrink-0">{insufficient ? "i" : "⚠"}</span>
+              <span className="min-w-0">{displayReason}</span>
             </p>
           )}
         </div>
 
         {/* action */}
         <div className="shrink-0 self-center">
-          {changed ? (
+          {insufficient ? (
+            <span className="rounded-lg px-2 py-2 text-[10px] font-bold uppercase text-slate-500 ring-1 ring-inset ring-white/10">
+              No pick
+            </span>
+          ) : changed ? (
             <button
               type="button"
               onClick={onRevert}

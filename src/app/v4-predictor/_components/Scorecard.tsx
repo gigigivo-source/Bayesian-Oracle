@@ -20,7 +20,8 @@ import { calculateScore, type Actual, type Prediction } from "@/lib/v4-predictor
 import type { SlateRow } from "./useSlate";
 
 export function Scorecard({ rows }: { rows: SlateRow[] }) {
-  const finished = rows.filter(
+  const scoreableRows = rows.filter((row) => row.status !== "data_insufficient");
+  const finished = scoreableRows.filter(
     (row): row is SlateRow & { actual: Actual; state: "post" } =>
       row.state === "post" && row.actual !== null,
   );
@@ -44,7 +45,7 @@ export function Scorecard({ rows }: { rows: SlateRow[] }) {
   // The original page's hardcoded denominator. `calculateScore` pays a flat
   // 20/10/0 whatever the tier, so a full slate of 10 exact snipes would be 200;
   // the banner is the season's conventional ceiling, not a per-week maximum.
-  const ceiling = rows.length * 20;
+  const ceiling = scoreableRows.length * 20;
 
   return (
     <section
@@ -54,7 +55,7 @@ export function Scorecard({ rows }: { rows: SlateRow[] }) {
       <div className="flex items-baseline justify-between gap-3 px-3 pb-2 pt-3">
         <h3 className="text-[13px] font-bold text-white">Scorecard</h3>
         <span className="text-[10px] font-bold uppercase tracking-[0.10em] text-slate-500">
-          {finished.length} of {rows.length} played
+          {finished.length} of {scoreableRows.length} played
         </span>
       </div>
 

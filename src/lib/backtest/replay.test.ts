@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ORACLE_TEAM_METRIC_FIELDS,
+  canonicalIdentityForStatsQuery,
   oracleOrchestrator,
   resetOracleStatsServiceForTests,
 } from "../data/oracleStatsService";
+import type { CanonicalMetricObservation } from "../data/oracleContract";
 import { createMockedBacktestDataset, syntheticDemoPredictionAdapter } from "./sample";
 import { runBacktest, type BacktestPredictionAdapter } from "./replay";
 
@@ -57,6 +59,74 @@ function smallDataset(includeSecondResult = true) {
     ...(includeSecondResult ? [{ fixture_id: fixtures[1]?.id, home_score: 0, away_score: 1 }] : []),
   ];
   return { fixtures, odds, results };
+}
+
+function archivedObservation(
+  fixture: {
+    id: string;
+    league_slug: string;
+    kickoff_at: string;
+    prediction_at: string;
+    home_team: string;
+    away_team: string;
+  },
+  metric: "team_xG" | "team_xGA",
+  side: "home" | "away",
+  value: number,
+  source: "Understat" | "Oracle Academy" = "Understat",
+): CanonicalMetricObservation {
+  const identity = canonicalIdentityForStatsQuery({
+    leagueSlug: fixture.league_slug,
+    eventId: fixture.id,
+    homeTeam: fixture.home_team,
+    awayTeam: fixture.away_team,
+    date: fixture.kickoff_at,
+    state: "pre",
+  });
+  const basis = "rolling_average" as const;
+  return {
+    metric,
+    value,
+    unit: "goals",
+    measurement_basis: basis,
+    subject: {
+      entity_type: "team",
+      canonical_team_id: side === "home"
+        ? identity.canonical_home_team_id
+        : identity.canonical_away_team_id,
+      canonical_competition_id: identity.canonical_competition_id,
+      canonical_event_id: identity.canonical_event_id,
+      home_away_orientation: side,
+    },
+    provenance: {
+      source_name: source,
+      timestamp: fixture.prediction_at,
+      as_of_date: fixture.prediction_at.slice(0, 10),
+      measurement_basis: basis,
+      sample_size: 3,
+      fetch_method: source === "Understat" ? "python_scraper" : "local_dataset",
+    },
+  };
+}
+
+function archivedDataset(source: "Understat" | "Oracle Academy" = "Understat") {
+  const base = smallDataset();
+  const original = base.fixtures[0]!;
+  const fixture = {
+    ...original,
+    pre_match_stats: undefined,
+    pre_match_observations: [
+      archivedObservation(original, "team_xG", "home", 1.6, source),
+      archivedObservation(original, "team_xGA", "home", 1.0, source),
+      archivedObservation(original, "team_xG", "away", 1.1, source),
+      archivedObservation(original, "team_xGA", "away", 1.4, source),
+    ],
+  };
+  return {
+    fixtures: [fixture],
+    odds: base.odds.filter((quote) => quote.fixture_id === fixture.id),
+    results: base.results.filter((result) => result.fixture_id === fixture.id),
+  };
 }
 
 const syntheticHomeWinPrediction: BacktestPredictionAdapter = ({ fixture }) => ({
@@ -168,6 +238,50 @@ describe("historical backtest replay", () => {
     expect(report.unsettled).toEqual([expect.objectContaining({ reason: "missing-result" })]);
     expect(report.financials.settled_bets).toBe(0);
     expect(report.financials.average_clv_pct).toBe(5);
+    expect(report.financials.roi_pct).toBeNull();
+  });
+
+  it("retains exact archived provider lineage in the prediction context", async () => {
+    const contexts: Parameters<BacktestPredictionAdapter>[0][] = [];
+    await runBacktest(archivedDataset(), {
+      prediction_adapter: (context) => {
+        contexts.push(context);
+        return null;
+      },
+    });
+    const stats = contexts[0]?.historical_stats;
+
+    expect(stats?.home.xg).toBe(1.6);
+    expect(stats?.away.xga).toBe(1.4);
+    expect(stats?.metadata.fieldSources).toMatchObject({
+      home: { xg: "Understat", xga: "Understat" },
+      away: { xg: "Understat", xga: "Understat" },
+    });
+    expect(stats?.metadata.fieldMeasurementBasis).toMatchObject({
+      home: { xg: "rolling_average", xga: "rolling_average" },
+      away: { xg: "rolling_average", xga: "rolling_average" },
+    });
+    expect(stats?.metadata.fieldSampleSizes).toMatchObject({
+      home: { xg: 3, xga: 3 },
+      away: { xg: 3, xga: 3 },
+    });
+  });
+
+  it("allows archived provider xG/xGA evidence through the existing replay gate", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const report = await runBacktest(archivedDataset());
+
+    expect(report.fixtures_with_qualified_picks).toBe(1);
+    expect(report.qualified_picks).toBeGreaterThan(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not upgrade Academy local averages into betting qualification", async () => {
+    const report = await runBacktest(archivedDataset("Oracle Academy"));
+
+    expect(report.qualified_picks).toBe(0);
+    expect(report.financials.settled_bets).toBe(0);
     expect(report.financials.roi_pct).toBeNull();
   });
 

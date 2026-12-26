@@ -2,15 +2,15 @@
  * Design tokens for both competition views.
  *
  * Colour encodes *score*, not decoration:
- *   SNIPE  20 pts — gold. The only pick that pays double.
- *   LOCK   10 pts — cyan. Confident, quiet, scannable in a column.
+ *   SNIPE / GLOBAL EV  20-point exact-score target — gold.
+ *   LOCK   10-point target — cyan. Confident, quiet, scannable in a column.
  *   REVIEW       — orange-red. A question for the human, not an error.
  *
  * Every state also carries a text label, so the hierarchy survives greyscale,
  * sunlight, and colour-blindness. Colour is never the only channel.
  */
 
-export type PickTier = "snipe" | "lock" | "review";
+export type PickTier = "snipe" | "lock" | "review" | "insufficient";
 
 export interface TierStyle {
   /** Card surface + border. */
@@ -47,6 +47,13 @@ export const TIER: Record<PickTier, TierStyle> = {
     score: "text-white",
     sub: "text-orange-200/80",
   },
+  insufficient: {
+    card: "border-white/[0.10] bg-white/[0.02]",
+    rail: "bg-slate-600",
+    badge: "bg-slate-700/50 text-slate-300 ring-1 ring-inset ring-white/10",
+    score: "text-slate-500",
+    sub: "text-slate-500",
+  },
 };
 
 /** Page background shared by both paradigms. */
@@ -68,8 +75,28 @@ export interface TierDecision {
  */
 export function tierFor(category: string, reviewReason?: string | null): TierDecision {
   const isSnipe = category.startsWith("SNIPE:");
-  const pts = isSnipe ? 20 : 10;
-  const label = category.replace(/^(LOCK|SNIPE):\s*/, "");
+  const isGlobalEv = category === "GLOBAL EV";
+  const isV5Exact = category === "V5: XG SAFETY NET";
+  const isV5SafetyNet = category === "V5: SAFETY NET";
+  const isV6Hybrid = category === "V6: HYBRID MARKET";
+  const isV8Ensemble = category === "V8: NO-CHEAT ENSEMBLE";
+  const isInsufficient = category === "V8: DATA INSUFFICIENT";
+  const isExactTarget = isSnipe || isGlobalEv || isV5Exact || isV6Hybrid || isV8Ensemble;
+  const pts = isInsufficient ? 0 : isExactTarget ? 20 : 10;
+  const label = isInsufficient
+    ? "Data insufficient"
+    : isGlobalEv
+      ? "Global EV"
+      : isV5Exact
+        ? "XG grid"
+        : isV5SafetyNet
+          ? "Safety Net"
+          : isV6Hybrid
+            ? "Hybrid Market"
+            : isV8Ensemble
+              ? "V8 Ensemble"
+              : category.replace(/^(LOCK|SNIPE|V5):\s*/, "");
+  if (isInsufficient) return { tier: "insufficient", pts, label };
   if (reviewReason) return { tier: "review", pts, label };
-  return { tier: isSnipe ? "snipe" : "lock", pts, label };
+  return { tier: isExactTarget ? "snipe" : "lock", pts, label };
 }

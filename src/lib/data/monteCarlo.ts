@@ -173,16 +173,16 @@ export function simulateMatch(input: MatchSimulationInput): MonteCarloResult {
 
   const sampledMaxGoals = sampledGridBound(reportedMaxGoals, homeLambda, awayLambda);
   const grid = dixonColesGrid(homeLambda, awayLambda, rho, sampledMaxGoals);
-  const gridProbability = grid.gridProbability > 0 ? grid.gridProbability : 1;
 
   const width = sampledMaxGoals + 1;
   const cellCount = width * width;
   const index = (homeGoals: number, awayGoals: number): number => homeGoals * width + awayGoals;
 
-  // Analytic probabilities, normalised over the sampled grid.
+  // `dixonColesGrid` already publishes normalised cell probabilities. Do not
+  // divide by its raw mass here: that would normalise the grid twice.
   const analytic = new Float64Array(cellCount);
   for (const cell of grid.cells) {
-    analytic[index(cell.homeGoals, cell.awayGoals)] = cell.probability / gridProbability;
+    analytic[index(cell.homeGoals, cell.awayGoals)] = cell.probability;
   }
 
   const counts = new Float64Array(cellCount);
@@ -337,10 +337,9 @@ export function analyticScorelines(
   maxGoals: number,
 ): SimulatedScoreline[] {
   const grid = dixonColesGrid(homeLambda, awayLambda, rho, maxGoals);
-  const total = grid.gridProbability > 0 ? grid.gridProbability : 1;
   return grid.cells
     .map((cell) => {
-      const probability = Math.round((cell.probability / total) * 1e6) / 1e6;
+      const probability = Math.round(cell.probability * 1e6) / 1e6;
       return {
         score: `${cell.homeGoals}-${cell.awayGoals}`,
         homeGoals: cell.homeGoals,

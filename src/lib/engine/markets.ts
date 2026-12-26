@@ -21,9 +21,11 @@
 import {
   poissonPmf,
   poissonOver,
+  poissonUnder,
   poissonSf,
   negBinomOver,
   betaBinomOver,
+  betaBinomUnder,
   binaryEntropy,
   clamp,
   round,
@@ -372,6 +374,7 @@ export class MarketEngine {
     const market: Market = {
       id, name, family, selection,
       hitRate:           round(hit),
+      rawHitRate:        hit,
       ciLower:           null,
       ciUpper:           null,
       ciWidth:           null,
@@ -400,16 +403,25 @@ export class MarketEngine {
     line:     number,
     overProb: number,
     lamVal:   number,
+    underProb?: number,
   ) {
-    const isOver    = overProb >= 0.5;
+    // Half-point lines have no push mass, so the existing complement remains
+    // valid. Integer-line callers must provide P(X < line) explicitly.
+    if (underProb === undefined && Number.isInteger(line)) {
+      throw new Error(`Integer O/U line ${line} requires an explicit Under probability.`);
+    }
+    const under = underProb ?? 1 - overProb;
+    const isOver    = overProb >= under;
     const diff      = Math.abs(lamVal - line).toFixed(1);
     const direction = lamVal >= line ? `+${diff} above` : `${diff} below`;
-    const sel       = isOver ? `Over ${line.toFixed(1)}` : `Under ${line.toFixed(1)}`;
+    const over      = `Over ${line.toFixed(1)}`;
+    const underSel  = `Under ${line.toFixed(1)}`;
+    const sel       = isOver ? over : underSel;
     this.add(idPrefix, `${label} O/U ${line.toFixed(1)}`, family,
-      `Over ${line.toFixed(1)}`, `Under ${line.toFixed(1)}`, overProb, false, {
+      sel, isOver ? underSel : over, isOver ? overProb : under, true, {
       whyQualified:        "Poisson/negative-binomial model estimate. No empirical confidence interval or market-specific grade is available.",
       whySelectedForMatch: `Expected match intensity for ${label} is λ=${lamVal.toFixed(2)}, sitting ${direction} the ${line.toFixed(1)} line for ${this.match.homeTeam} vs ${this.match.awayTeam}.`,
-      whyOutcomePossible:  `Probability density function calculates a ${(Math.max(overProb, 1 - overProb) * 100).toFixed(1)}% mathematical likelihood for ${sel}.`,
+      whyOutcomePossible:  `Probability density function calculates a ${(Math.max(overProb, under) * 100).toFixed(1)}% mathematical likelihood for ${sel}.`,
     });
   }
 
@@ -496,7 +508,7 @@ export class MarketEngine {
     const total = this.lam.homeCorners + this.lam.awayCorners;
     // Total O/U: 15
     for (const l of [7.5, 8.0, 8.5, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0, 14.5]) {
-      this.ou("CORN_TOT", "Total Corners", F, l, betaBinomOver(l, total, 20), total);
+      this.ou("CORN_TOT", "Total Corners", F, l, betaBinomOver(l, total, 20), total, betaBinomUnder(l, total, 20));
     }
     // Team O/U: 3 × 2 = 6
     for (const l of [3.5, 4.5, 5.5]) {
@@ -549,7 +561,7 @@ export class MarketEngine {
     const total = this.lam.homeSot + this.lam.awaySot;
     // Total O/U: 17
     for (const l of [7.5, 8.0, 8.5, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0, 14.5, 15.0, 15.5]) {
-      this.ou("SOT_TOT", "Total SOT", F, l, poissonOver(l, total), total);
+      this.ou("SOT_TOT", "Total SOT", F, l, poissonOver(l, total), total, poissonUnder(l, total));
     }
     // Team O/U: 4 × 2 = 8
     for (const l of [3.5, 4.5, 5.5, 6.5]) {
@@ -564,12 +576,12 @@ export class MarketEngine {
     const total = this.lam.homeShots + this.lam.awayShots;
     // Total O/U: 21
     for (const l of [20.5,21.0,21.5,22.0,22.5,23.0,23.5,24.0,24.5,25.0,25.5,26.0,26.5,27.0,27.5,28.0,28.5,29.0,29.5,30.0,30.5]) {
-      this.ou("SHOT_TOT", "Total Shots", F, l, poissonOver(l, total), total);
+      this.ou("SHOT_TOT", "Total Shots", F, l, poissonOver(l, total), total, poissonUnder(l, total));
     }
     // Team O/U: 11 × 2 = 22
     for (const l of [10.5,11.0,11.5,12.0,12.5,13.0,13.5,14.0,14.5,15.0,15.5]) {
-      this.ou("SHOT_T1", `${this.match.homeTeam} Shots`, F, l, poissonOver(l, this.lam.homeShots), this.lam.homeShots);
-      this.ou("SHOT_T2", `${this.match.awayTeam} Shots`, F, l, poissonOver(l, this.lam.awayShots), this.lam.awayShots);
+      this.ou("SHOT_T1", `${this.match.homeTeam} Shots`, F, l, poissonOver(l, this.lam.homeShots), this.lam.homeShots, poissonUnder(l, this.lam.homeShots));
+      this.ou("SHOT_T2", `${this.match.awayTeam} Shots`, F, l, poissonOver(l, this.lam.awayShots), this.lam.awayShots, poissonUnder(l, this.lam.awayShots));
     }
   }
 
@@ -613,7 +625,8 @@ export class MarketEngine {
       this.ou("AER_TOT", "Total Aerial Duels Won", F, l, poissonOver(l, this.lam.aerialTotal), this.lam.aerialTotal);
     }
     // Interceptions: 3 (total + team ×2, labelled "Interceptions")
-    this.ou("INT_TOT", "Total Interceptions", "Interceptions", 16,   poissonOver(16,  this.lam.interceptionsHome + this.lam.interceptionsAway), this.lam.interceptionsHome + this.lam.interceptionsAway);
+    const interceptions = this.lam.interceptionsHome + this.lam.interceptionsAway;
+    this.ou("INT_TOT", "Total Interceptions", "Interceptions", 16, poissonOver(16, interceptions), interceptions, poissonUnder(16, interceptions));
     this.ou("INT_T1",  `${this.match.homeTeam} Interceptions`, "Interceptions", 8.5, poissonOver(8.5, this.lam.interceptionsHome), this.lam.interceptionsHome);
     this.ou("INT_T2",  `${this.match.awayTeam} Interceptions`, "Interceptions", 8.5, poissonOver(8.5, this.lam.interceptionsAway), this.lam.interceptionsAway);
     // Dribbles: 1

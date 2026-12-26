@@ -46,7 +46,10 @@ export type HistoricalOddsPhase = "decision" | "closing";
 export type HistoricalOddsTimestampBasis =
   | "source-reported"
   | "inferred-decision-cutoff"
-  | "inferred-pre-kickoff-close";
+  | "inferred-pre-kickoff-close"
+  /** A live provider response timestamped at client receipt, never relabelled
+   * as a source-reported quote time. */
+  | "client-observed-response";
 
 export interface HistoricalOddsQuote {
   fixture_id: string;
@@ -403,7 +406,8 @@ function parseOddsQuote(
   const observedAt = timestamp(input.observed_at, `${path}.observed_at`);
   const timestampBasis = input.timestamp_basis;
   if (timestampBasis !== undefined && timestampBasis !== "source-reported" &&
-    timestampBasis !== "inferred-decision-cutoff" && timestampBasis !== "inferred-pre-kickoff-close") {
+      timestampBasis !== "inferred-decision-cutoff" && timestampBasis !== "inferred-pre-kickoff-close" &&
+      timestampBasis !== "client-observed-response") {
     throw new BacktestDatasetError(`${path}.timestamp_basis`, "unsupported odds timestamp basis.");
   }
   if ((timestampBasis === "inferred-decision-cutoff" && input.phase !== "decision") ||

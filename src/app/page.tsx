@@ -830,16 +830,16 @@ function Header({ tab, setTab }: { tab: Tab; setTab: (t: Tab) => void }) {
             <button
               type="button"
               role="menuitem"
-              title="V4 Predictor — Rule-based EPL score predictor"
-              aria-label="V4 Predictor — Rule-based EPL score predictor"
+              title="V8 Ensemble — Matchweek score predictor"
+              aria-label="V8 Ensemble — Matchweek score predictor"
               onClick={() => {
-                router.push("/v4-predictor");
+                router.push("/v8-predictor");
                 setMenuOpen(false);
               }}
               className={`${MENU_ITEM} w-full px-4 py-3 text-left rounded-xl`}
             >
-              <div className="text-sm font-semibold">🔮 V4 Predictor</div>
-              <div className="text-xs text-slate-400 mt-0.5">Rule-based EPL score predictor</div>
+              <div className="text-sm font-semibold">🔮 V8 Ensemble</div>
+              <div className="text-xs text-slate-400 mt-0.5">Causal NB2 + Dixon–Coles ensemble</div>
             </button>
             {menuTabs.map((t) => (
               <button

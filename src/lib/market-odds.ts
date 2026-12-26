@@ -101,35 +101,70 @@ export interface MarketBookPrice extends MarketPrice {
  * fixture. Both teams and kickoff must match; unknown dates, club names,
  * incomplete or malformed lines fail closed.
  */
+const NON_BOOKMAKER_LABELS = new Set([
+  "", "consensus", "average", "max", "maximum", "min", "minimum",
+  "market", "aggregate", "null", "unknown",
+]);
+
+/** Only a named bookmaker is eligible for a same-book prediction input. */
+export function isRealBookmakerName(value: unknown): value is string {
+  return typeof value === "string" &&
+    value.trim().length > 0 &&
+    !NON_BOOKMAKER_LABELS.has(value.trim().toLowerCase());
+}
+
+interface BookSlots {
+  bookmaker: string;
+  home?: number;
+  draw?: number;
+  away?: number;
+  invalid: boolean;
+}
+
 export function pricesForFixture(
   rows: readonly RealBookOdds[],
   home: string,
   away: string,
   kickoffAt?: Date | string,
 ): MarketBookPrice[] {
-  const books = new Map<string, { home?: number; draw?: number; away?: number }>();
+  // Key by the trimmed, case-insensitive bookmaker name so whitespace/case
+  // variants cannot create two supposedly independent lines. A duplicate or
+  // malformed recognized selection invalidates that book, rather than letting
+  // the last row silently replace the earlier quote.
+  const books = new Map<string, BookSlots>();
 
   for (const row of rows) {
     if (!fixtureKickoffsMatch(kickoffAt, row.fixtureKickoff)) continue;
     if (row.marketLabel !== "h2h") continue;
-    if (!sameTeam(row.fixtureHome, home)) continue;
-    if (!sameTeam(row.fixtureAway, away)) continue;
-    const slot = books.get(row.bookmaker) ?? {};
-    if (row.selection === "Home") slot.home = row.odds;
-    else if (row.selection === "Draw") slot.draw = row.odds;
-    else if (row.selection === "Away") slot.away = row.odds;
-    books.set(row.bookmaker, slot);
+    if (typeof row.fixtureHome !== "string" || typeof row.fixtureAway !== "string" ||
+        !sameTeam(row.fixtureHome, home) || !sameTeam(row.fixtureAway, away)) continue;
+    if (!isRealBookmakerName(row.bookmaker)) continue;
+    const bookmaker = row.bookmaker.trim();
+    const bookKey = bookmaker.toLowerCase();
+    const slot = books.get(bookKey) ?? { bookmaker, invalid: false };
+    books.set(bookKey, slot);
+
+    const selection = row.selection === "Home" ? "home" :
+      row.selection === "Draw" ? "draw" :
+        row.selection === "Away" ? "away" : null;
+    if (selection === null) continue;
+    // h2h has no line. Any repeated/malformed recognized quote makes the book
+    // ambiguous; another complete book may still be selected, never a blend.
+    if (row.line !== null || !Number.isFinite(row.odds) || row.odds <= 1 || slot[selection] !== undefined) {
+      slot.invalid = true;
+      continue;
+    }
+    slot[selection] = row.odds;
   }
 
   const prices: MarketBookPrice[] = [];
-  for (const [bookmaker, slot] of books) {
-    if (slot.home === undefined || slot.draw === undefined || slot.away === undefined) continue;
-    if (slot.home <= 1 || slot.draw <= 1 || slot.away <= 1) continue;
+  for (const slot of books.values()) {
+    if (slot.invalid || slot.home === undefined || slot.draw === undefined || slot.away === undefined) continue;
     const sum = 1 / slot.home + 1 / slot.draw + 1 / slot.away;
     // A sane three-way line sums to just above 1.0; anything below 1 is an
     // arbitrage opportunity, while anything far above is malformed.
-    if (sum <= 1 || sum > 1.30) continue;
-    prices.push({ bookmaker, home: slot.home, draw: slot.draw, away: slot.away });
+    if (!Number.isFinite(sum) || sum <= 1 || sum > 1.30) continue;
+    prices.push({ bookmaker: slot.bookmaker, home: slot.home, draw: slot.draw, away: slot.away });
   }
   return prices;
 }

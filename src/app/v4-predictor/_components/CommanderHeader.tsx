@@ -16,10 +16,12 @@ export function CommanderHeader({
   reviewsOutstanding,
   total,
   nav,
+  model = "v8",
 }: {
   week: number | null;
   reviewsOutstanding: number;
   total: number;
+  model?: "v4" | "v5" | "v6" | "v8";
   /** Matchweek timeline control, rendered under the title. */
   nav?: React.ReactNode;
 }) {
@@ -32,9 +34,15 @@ export function CommanderHeader({
       <div className="mx-auto flex max-w-md items-start justify-between gap-3 px-4 pb-2.5 pt-3">
         <div className="min-w-0">
           <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">
-            {monthIndex !== null && monthIndex >= 1 && monthIndex <= COMPETITION_CONFIG.monthWeeks
-              ? `December · week ${monthIndex} of ${COMPETITION_CONFIG.monthWeeks}`
-              : "Premier League"}
+            {model === "v5"
+              ? "V5 · xG + Safety Net"
+              : model === "v6"
+                ? "V6 · Hybrid Market"
+                : model === "v8"
+                  ? "V8 · No-Cheat Ensemble"
+                  : monthIndex !== null && monthIndex >= 1 && monthIndex <= COMPETITION_CONFIG.monthWeeks
+                ? `December · week ${monthIndex} of ${COMPETITION_CONFIG.monthWeeks}`
+                : "Premier League"}
           </p>
           <h1 className="mt-0.5 text-[22px] font-black leading-none tracking-tight text-white">
             {week === null ? "—" : `Matchweek ${week}`}
@@ -47,11 +55,20 @@ export function CommanderHeader({
               Leaderboard resets each month, so labelling this "Month" told the
               user they had banked 880 points inside a month that had not yet
               completed a single round. */}
-          <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Season</p>
-          <p className="mt-0.5 font-mono text-[22px] font-black leading-none tabular-nums text-amber-300">
-            {isSet(COMPETITION_CONFIG.runningTotalPts) ? COMPETITION_CONFIG.runningTotalPts : "—"}
-            <span className="ml-0.5 text-[11px] font-bold text-slate-500">pts</span>
-          </p>
+          {model !== "v4" ? (
+            <>
+              <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Model</p>
+              <p className="mt-0.5 text-[15px] font-black leading-none text-cyan-300">{model.toUpperCase()}</p>
+            </>
+          ) : (
+            <>
+              <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">Season</p>
+              <p className="mt-0.5 font-mono text-[22px] font-black leading-none tabular-nums text-amber-300">
+                {isSet(COMPETITION_CONFIG.runningTotalPts) ? COMPETITION_CONFIG.runningTotalPts : "—"}
+                <span className="ml-0.5 text-[11px] font-bold text-slate-500">pts</span>
+              </p>
+            </>
+          )}
         </div>
       </div>
 
