@@ -78,7 +78,7 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
     let total = 0;
     let outstanding = 0;
     for (const row of slate) {
-      if (row.status === "data_insufficient") continue;
+      if (row.status === "data_insufficient" || row.status === "unavailable") continue;
       const { pts } = tierFor(row.category, row.reviewReason);
       const changed = overrides[row.key] !== undefined;
       total += pts;
@@ -87,7 +87,8 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
     return { total, outstanding };
   }, [slate, overrides]);
 
-  const editingRow = slate.find((r) => r.key === editing && r.status !== "data_insufficient") ?? null;
+  const editingRow = slate.find((r) => r.key === editing &&
+    (!r.status || r.status === "ready")) ?? null;
 
   const jumpToReview = () => {
     document.querySelector('[data-tier="review"]')?.scrollIntoView({
@@ -164,10 +165,12 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
                 status={row.status}
                 insufficientReason={row.insufficientReason}
                 v8={row.v8}
+                superSport={row.superSport}
+                source={row.source}
                 reviewReason={row.reviewReason}
                 override={overrides[row.key] ?? null}
                 onChange={() => {
-                  if (row.status !== "data_insufficient") setEditing(row.key);
+                  if (!row.status || row.status === "ready") setEditing(row.key);
                 }}
                 onRevert={() => clear(row.key)}
               />

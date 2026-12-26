@@ -21,10 +21,14 @@ import {
   type V6LiveMarket,
 } from "./v6-predictor-server";
 import { isRealBookmakerName } from "./market-odds";
+import type { SuperSportFallbackInput } from "./supersport-predictor";
 
 export interface V8LiveInput extends V8PredictionInput {
   market: V6LiveMarket;
 }
+
+/** A full V8 input or an explicitly identified SuperSport fallback input. */
+export type ResolvedV8SlateInput = V8LiveInput | SuperSportFallbackInput;
 
 const REQUIRED_METRICS = [
   "team_xG",
@@ -120,7 +124,7 @@ export async function resolveV8SlateInputs(
   fixtures: readonly FixtureLite[],
   names: readonly { home: string; away: string }[],
   now: Date = new Date(),
-): Promise<(V8LiveInput | null)[]> {
+): Promise<(ResolvedV8SlateInput | null)[]> {
   if (fixtures.length !== names.length) return fixtures.map(() => null);
   const [markets, stats] = await Promise.all([
     resolveV6SlateMarkets(fixtures, names, now).catch(() => fixtures.map(() => null)),
@@ -146,7 +150,15 @@ export async function resolveV8SlateInputs(
   // Use one cutoff for the whole slate so a slow row cannot change the causal
   // boundary halfway through prediction.
   const predictionAt = new Date();
-  return fixtures.map((fixture, index) =>
+  const liveInputs = fixtures.map((fixture, index) =>
     v8LiveInputFromResolved(fixture, markets[index] ?? null, stats[index] ?? null, predictionAt),
   );
+  if (liveInputs.every((input) => input !== null)) return liveInputs;
+
+  // The fallback is lazy: a healthy V8 slate never loads the CSV/network
+  // adapter. A null live result may now be either a typed SuperSport input or
+  // an explicit fallback failure; it is never silently treated as a V8 input.
+  const { resolveSuperSportCsvFallback } = await import("./supersport-predictor-server");
+  const fallbackInputs = await resolveSuperSportCsvFallback(fixtures, predictionAt);
+  return fixtures.map((_, index) => liveInputs[index] ?? fallbackInputs[index] ?? null);
 }

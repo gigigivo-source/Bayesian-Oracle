@@ -20,7 +20,9 @@ import { calculateScore, type Actual, type Prediction } from "@/lib/v4-predictor
 import type { SlateRow } from "./useSlate";
 
 export function Scorecard({ rows }: { rows: SlateRow[] }) {
-  const scoreableRows = rows.filter((row) => row.status !== "data_insufficient");
+  const scoreableRows = rows.filter((row) =>
+    !row.status || row.status === "ready"
+  );
   const finished = scoreableRows.filter(
     (row): row is SlateRow & { actual: Actual; state: "post" } =>
       row.state === "post" && row.actual !== null,

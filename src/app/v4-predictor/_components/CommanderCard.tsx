@@ -31,6 +31,8 @@ export function CommanderCard({
   status,
   insufficientReason,
   v8,
+  superSport,
+  source,
   reviewReason,
   override,
   onChange,
@@ -53,6 +55,8 @@ export function CommanderCard({
   status?: SlateRow["status"];
   insufficientReason?: string | null;
   v8?: SlateRow["v8"];
+  superSport?: SlateRow["superSport"];
+  source?: SlateRow["source"];
   reviewReason: string | null;
   override: Override | null;
   onChange: () => void;
@@ -61,26 +65,36 @@ export function CommanderCard({
 }) {
   const { tier, pts, label } = tierFor(category, reviewReason);
   const style = TIER[tier];
-  const insufficient = status === "data_insufficient";
+  const unavailable = status === "unavailable";
+  const insufficient = unavailable || status === "data_insufficient";
+  const isSuperSport = source === "supersport-causal-csv" || category.startsWith("SUPERSPORT:");
   const submitted = insufficient ? "—" : override?.scoreline ?? engineLine;
   const changed = !insufficient && Boolean(override) && override!.scoreline !== engineLine;
   const submittedOutcome = submitted === "—" ? null : outcomeOf(submitted);
   const badgeLabel = insufficient
-    ? "DATA INSUFFICIENT"
-    : model === "v5"
-      ? category === "V5: SAFETY NET" ? "SAFETY NET" : "XG GRID"
-      : model === "v6"
-        ? "HYBRID"
-        : model === "v8"
-          ? "V8 ENSEMBLE"
-          : tier === "review" ? "REVIEW" : tier === "snipe" ? "SNIPE" : "LOCK";
-  const insufficientDetail = insufficientReason === "model_unavailable"
-    ? "frozen V8 model unavailable"
-    : insufficientReason === "prediction_unavailable"
-      ? "V8 could not produce a valid prediction"
-      : "required causal features, xG, or odds are unavailable";
+    ? unavailable ? "UNAVAILABLE" : "DATA INSUFFICIENT"
+    : isSuperSport
+      ? "SUPERSPORT EP"
+      : model === "v5"
+        ? category === "V5: SAFETY NET" ? "SAFETY NET" : "XG GRID"
+        : model === "v6"
+          ? "HYBRID"
+          : model === "v8"
+            ? "V8 ENSEMBLE"
+            : tier === "review" ? "REVIEW" : tier === "snipe" ? "SNIPE" : "LOCK";
+  const insufficientDetail = isSuperSport
+    ? insufficientReason === "fallback_unavailable"
+      ? "causal CSV or schedule provider unavailable"
+      : insufficientReason === "prediction_unavailable"
+        ? "SuperSport EP generation failed"
+        : "causal xG/form samples are insufficient"
+    : insufficientReason === "model_unavailable"
+      ? "frozen V8 model unavailable"
+      : insufficientReason === "prediction_unavailable"
+        ? "V8 could not produce a valid prediction"
+        : "required causal features, xG, or odds are unavailable";
   const displayReason = insufficient
-    ? `Data insufficient — ${insufficientDetail}`
+    ? `${unavailable ? "Data unavailable" : "Data insufficient"} — ${insufficientDetail}`
     : reviewReason;
 
   return (
@@ -138,6 +152,11 @@ export function CommanderCard({
           {model === "v8" && v8 && !insufficient && (
             <p className="mt-0.5 font-mono text-[10px] leading-tight text-cyan-200/70">
               Expected pts {v8.expectedPoints.toFixed(2)} · P(outcome) {(v8.outcomeProbability * 100).toFixed(1)}%
+            </p>
+          )}
+          {isSuperSport && superSport && "expectedPoints" in superSport && !insufficient && (
+            <p className="mt-0.5 font-mono text-[10px] leading-tight text-cyan-200/70">
+              EP {superSport.expectedPoints.toFixed(2)} · P(outcome) {(superSport.outcomeProbability * 100).toFixed(1)}% · causal CSV
             </p>
           )}
 

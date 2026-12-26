@@ -198,6 +198,9 @@ async function settleSnapshot(
       savedPredictions.length !== savedFixtures.length ||
       !savedPredictions.every(validPrediction)
     ) return { status: "skipped" as const, reason: "invalid_saved_snapshot" };
+    if (savedPredictions.some((prediction) =>
+      typeof prediction.Category === "string" && prediction.Category.startsWith("SUPERSPORT:")
+    )) return { status: "skipped" as const, reason: "read_only_supersport_fallback" };
     const fixtures = savedFixtures as StoredAutoFixture[];
 
     // Match every stored fixture to exactly one current provider row before
@@ -291,6 +294,15 @@ export async function settleAutoRouteResults(
 export async function syncAutoRoutePredictions(
   input: AutoSyncInput,
 ): Promise<AutoPersistenceResult> {
+  // SuperSport CSV fallback output is read-only. Reject it here as well as in
+  // the route so no future caller can accidentally store it under V8 (or any
+  // other existing snapshot namespace) by category collision.
+  if (Array.isArray(input.predictions) && input.predictions.some((prediction) =>
+    prediction && typeof prediction.Category === "string" &&
+    prediction.Category.startsWith("SUPERSPORT:")
+  )) {
+    return { status: "skipped", reason: "read_only_supersport_fallback" };
+  }
   // The DB module deliberately requires DATABASE_URL. Keeping this guard also
   // makes route tests and local offline replays truly read-only.
   if (!process.env.DATABASE_URL?.trim()) return { status: "disabled" };
