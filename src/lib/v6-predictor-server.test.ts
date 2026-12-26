@@ -7,6 +7,7 @@ import {
   v6XgFromCanonicalStats,
   v6XgPairsBeforeKickoff,
   V6_LIVE_ODDS_TIMESTAMP_BASIS,
+  type V6MarketDiagnostics,
 } from "./v6-predictor-server";
 
 const KICKOFF = "2020-01-02T15:00:00.000Z";
@@ -46,6 +47,52 @@ describe("V6 live market adapter", () => {
       timestampBasis: V6_LIVE_ODDS_TIMESTAMP_BASIS,
     });
     expect(market?.probabilities.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 12);
+  });
+
+  it("skips an incomplete book and reports the complete book used", () => {
+    const diagnostics: V6MarketDiagnostics[] = [];
+    const incomplete = [{ ...quote("Home", 1.5), bookmaker: "Incomplete Book" }];
+    const [market] = v6MarketsFromRows(
+      [...incomplete, ...rows()],
+      [fixture()],
+      NAMES,
+      OBSERVED,
+      OBSERVED,
+      diagnostics,
+    );
+
+    expect(market?.bookmaker).toBe("Bet365");
+    expect(diagnostics[0]).toMatchObject({
+      selectedBookmaker: "Bet365",
+      skippedBookmakers: [{
+        bookmaker: "Incomplete Book",
+        reason: "incomplete_h2h",
+        missingSelections: ["draw", "away"],
+      }],
+    });
+  });
+
+  it("keeps the strict overround gate while falling back to another complete book", () => {
+    const diagnostics: V6MarketDiagnostics[] = [];
+    const highOverround = rows().map((row) => ({
+      ...row,
+      bookmaker: "High Overround",
+      odds: row.selection === "Away" ? 1.2 : 4,
+    }));
+    const [market] = v6MarketsFromRows(
+      [...highOverround, ...rows()],
+      [fixture()],
+      NAMES,
+      OBSERVED,
+      OBSERVED,
+      diagnostics,
+    );
+
+    expect(market?.bookmaker).toBe("Bet365");
+    expect(diagnostics[0]).toMatchObject({
+      selectedBookmaker: "Bet365",
+      skippedBookmakers: [{ bookmaker: "High Overround", reason: "overround_out_of_range" }],
+    });
   });
 
   it("fails closed for started, post, incomplete, or wrong-fixture rows", () => {

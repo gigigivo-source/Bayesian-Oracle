@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({
   inputs: [] as unknown[],
   results: [] as unknown[],
+  diagnostics: [] as Array<Record<string, unknown>>,
   model: { trainingFixtures: 2645 } as unknown,
   modelError: false,
   sync: vi.fn(),
@@ -39,7 +40,19 @@ vi.mock("@/lib/v4-predictor-sources", () => ({
 }));
 
 vi.mock("@/lib/v8-predictor-server", () => ({
-  resolveV8SlateInputs: vi.fn(async () => state.inputs),
+  resolveV8SlateInputs: vi.fn(async (
+    _fixtures: unknown,
+    _names: unknown,
+    _now: unknown,
+    diagnostics?: Array<Record<string, unknown>>,
+  ) => {
+    if (diagnostics) {
+      state.diagnostics.forEach((diagnostic, index) => {
+        diagnostics[index] = diagnostic;
+      });
+    }
+    return state.inputs;
+  }),
 }));
 
 vi.mock("@/lib/backtest/v8ProductionModel", () => ({
@@ -104,6 +117,7 @@ describe("GET /api/v8-predictor/auto", () => {
       market: MARKET,
     }];
     state.results = [READY];
+    state.diagnostics = [];
     state.modelError = false;
     state.sync.mockReset();
     state.settle.mockReset();
@@ -130,6 +144,23 @@ describe("GET /api/v8-predictor/auto", () => {
       model: "v8",
       predictions: [expect.objectContaining({ Category: "V8: NO-CHEAT ENSEMBLE" })],
     });
+  });
+
+  it("returns selected and skipped bookmaker diagnostics in the V8 response", async () => {
+    state.diagnostics = [{
+      fixtureId: "m1",
+      selectedBookmaker: "Bet365",
+      skippedBookmakers: [{
+        bookmaker: "Incomplete Book",
+        reason: "incomplete_h2h",
+        missingSelections: ["draw", "away"],
+      }],
+      issues: [],
+    }];
+
+    const response = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
+    const body = await response.json();
+    expect(body.fixtures[0].marketDiagnostics).toEqual(state.diagnostics[0]);
   });
 
   it("turns an unavailable model into data insufficient rather than a 500", async () => {

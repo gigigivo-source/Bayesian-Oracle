@@ -115,12 +115,30 @@ interface BookSlots {
   invalid: boolean;
 }
 
-export function pricesForFixture(
+export type MarketSkipReason =
+  | "incomplete_h2h"
+  | "ambiguous_or_malformed_line"
+  | "overround_out_of_range"
+  | "not_best_overround";
+
+export interface MarketBookSkip {
+  bookmaker: string;
+  reason: MarketSkipReason;
+  missingSelections?: Array<"home" | "draw" | "away">;
+}
+
+export interface MarketPriceDiagnostics {
+  selectedBookmaker: string | null;
+  skippedBookmakers: MarketBookSkip[];
+}
+
+/** Collect the same named-book slots used by the strict price selector. */
+function collectBookSlots(
   rows: readonly RealBookOdds[],
   home: string,
   away: string,
   kickoffAt?: Date | string,
-): MarketBookPrice[] {
+): Map<string, BookSlots> {
   // Key by the trimmed, case-insensitive bookmaker name so whitespace/case
   // variants cannot create two supposedly independent lines. A duplicate or
   // malformed recognized selection invalidates that book, rather than letting
@@ -150,15 +168,28 @@ export function pricesForFixture(
     }
     slot[selection] = row.odds;
   }
+  return books;
+}
 
+function priceFromSlot(slot: BookSlots): MarketBookPrice | null {
+  if (slot.invalid || slot.home === undefined || slot.draw === undefined || slot.away === undefined) return null;
+  const sum = 1 / slot.home + 1 / slot.draw + 1 / slot.away;
+  // Keep the archived/live overround gate unchanged: below 1 is an arbitrage
+  // artefact and above 1.30 is malformed. Complete-book fallback never relaxes it.
+  if (!Number.isFinite(sum) || sum <= 1 || sum > 1.30) return null;
+  return { bookmaker: slot.bookmaker, home: slot.home, draw: slot.draw, away: slot.away };
+}
+
+export function pricesForFixture(
+  rows: readonly RealBookOdds[],
+  home: string,
+  away: string,
+  kickoffAt?: Date | string,
+): MarketBookPrice[] {
   const prices: MarketBookPrice[] = [];
-  for (const slot of books.values()) {
-    if (slot.invalid || slot.home === undefined || slot.draw === undefined || slot.away === undefined) continue;
-    const sum = 1 / slot.home + 1 / slot.draw + 1 / slot.away;
-    // A sane three-way line sums to just above 1.0; anything below 1 is an
-    // arbitrage opportunity, while anything far above is malformed.
-    if (!Number.isFinite(sum) || sum <= 1 || sum > 1.30) continue;
-    prices.push({ bookmaker: slot.bookmaker, home: slot.home, draw: slot.draw, away: slot.away });
+  for (const slot of collectBookSlots(rows, home, away, kickoffAt).values()) {
+    const price = priceFromSlot(slot);
+    if (price) prices.push(price);
   }
   return prices;
 }
@@ -166,6 +197,7 @@ export function pricesForFixture(
 /**
  * Pick the complete same-book line with the shortest overround. Ties retain
  * source order, so the provider's original ordering stays deterministic.
+ * Incomplete books are skipped, never completed with an invented leg.
  */
 export function bestPriceForFixture(
   rows: readonly RealBookOdds[],
@@ -184,6 +216,36 @@ export function bestPriceForFixture(
     }
   }
   return best;
+}
+
+/** Explain which named books were skipped and which complete book was used. */
+export function diagnoseMarketPriceForFixture(
+  rows: readonly RealBookOdds[],
+  home: string,
+  away: string,
+  kickoffAt?: Date | string,
+): MarketPriceDiagnostics {
+  const selected = bestPriceForFixture(rows, home, away, kickoffAt);
+  const selectedKey = selected?.bookmaker.trim().toLowerCase();
+  const skippedBookmakers: MarketBookSkip[] = [];
+  for (const slot of collectBookSlots(rows, home, away, kickoffAt).values()) {
+    if (slot.bookmaker.trim().toLowerCase() === selectedKey) continue;
+    const missingSelections = (["home", "draw", "away"] as const)
+      .filter((selection) => slot[selection] === undefined);
+    const reason: MarketSkipReason = slot.invalid
+      ? "ambiguous_or_malformed_line"
+      : missingSelections.length > 0
+        ? "incomplete_h2h"
+        : !priceFromSlot(slot)
+          ? "overround_out_of_range"
+          : "not_best_overround";
+    skippedBookmakers.push({
+      bookmaker: slot.bookmaker,
+      reason,
+      ...(missingSelections.length > 0 ? { missingSelections } : {}),
+    });
+  }
+  return { selectedBookmaker: selected?.bookmaker ?? null, skippedBookmakers };
 }
 
 /** Backward-compatible market-overlay shape using the best complete book. */

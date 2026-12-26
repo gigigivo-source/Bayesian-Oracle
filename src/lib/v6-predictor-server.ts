@@ -12,7 +12,9 @@ import type { RealEngineInputs } from "@/lib/engine";
 import type { ResolvedXg } from "@/lib/engine/realLambdas";
 import {
   bestPriceForFixture,
+  diagnoseMarketPriceForFixture,
   type MarketBookPrice,
+  type MarketPriceDiagnostics,
 } from "@/lib/market-odds";
 import {
   fetchLeagueRealOdds,
@@ -38,6 +40,8 @@ export interface V6LiveMarket extends MatchOdds {
   probabilities: [number, number, number];
   overround: number;
 }
+
+export type V6MarketDiagnostics = MarketPriceDiagnostics & { fixtureId: string };
 
 /** Explicit V6 alias; the implementation remains canonical-first V5 logic. */
 export function v6XgFromCanonicalStats(inputs: RealEngineInputs): XgPair | null {
@@ -108,7 +112,17 @@ export function v6MarketsFromRows(
   names: readonly { home: string; away: string }[],
   observedAt: Date,
   now: Date = observedAt,
+  diagnostics?: V6MarketDiagnostics[],
 ): (V6LiveMarket | null)[] {
+  if (diagnostics) {
+    for (let index = 0; index < fixtures.length; index += 1) {
+      diagnostics[index] = {
+        fixtureId: fixtures[index]?.id ?? "",
+        selectedBookmaker: null,
+        skippedBookmakers: [],
+      };
+    }
+  }
   if (fixtures.length !== names.length || !validDate(observedAt) || !validDate(now)) {
     return fixtures.map(() => null);
   }
@@ -122,8 +136,14 @@ export function v6MarketsFromRows(
     if (!target) return null;
     // All rows passed here came from the same response. bestPriceForFixture
     // still enforces fixture identity, kickoff, same-book H/D/A completeness,
-    // explicit club aliases, and malformed-line rejection.
+    // explicit club aliases, malformed-line rejection, and the strict overround.
     const price = bestPriceForFixture(rows, target.home, target.away, fixture.date);
+    if (diagnostics) {
+      diagnostics[index] = {
+        fixtureId: fixture.id,
+        ...diagnoseMarketPriceForFixture(rows, target.home, target.away, fixture.date),
+      };
+    }
     return price ? toLiveMarket(price, observedAt) : null;
   });
 }
@@ -137,7 +157,17 @@ export async function resolveV6SlateMarkets(
   fixtures: readonly FixtureLite[],
   names: readonly { home: string; away: string }[],
   now: Date = new Date(),
+  diagnostics?: V6MarketDiagnostics[],
 ): Promise<(V6LiveMarket | null)[]> {
+  if (diagnostics) {
+    for (let index = 0; index < fixtures.length; index += 1) {
+      diagnostics[index] = {
+        fixtureId: fixtures[index]?.id ?? "",
+        selectedBookmaker: null,
+        skippedBookmakers: [],
+      };
+    }
+  }
   if (fixtures.length === 0) return [];
   if (fixtures.length !== names.length || !validDate(now)) return fixtures.map(() => null);
   const eligible = fixtures.some((fixture) => {
@@ -153,5 +183,5 @@ export async function resolveV6SlateMarkets(
   // Receipt time is after the provider response and before predictions are
   // generated. It is explicitly not relabelled as a source-reported time.
   const observedAt = new Date();
-  return v6MarketsFromRows(rows, fixtures, names, observedAt, now);
+  return v6MarketsFromRows(rows, fixtures, names, observedAt, now, diagnostics);
 }

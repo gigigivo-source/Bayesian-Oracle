@@ -17,7 +17,7 @@ vi.mock("./supersport-predictor-server", () => ({
   resolveSuperSportCsvFallback: mocks.resolveFallback,
 }));
 
-import { resolveV8SlateInputs } from "./v8-predictor-server";
+import { resolveV8SlateInputs, type V8IntakeDiagnostic } from "./v8-predictor-server";
 
 const fixture = {
   id: "mw17-fixture",
@@ -50,6 +50,25 @@ describe("V8 server fallback isolation", () => {
     expect(result).toEqual([null]);
     expect(mocks.resolveMarkets).toHaveBeenCalledOnce();
     expect(mocks.fetchStats).toHaveBeenCalledOnce();
+    expect(mocks.resolveFallback).not.toHaveBeenCalled();
+  });
+
+  it("returns per-fixture intake diagnostics without invoking SuperSport", async () => {
+    const diagnostics: V8IntakeDiagnostic[] = [];
+    const result = await resolveV8SlateInputs(
+      [fixture],
+      [{ home: "Arsenal", away: "Chelsea" }],
+      new Date("2026-12-25T12:00:00.000Z"),
+      diagnostics,
+    );
+
+    expect(result).toEqual([null]);
+    expect(diagnostics[0]).toMatchObject({
+      fixtureId: "mw17-fixture",
+      selectedBookmaker: null,
+      skippedBookmakers: [],
+      issues: ["missing_market"],
+    });
     expect(mocks.resolveFallback).not.toHaveBeenCalled();
   });
 });
