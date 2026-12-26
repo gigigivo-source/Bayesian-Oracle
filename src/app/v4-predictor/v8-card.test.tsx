@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommanderCard } from "./_components/CommanderCard";
+import type { SuperSportEpDiagnostics } from "@/lib/supersport-predictor";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root | null = null;
@@ -78,5 +79,46 @@ describe("V8 CommanderCard", () => {
     expect(container.textContent).toContain("No pick");
     expect(container.textContent).not.toContain("20 pts");
     expect(container.querySelector('button[aria-label^="Change prediction"]')).toBeNull();
+  });
+
+  it("labels a causal CSV SuperSport pick without calling it V8 or a value bet", async () => {
+    const container = await render(card({
+      category: "SUPERSPORT: CAUSAL CSV EP",
+      source: "supersport-causal-csv",
+      superSport: {
+        expectedPoints: 11.2,
+        outcomeProbability: 0.6,
+        exactProbability: 0.12,
+        homeMean: 1.3,
+        awayMean: 0.9,
+        provenance: {} as SuperSportEpDiagnostics["provenance"],
+      },
+    }));
+    expect(container.textContent).toContain("SUPERSPORT EP");
+    expect(container.textContent).toContain("20 pts");
+    expect(container.textContent).toContain("EP 11.20");
+    expect(container.textContent).toContain("causal CSV");
+    expect(container.textContent).not.toContain("V8 ENSEMBLE");
+    expect(container.textContent).not.toContain("Value Bet");
+  });
+
+  it("shows provider failure as unavailable rather than missing causal data", async () => {
+    const container = await render(card({
+      category: "SUPERSPORT: UNAVAILABLE",
+      source: "supersport-causal-csv",
+      engineLine: "UNAVAILABLE",
+      status: "unavailable",
+      insufficientReason: "fallback_unavailable",
+      superSport: {
+        status: "unavailable",
+        reason: "fallback_unavailable",
+        reasons: ["offline"],
+        provenance: null,
+      },
+    }));
+    expect(container.textContent).toContain("UNAVAILABLE");
+    expect(container.textContent).toContain("Data unavailable");
+    expect(container.textContent).toContain("No pick");
+    expect(container.textContent).not.toContain("20 pts");
   });
 });

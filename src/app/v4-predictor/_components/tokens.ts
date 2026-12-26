@@ -76,27 +76,43 @@ export interface TierDecision {
 export function tierFor(category: string, reviewReason?: string | null): TierDecision {
   const isSnipe = category.startsWith("SNIPE:");
   const isGlobalEv = category === "GLOBAL EV";
+  const isGlobalEp = category.startsWith("GLOBAL EP:");
   const isV5Exact = category === "V5: XG SAFETY NET";
   const isV5SafetyNet = category === "V5: SAFETY NET";
   const isV6Hybrid = category === "V6: HYBRID MARKET";
   const isV8Ensemble = category === "V8: NO-CHEAT ENSEMBLE";
-  const isInsufficient = category === "V8: DATA INSUFFICIENT";
-  const isExactTarget = isSnipe || isGlobalEv || isV5Exact || isV6Hybrid || isV8Ensemble;
-  const pts = isInsufficient ? 0 : isExactTarget ? 20 : 10;
+  const isSuperSportEp = category === "SUPERSPORT: CAUSAL CSV EP";
+  const isInsufficient = category === "V8: DATA INSUFFICIENT" ||
+    category === "SUPERSPORT: DATA INSUFFICIENT";
+  const isUnavailable = category === "SUPERSPORT: UNAVAILABLE";
+  const isLock = category.startsWith("LOCK:") && category !== "LOCK: Unknown";
+  const isExactTarget = isSnipe || isGlobalEv || isGlobalEp || isV5Exact ||
+    isV6Hybrid || isV8Ensemble || isSuperSportEp;
+  const isKnown = isSnipe || isGlobalEv || isGlobalEp || isV5Exact || isV5SafetyNet ||
+    isV6Hybrid || isV8Ensemble || isSuperSportEp || isLock || isInsufficient || isUnavailable;
+  const pts = isInsufficient || isUnavailable || !isKnown ? 0 : isExactTarget ? 20 : 10;
   const label = isInsufficient
     ? "Data insufficient"
-    : isGlobalEv
-      ? "Global EV"
-      : isV5Exact
-        ? "XG grid"
-        : isV5SafetyNet
-          ? "Safety Net"
-          : isV6Hybrid
-            ? "Hybrid Market"
-            : isV8Ensemble
-              ? "V8 Ensemble"
-              : category.replace(/^(LOCK|SNIPE|V5):\s*/, "");
-  if (isInsufficient) return { tier: "insufficient", pts, label };
+    : isUnavailable
+      ? "Unavailable"
+      : isGlobalEv
+        ? "Global EV"
+        : isGlobalEp
+          ? "Global EP"
+          : isV5Exact
+            ? "XG grid"
+            : isV5SafetyNet
+              ? "Safety Net"
+              : isV6Hybrid
+                ? "Hybrid Market"
+                : isV8Ensemble
+                  ? "V8 Ensemble"
+                  : isSuperSportEp
+                    ? "SuperSport causal CSV EP"
+                    : category.replace(/^(LOCK|SNIPE|V5):\s*/, "");
+  if (isInsufficient || isUnavailable) return { tier: "insufficient", pts, label };
+  // An unrecognized category is not silently promoted to a 10-point lock.
+  if (!isKnown) return { tier: "review", pts: 0, label };
   if (reviewReason) return { tier: "review", pts, label };
   return { tier: isExactTarget ? "snipe" : "lock", pts, label };
 }

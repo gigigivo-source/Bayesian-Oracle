@@ -162,4 +162,68 @@ describe("GET /api/v8-predictor/auto", () => {
     expect(state.sync).not.toHaveBeenCalled();
     expect(state.settle).not.toHaveBeenCalled();
   });
+
+  it("keeps a ready SuperSport fallback out of the V8 snapshot namespace", async () => {
+    state.inputs = [null];
+    state.results = [{
+      prediction: {
+        Match: "Arsenal vs Chelsea",
+        Category: "SUPERSPORT: CAUSAL CSV EP",
+        Prediction: "1-0",
+        Target_Pts: 20,
+      },
+      reason: null,
+      diagnostics: null,
+      source: "supersport-causal-csv",
+      superSport: {
+        expectedPoints: 11.2,
+        outcomeProbability: 0.6,
+        exactProbability: 0.12,
+        homeMean: 1.3,
+        awayMean: 0.9,
+        provenance: { csvSha256: "test-sha256" },
+      },
+    }];
+    const response = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
+    const body = await response.json();
+    expect(body.engine).toBe("supersport-causal-csv");
+    expect(body.fixtures[0]).toMatchObject({
+      source: "supersport-causal-csv",
+      category: "SUPERSPORT: CAUSAL CSV EP",
+      prediction: "1-0",
+      targetPts: 20,
+      status: "ready",
+      market: null,
+      superSport: { expectedPoints: 11.2 },
+    });
+    expect(state.sync).not.toHaveBeenCalled();
+    expect(state.settle).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes fallback unavailability from insufficient causal data", async () => {
+    state.inputs = [null];
+    state.results = [{
+      prediction: null,
+      reason: "fallback_unavailable",
+      diagnostics: null,
+      source: "supersport-causal-csv",
+      superSport: {
+        status: "unavailable",
+        reason: "fallback_unavailable",
+        reasons: ["offline"],
+        provenance: null,
+      },
+    }];
+    const response = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
+    const body = await response.json();
+    expect(body.fixtures[0]).toMatchObject({
+      category: "SUPERSPORT: UNAVAILABLE",
+      prediction: null,
+      targetPts: 0,
+      status: "unavailable",
+      insufficientReason: "fallback_unavailable",
+    });
+    expect(state.sync).not.toHaveBeenCalled();
+    expect(state.settle).not.toHaveBeenCalled();
+  });
 });
