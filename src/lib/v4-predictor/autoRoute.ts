@@ -70,12 +70,6 @@ function postActual(fx: espn.FixtureLite): [number, number] | null {
     : null;
 }
 
-function hasSuperSportIdentity(result: V8PredictionResult | undefined): boolean {
-  return result?.source === "supersport-causal-csv" ||
-    Boolean(result?.prediction?.Category.startsWith("SUPERSPORT:")) ||
-    Boolean(result?.superSport);
-}
-
 const SEASONS_BACK = 4;
 /** Rolling-form window: the last 5 matches, matching the "last 5 matchweeks". */
 const FORM_WINDOW_MATCHES = 5;
@@ -410,9 +404,7 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
         import("@/lib/v8-predictor-server"),
       ]);
       const inputs = await resolveV8SlateInputs(sorted, v2Fixtures, new Date());
-      slateOdds = inputs.map((input) =>
-        input && !("kind" in input) && "market" in input ? input.market : null
-      );
+      slateOdds = inputs.map((input) => input?.market ?? null);
       let model: ConstitutionGuardedModel | null = null;
       try {
         // A missing or unreadable artifact is a model_unavailable row state,
@@ -466,16 +458,8 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
       const { home: homeName, away: awayName } = v2Fixtures[index];
       const pick = predictions[index];
       const v8Result = isV8 ? v8Results[index] : undefined;
-      const isSuperSportResult = hasSuperSportIdentity(v8Result);
-      const resultSource = isSuperSportResult ? "supersport-causal-csv" : "v8";
-      const fallbackDiagnostic = isSuperSportResult && v8Result?.superSport &&
-        "status" in v8Result.superSport ? v8Result.superSport : null;
       const insufficient = isV8 && (!pick || !v8Result?.prediction);
-      const unavailable = isSuperSportResult && fallbackDiagnostic?.status !== "data_insufficient";
-      const status = insufficient ? (unavailable ? "unavailable" : "data_insufficient") : "ready";
-      const insufficientCategory = isSuperSportResult
-        ? unavailable ? "SUPERSPORT: UNAVAILABLE" : "SUPERSPORT: DATA INSUFFICIENT"
-        : "V8: DATA INSUFFICIENT";
+      const status = insufficient ? "data_insufficient" : "ready";
 
       const actual = postActual(fx);
 
@@ -503,32 +487,29 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
         state: fx.state,
         actual,
         prediction: pick?.Prediction ?? null,
-        category: pick?.Category ?? (isV8 ? insufficientCategory : "LOCK: Unknown"),
+        category: pick?.Category ?? (isV8 ? "V8: DATA INSUFFICIENT" : "LOCK: Unknown"),
         targetPts: pick?.Target_Pts ?? 0,
         form: { home: formOf(homeName), away: formOf(awayName) },
         // V4/V5 prices are informational; V6/V8 use the same timestamped
         // bookmaker line as their selectors and expose its provenance for audit.
-        market: isSuperSportResult ? null : slateOdds[index] ?? null,
+        market: slateOdds[index] ?? null,
         ...(isV8 ? {
-          source: resultSource,
           status,
           insufficientReason: insufficient
             ? v8Result?.reason ?? "input_unavailable"
             : null,
-          v8: resultSource === "v8" ? v8Result?.diagnostics ?? null : null,
-          superSport: isSuperSportResult ? v8Result?.superSport ?? null : null,
+          v8: v8Result?.diagnostics ?? null,
         } : {}),
       };
     });
 
     // The route is the trusted writer: only complete, server-generated V8
-    // slates are saved. The read-only SuperSport fallback is deliberately not
-    // synced or settled under the V8 namespace, including a mixed slate.
-    const hasSuperSportResults = isV8 && v8Results.some(hasSuperSportIdentity);
+    // slates are saved. A partial slate can still settle an already-saved V8
+    // snapshot from provider-verified results, but never creates a guessed pick.
     const completePredictions = predictions.filter(
       (prediction): prediction is Prediction => prediction !== null,
     );
-    if (completePredictions.length === predictions.length && !hasSuperSportResults) {
+    if (completePredictions.length === predictions.length) {
       await syncAutoRoutePredictions({
         week,
         ...(model === "v4" ? {} : { model }),
@@ -542,7 +523,7 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
         actuals: result.map((row) => row.actual),
         now: new Date(),
       });
-    } else if (isV8 && !hasSuperSportResults && result.some((row) => row.actual !== null)) {
+    } else if (isV8 && result.some((row) => row.actual !== null)) {
       await settleAutoRouteResults({
         week,
         model: "v8",
@@ -557,13 +538,7 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
       });
     }
 
-    const engines = new Set(v8Results.map((result) =>
-      hasSuperSportIdentity(result) ? "supersport-causal-csv" : "v8"
-    ));
-    const engine = engines.size > 1
-      ? "v8+supersport-causal-csv"
-      : engines.values().next().value ?? "v8";
-    return NextResponse.json({ week, ...(isV8 ? { engine } : {}), fixtures: result });
+    return NextResponse.json({ week, ...(isV8 ? { engine: "v8" } : {}), fixtures: result });
   } catch (error) {
     if (error instanceof HistoricalLambdaUnavailableError) {
       return NextResponse.json(

@@ -24,8 +24,9 @@
 //      6h for a league whose earliest unpriced kickoff is inside 24h, so the
 //      prices on the matches that are about to be played stay fresh.
 //   4. FAIL SOFT — unset key, unsupported league, network error, non-200, or
-//      an unparseable body all return [] and the caller falls back to Bzzoiro
-//      Consensus. Nothing here ever throws, and no price is ever fabricated.
+//      an unparseable body all return []. Callers must handle missing prices
+//      explicitly; causal V8 never substitutes Bzzoiro Consensus. Nothing here
+//      ever throws, and no price is ever fabricated.
 //
 // Cache discipline: ONLY successful 200 responses with a parseable body are
 // written. A failed fetch is never cached — otherwise a transient outage would
@@ -444,7 +445,8 @@ async function writeCache(
  *
  * Returns [] when: neither supported The Odds API key is set, the league has no sport key (no
  * request is made at all), a cache miss is followed by a failed fetch, or the
- * body is unparseable. The caller must fall back to Bzzoiro Consensus.
+ * body is unparseable. The caller must handle the missing prices explicitly;
+ * V8 treats them as insufficient rather than substituting consensus odds.
  */
 export interface FetchLeagueRealOddsOptions {
   /**
@@ -463,7 +465,7 @@ export async function fetchLeagueRealOdds(
 ): Promise<RealBookOdds[]> {
   if (!getApiKey()) {
     if (!warnedNoKey) {
-      console.log("[VA][odds-api] THE_ODDS_API_KEY / ODDS_API_KEY not set — every leg uses Bzzoiro Consensus");
+      console.log("[VA][odds-api] THE_ODDS_API_KEY / ODDS_API_KEY not set — returning no rows; causal callers fail closed");
       warnedNoKey = true;
     }
     return [];
@@ -509,7 +511,7 @@ export async function fetchLeagueRealOdds(
   if (!outcome || !outcome.ok || outcome.rows === null) {
     console.log(
       `[VA][odds-api] ${leagueSlug} fetch failed (${outcome ? `HTTP ${outcome.status}` : "network error/timeout"})` +
-        ` — falling back to Consensus, nothing cached` +
+        ` — returning no rows, nothing cached; causal callers fail closed` +
         `${outcome?.quotaRemaining ? ` · quota remaining: ${outcome.quotaRemaining}` : ""}`,
     );
     return [];

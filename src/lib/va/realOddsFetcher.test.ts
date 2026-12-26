@@ -389,7 +389,7 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
 
     // The Odds API free tier does not serve `btts`: asking for it fails the WHOLE
     // request with 422 INVALID_MARKET ("Markets not supported by this endpoint:
-    // btts"), so every fixture of the league falls back to Bzzoiro Consensus.
+    // btts"), so causal callers must fail closed rather than silently substituting consensus.
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const url = String(fetchMock.mock.calls[0][0]);
     expect(url).toContain("markets=h2h,totals");
