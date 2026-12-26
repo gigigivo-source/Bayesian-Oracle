@@ -203,7 +203,7 @@ describe("SuperSport causal EP contract", () => {
     });
   });
 
-  it("keeps provider failure explicitly unavailable and does not need the V8 artifact", () => {
+  it("keeps provider failure unavailable and never routes CSV input through V8", () => {
     const failed: SuperSportFallbackInput = {
       ...causalInput(),
       status: "unavailable",
@@ -219,12 +219,13 @@ describe("SuperSport causal EP contract", () => {
 
     const [generated] = generateV8Predictions(
       [{ home: "Arsenal FC", away: "Chelsea FC" }],
-      [causalInput()],
+      [causalInput() as never],
       null,
     );
     expect(generated).toMatchObject({
-      source: SUPERSPORT_SOURCE,
-      prediction: { Category: SUPERSPORT_CATEGORY, Target_Pts: 20 },
+      prediction: null,
+      reason: "model_unavailable",
+      diagnostics: null,
     });
   });
 });
