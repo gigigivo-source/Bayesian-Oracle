@@ -18,6 +18,7 @@
 //     `null` and the engine keeps its pick.
 
 import { fixtureKickoffsMatch, type RealBookOdds } from "./va/realOddsFetcher";
+import { isExecutableBookmakerName } from "./bookmakerIdentity";
 
 /** Shape the market overlay consumes: decimal odds, one triple per fixture. */
 export interface MarketPrice {
@@ -101,16 +102,9 @@ export interface MarketBookPrice extends MarketPrice {
  * fixture. Both teams and kickoff must match; unknown dates, club names,
  * incomplete or malformed lines fail closed.
  */
-const NON_BOOKMAKER_LABELS = new Set([
-  "", "consensus", "average", "max", "maximum", "min", "minimum",
-  "market", "aggregate", "null", "unknown",
-]);
-
 /** Only a named bookmaker is eligible for a same-book prediction input. */
 export function isRealBookmakerName(value: unknown): value is string {
-  return typeof value === "string" &&
-    value.trim().length > 0 &&
-    !NON_BOOKMAKER_LABELS.has(value.trim().toLowerCase());
+  return isExecutableBookmakerName(value);
 }
 
 interface BookSlots {

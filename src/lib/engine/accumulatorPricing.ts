@@ -1,3 +1,5 @@
+import { isExecutableBookmakerName, normalizeBookmakerLabel } from "../bookmakerIdentity";
+
 export interface AccumulatorPriceLeg {
   /** Model point-estimate price. Reference only, never an executable quote. */
   fairOdds: number;
@@ -25,39 +27,16 @@ function roundToCents(value: number): number | null {
   return Number.isFinite(rounded) && rounded > 1 ? rounded : null;
 }
 
-/** Case-insensitive same-book check that rejects blank/placeholder labels. */
-const NON_BOOKMAKER_LABELS = new Set([
-  "unknown",
-  "n/a",
-  "na",
-  "none",
-  "espn",
-  "espn pickcenter",
-  "espn pick center",
-  "consensus",
-  "bzzoiro",
-  "bzzoiro consensus",
-  "the odds api",
-  "fair odds",
-  "fair market model",
-  "model derived",
-]);
-
-function isAggregateOrModelLabel(provider: string): boolean {
-  return NON_BOOKMAKER_LABELS.has(provider) ||
-    /^(?:espn|bzzoiro|the odds api)(?:\b|\s|[·:|])/i.test(provider) ||
-    /\b(?:consensus|aggregate|model[- ]derived|fair odds)\b/i.test(provider);
-}
-
+/** Case-insensitive same-book check using the shared executable-book guard. */
 export function commonBookmakerName(providers: readonly (string | null | undefined)[]): string | null {
   if (providers.length === 0) return null;
   let common: string | null = null;
   for (const value of providers) {
-    const provider = value?.trim().replace(/\s+/g, " ").toLowerCase() ?? "";
+    const provider = value ? normalizeBookmakerLabel(value) : "";
     // Source labels and aggregate/model prices are not a bookmaker identity.
     // In particular, don't accept wrappers such as "The Odds API · Bet365";
     // callers should persist the named book returned by that feed itself.
-    if (!provider || isAggregateOrModelLabel(provider)) return null;
+    if (!provider || !isExecutableBookmakerName(provider)) return null;
     if (common === null) common = provider;
     else if (common !== provider) return null;
   }

@@ -64,8 +64,8 @@ import {
  *
  *   1. SportScore       — no key, broadest live coverage
  *   2. API-Football     — keyed, most complete per-match stat set
- *   3. Bzzoiro          — optional completed-match xG/xGA
- *   4. ESPN             — native-event summary boxscore fallback (not pre-match)
+ *   3. Bzzoiro          — optional completed-match and pre-match rolling xG/xGA
+ *   4. ESPN             — native-event boxscore and pre-match last-five goals
  *   5. StatsBomb        — open-data xG/shots fallback for completed top-five matches
  *   6. datafc           — optional keyed/self-hosted endpoint
  *   7. worldcup2026     — tournament-scoped supplement

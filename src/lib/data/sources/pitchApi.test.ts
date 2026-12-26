@@ -189,13 +189,14 @@ describe("PitchAPI native match-stat handler", () => {
     expect(rawKeysLog).not.toMatch(/Arsenal|Chelsea|m_pitch_42|1\.35/);
   });
 
-  it("does not make requests for missing keys, pre-match fixtures, or invalid dates", async () => {
+  it("does not make requests for missing keys, past pre-match fixtures, or invalid dates", async () => {
     const http = vi.fn(async () => ok(DATE_FIXTURES));
     const { context: noKey } = makeContext("", http);
     const { context: keyed } = makeContext("test-key", http);
 
     expect(pitchApiSource.available(MATCH, noKey)).toBe(false);
     expect(pitchApiSource.available({ ...MATCH, state: "pre" }, keyed)).toBe(false);
+    expect(pitchApiSource.available({ ...PRE_MATCH }, keyed)).toBe(true);
     expect(pitchApiSource.available({ ...MATCH, date: "invalid" }, keyed)).toBe(false);
     expect(await pitchApiSource.fetch({ ...MATCH, state: "pre" }, keyed)).toBeNull();
     expect(http).not.toHaveBeenCalled();
@@ -240,6 +241,16 @@ describe("PitchAPI native match-stat handler", () => {
         away_team: { id: "opp-9", name: "Everton" },
         score_home: 1,
         score_away: 0,
+      },
+      {
+        id: "after-forecast-cutoff",
+        time_utc: "2026-08-25T12:00:00.000Z",
+        status: "finished",
+        league: { season: "2026" },
+        home_team: { id: "pitch-home", name: "Arsenal" },
+        away_team: { id: "opp-10", name: "Everton" },
+        score_home: 9,
+        score_away: 9,
       },
       {
         id: "chelsea-home",
@@ -303,7 +314,15 @@ describe("PitchAPI native match-stat handler", () => {
       },
       targetFixture,
     ];
-    const dateFixtures = { data: { date: "2026-09-02", matches: [targetFixture] } };
+    const dateFixtures = {
+      data: {
+        date: "2026-09-02",
+        matches: [
+          targetFixture,
+          { ...targetFixture, id: "m_pitch_target_unlabelled", status: undefined },
+        ],
+      },
+    };
     const leagueMatches = {
       data: { league: { id: "league-1", season: "2026" }, matches: history },
     };
@@ -316,6 +335,7 @@ describe("PitchAPI native match-stat handler", () => {
       "arsenal-home": { home: 1.5, away: 0.5, homeCorners: 6, awayCorners: 4 },
       "arsenal-away": { home: 2, away: 1, homeCorners: 7, awayCorners: 5 },
       "arsenal-partial": { home: 1.25, away: null, homeCorners: 9 },
+      "after-forecast-cutoff": { home: 9, away: 9, homeCorners: 99, awayCorners: 99 },
       "chelsea-home": { home: 1.2, away: 0.8, homeCorners: 3, awayCorners: 8 },
       "chelsea-away": { home: 2, away: 1, homeCorners: 4, awayCorners: 6 },
     };
@@ -388,6 +408,7 @@ describe("PitchAPI native match-stat handler", () => {
       ["arsenal-home", "arsenal-away", "arsenal-partial", "chelsea-home", "chelsea-away"]
         .some((id) => url.includes(`/matches/${id}/stats`)),
     )).toBe(true);
+    expect(calls.some(({ url }) => url.includes("after-forecast-cutoff"))).toBe(false);
   });
 
   it("refuses duplicate, reversed, not-started, and wrong-date fixtures", async () => {

@@ -84,9 +84,10 @@ const PREMATCH_EPL: MatchStatsQuery = {
  *   · GitHubDatasets — historical seasons only (dataset window ends 2024-25)
  *     and never pre-match; custom dataset URLs are deliberately ungranted.
  *   · StatsBomb/Understat — top-five-league whitelists (eng.2 is neither).
- *   · state gates    — ESPN/Highlightly/Bzzoiro/StatsBomb/worldcup2026/
- *     OpenLigaDB/GitHubDatasets contribute post-match data only; ESPN also
- *     requires an ESPN-native numeric event id.
+ *   · state gates    — Highlightly/StatsBomb/worldcup2026/OpenLigaDB/
+ *     GitHubDatasets contribute post-match data only. ESPN and Bzzoiro also
+ *     expose causal pre-match form/xG averages; ESPN still requires an
+ *     ESPN-native numeric event id.
  */
 // Typed loosely over the registered subset: StatSourceName also retains the
 // deliberately-deregistered FBref/TheSportsDB names, which have no handler
@@ -127,8 +128,8 @@ const EXPECTED: Record<string, Record<string, boolean>> = {
   "upcoming Premier League (pre-match, future kickoff)": {
     "SportScore": true,
     "API-Football": true,
-    "Bzzoiro": false,
-    "ESPN": false,
+    "Bzzoiro": true,
+    "ESPN": true,
     "StatsBomb": false,
     "datafc": true,
     "worldcup2026": false,

@@ -94,10 +94,10 @@ const DEFAULT_PROVIDER_PROFILE: Partial<Record<OracleProviderSourceName, {
   "Football-Data.org": { speed_tier: "slow", reliability: 0.82 },
 };
 
-// StrikerAPI and PitchAPI build pre-match averages from bounded historical
-// request fan-outs. Give them time to use returned history while keeping each
-// individual HTTP request capped at MAX_SOURCE_TIMEOUT_MS.
-const HISTORY_BUDGET_SOURCES = new Set<OracleProviderSourceName>(["StrikerAPI", "PitchAPI"]);
+// StrikerAPI, PitchAPI, and Bzzoiro build pre-match averages from bounded
+// historical request fan-outs. Give them time to use returned history while
+// keeping each individual HTTP request capped at MAX_SOURCE_TIMEOUT_MS.
+const HISTORY_BUDGET_SOURCES = new Set<OracleProviderSourceName>(["StrikerAPI", "PitchAPI", "Bzzoiro"]);
 
 /**
  * Each inner group is an OR (API-Football accepts either key); groups are AND.

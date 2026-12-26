@@ -7,9 +7,15 @@
 // never treats another provider's ID as an ESPN ID.
 
 import type { SourceContext, SourceHandler } from "./context";
-import { asRecord } from "./shared";
+import { asRecord, teamNamesMatch } from "./shared";
 import { parseNonNegativeIntegerScore } from "../../performance/resultState";
-import type { PartialTeamStats, SourcePayload, StatField } from "../types";
+import type {
+  MatchStatsQuery,
+  PartialTeamStats,
+  SourcePayload,
+  StatField,
+  StatsFieldSampleSizes,
+} from "../types";
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer";
 
@@ -192,23 +198,191 @@ export function normaliseEspnSummary(data: unknown): SourcePayload | null {
   return { home, away };
 }
 
+interface EspnPreMatchAverage {
+  goals: number;
+  goalsConceded: number;
+  sampleSize: number;
+}
+
+interface EspnPreMatchGame {
+  gameMs: number;
+  goalsFor: number;
+  goalsAgainst: number;
+}
+
+const ESPN_DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const ESPN_TIMESTAMP_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
+function espnGameTime(value: unknown, cutoffMs: number): number | null {
+  if (typeof value !== "string" || !Number.isFinite(cutoffMs)) return null;
+  const raw = value.trim();
+  if (ESPN_DATE_ONLY.test(raw)) {
+    const parsed = new Date(`${raw}T00:00:00.000Z`);
+    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== raw) return null;
+    // A calendar day does not prove that a result was available at the cutoff.
+    return raw < new Date(cutoffMs).toISOString().slice(0, 10) ? parsed.getTime() : null;
+  }
+  if (!ESPN_TIMESTAMP_WITH_ZONE.test(raw)) return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) && parsed < cutoffMs ? parsed : null;
+}
+
+function textId(value: unknown): string | null {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+function average(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+function normalizedText(value: unknown): string {
+  return typeof value === "string"
+    ? value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "")
+    : "";
+}
+
+/** A form row is eligible only when ESPN identifies it as completed. */
+function espnFormEventIsCompleted(event: Record<string, unknown>): boolean {
+  const status = asRecord(event.status);
+  const statusType = asRecord(status?.type);
+  const rawStatus = statusType?.state ?? statusType?.name ??
+    (typeof event.status === "string" ? event.status : status?.name ?? status?.state);
+  const statusValue = normalizedText(rawStatus);
+  if (statusValue) {
+    return new Set([
+      "post", "finished", "completed", "complete", "fulltime", "ft", "final",
+      "statusfulltime", "statusfinished",
+    ]).has(statusValue);
+  }
+  // ESPN's form payload normally includes gameResult. Do not infer completion
+  // from a scheduled 0-0 score when neither result nor status is present.
+  return new Set(["w", "l", "d", "win", "loss", "draw"]).has(normalizedText(event.gameResult));
+}
+
+/**
+ * Read one ESPN lastFiveGames entry without assuming that a score belongs to
+ * the current fixture's home/away side. Only completed games available before
+ * the forecast cutoff can contribute; the latest five valid games are used.
+ */
+function preMatchAverage(
+  entry: unknown,
+  expectedTeamName: string,
+  availableBeforeMs: number,
+): EspnPreMatchAverage | null {
+  const record = asRecord(entry);
+  const team = asRecord(record?.team);
+  const teamId = textId(team?.id);
+  const teamName = typeof team?.displayName === "string" ? team.displayName.trim() : "";
+  if (!teamId || (teamName && !teamNamesMatch(teamName, expectedTeamName))) return null;
+  const events = Array.isArray(record?.events) ? record.events : [];
+  const games: EspnPreMatchGame[] = [];
+
+  for (const raw of events) {
+    const event = asRecord(raw);
+    if (!event) continue;
+    const homeTeamId = textId(event.homeTeamId);
+    const awayTeamId = textId(event.awayTeamId);
+    const isHome = homeTeamId === teamId;
+    const isAway = awayTeamId === teamId;
+    // If ESPN omits IDs, do not guess orientation. This is deliberately stricter
+    // than the display-only form parser used by the UI.
+    if (isHome === isAway || !espnFormEventIsCompleted(event)) continue;
+    const gameMs = espnGameTime(event.gameDate, availableBeforeMs);
+    if (gameMs === null) continue;
+    const homeScore = parseNonNegativeIntegerScore(event.homeTeamScore);
+    const awayScore = parseNonNegativeIntegerScore(event.awayTeamScore);
+    if (homeScore === null || awayScore === null) continue;
+    games.push({
+      gameMs,
+      goalsFor: isHome ? homeScore : awayScore,
+      goalsAgainst: isHome ? awayScore : homeScore,
+    });
+  }
+
+  const latest = games.sort((left, right) => right.gameMs - left.gameMs).slice(0, 5);
+  const goals = average(latest.map((game) => game.goalsFor));
+  const goalsConceded = average(latest.map((game) => game.goalsAgainst));
+  if (goals === null || goalsConceded === null) return null;
+  return { goals, goalsConceded, sampleSize: latest.length };
+}
+
+/**
+ * Normalise ESPN's pre-match last-five form into real rolling goal averages.
+ * The payload is intentionally only goals/goalsConceded: ESPN's summary does
+ * not supply canonical xG/xGA or a historical corner average here.
+ */
+export function normaliseEspnPreMatchForm(
+  data: unknown,
+  match: Pick<MatchStatsQuery, "homeTeam" | "awayTeam" | "date">,
+  availableBeforeMs?: number,
+): { payload: SourcePayload; sampleSizes: StatsFieldSampleSizes } | null {
+  const kickoffMs = Date.parse(match.date);
+  const cutoffMs = availableBeforeMs === undefined
+    ? kickoffMs
+    : Math.min(kickoffMs, availableBeforeMs);
+  if (!Number.isFinite(kickoffMs) || !Number.isFinite(cutoffMs)) return null;
+  const root = asRecord(data);
+  const entries = Array.isArray(root?.lastFiveGames) ? root.lastFiveGames : [];
+  if (entries.length < 2) return null;
+
+  // ESPN's summary contract places home then away in lastFiveGames. Validate
+  // the displayed club name when present; never silently swap the two sides.
+  const home = preMatchAverage(entries[0], match.homeTeam, cutoffMs);
+  const away = preMatchAverage(entries[1], match.awayTeam, cutoffMs);
+  if (!home && !away) return null;
+  const payload: SourcePayload = { home: {}, away: {} };
+  const sampleSizes: StatsFieldSampleSizes = { home: {}, away: {} };
+  if (home) {
+    payload.home.goals = home.goals;
+    payload.home.goalsConceded = home.goalsConceded;
+    sampleSizes.home.goals = home.sampleSize;
+    sampleSizes.home.goalsConceded = home.sampleSize;
+  }
+  if (away) {
+    payload.away.goals = away.goals;
+    payload.away.goalsConceded = away.goalsConceded;
+    sampleSizes.away.goals = away.sampleSize;
+    sampleSizes.away.goalsConceded = away.sampleSize;
+  }
+  return { payload, sampleSizes };
+}
+
 export const espnSource: SourceHandler = {
   name: "ESPN",
   capabilities: ESPN_CAPABILITIES,
 
-  available(match): boolean {
-    return match.state !== "pre" &&
-      eventIdForEspn(match.eventId) !== null &&
-      /^[a-z0-9.:-]+$/i.test(match.leagueSlug.trim());
+  available(match, context): boolean {
+    if (eventIdForEspn(match.eventId) === null ||
+        !/^[a-z0-9.:-]+$/i.test(match.leagueSlug.trim())) return false;
+    if (match.state !== "pre") return true;
+    const kickoffMs = Date.parse(match.date);
+    return Number.isFinite(kickoffMs) && kickoffMs > context.now();
   },
 
   async fetch(match, ctx: SourceContext): Promise<SourcePayload | null> {
     const eventId = eventIdForEspn(match.eventId);
     if (!eventId) return null;
+    let preMatchCutoffMs: number | undefined;
+    if (match.state === "pre") {
+      const kickoffMs = Date.parse(match.date);
+      const nowMs = ctx.now();
+      if (!Number.isFinite(kickoffMs) || !Number.isFinite(nowMs) || kickoffMs <= nowMs) return null;
+      preMatchCutoffMs = Math.min(kickoffMs, nowMs);
+    }
     const slug = match.leagueSlug.trim();
     const url = `${ESPN_BASE}/${encodeURIComponent(slug)}/summary?event=${encodeURIComponent(eventId)}`;
     const response = await ctx.http(url, { timeoutMs: ctx.timeoutMs });
     if (response.status !== "ok") return null;
+    if (match.state === "pre") {
+      const preMatch = normaliseEspnPreMatchForm(response.data, match, preMatchCutoffMs);
+      if (!preMatch) return null;
+      ctx.reportMeasurementBasis?.("rolling_average");
+      ctx.reportFieldSampleSizes?.(preMatch.sampleSizes);
+      return preMatch.payload;
+    }
     return normaliseEspnSummary(response.data);
   },
 };

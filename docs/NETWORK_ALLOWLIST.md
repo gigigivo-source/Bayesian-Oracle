@@ -18,13 +18,13 @@ All hosts are HTTPS on port 443.
 |---|---|---|
 | `sportscore.com` | SportScore handler — aggregator priority #1 | no |
 | `api-football-v1.p.rapidapi.com` | API-Football v3 fixtures and match/team statistics; odds endpoints are not part of the approved pricing path | `RAPIDAPI_KEY` (legacy API-Football aliases accepted) |
-| `sports.bzzoiro.com` | Bzzoiro post-match xG, rolling team xG, Value Accumulator consensus odds, and V4 fallback — aggregator priority #3 | `BZOOIRO_KEY` |
+| `sports.bzzoiro.com` | Bzzoiro completed/pre-match canonical xG and rolling team xG, Value Accumulator consensus odds, and V4 fallback — aggregator priority #3 | `BZOOIRO_KEY` |
 | `api.football-data.org` | Football-Data.org v4 results/standings (free tier, 10 req/min) | `FOOTBALL_DATA_KEY` |
 | `api.open-meteo.com` | Open-Meteo forecast weather context | no |
 | `archive-api.open-meteo.com` | Open-Meteo historical weather context | no |
 | `fantasy.premierleague.com` | Public FPL fixture difficulty and player-form context | no |
 | `api.the-odds-api.com` | Approved The Odds API h2h/totals bookmaker prices for live odds, match, arbitrage, VA, and V4 when blending is enabled | `THE_ODDS_API_KEY` (or legacy `ODDS_API_KEY`) |
-| `site.api.espn.com` | ESPN fixtures and summary-boxscore canonical fallback — priority #4 (ESPN-native event IDs only) | no |
+| `site.api.espn.com` | ESPN fixtures, summary boxscores, and pre-match rolling goal averages — priority #4 (ESPN-native event IDs only) | no |
 | `raw.githubusercontent.com` | StatsBomb handler; tennis Sackmann season CSVs (`/api/tennis/predictions`) | no |
 | `api.github.com` | GitHubDatasets historical JSON and OpenFootball fixture/history fallbacks; explicitly invoked local archive tools use a pinned public mirror | no (optional `GITHUB_TOKEN` raises the API rate limit) |
 | `a.espncdn.com` | Team/league crests (UI imagery) | no |

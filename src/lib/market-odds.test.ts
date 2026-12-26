@@ -97,7 +97,7 @@ describe("market-odds — price selection", () => {
   });
 
   it("rejects blank, aggregate, and non-finite bookmaker inputs", () => {
-    for (const bookmaker of ["", "Consensus", "average"]) {
+    for (const bookmaker of ["", "Consensus", "average", "Bzzoiro Consensus", "BzzoiroConsensus", "ESPN Pickcenter", "ESPNPickcenter", "The Odds API · Bet365", "fair-odds", "model_derived"]) {
       expect(priceForFixture(line("Arsenal", "Chelsea", bookmaker, 2.1, 3.6, 3.4), "Arsenal", "Chelsea", FIXTURE_KICKOFF)).toBeNull();
     }
     const malformed = line("Arsenal", "Chelsea", "Bet365", 2.1, 3.6, 3.4);
