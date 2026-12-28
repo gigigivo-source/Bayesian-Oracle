@@ -419,6 +419,12 @@ function isSourceFailureReason(value: unknown): value is SourceFailureReason {
     value === "environment-unreachable" || value === "identity-mismatch";
 }
 
+/** Only source-level health failures should disable a provider for later fixtures. */
+function isCircuitHealthFailure(reason: SourceFailureReason): boolean {
+  return reason === "timeout" || reason === "environment-unreachable" ||
+    reason === "provider-access-denied";
+}
+
 function isAccessDeniedHttpStatus(status: unknown): status is 401 | 402 {
   return status === 401 || status === 402;
 }
@@ -651,7 +657,7 @@ export function createUniversalAskOrchestrator(
                 reason: failureReason,
               });
             }
-            const circuitState = failureReason === "credential-unavailable" || adapter.fallback_only
+            const circuitState = adapter.fallback_only || !isCircuitHealthFailure(failureReason)
               ? circuitBreakers.getState(adapter.source_name)
               : circuitBreakers.recordFailure(adapter.source_name);
             safeEmit(askOptions, {
@@ -768,7 +774,8 @@ export function createUniversalAskOrchestrator(
           } else {
             const uniqueReasons = [...new Set(fieldFailureReasons.values())];
             const reason = uniqueReasons.length === 1 ? uniqueReasons[0] : "provider-no-data";
-            const circuitState = reason === "credential-unavailable" || adapter.fallback_only
+            const circuitState = adapter.fallback_only ||
+              !uniqueReasons.some(isCircuitHealthFailure)
               ? circuitBreakers.getState(adapter.source_name)
               : circuitBreakers.recordFailure(adapter.source_name);
             safeEmit(askOptions, {

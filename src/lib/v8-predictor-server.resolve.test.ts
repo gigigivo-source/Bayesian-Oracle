@@ -71,4 +71,40 @@ describe("V8 server fallback isolation", () => {
     });
     expect(mocks.resolveFallback).not.toHaveBeenCalled();
   });
+
+  it("exposes concise upstream stats failures without provider URLs or payloads", async () => {
+    const diagnostics: V8IntakeDiagnostic[] = [];
+    mocks.fetchStats.mockResolvedValue({
+      from_cache: true,
+      attempts: [
+        { source: "ESPN", status: "empty", reason: "provider-no-data", fields: 0 },
+        { source: "Understat", status: "error", reason: "timeout", fields: 0 },
+        { source: "PitchAPI", status: "unavailable", reason: "key-missing", fields: 0 },
+        { source: "SportScore", status: "ok", fields: 2 },
+      ],
+      lifecycle: {},
+    });
+
+    const result = await resolveV8SlateInputs(
+      [fixture],
+      [{ home: "Arsenal", away: "Chelsea" }],
+      new Date("2026-12-25T12:00:00.000Z"),
+      diagnostics,
+    );
+
+    expect(result).toEqual([null]);
+    expect(mocks.fetchStats).toHaveBeenCalledWith(
+      expect.objectContaining({ eventId: fixture.id }),
+      { refreshIfEmpty: true },
+    );
+    expect(diagnostics[0]?.statsDiagnostics).toEqual({
+      fromCache: true,
+      failures: [
+        { source: "ESPN", status: "empty", reason: "provider-no-data" },
+        { source: "Understat", status: "error", reason: "timeout" },
+        { source: "PitchAPI", status: "unavailable", reason: "key-missing" },
+      ],
+    });
+    expect(JSON.stringify(diagnostics[0])).not.toContain("http");
+  });
 });
