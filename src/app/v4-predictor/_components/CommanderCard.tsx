@@ -63,7 +63,7 @@ export function CommanderCard({
   onRevert: () => void;
   index: number;
 }) {
-  const { tier, pts, label } = tierFor(category, reviewReason);
+  const { tier, pts, label } = tierFor(category, reviewReason, status);
   const style = TIER[tier];
   const unavailable = status === "unavailable";
   const insufficient = unavailable || status === "data_insufficient";
