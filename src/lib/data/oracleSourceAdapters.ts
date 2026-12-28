@@ -319,12 +319,16 @@ function createProviderAdapter(
               timeoutMs: perRequestTimeout,
               signal,
             });
-            if (result.status !== "ok" && typeof result.httpStatus === "number" && Number.isInteger(result.httpStatus)) {
-              if (result.status === "http-error" && result.httpStatus === 401) {
-                providerAccessDeniedStatus = 401;
-              } else if (result.status === "http-error" && result.httpStatus === 402) {
-                providerAccessDeniedStatus = 402;
+            if (typeof result.httpStatus === "number" && Number.isInteger(result.httpStatus)) {
+              if (result.status !== "ok") {
+                if (result.status === "http-error" && result.httpStatus === 401) {
+                  providerAccessDeniedStatus = 401;
+                } else if (result.status === "http-error" && result.httpStatus === 402) {
+                  providerAccessDeniedStatus = 402;
+                }
               }
+              // HTTP 200 is meaningful diagnostic evidence too: an API can
+              // return a plan error in a successful JSON envelope.
               lastHttpStatus = providerAccessDeniedStatus ?? result.httpStatus;
             }
             const failure = classifyHttpResult(result);
@@ -343,9 +347,9 @@ function createProviderAdapter(
           noteHttpFailure("environment-unreachable");
           context.reportRateLimit?.(reason);
         },
-        reportFailure: (reason) => {
+        reportFailure: (reason, detail) => {
           explicitFailure = reason;
-          context.reportFailure?.(reason);
+          context.reportFailure?.(reason, detail);
         },
         reportMeasurementBasis: (basis) => {
           measurementBasis = basis;

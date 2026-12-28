@@ -309,6 +309,32 @@ describe("checkApiFootballKey", () => {
     expect(report.errors.some((e) => e.includes("Invalid API key"))).toBe(true);
     expect(lines.some((l) => l.includes("key check: REJECTED"))).toBe(true);
   });
+
+  it("rejects an HTTP-200 plan envelope using the same response and no diagnostic retry", async () => {
+    process.env.API_FOOTBALL_KEY = "test-key";
+    const { calls } = stubFetch([
+      {
+        match: /\/status$/,
+        body: {
+          errors: [{ info: "This endpoint is not available on your current plan" }],
+          results: 0,
+          response: [],
+        },
+      },
+    ]);
+    const lines: string[] = [];
+    const report = await checkApiFootballKey({ log: (m) => lines.push(m) });
+
+    expect(report).toMatchObject({
+      reachable: true,
+      valid: false,
+      httpStatus: 200,
+      errors: ["This endpoint is not available on your current plan"],
+    });
+    expect(calls).toHaveLength(1);
+    expect(lines.some((line) => line.includes("PLAN RESTRICTION"))).toBe(true);
+    expect(lines.some((line) => line.includes("This endpoint is not available on your current plan"))).toBe(true);
+  });
 });
 
 describe("optional source environment gates", () => {

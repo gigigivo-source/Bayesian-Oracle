@@ -536,7 +536,7 @@ describe("real provider adapters through Universal Ask", () => {
     expect(observationsFor(result, "team_xG")?.[0].measurement_basis).toBe("season_average");
   });
 
-  it("passes PitchAPI pre-match averages through canonical observations with per-field sample sizes", async () => {
+  it.each([401, 200] as const)("passes PitchAPI pre-match averages through canonical observations when API-Football rejects with HTTP %i", async (apiFootballStatus) => {
     const preMatch: MatchStatsQuery = {
       ...API_MATCH,
       date: "2026-09-02T19:00:00.000Z",
@@ -587,7 +587,17 @@ describe("real provider adapters through Universal Ask", () => {
       pitchApiKey: "mock-pitch-key",
       http: async (url) => {
         if (url.includes("api-football-v1.p.rapidapi.com")) {
-          return { status: "http-error", httpStatus: 401, body: "Invalid API key" };
+          return apiFootballStatus === 200
+            ? {
+                status: "ok" as const,
+                httpStatus: 200,
+                data: {
+                  results: 0,
+                  response: [],
+                  errors: [{ info: "This endpoint is not available on your current plan" }],
+                },
+              }
+            : { status: "http-error" as const, httpStatus: 401, body: "Invalid API key" };
         }
         if (url.includes("/date/")) {
           return {
@@ -874,6 +884,23 @@ describe("real provider adapters through Universal Ask", () => {
       expect((globalThis.fetch as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
     },
   );
+
+  it("classifies an HTTP-200 API-Football provider error envelope as a provider failure", async () => {
+    const { context, calls } = makeContext({
+      apiKey: "mock-api-key",
+      http: async () => ({
+        status: "ok",
+        httpStatus: 200,
+        data: { errors: [{ info: "Provider statistics are temporarily unavailable" }], response: [] },
+      }),
+    });
+    const result = await ask(adapterFor("API-Football", API_MATCH, context), ["team_xG"]);
+
+    expect(result.fields.team_xG?.status).toBe("exhausted");
+    expect(failureReasons(result, "team_xG")).toContain("environment-unreachable");
+    expect(failureReasons(result, "team_xG")).not.toContain("provider-no-data");
+    expect(calls).toHaveLength(1);
+  });
 
   it("classifies API-Football 403 as an eligible attempt without a diagnostic retry", async () => {
     const { context, calls } = makeContext({

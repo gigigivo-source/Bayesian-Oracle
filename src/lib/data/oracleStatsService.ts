@@ -196,6 +196,7 @@ interface SourceRuntimeTrace {
   http: OracleHttpCall[];
   rateLimited: boolean;
   explicitFailure?: SourceFailureReason;
+  explicitFailureDetail?: string;
   measurementBasis?: OracleSourcePayloadEvent["measurement_basis"];
 }
 
@@ -402,7 +403,10 @@ function createSourceContext(
     now: Date.now,
     log: (message) => console.log(`[oracle:${sourceName}] ${message}`),
     reportRateLimit: () => { runtime.rateLimited = true; },
-    reportFailure: (reason) => { runtime.explicitFailure = reason; },
+    reportFailure: (reason, detail) => {
+      runtime.explicitFailure = reason;
+      runtime.explicitFailureDetail = detail;
+    },
     reportMeasurementBasis: (basis) => { runtime.measurementBasis = basis; },
   };
 }
@@ -634,6 +638,11 @@ function buildAttempts(
     const fields = selectedSourceFields.get(source) ?? 0;
     const status = statusForAttempt(event, hasPayload, applicable, reason);
     const failures = event?.failureReasons ?? [];
+    const failureReason = failures[failures.length - 1] ?? runtime.explicitFailure ?? "provider-no-data";
+    const failureDetail = runtime.explicitFailureDetail &&
+      (failureReason === runtime.explicitFailure || reason === runtime.explicitFailure)
+      ? runtime.explicitFailureDetail
+      : undefined;
     const detail = event?.skipped === "credential-unavailable"
       ? "source skipped: required credentials are not configured"
       : event?.skipped === "circuit-open"
@@ -646,7 +655,7 @@ function buildAttempts(
               ? "provider returned normalized fields, but none won the compatibility merge"
               : reason ? source === ORACLE_ACADEMY_SOURCE
                 ? reasonShort(reason)
-                : reasonShort(failures[failures.length - 1] ?? runtime.explicitFailure ?? "provider-no-data")
+                : failureDetail ?? reasonShort(failureReason)
                 : "no usable canonical metric was returned";
     return {
       source,

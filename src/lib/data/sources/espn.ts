@@ -7,6 +7,7 @@
 // never treats another provider's ID as an ESPN ID.
 
 import type { SourceContext, SourceHandler } from "./context";
+import { reportSourceHttpFailure } from "./httpDiagnostics";
 import { asRecord, teamNamesMatch } from "./shared";
 import { parseNonNegativeIntegerScore } from "../../performance/resultState";
 import type {
@@ -375,7 +376,10 @@ export const espnSource: SourceHandler = {
     const slug = match.leagueSlug.trim();
     const url = `${ESPN_BASE}/${encodeURIComponent(slug)}/summary?event=${encodeURIComponent(eventId)}`;
     const response = await ctx.http(url, { timeoutMs: ctx.timeoutMs });
-    if (response.status !== "ok") return null;
+    if (response.status !== "ok") {
+      reportSourceHttpFailure(ctx, "ESPN", "match summary", response);
+      return null;
+    }
     if (match.state === "pre") {
       const preMatch = normaliseEspnPreMatchForm(response.data, match, preMatchCutoffMs);
       if (!preMatch) return null;

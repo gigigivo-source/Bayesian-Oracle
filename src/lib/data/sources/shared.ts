@@ -4,6 +4,8 @@
 // returns null (or an empty collection) instead of throwing, so a malformed
 // payload from one source can never crash match processing.
 
+import { fetchWithTimeout } from "../http";
+
 // ─── Record / array narrowing ─────────────────────────────────────────────────
 
 export function asRecord(v: unknown): Record<string, unknown> | null {
@@ -185,19 +187,14 @@ export async function fetchErrorBody(
   headers: Record<string, string> = {},
   timeoutMs = 8_000,
 ): Promise<string | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      headers: { "User-Agent": "Mozilla/5.0 (compatible; GigiGivo/1.0)", ...headers },
-      signal: controller.signal,
-      cache: "no-store",
-    });
-    const text = await res.text();
-    return text.slice(0, 1_000);
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+  const result = await fetchWithTimeout(url, {
+    headers,
+    timeoutMs,
+    text: true,
+  });
+  if (result.status === "ok" && typeof result.data === "string") {
+    return result.data.slice(0, 1_000);
   }
+  if ("body" in result && result.body) return result.body.slice(0, 1_000);
+  return null;
 }

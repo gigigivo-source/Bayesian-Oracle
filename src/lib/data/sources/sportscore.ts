@@ -9,6 +9,7 @@
 // payload defensively and only keeps fields it can positively identify.
 
 import type { SourceContext, SourceHandler } from "./context";
+import { reportSourceHttpFailure } from "./httpDiagnostics";
 import {
   asArray, asNumberLoose, asRecord, asString, namesMatch, roundTo,
 } from "./shared";
@@ -157,7 +158,10 @@ async function findSlug(match: MatchStatsQuery, ctx: SourceContext): Promise<str
   const res = await ctx.http(`${BASE}/api/widget/matches/?sport=football&limit=50`, {
     timeoutMs: ctx.timeoutMs,
   });
-  if (res.status !== "ok") return null;
+  if (res.status !== "ok") {
+    reportSourceHttpFailure(ctx, "SportScore", "fixture lookup", res);
+    return null;
+  }
 
   const walk = (node: unknown, depth = 0): string | null => {
     if (depth > 5) return null;
@@ -204,7 +208,10 @@ export const sportscoreSource: SourceHandler = {
     const res = await ctx.http(`${BASE}/api/widget/match/?sport=football&slug=${encodeURIComponent(slug)}`, {
       timeoutMs: ctx.timeoutMs,
     });
-    if (res.status !== "ok") return null;
+    if (res.status !== "ok") {
+      reportSourceHttpFailure(ctx, "SportScore", "match statistics", res);
+      return null;
+    }
 
     // Split the payload into home/away subtrees when the shape allows it.
     const root = asRecord(res.data);
