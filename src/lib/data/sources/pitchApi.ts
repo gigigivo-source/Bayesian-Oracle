@@ -13,6 +13,7 @@
 
 import type { HttpResult } from "../http";
 import type { SourceContext, SourceHandler } from "./context";
+import { reportSourceHttpFailure } from "./httpDiagnostics";
 import {
   asArray,
   asNumber,
@@ -561,7 +562,7 @@ async function fetchSeasonToDateAverages(
 ): Promise<SourcePayload | null> {
   const leagueResult = await getLeagueMatches(target.leagueId, target.season, headers, ctx);
   if (leagueResult.status !== "ok") {
-    reportHttpFailure(ctx, leagueResult.status, leagueResult.httpStatus, "season fixture lookup");
+    reportHttpFailure(ctx, leagueResult, "season fixture lookup");
     return null;
   }
 
@@ -675,7 +676,7 @@ async function fetchSeasonToDateAverages(
 
     const statsResult = await getMatchStats(id, headers, ctx);
     if (statsResult.status !== "ok") {
-      reportHttpFailure(ctx, statsResult.status, statsResult.httpStatus, `historical match ${id} statistics`);
+      reportHttpFailure(ctx, statsResult, `historical match ${id} statistics`);
       if (statsResult.status === "rate-limited") stopOnRateLimit = true;
       return;
     }
@@ -780,20 +781,10 @@ function requestTimeout(ctx: SourceContext): number {
 
 function reportHttpFailure(
   ctx: SourceContext,
-  status: Exclude<Awaited<ReturnType<SourceContext["http"]>>["status"], "ok">,
-  httpStatus: number | null,
+  result: HttpResult,
   stage: string,
 ): void {
-  if (status === "rate-limited") {
-    ctx.reportRateLimit?.(`PitchAPI HTTP ${httpStatus}`);
-  } else if (status === "timeout") {
-    ctx.reportFailure?.("timeout");
-  } else if (status === "not-found" || status === "empty") {
-    ctx.reportFailure?.("provider-no-data");
-  } else {
-    ctx.reportFailure?.("environment-unreachable");
-  }
-  ctx.log(`[PitchAPI] ${stage} request failed (${status}${httpStatus ? ` ${httpStatus}` : ""}).`);
+  reportSourceHttpFailure(ctx, "PitchAPI", stage, result);
 }
 
 export const pitchApiSource: SourceHandler = {
@@ -822,7 +813,7 @@ export const pitchApiSource: SourceHandler = {
           timeoutMs: requestTimeout(ctx),
         });
         if (preMatchDateResult.status !== "ok") {
-          reportHttpFailure(ctx, preMatchDateResult.status, preMatchDateResult.httpStatus, "pre-match fixture lookup");
+          reportHttpFailure(ctx, preMatchDateResult, "pre-match fixture lookup");
           return null;
         }
         const target = resolvePitchApiFixtureForAverage(preMatchDateResult.data, match);
@@ -841,7 +832,7 @@ export const pitchApiSource: SourceHandler = {
         timeoutMs: requestTimeout(ctx),
       });
       if (dateResult.status !== "ok") {
-        reportHttpFailure(ctx, dateResult.status, dateResult.httpStatus, "fixture lookup");
+        reportHttpFailure(ctx, dateResult, "fixture lookup");
         return null;
       }
 
@@ -854,7 +845,7 @@ export const pitchApiSource: SourceHandler = {
 
       const statsResult = await getMatchStats(providerMatch.id, headers, ctx);
       if (statsResult.status !== "ok") {
-        reportHttpFailure(ctx, statsResult.status, statsResult.httpStatus, "match-stat lookup");
+        reportHttpFailure(ctx, statsResult, "match-stat lookup");
         return null;
       }
 

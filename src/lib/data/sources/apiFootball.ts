@@ -64,11 +64,12 @@
 
 import type { SourceContext, SourceHandler } from "./context";
 import {
-  asArray, asNumber, asRecord, asString, fetchErrorBody, getPath,
+  asArray, asNumber, asRecord, asString, getPath,
   normalizeName, pct, roundTo, teamNamesMatch,
 } from "./shared";
 import { parseNonNegativeIntegerScore } from "../../performance/resultState";
-import { fetchWithTimeout } from "../http";
+import { fetchWithTimeout, type HttpResult } from "../http";
+import type { SourceFailureReason } from "../oracleContract";
 import type { MatchStatsQuery, PartialTeamStats, SourcePayload, StatField, StatKey } from "../types";
 
 /**
@@ -218,6 +219,21 @@ export function clearFixtureIdCache(): void {
 // ─── 403 diagnostics ──────────────────────────────────────────────────────────
 
 const RATE_LIMIT_BODY_RE = /limit|rate ?limit|daily|requests? (?:per|limit)|too many/i;
+const PLAN_ERROR_RE = /\bplan\b|subscription|upgrade|premium|does not have access|not (?:available|included) (?:on|in)|not allowed on your plan/i;
+const INVALID_KEY_RE = /invalid api key|api key not (?:found|valid)|no (?:such|valid) key|expired key/i;
+
+type ApiFootballErrorKind = "plan-restriction" | "rate-limit" | "invalid-key" | "provider-error";
+
+function classifyApiFootballError(text: string): ApiFootballErrorKind {
+  if (INVALID_KEY_RE.test(text)) return "invalid-key";
+  if (PLAN_ERROR_RE.test(text)) return "plan-restriction";
+  if (RATE_LIMIT_BODY_RE.test(text)) return "rate-limit";
+  return "provider-error";
+}
+
+function apiFootballFailureReason(kind: ApiFootballErrorKind): SourceFailureReason {
+  return kind === "plan-restriction" ? "provider-access-denied" : "environment-unreachable";
+}
 
 /**
  * Print the EXACT API-Football 403 response body so the operator can see
@@ -235,18 +251,30 @@ function handle403(
   url: string,
   body: string | undefined,
 ): boolean {
-  ctx.reportFailure?.("environment-unreachable");
+  const passState = apiFootballPassStates.get(ctx);
+  if (passState?.reported403) return passState.rateLimited;
+  const kind = body ? classifyApiFootballError(body) : "provider-error";
+  if (passState) {
+    passState.reported403 = true;
+    passState.httpStatus = 403;
+    passState.body = body;
+    passState.terminal = true;
+    passState.rejected = kind !== "rate-limit";
+    passState.rateLimited = kind === "rate-limit";
+  }
+  const detail = `API-Football HTTP 403 provider response from ${url}: ${body ?? "<empty body; host answered but no payload>"}`;
+  ctx.reportFailure?.(apiFootballFailureReason(kind), detail);
   ctx.log(`[API-Football] 403 from ${url} — response body: ${body ?? "<empty body; host answered but no payload>"}`);
   if (!body) return false;
-  if (/invalid api key|api key not (?:found|valid)|no (?:such|valid) key/i.test(body)) {
+  if (kind === "invalid-key") {
     ctx.log("[API-Football] 403 classification: INVALID OR EXPIRED KEY — set a valid RAPIDAPI_KEY in .env.local (API-Football RapidAPI subscription).");
     return false;
   }
-  if (/plan|subscription|upgrade|premium|not (?:available|included)/i.test(body)) {
+  if (kind === "plan-restriction") {
     ctx.log("[API-Football] 403 classification: PLAN RESTRICTION — this endpoint is not available on the current RapidAPI subscription or its request quota.");
     return false;
   }
-  if (RATE_LIMIT_BODY_RE.test(body)) {
+  if (kind === "rate-limit") {
     ctx.log("[API-Football] 403 classification: RATE LIMIT — backing off (cooldown armed); previously merged results stay cached and are served meanwhile");
     ctx.reportRateLimit?.("API-Football 403 quota (daily/hourly requests)");
     return true;
@@ -350,7 +378,14 @@ async function resolveFixture(
     fixtureIdCache.set(ck, { at: Date.now(), hit });
     return { fixture: hit, rateLimited: false, rejected: false };
   }
-  fixtureIdCache.set(ck, { at: Date.now(), hit: null, rateLimited, rejected });
+  const passState = apiFootballPassStates.get(ctx);
+  if (passState?.rejected) rejected = true;
+  if (passState?.rateLimited) rateLimited = true;
+  // A terminal provider envelope is not evidence that this fixture is absent.
+  // Leave it retryable after the provider/circuit cooldown.
+  if (!passState?.rejected) {
+    fixtureIdCache.set(ck, { at: Date.now(), hit: null, rateLimited, rejected });
+  }
   return { fixture: null, rateLimited, rejected };
 }
 
@@ -484,7 +519,9 @@ async function resolveTeamId(
   } else {
     ctx.log(`[API-Football] Team search returned no usable id for ${teamName} after trying: ${searchTerms.join(" → ")}`);
   }
-  teamIdCache.set(ck, { at: Date.now(), teamId });
+  // Do not turn a terminal plan/entitlement envelope into a permanent ordinary
+  // team-name miss. A later pass may retry after the provider/circuit cooldown.
+  if (!apiFootballPassStates.get(ctx)?.rejected) teamIdCache.set(ck, { at: Date.now(), teamId });
   return teamId;
 }
 
@@ -798,21 +835,32 @@ export interface ApiFootballKeyReport {
   checkedAt: string;
 }
 
-function parseApiFootballBody(body: string): { errors: string[]; resultsCount: number | null } {
+function apiFootballErrorText(value: unknown): string | null {
+  const rec = asRecord(value);
+  return asString(rec?.info) ?? asString(rec?.message) ?? asString(rec?.error) ?? asString(value);
+}
+
+function parseApiFootballBody(body: unknown): { errors: string[]; resultsCount: number | null } {
+  let rec: Record<string, unknown> | null = null;
   try {
-    const rec = asRecord(JSON.parse(body));
-    if (!rec) return { errors: [], resultsCount: null };
-    const errors = asArray(rec.errors)
-      .map((e) => {
-        const er = asRecord(e);
-        return asString(er?.info) ?? asString(e) ?? "";
-      })
-      .filter(Boolean);
-    const resultsCount = typeof rec.results === "number" ? rec.results : null;
-    return { errors, resultsCount };
+    rec = asRecord(typeof body === "string" ? JSON.parse(body) : body);
   } catch {
     return { errors: [], resultsCount: null };
   }
+  if (!rec) return { errors: [], resultsCount: null };
+  const rawErrors = rec.errors;
+  const errorCandidates = typeof rawErrors === "string" || asRecord(rawErrors)
+    ? [rawErrors]
+    : asArray(rawErrors);
+  const errors = errorCandidates
+    .map(apiFootballErrorText)
+    .filter((message): message is string => message !== null);
+  // Some RapidAPI gateways put the same message at the top level instead of
+  // inside errors[]. Only use it when there is no normal response catalogue.
+  const directError = apiFootballErrorText(rec.error) ?? apiFootballErrorText(rec.message);
+  if (errors.length === 0 && directError && !asArray(rec.response).length) errors.push(directError);
+  const resultsCount = typeof rec.results === "number" ? rec.results : null;
+  return { errors, resultsCount };
 }
 
 /**
@@ -846,12 +894,37 @@ export async function checkApiFootballKey(opts?: {
     timeoutMs: opts?.timeoutMs ?? 10_000,
   });
 
-  if (res.status === "ok") {
-    const body = asRecord(res.data) ?? {};
-    const errors = asArray(body.errors)
-      .map((e) => asString(asRecord(e)?.info) ?? asString(e) ?? "")
-      .filter(Boolean);
-    const resultsCount = typeof body.results === "number" ? body.results : null;
+  const httpStatus = res.httpStatus;
+  if (res.status === "network-error" || res.status === "timeout") {
+    const reached = httpStatus !== null;
+    log(
+      reached
+        ? `[API-Football] key check: HTTP ${httpStatus} response was received, but its body ${res.status} — not a provider plan response`
+        : `[API-Football] key check: HOST UNREACHABLE (${res.status}) — check the network allowlist for api-football-v1.p.rapidapi.com`,
+    );
+    return {
+      configured: true, reachable: reached, valid: null, httpStatus,
+      resultsCount: null, errors: [],
+      note: reached ? `HTTP ${httpStatus} response body ${res.status}` : `host unreachable (${res.status}) — check egress/allowlist`,
+      checkedAt,
+    };
+  }
+
+  // Use the body from this response. A second diagnostic request can hang on
+  // the same Termux/Next.js transport problem and obscures the original error.
+  const body = res.status === "ok" ? res.data : ("body" in res ? res.body : undefined);
+  const { errors, resultsCount } = parseApiFootballBody(body);
+  let bodyText: string | undefined;
+  if (typeof body === "string") {
+    bodyText = body;
+  } else if (body !== undefined) {
+    try {
+      bodyText = JSON.stringify(body)?.slice(0, 1_000);
+    } catch {
+      bodyText = String(body).slice(0, 1_000);
+    }
+  }
+  if (res.status === "ok" && errors.length === 0) {
     log(
       `[API-Football] key check: OK — HTTP ${res.httpStatus}, RapidAPI /status accepted the key ` +
       `(${resultsCount ?? "?"} catalogue entries). Check remaining free-tier quota in your RapidAPI dashboard.`,
@@ -862,32 +935,122 @@ export async function checkApiFootballKey(opts?: {
     };
   }
 
-  const httpStatus = res.httpStatus;
-  if (res.status === "network-error" || res.status === "timeout") {
-    log(`[API-Football] key check: HOST UNREACHABLE (${res.status}) — check the network allowlist for api-football-v1.p.rapidapi.com`);
-    return {
-      configured: true, reachable: false, valid: null, httpStatus,
-      resultsCount: null, errors: [],
-      note: `host unreachable (${res.status}) — check egress/allowlist`, checkedAt,
-    };
-  }
-
-  // Got an HTTP answer (403 / 401 / other) — log the exact body.
-  const body = await fetchErrorBody(url, apiFootballHeaders(key), 8_000);
-  const { errors, resultsCount } = body ? parseApiFootballBody(body) : { errors: [], resultsCount: null };
-  log(`[API-Football] key check: REJECTED — HTTP ${httpStatus ?? "?"}, body: ${body ?? "<empty>"}`);
+  log(`[API-Football] key check: REJECTED — HTTP ${httpStatus ?? "?"}, body: ${bodyText ?? "<empty>"}`);
   if (errors.length) log(`[API-Football] key check: API errors: ${errors.join("; ")}`);
-  if (httpStatus === 403 && body && RATE_LIMIT_BODY_RE.test(body)) {
+  const kind = errors.length ? classifyApiFootballError(errors.join("; ")) : "provider-error";
+  if (kind === "plan-restriction") {
+    log("[API-Football] key check: PLAN RESTRICTION — the current plan does not include this endpoint/season");
+  } else if (kind === "rate-limit") {
     log("[API-Football] key check: looks like a RATE LIMIT — wait for the quota window or upgrade the plan");
+  } else if (kind === "invalid-key") {
+    log("[API-Football] key check: INVALID OR EXPIRED KEY");
   }
   return {
     configured: true, reachable: true, valid: false, httpStatus,
     resultsCount, errors,
-    note: `key rejected by /status (HTTP ${httpStatus})`, checkedAt,
+    note: `provider rejected /status (HTTP ${httpStatus ?? "?"}): ${kind}`,
+    checkedAt,
   };
 }
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
+
+interface ApiFootballPassState {
+  terminal: boolean;
+  rejected: boolean;
+  rateLimited: boolean;
+  reported403?: boolean;
+  httpStatus: number | null;
+  body?: string;
+}
+
+// The pass context is shared by the home/away historical lookups. Keeping the
+// state here (rather than in a module-global flag) prevents one fixture's plan
+// restriction from suppressing an unrelated concurrent fixture.
+const apiFootballPassStates = new WeakMap<SourceContext, ApiFootballPassState>();
+
+/**
+ * Wrap the provider boundary for one API-Football pass. API-Football can put a
+ * plan/entitlement error in a HTTP-200 JSON envelope with an empty response.
+ * Turn that envelope into a typed provider failure, retain HTTP 200 and the
+ * actual message, and make subsequent calls in this pass fail without I/O.
+ */
+function createApiFootballPassContext(ctx: SourceContext): {
+  ctx: SourceContext;
+  state: ApiFootballPassState;
+} {
+  const state: ApiFootballPassState = {
+    terminal: false,
+    rejected: false,
+    rateLimited: false,
+    httpStatus: null,
+  };
+  const passCtx: SourceContext = {
+    ...ctx,
+    http: async (url, options): Promise<HttpResult> => {
+      if (state.terminal) {
+        return {
+          status: "http-error" as const,
+          httpStatus: state.httpStatus ?? 200,
+          ...(state.body ? { body: state.body } : {}),
+        };
+      }
+      const result = await ctx.http(url, options);
+      if (result.status !== "ok") {
+        if (result.status === "rate-limited") {
+          // Preserve the established native-429 behavior: one team branch may
+          // still produce an eligible observation while quota backoff is armed.
+          state.rateLimited = true;
+          state.httpStatus = result.httpStatus;
+          state.body = result.body;
+        } else if (result.status === "http-error" && (result.httpStatus === 401 || result.httpStatus === 402)) {
+          state.terminal = true;
+          state.rejected = true;
+          state.httpStatus = result.httpStatus;
+          state.body = result.body;
+          const detail = `API-Football HTTP ${result.httpStatus} provider response from ${url}: ${result.body ?? "<empty body; host answered but no payload>"}`;
+          ctx.reportFailure?.("provider-access-denied", detail);
+          ctx.log(`[API-Football] ${detail}`);
+        }
+        // Hard 403s are marked by handle403 after it has classified and
+        // printed the provider body. Other transport failures remain bounded
+        // by the HTTP deadline and the orchestrator's source budget.
+        return result;
+      }
+      const { errors } = parseApiFootballBody(result.data);
+      if (errors.length === 0) return result;
+
+      const message = errors.join("; ").slice(0, 1_000);
+      const kind = classifyApiFootballError(message);
+      state.terminal = true;
+      state.rejected = kind !== "rate-limit";
+      state.rateLimited = kind === "rate-limit";
+      state.httpStatus = result.httpStatus;
+      state.body = message;
+      const detail = `API-Football HTTP ${result.httpStatus} provider error: ${message}`;
+      ctx.reportFailure?.(apiFootballFailureReason(kind), detail);
+      if (kind === "rate-limit") {
+        ctx.reportRateLimit?.(`API-Football HTTP ${result.httpStatus} quota (${message})`);
+        ctx.log(`[API-Football] HTTP ${result.httpStatus} from ${url} — RATE LIMIT: ${message}`);
+      } else {
+        ctx.log(`[API-Football] HTTP ${result.httpStatus} from ${url} — provider error: ${message}`);
+        if (kind === "plan-restriction") {
+          ctx.log("[API-Football] HTTP 200 classification: PLAN RESTRICTION — skipping this provider pass; no statistics were accepted.");
+        } else if (kind === "invalid-key") {
+          ctx.log("[API-Football] HTTP 200 classification: INVALID OR EXPIRED KEY — skipping this provider pass.");
+        } else {
+          ctx.log("[API-Football] HTTP 200 classification: PROVIDER ERROR — skipping this provider pass without using the envelope.");
+        }
+      }
+      // Keep the real HTTP status. Internal normalisers already fail softly on
+      // non-OK results, and the adapter retains provider-access-denied from the
+      // explicit report above rather than mislabelling the response as a timeout.
+      return { status: "http-error" as const, httpStatus: result.httpStatus, body: message };
+    },
+  };
+  apiFootballPassStates.set(passCtx, state);
+  return { ctx: passCtx, state };
+}
 
 /** Extract a stats entry's numeric value (handles "55%" and "1.23"). */
 function valueOf(v: unknown): number | null {
@@ -900,53 +1063,68 @@ export const apiFootballSource: SourceHandler = {
 
   available: (_match, ctx) => apiFootballKey(ctx).length > 0,
 
-  async fetch(match, ctx): Promise<SourcePayload | null> {
-    const key = apiFootballKey(ctx);
+  async fetch(match, originalCtx): Promise<SourcePayload | null> {
+    const key = apiFootballKey(originalCtx);
     if (!key) {
       // available() normally gates this path in the Oracle adapter, but keep
       // direct handler calls fail-soft too: never send an unauthenticated
       // request just because a caller bypassed the registry pre-flight.
-      ctx.log("[API-Football] No RAPIDAPI_KEY, API_FOOTBALL_KEY, or FOOTBALL_API_KEY configured — skipping.");
+      originalCtx.log("[API-Football] No RAPIDAPI_KEY, API_FOOTBALL_KEY, or FOOTBALL_API_KEY configured — skipping.");
       return null;
     }
+    const { ctx, state } = createApiFootballPassContext(originalCtx);
     const headers = apiFootballHeaders(key);
 
-    // Pre-match: /fixtures/statistics carries no data for fixtures that have
-    // not been played yet, so build the model from historical team stats
-    // (/teams?search → /teams/statistics → /fixtures?team=&last=10).
-    if (match.state === "pre") {
-      ctx.reportMeasurementBasis?.("season_average");
-      return fetchPreMatchPayload(match, ctx, headers);
-    }
+    try {
+      // Pre-match: /fixtures/statistics carries no data for fixtures that have
+      // not been played yet, so build the model from historical team stats
+      // (/teams?search → /teams/statistics → /fixtures?team=&last=10).
+      if (match.state === "pre") {
+        ctx.reportMeasurementBasis?.("season_average");
+        const payload = await fetchPreMatchPayload(match, ctx, headers);
+        return state.terminal ? null : payload;
+      }
 
-    const { payload, rateLimited, rejected } = await fetchMatchStats(match, ctx, headers);
-    if (payload) {
-      ctx.reportMeasurementBasis?.("match_observation");
-      return payload;
-    }
+      const { payload, rateLimited, rejected } = await fetchMatchStats(match, ctx, headers);
+      // A terminal envelope invalidates the whole pass, including any other
+      // team branch that happened to finish concurrently.
+      if (state.terminal) return null;
+      if (payload) {
+        ctx.reportMeasurementBasis?.("match_observation");
+        return payload;
+      }
 
-    // The key is unusable for this pass (quota 403/429, invalid key, plan
-    // restriction) — the historical endpoints would fail the same way, so
-    // back off instead of burning more requests.
-    if (rateLimited) {
-      ctx.log("[API-Football] Rate-limited on match statistics — skipping the historical fallback for this pass (cooldown armed)");
+      // The key is unusable for this pass (quota 403/429, invalid key, plan
+      // restriction) — the historical endpoints would fail the same way, so
+      // back off instead of burning more requests.
+      if (rateLimited || state.rateLimited) {
+        ctx.log("[API-Football] Rate-limited on match statistics — skipping the historical fallback for this pass (cooldown armed)");
+        return null;
+      }
+      if (rejected || state.rejected) {
+        ctx.log("[API-Football] Key rejected on match statistics — skipping the historical fallback (every endpoint would 403 the same way)");
+        return null;
+      }
+
+      // No match statistics (typical for a fixture that has not been played).
+      // Callers that omit the state get the historical fallback. An explicitly
+      // FINISHED match never substitutes season averages for its real match
+      // stats — settlement wants the actual result.
+      if (match.state !== "post") {
+        ctx.log("[API-Football] No match statistics for this fixture — falling back to pre-match historical team stats");
+        ctx.reportMeasurementBasis?.("season_average");
+        const historical = await fetchPreMatchPayload(match, ctx, headers);
+        return state.terminal ? null : historical;
+      }
+      return null;
+    } catch (error) {
+      if (!state.terminal) {
+        const detail = error instanceof Error ? error.message : String(error);
+        ctx.reportFailure?.("environment-unreachable", `API-Football provider pass failed: ${detail}`);
+        ctx.log(`[API-Football] Provider pass failed: ${detail} — skipping.`);
+      }
       return null;
     }
-    if (rejected) {
-      ctx.log("[API-Football] Key rejected on match statistics — skipping the historical fallback (every endpoint would 403 the same way)");
-      return null;
-    }
-
-    // No match statistics (typical for a fixture that has not been played).
-    // Callers that omit the state get the historical fallback. An explicitly
-    // FINISHED match never substitutes season averages for its real match
-    // stats — settlement wants the actual result.
-    if (match.state !== "post") {
-      ctx.log("[API-Football] No match statistics for this fixture — falling back to pre-match historical team stats");
-      ctx.reportMeasurementBasis?.("season_average");
-      return fetchPreMatchPayload(match, ctx, headers);
-    }
-    return null;
   },
 };
 

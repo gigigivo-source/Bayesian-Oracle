@@ -36,8 +36,13 @@ export interface SourceContext {
    * contexts keep working.
    */
   reportRateLimit?: (reason?: string) => void;
-  /** Structured source outcome for strict Oracle adapters (e.g. identity mismatch). */
-  reportFailure?: (reason: SourceFailureReason) => void;
+  /**
+   * Structured source outcome for strict Oracle adapters (e.g. identity
+   * mismatch). The optional detail retains the provider's actual HTTP/error
+   * message without putting credentials or a full response payload in the
+   * canonical observation contract.
+   */
+  reportFailure?: (reason: SourceFailureReason, detail?: string) => void;
   /** Explicit basis of the returned payload; prevents averages masquerading as match stats. */
   reportMeasurementBasis?: (basis: MeasurementBasis) => void;
   /** Positive, per-side/per-field usable row counts for computed averages. */

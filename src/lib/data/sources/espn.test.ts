@@ -139,6 +139,30 @@ describe("ESPN canonical stats source", () => {
     expect(payload?.home.goals).toBe(0);
   });
 
+  it("retains HTTP status and provider body diagnostics on a failed summary request", async () => {
+    const reportFailure = vi.fn();
+    const log = vi.fn();
+    const context: SourceContext = {
+      ...contextFor(null),
+      http: vi.fn(async () => ({
+        status: "http-error" as const,
+        httpStatus: 503,
+        body: "ESPN upstream unavailable",
+      })),
+      reportFailure,
+      log,
+    };
+
+    await expect(espnSource.fetch(MATCH, context)).resolves.toBeNull();
+
+    expect(reportFailure).toHaveBeenCalledWith(
+      "environment-unreachable",
+      expect.stringContaining("HTTP 503"),
+    );
+    expect(reportFailure.mock.calls[0][1]).toContain("ESPN upstream unavailable");
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("ESPN upstream unavailable"));
+  });
+
   it("maps dated pre-match last-five scores to rolling goal averages with samples", async () => {
     const preMatch = { ...MATCH, state: "pre" as const };
     const summary = {

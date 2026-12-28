@@ -20,6 +20,7 @@
 // `understat:{id}` namespaced event id bypasses the lookup.
 
 import type { SourceHandler } from "./context";
+import { reportSourceHttpFailure } from "./httpDiagnostics";
 import {
   asArray, asBoolean, asNumber, asRecord, asString, namesMatch, normalizeName, roundTo, teamNamesMatch,
 } from "./shared";
@@ -330,8 +331,13 @@ export const understatSource: SourceHandler = {
         userAgent: BROWSER_UA,
         headers: { Referer: "https://understat.com/" },
       });
-      if (page.status !== "ok" || typeof page.data !== "string") {
-        ctx.log(`[Understat] ${leagueSlug} ${season} season-history fetch failed (${page.status}) — skipping.`);
+      if (page.status !== "ok") {
+        reportSourceHttpFailure(ctx, "Understat", `${leagueSlug} ${season} season-history fetch`, page);
+        return null;
+      }
+      if (typeof page.data !== "string") {
+        ctx.reportFailure?.("provider-no-data", `Understat ${leagueSlug} ${season} returned a non-text schedule page.`);
+        ctx.log(`[Understat] ${leagueSlug} ${season} season-history returned no readable schedule — skipping.`);
         return null;
       }
       const payload = normaliseUnderstatPreMatchHistory(page.data, match);
@@ -364,11 +370,17 @@ export const understatSource: SourceHandler = {
         headers: { Referer: "https://understat.com/" },
       });
       if (sched.status === "not-found") {
+        reportSourceHttpFailure(ctx, "Understat", `${leagueSlug} ${season} schedule lookup`, sched);
         ctx.log(`[Understat] No ${leagueSlug} ${season} schedule page (404) — skipping.`);
         return null;
       }
-      if (sched.status !== "ok" || typeof sched.data !== "string") {
-        ctx.log(`[Understat] Schedule lookup failed (${sched.status}) — skipping.`);
+      if (sched.status !== "ok") {
+        reportSourceHttpFailure(ctx, "Understat", `${leagueSlug} ${season} schedule lookup`, sched);
+        return null;
+      }
+      if (typeof sched.data !== "string") {
+        ctx.reportFailure?.("provider-no-data", `Understat ${leagueSlug} ${season} returned a non-text schedule page.`);
+        ctx.log(`[Understat] Schedule lookup returned no readable page — skipping.`);
         return null;
       }
       matchId = findUnderstatMatchId(sched.data, match);
@@ -386,10 +398,19 @@ export const understatSource: SourceHandler = {
       headers: { Referer: "https://understat.com/" },
     });
     if (res.status === "not-found") {
+      reportSourceHttpFailure(ctx, "Understat", `match page ${matchId}`, res);
       ctx.log(`[Understat] Match page ${matchId} not found (404) — skipping.`);
       return null;
     }
-    if (res.status !== "ok" || typeof res.data !== "string") return null;
+    if (res.status !== "ok") {
+      reportSourceHttpFailure(ctx, "Understat", `match page ${matchId}`, res);
+      return null;
+    }
+    if (typeof res.data !== "string") {
+      ctx.reportFailure?.("provider-no-data", `Understat match page ${matchId} returned a non-text response.`);
+      ctx.log(`[Understat] Match page ${matchId} returned no readable content — skipping.`);
+      return null;
+    }
 
     const teams = extractJsonVar(res.data, "teamsData") as
       | { h?: { title?: string }; a?: { title?: string } }

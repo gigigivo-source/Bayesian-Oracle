@@ -11,9 +11,9 @@
 export type HttpResult =
   | { status: "ok"; data: unknown; httpStatus: number }
   | { status: "timeout"; httpStatus: number | null }
-  | { status: "rate-limited"; httpStatus: number }
-  | { status: "not-found"; httpStatus: number }
-  | { status: "server-error"; httpStatus: number }
+  | { status: "rate-limited"; httpStatus: number; body?: string }
+  | { status: "not-found"; httpStatus: number; body?: string }
+  | { status: "server-error"; httpStatus: number; body?: string }
   | { status: "http-error"; httpStatus: number; body?: string }
   | { status: "network-error"; httpStatus: number | null }
   | { status: "invalid-json"; httpStatus: number | null }
@@ -35,19 +35,46 @@ export interface HttpRequestOptions {
 const DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; GigiGivo/1.0)";
 const DEFAULT_TIMEOUT_MS = 12_000;
 
-/** Fetch JSON or text with a hard deadline, returning a typed outcome. */
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+/**
+ * Fetch JSON or text with a hard deadline, returning a typed outcome.
+ *
+ * AbortController is necessary for cancellation, but it is not sufficient on
+ * every Next.js/Node/Termux fetch implementation: a mock or an undici body
+ * read can remain pending after abort. The deadline promise is therefore
+ * raced against the complete fetch + body-consumption operation. The operation
+ * remains attached to the race so a late rejection is handled rather than
+ * becoming an unhandled rejection.
+ */
 export async function fetchWithTimeout(
   url: string,
   opts: HttpRequestOptions = {},
 ): Promise<HttpResult> {
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const requestedTimeout = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = Number.isFinite(requestedTimeout)
+    ? Math.max(0, requestedTimeout)
+    : DEFAULT_TIMEOUT_MS;
   const controller = new AbortController();
   if (opts.signal?.aborted) return { status: "timeout", httpStatus: null };
-  const abortFromCaller = () => controller.abort();
-  opts.signal?.addEventListener("abort", abortFromCaller, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  try {
+  let timedOut = false;
+  let callerAborted = false;
+  let responseHttpStatus: number | null = null;
+  let rejectDeadline: (reason?: unknown) => void = () => undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    rejectDeadline = reject;
+  });
+  const abortFromCaller = () => {
+    callerAborted = true;
+    controller.abort(opts.signal?.reason);
+    rejectDeadline(new Error("Request cancelled by caller"));
+  };
+  opts.signal?.addEventListener("abort", abortFromCaller, { once: true });
+
+  const operation = (async (): Promise<HttpResult> => {
     const res = await fetch(url, {
       ...(opts.method ? { method: opts.method } : {}),
       ...(opts.body !== undefined ? { body: opts.body } : {}),
@@ -59,30 +86,57 @@ export async function fetchWithTimeout(
       signal: controller.signal,
       cache: "no-store",
     });
+    responseHttpStatus = res.status;
 
-    if (res.status === 429) return { status: "rate-limited", httpStatus: res.status };
-    if (res.status === 404) return { status: "not-found", httpStatus: res.status };
-    if (res.status >= 500) return { status: "server-error", httpStatus: res.status };
     if (!res.ok) {
       let body: string | undefined;
       try {
         body = (await res.text()).slice(0, 1_000) || undefined;
-      } catch {
-        body = undefined;
+      } catch (error) {
+        // A cancellation while reading an error body is still a timeout, not
+        // a reason to discard the fact that an HTTP response was received.
+        if (controller.signal.aborted || isAbortError(error)) throw error;
       }
-      return { status: "http-error", httpStatus: res.status, ...(body ? { body } : {}) };
+      const result = {
+        httpStatus: res.status,
+        ...(body ? { body } : {}),
+      };
+      if (res.status === 429) return { status: "rate-limited" as const, ...result };
+      if (res.status === 404) return { status: "not-found" as const, ...result };
+      if (res.status >= 500) return { status: "server-error" as const, ...result };
+      return { status: "http-error" as const, ...result };
     }
 
-    const body = opts.text ? await res.text() : await res.json();
+    let body: unknown;
+    try {
+      body = opts.text ? await res.text() : await res.json();
+    } catch (error) {
+      if (controller.signal.aborted || isAbortError(error)) throw error;
+      if (!opts.text) return { status: "invalid-json" as const, httpStatus: res.status };
+      throw error;
+    }
     if (body === null || body === undefined || (typeof body === "string" && body.length === 0)) {
-      return { status: "empty", httpStatus: res.status };
+      return { status: "empty" as const, httpStatus: res.status };
     }
-    return { status: "ok", data: body, httpStatus: res.status };
-  } catch (err) {
-    if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
-      return { status: "timeout", httpStatus: null };
+    return { status: "ok" as const, data: body, httpStatus: res.status };
+  })();
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+    rejectDeadline(new Error(`Request exceeded ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  try {
+    return await Promise.race([operation, deadline]);
+  } catch (error) {
+    if (
+      timedOut || callerAborted || controller.signal.aborted || isAbortError(error) ||
+      (error instanceof Error && error.name === "TimeoutError")
+    ) {
+      return { status: "timeout", httpStatus: responseHttpStatus };
     }
-    return { status: "network-error", httpStatus: null };
+    return { status: "network-error", httpStatus: responseHttpStatus };
   } finally {
     clearTimeout(timer);
     opts.signal?.removeEventListener("abort", abortFromCaller);

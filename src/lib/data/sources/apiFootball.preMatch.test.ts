@@ -250,6 +250,7 @@ interface Harness {
   ctx: SourceContext;
   calls: string[]; // every requested URL, in order
   logs: string[];
+  failures: Array<{ reason: string; detail?: string }>;
   rateLimited: boolean;
 }
 
@@ -264,6 +265,7 @@ interface Harness {
 function makeHarness(routes: Map<string, Canned>): Harness {
   const calls: string[] = [];
   const logs: string[] = [];
+  const failures: Array<{ reason: string; detail?: string }> = [];
   const rateLimited = { value: false };
 
   const ctx: SourceContext = {
@@ -271,6 +273,9 @@ function makeHarness(routes: Map<string, Canned>): Harness {
     timeoutMs: 5_000,
     now: () => Date.now(),
     log: (message) => logs.push(message),
+    reportFailure: (reason, detail) => {
+      failures.push(detail === undefined ? { reason } : { reason, detail });
+    },
     reportRateLimit: () => {
       rateLimited.value = true;
     },
@@ -319,6 +324,7 @@ function makeHarness(routes: Map<string, Canned>): Harness {
     ctx,
     calls,
     logs,
+    failures,
     get rateLimited() {
       return rateLimited.value;
     },
@@ -759,6 +765,52 @@ describe("API-Football pre-match path (upcoming fixtures)", () => {
     const keys = agg.snapshot().map((e) => e.key);
     expect(keys).toContain("stats:eng.1:e1:pre");
     expect(keys).toContain("stats:eng.1:e1:post");
+  });
+
+  it("classifies an HTTP-200 plan restriction as a terminal provider rejection and fails the whole pass", async () => {
+    const routes = new Map<string, Canned>([
+      ["teams:search:Arsenal:league:39:season:2026", ok({
+        results: 0,
+        response: [],
+        errors: [{ code: "PLAN", info: "This endpoint is not available on your current plan" }],
+      })],
+    ]);
+    const h = makeHarness(routes);
+
+    const payload = await apiFootballSource.fetch(PRE_MATCH, h.ctx);
+
+    expect(payload).toBeNull();
+    expect(h.failures).toContainEqual({
+      reason: "provider-access-denied",
+      detail: "API-Football HTTP 200 provider error: This endpoint is not available on your current plan",
+    });
+    expect(h.failures.some(({ reason }) => reason === "timeout" || reason === "provider-no-data")).toBe(false);
+    // Home/away lookups may already be in flight concurrently; neither may
+    // contribute a partial payload after the terminal envelope.
+    expect(h.calls.length).toBeGreaterThan(0);
+    expect(h.calls.length).toBeLessThanOrEqual(2);
+    expect(h.logs.join("\n")).toContain("PLAN RESTRICTION");
+    expect(h.logs.join("\n")).toContain("This endpoint is not available on your current plan");
+    expect(callsWith(h, "/teams/statistics?")).toHaveLength(0);
+  });
+
+  it("does not cache an HTTP-200 plan envelope as a permanent fixture miss", async () => {
+    const h = makeHarness(new Map<string, Canned>([
+      ["fixtures:byDate", ok({
+        results: 0,
+        response: [],
+        errors: [{ info: "This endpoint is not available on your current plan" }],
+      })],
+    ]));
+    const query: MatchStatsQuery = { ...PRE_MATCH, eventId: "af:plan-check", state: "post" };
+
+    await apiFootballSource.fetch(query, h.ctx);
+    expect(h.calls).toHaveLength(1);
+    expect(h.failures).toContainEqual(expect.objectContaining({ reason: "provider-access-denied" }));
+
+    await apiFootballSource.fetch(query, h.ctx);
+    expect(h.calls).toHaveLength(2);
+    expect(callsWith(h, "/fixtures/statistics?")).toHaveLength(0);
   });
 
   it("429 on any pre-match call reports the rate limit (cooldown arm)", async () => {
