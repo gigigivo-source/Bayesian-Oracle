@@ -134,4 +134,17 @@ describe("Constitution-Guarded causal features", () => {
     fixture.pre_match_observations!.push(fixture.pre_match_observations![0]!);
     expect(extractConstitutionFeatures(fixture, quotesFor(fixture))).toBeNull();
   });
+
+  it("emits diagnostic issues without changing fail-closed extraction", () => {
+    const fixture = makeFixture();
+    const issues: string[] = [];
+    const closingOnly = quotesFor(fixture).filter((quote) => quote.phase === "closing");
+    expect(extractConstitutionFeatures(fixture, closingOnly, (issue) => issues.push(issue))).toBeNull();
+    expect(issues).toContain("no_complete_same_book_decision_line");
+
+    issues.length = 0;
+    fixture.pre_match_observations!.push(fixture.pre_match_observations![0]!);
+    expect(extractConstitutionFeatures(fixture, quotesFor(fixture), (issue) => issues.push(issue))).toBeNull();
+    expect(issues).toContain("ambiguous_home_team_xG");
+  });
 });
