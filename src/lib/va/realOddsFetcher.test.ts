@@ -116,6 +116,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   delete process.env.ODDS_API_KEY;
   delete process.env.THE_ODDS_API_KEY;
@@ -266,6 +267,28 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(dbState.writes).toHaveLength(0);
+  });
+
+  it("uses a 30-second deadline for live odds requests", async () => {
+    process.env.ODDS_API_KEY = "test-key";
+    vi.useFakeTimers();
+    let requestSignal: AbortSignal | undefined;
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
+      requestSignal = init?.signal as AbortSignal | undefined;
+      return new Promise((_resolve, reject) => {
+        requestSignal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    });
+    const { fetchLeagueRealOdds } = await import("./realOddsFetcher");
+    const pending = fetchLeagueRealOdds("eng.1");
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requestSignal).toBeDefined();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(requestSignal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toEqual([]);
+    expect(requestSignal?.aborted).toBe(true);
   });
 
   it("8. CACHE HIT: a valid row is served with ZERO HTTP calls", async () => {

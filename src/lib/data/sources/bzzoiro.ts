@@ -19,7 +19,7 @@ const DEFAULT_BASE = "https://sports.bzzoiro.com/api/v2";
 const EVENT_CACHE_TTL_MS = 15 * 60_000;
 const XG_CACHE_TTL_MS = 30 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
-const MAX_REQUEST_TIMEOUT_MS = 3_000;
+const MAX_REQUEST_TIMEOUT_MS = 30_000;
 
 interface BzzoiroEvent {
   id?: unknown;

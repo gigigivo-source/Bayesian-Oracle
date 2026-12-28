@@ -9,8 +9,8 @@
 //     duplicate bursts and stop failure-retry storms from repeating
 
 const MAX_CONCURRENT = Number(process.env.HTTP_MAX_CONCURRENT ?? 12);
-const MAX_EXTERNAL_CALL_MS = 3_000;
-/** ESPN's public APIs need a longer response window; all other hosts keep the 3s cap. */
+const MAX_EXTERNAL_CALL_MS = 30_000;
+/** Every V8 provider, including ESPN, uses the same 30-second response window. */
 export const ESPN_REQUEST_TIMEOUT_MS = 30_000;
 const ESPN_HOSTS = new Set(["sports.core.api.espn.com", "site.api.espn.com"]);
 
@@ -28,8 +28,8 @@ function configuredTimeoutMs(
   return Math.max(1, Math.min(requested, ceiling));
 }
 
-// Generic providers remain capped at 3 seconds. ESPN's two public API hosts
-// use the explicit 30-second exception below; this does not widen other sources.
+// All providers use the same 30-second ceiling. Environment and per-call
+// overrides cannot exceed it, including for ESPN's public API hosts.
 const ATTEMPT_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_TIMEOUT_MS, MAX_EXTERNAL_CALL_MS);
 const TOTAL_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_TOTAL_TIMEOUT_MS, MAX_EXTERNAL_CALL_MS);
 
@@ -47,7 +47,7 @@ const TOTAL_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_TOTAL_TIMEOUT_MS, 
 //      Not the connect, not the headers, not the body.
 //   2. A response that somehow completes slower than the ceiling is recorded
 //      as a FAILURE and discarded, so it trips the breaker instead of being
-//      treated as a win. Generic hosts remain capped at 3 seconds.
+//      treated as a win. Every provider uses the same 30-second ceiling.
 const HARD_REQUEST_TIMEOUT_MS = configuredTimeoutMs(process.env.HTTP_HARD_TIMEOUT_MS, MAX_EXTERNAL_CALL_MS);
 
 function requestTimeoutLimitMs(host: string): number {
@@ -355,9 +355,9 @@ export interface ResilientJsonOptions {
   cacheTtlMs?:    number;
   /** Bypass the in-memory and framework fetch caches for an explicit refresh. */
   forceRefresh?:  boolean;
-  /** Per-attempt network timeout override (ms); generic hosts cap at 3s, ESPN at 30s. */
+  /** Per-attempt network timeout override (ms), capped at 30 seconds for every provider. */
   timeoutMs?:     number;
-  /** Whole-call timeout override (ms), capped at 3s for generic hosts and 30s for ESPN. */
+  /** Whole-call timeout override (ms), capped at 30 seconds for every provider. */
   totalTimeoutMs?: number;
   /** Cancel this caller's request without cancelling unrelated shared requests. */
   signal?: AbortSignal;

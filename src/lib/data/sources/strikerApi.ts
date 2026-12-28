@@ -30,7 +30,7 @@ import type {
 } from "../types";
 
 const BASE = "https://mcp.strikerapi.com/v1";
-const MAX_REQUEST_TIMEOUT_MS = 3_000;
+const MAX_REQUEST_TIMEOUT_MS = 30_000;
 const GAMES_PAGE_LIMIT = 50;
 const HISTORY_GAMES_PAGE_LIMIT = 100;
 const HISTORY_GAMES_CACHE_TTL_MS = 10 * 60_000;

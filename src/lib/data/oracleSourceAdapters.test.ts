@@ -86,7 +86,7 @@ function makeContext(options: {
       if (name === "PITCH_API_KEY") return options.pitchApiKey ?? "";
       return "";
     },
-    timeoutMs: 3_000,
+    timeoutMs: 30_000,
     now: () => NOW,
     log: vi.fn(),
   };

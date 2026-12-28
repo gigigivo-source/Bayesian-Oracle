@@ -51,7 +51,7 @@ function context(options: { key?: string; eventNames?: [string, string]; stats?:
   return {
     http,
     env: (name: string) => name === "BZOOIRO_KEY" ? options.key ?? "test-token" : "",
-    timeoutMs: 3_000,
+    timeoutMs: 30_000,
     now: () => Date.parse("2026-12-12T00:00:00Z"),
     log: vi.fn(),
     reportMeasurementBasis: vi.fn(),
@@ -202,7 +202,7 @@ describe("Bzzoiro canonical xG handler", () => {
     const ctx = {
       ...context(),
       http,
-      timeoutMs: 10_000,
+      timeoutMs: 30_000,
       now: () => Date.parse("2026-12-12T00:00:00Z"),
       reportFieldSampleSizes: samples,
     };
@@ -218,7 +218,7 @@ describe("Bzzoiro canonical xG handler", () => {
       away: { xg: 2, xga: 2 },
     });
     expect(http.mock.calls.some(([url]) => String(url).includes("/events/77/stats/"))).toBe(false);
-    expect(http.mock.calls.every(([, init]) => (init?.timeoutMs ?? 0) <= 3_000)).toBe(true);
+    expect(http.mock.calls.every(([, init]) => (init?.timeoutMs ?? 0) <= 30_000)).toBe(true);
     expect(http.mock.calls.some(([url]) =>
       ["/events/103/stats/", "/events/203/stats/", "/events/104/stats/", "/events/204/stats/", "/events/105/stats/", "/events/106/stats/"]
         .some((path) => String(url).includes(path)),

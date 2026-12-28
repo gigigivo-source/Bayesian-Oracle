@@ -108,7 +108,7 @@ function makeContext(
       return http(url, options);
     },
     env: (name) => name === "PITCH_API_KEY" ? apiKey : "",
-    timeoutMs: 3_000,
+    timeoutMs: 30_000,
     now: () => Date.parse("2026-08-21T20:15:00Z"),
     log: vi.fn(),
     ...extra,
@@ -178,7 +178,7 @@ describe("PitchAPI native match-stat handler", () => {
     expect(calls[1].url).toBe("https://api.pitchapi.dev/v1/matches/m_pitch_42/stats");
     expect(calls.every(({ options }) =>
       options?.headers?.["X-API-KEY"] === "test-key" &&
-      (options.timeoutMs ?? 4_000) <= 3_000,
+      (options.timeoutMs ?? 4_000) <= 30_000,
     )).toBe(true);
     const rawKeysLog = log.mock.calls
       .map(([message]) => message)
