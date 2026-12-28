@@ -215,6 +215,34 @@ describe("oracleStatsService production compatibility path", () => {
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
   });
 
+  it("retries an empty canonical cache only when requested", async () => {
+    const originalSportScore = harness.payloads.SportScore;
+    const originalUnderstat = harness.payloads.Understat;
+    harness.payloads.SportScore = { home: { shots: 1 }, away: { shots: 1 } };
+    harness.payloads.Understat = { home: { shots: 1 }, away: { shots: 1 } };
+
+    try {
+      const first = await fetchOracleStats(QUERY, { force: true, global_deadline_ms: 500 });
+      expect(first.stats?.home.shots).toBe(1);
+      expect(first.lifecycle.team_xG?.status).toBe("exhausted");
+
+      harness.calls.length = 0;
+      const cached = await fetchOracleStats(QUERY, { global_deadline_ms: 500 });
+      expect(cached.from_cache).toBe(true);
+      expect(harness.calls).toHaveLength(0);
+
+      const refreshed = await fetchOracleStats(QUERY, {
+        global_deadline_ms: 500,
+        refreshIfEmpty: true,
+      });
+      expect(refreshed.from_cache).toBe(false);
+      expect(harness.calls).toHaveLength(2);
+    } finally {
+      harness.payloads.SportScore = originalSportScore;
+      harness.payloads.Understat = originalUnderstat;
+    }
+  });
+
   it("reorders historical priority without excluding sources and keeps cache reads isolated", async () => {
     const prioritized = await fetchOracleStats(QUERY, {
       priority: ["Understat"],

@@ -387,6 +387,38 @@ describe("Universal Ask orchestration", () => {
     });
   });
 
+  it.each(["provider-no-data", "identity-mismatch"] as const)(
+    "does not open a provider circuit for fixture-level %s responses",
+    async (reason) => {
+      let calls = 0;
+      const source = mockSource({
+        source_name: `FixtureLevel-${reason}`,
+        supports: ["team_xG"],
+        fetch: async () => {
+          calls += 1;
+          return { kind: "failure" as const, reason };
+        },
+      });
+      const orchestrator = createUniversalAskOrchestrator();
+      const askOnce = () => orchestrator.ask(
+        { fixture: FIXTURE, requested_fields: ["team_xG"] },
+        [source],
+        { global_deadline_ms: 50 },
+      );
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const result = await askOnce().completion;
+        expect(statusOf(result, "team_xG")).toBe("exhausted");
+      }
+
+      expect(calls).toBe(3);
+      expect(orchestrator.circuit_breakers.getState(source.source_name)).toEqual({
+        status: "closed",
+        consecutive_failures: 0,
+      });
+    },
+  );
+
   it("publishes fast v1 evidence, opens a second provider circuit, then enriches to v2", async () => {
     const events: OracleOrchestratorEvent[] = [];
     const versions: number[] = [];

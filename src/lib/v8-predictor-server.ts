@@ -26,11 +26,36 @@ export interface V8LiveInput extends V8PredictionInput {
   market: V6LiveMarket;
 }
 
+export interface V8StatsDiagnostic {
+  fromCache: boolean;
+  failures: Array<{
+    source: string;
+    status: string;
+    reason: string;
+  }>;
+}
+
 export interface V8IntakeDiagnostic {
   fixtureId: string;
   selectedBookmaker: string | null;
   skippedBookmakers: MarketBookSkip[];
   issues: string[];
+  statsDiagnostics?: V8StatsDiagnostic;
+}
+
+function makeStatsDiagnostic(
+  result: OracleStatsFetchResult | null,
+): V8StatsDiagnostic | undefined {
+  if (!result) return undefined;
+  const failures = (result.attempts ?? []).flatMap((attempt) => {
+    if (attempt.fields > 0 || !attempt.reason || attempt.reason === "not-applicable") return [];
+    return [{
+      source: attempt.source,
+      status: attempt.status,
+      reason: attempt.reason,
+    }];
+  });
+  return { fromCache: Boolean(result.from_cache), failures };
 }
 
 const REQUIRED_METRICS = [
@@ -182,7 +207,7 @@ export async function resolveV8SlateInputs(
           awayTeam: fixture.away.name,
           date: fixture.date,
           state: fixture.state,
-        });
+        }, { refreshIfEmpty: true });
       } catch {
         return null;
       }
@@ -220,14 +245,26 @@ export async function resolveV8SlateInputs(
       (issue) => issues.push(issue),
     );
     if (!input && issues.length === 0) issues.push("input_unavailable");
-    if (diagnostics) diagnostics[index] = { ...diagnostics[index]!, issues };
+    const statsDiagnostic = !input ? makeStatsDiagnostic(stats[index] ?? null) : undefined;
+    if (diagnostics) {
+      diagnostics[index] = {
+        ...diagnostics[index]!,
+        issues,
+        ...(statsDiagnostic ? { statsDiagnostics: statsDiagnostic } : {}),
+      };
+    }
     if (!input && process.env.NODE_ENV === "development") {
       const skipped = marketDiagnostics[index]?.skippedBookmakers
         .map((skip) => `${skip.bookmaker}:${skip.reason}${skip.missingSelections?.length
           ? `(${skip.missingSelections.join("/")})`
           : ""}`)
         .join(", ") ?? "";
-      console.warn(`[V8 intake] ${fixture.id}: ${issues.join("; ")}${skipped ? `; skipped=${skipped}` : ""}`);
+      const statsSummary = statsDiagnostic
+        ? `; stats(fromCache=${statsDiagnostic.fromCache}, failures=${statsDiagnostic.failures
+          .map((failure) => `${failure.source}:${failure.reason}`)
+          .join(",") || "none"})`
+        : "";
+      console.warn(`[V8 intake] ${fixture.id}: ${issues.join("; ")}${statsSummary}${skipped ? `; skipped=${skipped}` : ""}`);
     }
     return input;
   });

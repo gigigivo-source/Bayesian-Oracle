@@ -105,7 +105,12 @@ are not executable-book inputs. Incomplete named-book lines are skipped in favor
 of another complete same-book H/D/A line; no leg is imputed and the overround gate
 remains strict. V8 responses include per-fixture `marketDiagnostics` with the
 selected and skipped bookmakers, and development logs include the blocking
-metric, basis, or market constraint.
+metric, basis, or market constraint. Failed rows also include concise
+`statsDiagnostics` (`fromCache` plus source/status/reason summaries, never
+provider URLs or payloads). V8 retries cached stats results that contain no
+canonical observations. Fixture-level no-data and identity-mismatch responses
+do not trip the shared provider circuit breaker; timeout, network, and access
+failures still do.
 
 ## Verification and safe PR steps
 

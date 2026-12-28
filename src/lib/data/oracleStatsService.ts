@@ -85,6 +85,14 @@ export function hasIncompleteOracleStatsLifecycle(lifecycle: CanonicalFixtureFie
   });
 }
 
+function hasCanonicalObservations(lifecycle: CanonicalFixtureFieldStates): boolean {
+  return ORACLE_TEAM_METRIC_FIELDS.some((field) => {
+    const state = lifecycle[field];
+    return (state?.status === "observed" || state?.status === "conflicting") &&
+      state.observations.length > 0;
+  });
+}
+
 const METRIC_TO_STAT_FIELD: Partial<Record<CanonicalMetricKey, StatKey>> = {
   team_xG: "xg",
   team_xGA: "xga",
@@ -140,6 +148,8 @@ export interface OracleStatsFetchOptions {
   priority?: readonly string[];
   /** Bypass the result cache for explicit refresh operations. */
   force?: boolean;
+  /** Retry a cached result when it contains no canonical observations. */
+  refreshIfEmpty?: boolean;
   /** Deadline for the v1 snapshot; source timeouts are bounded independently. */
   global_deadline_ms?: number;
   /** Offline/test source mesh; when present, no registered provider or Academy adapter is constructed. */
@@ -853,7 +863,9 @@ export async function fetchOracleStats(
   const cacheEnabled = options.provider_adapters === undefined;
   if (cacheEnabled && !options.force) {
     const cached = peekOracleStats(match, options);
-    if (cached) return cached;
+    if (cached && (!options.refreshIfEmpty || hasCanonicalObservations(cached.lifecycle))) {
+      return cached;
+    }
   }
   // A forced request skips completed results above, but still joins active
   // provider work for this fixture. That work is already a live source lookup;
