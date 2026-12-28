@@ -43,11 +43,16 @@ export function archivedPreMatchXg(
   fixture: ArchivedV5Fixture,
   cutoff: string = fixture.prediction_at,
   identity?: CanonicalFixtureIdentity,
+  onIssue?: (issue: string) => void,
 ): XgPair | null {
+  const reject = (issue: string): null => {
+    onIssue?.(issue);
+    return null;
+  };
   const cutoffMs = Date.parse(cutoff);
   const kickoffMs = Date.parse(fixture.kickoff_at);
   if (!Number.isFinite(cutoffMs) || !Number.isFinite(kickoffMs) || cutoffMs >= kickoffMs) {
-    return null;
+    return reject("invalid_fixture_cutoff");
   }
   const observations = fixture.pre_match_observations ?? [];
   const read = (side: "home" | "away"): number | null => {
@@ -66,7 +71,10 @@ export function archivedPreMatchXg(
         Date.parse(provenance.timestamp) < kickoffMs &&
         finiteXg(observation.value);
     });
-    if (candidates.length !== 1) return null;
+    if (candidates.length !== 1) {
+      onIssue?.(candidates.length === 0 ? `no_valid_${side}_team_xG` : `ambiguous_${side}_team_xG`);
+      return null;
+    }
     return candidates[0]?.value ?? null;
   };
   const home = read("home");

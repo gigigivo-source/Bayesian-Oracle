@@ -15,11 +15,41 @@ import {
 import {
   constitutionCausalViolations,
   extractConstitutionFeatures,
+  type ConstitutionObservationAudit,
 } from "./constitutionGuardedFeatures";
+import {
+  archivedDecisionMarkets,
+  bestArchivedDecisionMarket,
+} from "./v6Archive";
 import type { V8ReplayRow, V8Split } from "./v8Replay";
 
 export type V8ArchiveRole = "training" | "holdout";
 export const V8_RESULT_COMPLETION_BUFFER_MS = 3 * 60 * 60 * 1000;
+
+export type V8FixtureSkipReason =
+  | "invalid_final_score"
+  | "pre_match_features_or_decision_market_unavailable";
+
+/** Diagnostic-only fixture ledger; it does not alter row eligibility or scoring. */
+export interface V8FixtureLedgerEntry {
+  id: string;
+  home: string;
+  away: string;
+  kickoffAt: string;
+  predictionAt: string;
+  status: "eligible" | "skipped";
+  skipReason: V8FixtureSkipReason | null;
+  issues: string[];
+  observationCount: number;
+  decisionQuoteCount: number;
+  completeDecisionMarketCount: number;
+  selectedBookmaker: string | null;
+  observationAudit: ConstitutionObservationAudit[];
+}
+
+export interface V8PrepareOptions {
+  includeFixtureLedger?: boolean;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -87,6 +117,7 @@ export interface V8PreparedRows {
   rows: V8ReplayRow[];
   skippedByReason: Record<string, number>;
   observationCount: number;
+  fixtureLedger?: V8FixtureLedgerEntry[];
 }
 
 /** Extract only causal features and exact-fixture decision markets. */
@@ -94,6 +125,7 @@ export function prepareV8Rows(
   dataset: HistoricalBacktestDataset,
   role: V8ArchiveRole,
   splitFor: (predictionAt: string) => V8Split,
+  options: V8PrepareOptions = {},
 ): V8PreparedRows {
   const results = new Map(dataset.results.map((result) => [result.fixture_id, result]));
   const oddsByFixture = new Map<string, HistoricalOddsQuote[]>();
@@ -106,6 +138,7 @@ export function prepareV8Rows(
   }
 
   const rows: V8ReplayRow[] = [];
+  const fixtureLedger: V8FixtureLedgerEntry[] = [];
   const skippedByReason: Record<string, number> = {};
   let observationCount = 0;
   const fixtures = [...dataset.fixtures].sort((left, right) =>
@@ -117,20 +150,58 @@ export function prepareV8Rows(
     if (role === "holdout" && fixture.league_slug !== "eng.1") {
       throw new Error(`Non-EPL fixture entered the V8 holdout view: ${fixture.id}`);
     }
+    const quotes = oddsByFixture.get(fixture.id) ?? [];
+    let ledgerEntry: V8FixtureLedgerEntry | null = null;
+    if (options.includeFixtureLedger) {
+      const markets = archivedDecisionMarkets(fixture, quotes);
+      ledgerEntry = {
+        id: fixture.id,
+        home: fixture.home_team,
+        away: fixture.away_team,
+        kickoffAt: fixture.kickoff_at,
+        predictionAt: fixture.prediction_at,
+        status: "skipped",
+        skipReason: null,
+        issues: [],
+        observationCount: fixture.pre_match_observations?.length ?? 0,
+        decisionQuoteCount: quotes.length,
+        completeDecisionMarketCount: markets.length,
+        selectedBookmaker: bestArchivedDecisionMarket(markets)?.bookmaker ?? null,
+        observationAudit: [],
+      };
+    }
+
     const result = results.get(fixture.id);
     if (!result || !Number.isSafeInteger(result.home_score) || !Number.isSafeInteger(result.away_score) ||
         result.home_score < 0 || result.away_score < 0) {
       skippedByReason.invalid_final_score = (skippedByReason.invalid_final_score ?? 0) + 1;
+      if (ledgerEntry) {
+        ledgerEntry.skipReason = "invalid_final_score";
+        ledgerEntry.issues.push("invalid_final_score");
+        fixtureLedger.push(ledgerEntry);
+      }
       continue;
     }
-    const features = extractConstitutionFeatures(fixture, oddsByFixture.get(fixture.id) ?? []);
+    const features = extractConstitutionFeatures(
+      fixture,
+      quotes,
+      ledgerEntry ? (issue) => { ledgerEntry?.issues.push(issue); } : undefined,
+    );
     if (!features) {
       skippedByReason.pre_match_features_or_decision_market_unavailable =
         (skippedByReason.pre_match_features_or_decision_market_unavailable ?? 0) + 1;
+      if (ledgerEntry) {
+        ledgerEntry.skipReason = "pre_match_features_or_decision_market_unavailable";
+        if (ledgerEntry.issues.length === 0) {
+          ledgerEntry.issues.push("pre_match_features_or_decision_market_unavailable");
+        }
+        fixtureLedger.push(ledgerEntry);
+      }
       continue;
     }
     const violations = constitutionCausalViolations(fixture, features);
     if (violations.length > 0) {
+      ledgerEntry?.issues.push(...violations);
       throw new Error(`V8 causal audit failed for ${fixture.id}: ${violations.join("; ")}`);
     }
     observationCount += features.observationAudit.length;
@@ -147,8 +218,19 @@ export function prepareV8Rows(
       features,
       split: splitFor(fixture.prediction_at),
     });
+    if (ledgerEntry) {
+      ledgerEntry.status = "eligible";
+      ledgerEntry.selectedBookmaker = features.market.bookmaker;
+      ledgerEntry.observationAudit = features.observationAudit;
+      fixtureLedger.push(ledgerEntry);
+    }
   }
-  return { rows, skippedByReason, observationCount };
+  return {
+    rows,
+    skippedByReason,
+    observationCount,
+    ...(options.includeFixtureLedger ? { fixtureLedger } : {}),
+  };
 }
 
 function assertDisjoint(

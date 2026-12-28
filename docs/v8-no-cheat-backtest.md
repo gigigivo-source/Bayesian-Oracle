@@ -95,6 +95,41 @@ The historical V6 reference remains **4,400 points and 50.42% OHR on 722 fixture
 
 `overfittingResistanceEstablished=false` and `statisticalSignificanceEstablished=false`. The numerical gain is retained as an experimental observation, not promoted to a production claim.
 
+## Diagnostic fixture ledger
+
+Use the standalone ledger command to inspect eligibility without fitting a model,
+selecting ridge parameters, scoring predictions, or changing the production
+artifact:
+
+```bash
+npx tsx scripts/v8-fixture-ledger.ts \
+  --holdout-archive=/tmp/v8-fresh-epl-2122-2223.json.gz \
+  --json-out=/tmp/v8-fixture-ledger.json
+```
+
+The JSON contains every fixture in the filtered holdout cohort in exam order,
+eligible/skipped status, skip reason, diagnostic issue codes, observation and
+decision-quote counts, selected bookmaker, and observation audits for eligible
+rows. `modelFitted` and
+`predictionsScored` are explicitly `false`. The command uses the same
+`prepareV8Rows()` eligibility path as the exam; it does not relax any causal,
+market, or feature requirement.
+
+For a same-cohort comparison, optionally supply a reference archive:
+
+```bash
+npx tsx scripts/v8-fixture-ledger.ts \
+  --holdout-archive=/tmp/v8-fresh-epl-2122-2223.json.gz \
+  --reference-archive=/path/to/same-cohort-reference.json.gz \
+  --json-out=/tmp/v8-fixture-ledger-with-reference.json
+```
+
+The reference section includes raw-cohort and eligible/skipped set differences,
+including `referenceEligibleButHoldoutSkippedFixtureIds`. A different season or
+fixture population makes `sameRawFixturePopulation` false; its set differences
+are cohort differences, not evidence of one missing row. Generated ledgers stay
+outside Git.
+
 ## Reproduction
 
 The source CSVs used for the fresh archive are external `/tmp` artifacts. With those pinned files present:
@@ -134,7 +169,8 @@ Focused checks:
 
 ```bash
 npx vitest run src/lib/backtest/v8Ensemble.test.ts \
-  src/lib/backtest/v8Archive.test.ts src/lib/backtest/v8Replay.test.ts
+  src/lib/backtest/v8Archive.test.ts src/lib/backtest/v8Replay.test.ts \
+  src/lib/backtest/constitutionGuardedFeatures.test.ts src/lib/backtest/v5Archive.test.ts
 npm run typecheck
 ```
 

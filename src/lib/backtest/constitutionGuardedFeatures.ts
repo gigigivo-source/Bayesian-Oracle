@@ -126,10 +126,17 @@ function validTimestamp(value: unknown): value is string {
 export function extractConstitutionFeatures(
   fixture: HistoricalFixture,
   quotes: readonly HistoricalOddsQuote[],
+  onIssue?: (issue: string) => void,
 ): ConstitutionFeatureSet | null {
+  const reject = (issue: string): null => {
+    onIssue?.(issue);
+    return null;
+  };
   const cutoffMs = Date.parse(fixture.prediction_at);
   const kickoffMs = Date.parse(fixture.kickoff_at);
-  if (!Number.isFinite(cutoffMs) || !Number.isFinite(kickoffMs) || cutoffMs >= kickoffMs) return null;
+  if (!Number.isFinite(cutoffMs) || !Number.isFinite(kickoffMs) || cutoffMs >= kickoffMs) {
+    return reject("invalid_fixture_cutoff");
+  }
   const predictionDate = new Date(cutoffMs).toISOString().slice(0, 10);
   const identity = canonicalIdentityForStatsQuery({
     leagueSlug: fixture.league_slug,
@@ -141,8 +148,8 @@ export function extractConstitutionFeatures(
   });
 
   const market = bestArchivedDecisionMarket(archivedDecisionMarkets(fixture, quotes));
-  if (!market) return null;
-  const xg = archivedPreMatchXg(fixture, fixture.prediction_at, identity);
+  if (!market) return reject("no_complete_same_book_decision_line");
+  const xg = archivedPreMatchXg(fixture, fixture.prediction_at, identity, onIssue);
   if (!xg) return null;
 
   const observations = fixture.pre_match_observations ?? [];
@@ -165,9 +172,12 @@ export function extractConstitutionFeatures(
     // checks. Otherwise a valid row plus a late duplicate could be filtered
     // down to one and silently accepted. Unrelated metrics/fixtures remain
     // irrelevant; repeated or conflicting relevant rows are ambiguous.
-    if (candidates.length !== 1) return null;
+    if (candidates.length !== 1) {
+      onIssue?.(candidates.length === 0 ? `no_valid_${side}_${rule.metric}` : `ambiguous_${side}_${rule.metric}`);
+      return null;
+    }
     const observation = candidates[0];
-    if (!observation) return null;
+    if (!observation) return reject(`no_valid_${side}_${rule.metric}`);
     const provenance = observation.provenance;
     if (!provenance ||
         typeof provenance.sample_size !== "number" ||
@@ -181,7 +191,7 @@ export function extractConstitutionFeatures(
         typeof provenance.as_of_date !== "string" ||
         !/^\d{4}-\d{2}-\d{2}$/.test(provenance.as_of_date) ||
         provenance.as_of_date > predictionDate ||
-        !finiteNonNegative(observation.value)) return null;
+        !finiteNonNegative(observation.value)) return reject(`invalid_${side}_${rule.metric}`);
     return {
       value: observation.value,
       audit: {
@@ -215,9 +225,13 @@ export function extractConstitutionFeatures(
   // Use the V5/V6 xG adapter's values for the first two features. The explicit
   // read above still requires both Understat observations to be present and
   // valid; this guards against accidentally training on a different xG join.
-  if (resolved[0]?.value !== xg[0] || resolved[5]?.value !== xg[1]) return null;
+  if (resolved[0]?.value !== xg[0] || resolved[5]?.value !== xg[1]) {
+    return reject("xg_observation_mismatch");
+  }
   const marketProbabilities = market.probabilities;
-  if (marketProbabilities.some((probability) => !Number.isFinite(probability) || probability <= 0)) return null;
+  if (marketProbabilities.some((probability) => !Number.isFinite(probability) || probability <= 0)) {
+    return reject("invalid_market_probabilities");
+  }
   const values = [
     xg[0],
     home.team_xGA!.value,
@@ -232,7 +246,7 @@ export function extractConstitutionFeatures(
     ...marketProbabilities.map((probability) => Math.log(Math.max(probability, 1e-12))),
   ];
   if (values.length !== CONSTITUTION_FEATURE_NAMES.length || values.some((value) => !Number.isFinite(value))) {
-    return null;
+    return reject("invalid_feature_vector");
   }
   return {
     values,
