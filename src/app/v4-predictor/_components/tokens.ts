@@ -70,10 +70,35 @@ export interface TierDecision {
 /**
  * Derive the display tier for a prediction.
  *
- * A review flag always wins: the score at stake is not the point of the card,
- * the decision is. Otherwise the category prefix decides.
+ * Backend status is authoritative for failure and ready states. Otherwise a
+ * review flag wins: the score at stake is not the point of the card, the
+ * decision is. Finally, the category prefix decides.
  */
-export function tierFor(category: string, reviewReason?: string | null): TierDecision {
+export function tierFor(
+  category: string,
+  reviewReason?: string | null,
+  status?: "ready" | "data_insufficient" | "unavailable",
+): TierDecision {
+  // The route's row status is the prediction decision. Some response wrappers
+  // can retain a failure category alongside a ready prediction; optional form
+  // or market evidence must not turn that ready prediction back into a failure.
+  if (status === "data_insufficient") {
+    return { tier: "insufficient", pts: 0, label: "Data insufficient" };
+  }
+  if (status === "unavailable") {
+    return { tier: "insufficient", pts: 0, label: "Unavailable" };
+  }
+  if (status === "ready") {
+    if (category === "V8: DATA INSUFFICIENT") {
+      category = "V8: NO-CHEAT ENSEMBLE";
+    } else if (
+      category === "SUPERSPORT: DATA INSUFFICIENT" ||
+      category === "SUPERSPORT: UNAVAILABLE"
+    ) {
+      category = "SUPERSPORT: CAUSAL CSV EP";
+    }
+  }
+
   const isSnipe = category.startsWith("SNIPE:");
   const isGlobalEv = category === "GLOBAL EV";
   const isGlobalEp = category.startsWith("GLOBAL EP:");

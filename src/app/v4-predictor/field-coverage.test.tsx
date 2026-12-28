@@ -315,4 +315,29 @@ describe("Commander view — minimal, but nothing deleted", () => {
     // And the absence of market data is explained, not ignored.
     expect(body, "sheet: market reason").toContain("Market odds are not shown");
   });
+
+  it("trusts a ready V8 row with null form even when market odds are present", async () => {
+    stubFetch({
+      ...V8_SLATE,
+      fixtures: [{
+        ...V8_SLATE.fixtures[0],
+        state: "pre",
+        actual: null,
+        category: "V8: DATA INSUFFICIENT",
+        form: { home: null, away: null },
+        market: { home: 2.2, draw: 3.4, away: 3.1 },
+      }],
+    });
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    const body = text(container);
+    expect(body).toContain("2-1");
+    expect(body).toContain("V8 Ensemble");
+    expect(body).toContain("20 pts");
+    expect(body).not.toContain("No pick");
+    expect(body).not.toMatch(/data insufficient/i);
+    expect(body).not.toContain("required causal features");
+  });
 });

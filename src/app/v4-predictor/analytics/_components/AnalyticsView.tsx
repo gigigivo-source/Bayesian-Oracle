@@ -195,7 +195,7 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
     let review = 0;
     let outstanding = 0;
     for (const row of slate) {
-      const { pts, tier } = tierFor(row.category, row.reviewReason);
+      const { pts, tier } = tierFor(row.category, row.reviewReason, row.status);
       max += pts;
       if (tier === "snipe") snipes += 1;
       if (row.reviewReason) {
@@ -353,7 +353,7 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
                 </thead>
                 <tbody>
                   {slate.map((row) => {
-                    const { tier, pts, label } = tierFor(row.category, row.reviewReason);
+                    const { tier, pts, label } = tierFor(row.category, row.reviewReason, row.status);
                     const style = TIER[tier];
                     const override = overrides[row.key];
                     const changed = Boolean(override) && override!.scoreline !== row.prediction;

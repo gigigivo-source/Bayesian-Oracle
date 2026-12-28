@@ -79,7 +79,7 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
     let outstanding = 0;
     for (const row of slate) {
       if (row.status === "data_insufficient" || row.status === "unavailable") continue;
-      const { pts } = tierFor(row.category, row.reviewReason);
+      const { pts } = tierFor(row.category, row.reviewReason, row.status);
       const changed = overrides[row.key] !== undefined;
       total += pts;
       if (row.reviewReason && !changed) outstanding += 1;

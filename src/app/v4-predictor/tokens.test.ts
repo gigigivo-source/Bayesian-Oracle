@@ -12,4 +12,27 @@ describe("prediction display tiers", () => {
     expect(tierFor("SOMETHING: UNRECOGNIZED")).toMatchObject({ tier: "review", pts: 0 });
     expect(tierFor("LOCK: Unknown")).toMatchObject({ tier: "review", pts: 0 });
   });
+
+  it("lets backend status override stale failure category metadata", () => {
+    expect(tierFor("V8: DATA INSUFFICIENT", null, "ready")).toMatchObject({
+      tier: "snipe",
+      pts: 20,
+      label: "V8 Ensemble",
+    });
+    expect(tierFor("SUPERSPORT: UNAVAILABLE", null, "ready")).toMatchObject({
+      tier: "snipe",
+      pts: 20,
+      label: "SuperSport causal CSV EP",
+    });
+    expect(tierFor("V8: NO-CHEAT ENSEMBLE", null, "data_insufficient")).toMatchObject({
+      tier: "insufficient",
+      pts: 0,
+      label: "Data insufficient",
+    });
+    expect(tierFor("V8: NO-CHEAT ENSEMBLE", null, "unavailable")).toMatchObject({
+      tier: "insufficient",
+      pts: 0,
+      label: "Unavailable",
+    });
+  });
 });
