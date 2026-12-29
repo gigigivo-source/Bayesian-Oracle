@@ -295,6 +295,7 @@ interface OddsFetchOutcome {
  * GET through the shared concurrency/timeout/host-breaker boundary. The raw
  * response observer preserves quota diagnostics without reintroducing a raw
  * fetch path. No retries are added here: one league response is one quota cost.
+ * The V8 quote loader may explicitly retry at its own league boundary.
  */
 async function oddsGet(path: string): Promise<OddsFetchOutcome | null> {
   const url = `${ODDS_API_BASE}${path}`;
@@ -453,6 +454,14 @@ async function writeCache(
  * body is unparseable. The caller must handle the missing prices explicitly;
  * V8 treats them as insufficient rather than substituting consensus odds.
  */
+export type RealOddsProviderFailureKind = "configuration" | "http" | "network" | "parse";
+
+export interface RealOddsProviderFailure {
+  kind: RealOddsProviderFailureKind;
+  /** HTTP status when a response was received; zero for transport/configuration failures. */
+  status: number;
+}
+
 export interface FetchLeagueRealOddsOptions {
   /**
    * Skip the VA persistent cache when a caller (e.g. the match engine) is not
@@ -460,6 +469,19 @@ export interface FetchLeagueRealOddsOptions {
    * its own caller policy; this option only controls the league_odds_cache DB.
    */
   usePersistentCache?: boolean;
+  /** Observe a fail-soft provider failure without changing the [] return contract. */
+  onFailure?: (failure: RealOddsProviderFailure) => void;
+}
+
+function reportProviderFailure(
+  options: FetchLeagueRealOddsOptions,
+  failure: RealOddsProviderFailure,
+): void {
+  try {
+    options.onFailure?.(failure);
+  } catch {
+    // Diagnostics are observational and must not break the fail-soft contract.
+  }
 }
 
 export async function fetchLeagueRealOdds(
@@ -469,6 +491,7 @@ export async function fetchLeagueRealOdds(
   options: FetchLeagueRealOddsOptions = {},
 ): Promise<RealBookOdds[]> {
   if (!getApiKey()) {
+    reportProviderFailure(options, { kind: "configuration", status: 0 });
     if (!warnedNoKey) {
       console.log("[VA][odds-api] THE_ODDS_API_KEY / ODDS_API_KEY not set — returning no rows; causal callers fail closed");
       warnedNoKey = true;
@@ -478,6 +501,7 @@ export async function fetchLeagueRealOdds(
 
   const sportKey = sportKeyForLeague(leagueSlug);
   if (!sportKey) {
+    reportProviderFailure(options, { kind: "configuration", status: 0 });
     console.log(`[VA][odds-api] ${leagueSlug} has no sport key — skipping (0 requests used)`);
     return [];
   }
@@ -514,8 +538,16 @@ export async function fetchLeagueRealOdds(
 
   const outcome = await oddsGet(path);
   if (!outcome || !outcome.ok || outcome.rows === null) {
+    const status = outcome?.status ?? 0;
+    const kind: RealOddsProviderFailureKind = !outcome || status === 0
+      ? "network"
+      : status >= 200 && status < 400 && outcome.rows === null
+        ? "parse"
+        : "http";
+    const failure: RealOddsProviderFailure = { kind, status };
+    reportProviderFailure(options, failure);
     console.log(
-      `[VA][odds-api] ${leagueSlug} fetch failed (${outcome ? `HTTP ${outcome.status}` : "network error/timeout"})` +
+      `[VA][odds-api] ${leagueSlug} fetch failed (${kind === "http" ? `HTTP ${status}` : kind === "parse" ? "unparseable response" : "network error/timeout"})` +
         ` — returning no rows, nothing cached; causal callers fail closed` +
         `${outcome?.quotaRemaining ? ` · quota remaining: ${outcome.quotaRemaining}` : ""}`,
     );

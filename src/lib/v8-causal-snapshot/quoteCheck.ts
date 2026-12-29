@@ -1,6 +1,8 @@
 import {
   fetchLeagueRealOdds,
+  type FetchLeagueRealOddsOptions,
   type RealBookOdds,
+  type RealOddsProviderFailure,
 } from "@/lib/va/realOddsFetcher";
 import { evaluateQuoteCheck, validateSnapshotPayload, V8_QUOTE_CACHE_TTL_MS } from "./policy";
 import { getV8SnapshotStore } from "./store";
@@ -9,6 +11,7 @@ import type { V8QuoteCheck, V8SnapshotRow } from "./types";
 interface LiveLeagueQuote {
   rows: RealBookOdds[];
   observedAt: string;
+  providerFailure?: RealOddsProviderFailure;
 }
 
 interface QuoteCacheEntry extends LiveLeagueQuote {
@@ -17,6 +20,25 @@ interface QuoteCacheEntry extends LiveLeagueQuote {
 
 const quoteCache = new Map<string, QuoteCacheEntry>();
 const quoteFlights = new Map<string, Promise<LiveLeagueQuote>>();
+const QUOTE_LOADER_ATTEMPTS = 2;
+const QUOTE_RETRY_BACKOFF_MS = 100;
+
+// A 429 can mean exhausted quota, so it is degraded explicitly rather than
+// retried blindly. Only plausible transient failures receive one extra attempt.
+function transientProviderFailure(failure: RealOddsProviderFailure): boolean {
+  return failure.kind === "network" || failure.kind === "parse" ||
+    (failure.kind === "http" && failure.status >= 500);
+}
+
+function providerFailureReason(failure: RealOddsProviderFailure): string {
+  if (failure.kind === "http" && failure.status > 0) return `live_quote_http_${failure.status}`;
+  if (failure.kind === "parse") return "live_quote_response_invalid";
+  return "live_quote_provider_unavailable";
+}
+
+function retryBackoff(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, QUOTE_RETRY_BACKOFF_MS));
+}
 
 export interface QuoteLeagueLoaderOptions {
   /** Injectable for deterministic adapter tests. */
@@ -45,12 +67,49 @@ export async function loadLiveQuoteLeague(
 
   const flight = (async (): Promise<LiveLeagueQuote> => {
     const loader = options.loader ?? fetchLeagueRealOdds;
-    const rows = await loader(leagueSlug, earliestKickoff, true, { usePersistentCache: false });
-    const observedAt = clock().toISOString();
-    const result = { rows, observedAt };
+    const loadAttempt = async (
+      attempt: number,
+      previousFailure?: RealOddsProviderFailure,
+    ): Promise<LiveLeagueQuote> => {
+      let failure: RealOddsProviderFailure | undefined;
+      const loaderOptions: FetchLeagueRealOddsOptions = { usePersistentCache: false };
+      // The adapter reports why its fail-soft [] was returned. Custom loaders
+      // may use the same optional diagnostic callback without changing rows.
+      loaderOptions.onFailure = (value) => { failure = value; };
+      try {
+        const rows = await loader(leagueSlug, earliestKickoff, true, loaderOptions);
+        const result: LiveLeagueQuote = {
+          rows,
+          observedAt: clock().toISOString(),
+          ...(failure ? { providerFailure: failure } : {}),
+        };
+        if (!failure || !transientProviderFailure(failure) || attempt + 1 >= QUOTE_LOADER_ATTEMPTS) {
+          return result;
+        }
+        await retryBackoff();
+        return loadAttempt(attempt + 1, failure);
+      } catch (error) {
+        if (attempt + 1 >= QUOTE_LOADER_ATTEMPTS) {
+          // If the first attempt had a structured provider failure, retain that
+          // diagnostic when the retry itself throws at the adapter boundary.
+          if (previousFailure) {
+            return {
+              rows: [],
+              observedAt: clock().toISOString(),
+              providerFailure: previousFailure,
+            };
+          }
+          throw error;
+        }
+        await retryBackoff();
+        return loadAttempt(attempt + 1, previousFailure);
+      }
+    };
+
+    const result = await loadAttempt(0);
     // fetchLeagueRealOdds intentionally returns [] for both failure and a valid
-    // empty response. Do not cache that ambiguous empty result.
-    if (rows.length > 0) {
+    // empty response. Do not cache either an ambiguous empty result or a failure.
+    if (result.rows.length > 0 && !result.providerFailure) {
       quoteCache.set(leagueSlug, {
         ...result,
         expiresAt: clock().getTime() + V8_QUOTE_CACHE_TTL_MS,
@@ -70,8 +129,8 @@ export type V8QuoteCheckResult =
   | { status: "ok"; snapshotId: string; checks: V8QuoteCheck[] }
   | { status: "not_found"; snapshotId: string };
 
-function unavailable(fixtureId: string, reason: string): V8QuoteCheck {
-  return { fixtureId, status: "quote_unavailable", reason };
+function unavailable(fixtureId: string, reason: string, observedAt?: string): V8QuoteCheck {
+  return { fixtureId, status: "quote_unavailable", reason, ...(observedAt ? { observedAt } : {}) };
 }
 
 /**
@@ -83,6 +142,7 @@ export async function checkV8SnapshotQuotes(
   fixtureIds: readonly string[],
   options: QuoteLeagueLoaderOptions = {},
 ): Promise<V8QuoteCheckResult> {
+  const clock = options.clock ?? (() => new Date());
   const store = getV8SnapshotStore();
   const record = await store.loadById(snapshotId);
   if (!record) return { status: "not_found", snapshotId };
@@ -117,7 +177,18 @@ export async function checkV8SnapshotQuotes(
     if (!row) return unavailable(fixtureId, "fixture_not_in_snapshot");
     const quote = live.get(row.leagueSlug);
     if (!quote) return unavailable(fixtureId, "live_quote_provider_unavailable");
-    return evaluateQuoteCheck(row, quote.rows, quote.observedAt);
+    // A cache hit can occur after kickoff even though its provider response was
+    // captured earlier. Validate against both the receipt and the current check
+    // time so a cached pre-kickoff quote cannot unlock a post-kickoff pick.
+    const evaluated = evaluateQuoteCheck(row, quote.rows, quote.observedAt, clock().toISOString());
+    if (quote.providerFailure && evaluated.reason !== "post_kickoff_quote") {
+      return unavailable(
+        fixtureId,
+        providerFailureReason(quote.providerFailure),
+        quote.observedAt,
+      );
+    }
+    return evaluated;
   });
   return { status: "ok", snapshotId, checks };
 }

@@ -390,6 +390,22 @@ describe("Value Accumulator — real bookmaker odds (The Odds API)", () => {
     expect(logs.some((l) => l.includes("ita.1") && l.includes("fetch failed"))).toBe(true);
   });
 
+  it.each([429, 503])("reports HTTP %i without disguising it as a missing market", async (status) => {
+    process.env.ODDS_API_KEY = "test-key";
+    fetchMock.mockResolvedValue(jsonResponse({ message: "provider failure" }, { status }));
+    const { fetchLeagueRealOdds } = await import("./realOddsFetcher");
+    const failures: Array<{ kind: string; status: number }> = [];
+
+    await expect(fetchLeagueRealOdds("eng.1", null, true, {
+      usePersistentCache: false,
+      onFailure: (failure) => failures.push(failure),
+    })).resolves.toEqual([]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(failures).toEqual([{ kind: "http", status }]);
+    expect(dbState.writes).toHaveLength(0);
+  });
+
   it("12. logs the remaining quota from the x-requests-remaining header", async () => {
     process.env.ODDS_API_KEY = "test-key";
     fetchMock.mockResolvedValue(

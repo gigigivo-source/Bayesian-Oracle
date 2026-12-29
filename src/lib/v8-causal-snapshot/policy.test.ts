@@ -206,6 +206,33 @@ describe("live quote drift", () => {
     expect(evaluateQuoteCheck(row(), liveQuote().slice(0, 2), GENERATED.toISOString()).status).toBe("quote_unavailable");
   });
 
+  it("canonicalizes only the live bookmaker label and compares case-insensitively", () => {
+    const frozen = row();
+    const before = structuredClone(frozen);
+    const result = evaluateQuoteCheck(frozen, liveQuote("bEt365"), GENERATED.toISOString());
+    expect(result.status).toBe("current");
+    expect(result.bookmaker).toBe("Bet365");
+    expect(frozen).toEqual(before);
+  });
+
+  it("distinguishes a different book from a missing same-book H2H market", () => {
+    expect(evaluateQuoteCheck(row(), liveQuote("Pinnacle"), GENERATED.toISOString()).reason)
+      .toBe("different_bookmaker_quote_unavailable");
+    const totalsOnly = liveQuote().map((quote) => ({ ...quote, marketLabel: "totals" }));
+    expect(evaluateQuoteCheck(row(), totalsOnly, GENERATED.toISOString()).reason)
+      .toBe("same_bookmaker_h2h_market_unavailable");
+    expect(evaluateQuoteCheck(row(), [], GENERATED.toISOString()).reason)
+      .toBe("same_bookmaker_h2h_quote_unavailable");
+  });
+
+  it("fails closed when the live observation is at or after the authoritative kickoff", () => {
+    expect(evaluateQuoteCheck(row(), liveQuote(), KICKOFF).status).toBe("quote_unavailable");
+    expect(evaluateQuoteCheck(row(), liveQuote(), "2027-10-24T16:00:00.001Z").status).toBe("quote_unavailable");
+    expect(evaluateQuoteCheck(row(), liveQuote(), GENERATED.toISOString(), KICKOFF).reason)
+      .toBe("post_kickoff_quote");
+    expect(evaluateQuoteCheck(row(), liveQuote(), GENERATED.toISOString()).status).toBe("current");
+  });
+
   it("maps exact scores to 1X2 only for the warning and rejects malformed scores", () => {
     expect(exactScoreSelection("2-1")).toBe("Home");
     expect(exactScoreSelection("1-1")).toBe("Draw");
