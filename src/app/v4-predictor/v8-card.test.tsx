@@ -102,6 +102,47 @@ describe("V8 CommanderCard", () => {
     expect(container.textContent).not.toContain("Value Bet");
   });
 
+  it("requires a live quote before exposing the normal change action", async () => {
+    const container = await render(card({ quoteRequired: true }));
+    expect(container.textContent).toContain("CHECK QUOTE");
+    expect(container.querySelector('button[aria-label^="Change prediction"]')).toBeNull();
+    expect(container.querySelector("button")?.textContent).toBe("Check quote");
+  });
+
+  it("keeps a checking quote out of the ready point total and change action", async () => {
+    const container = await render(card({ quoteRequired: true, quoteChecking: true }));
+    expect(container.textContent).toContain("CHECKING QUOTE");
+    expect(container.textContent).toContain("0 pts");
+    expect(container.querySelector('button[aria-label^="Change prediction"]')).toBeNull();
+  });
+
+  it("marks stale and unavailable quotes as not ready without changing the pick", async () => {
+    const stale = await render(card({
+      quoteRequired: true,
+      quote: { fixtureId: "fixture-1", status: "stale", drift: 0.2 },
+    }));
+    expect(stale.textContent).toContain("STALE");
+    expect(stale.textContent).toContain("0 pts");
+    expect(stale.querySelector('button[aria-label^="Change prediction"]')).toBeNull();
+    await act(async () => root!.unmount());
+    root = null;
+
+    const unavailable = await render(card({
+      quoteRequired: true,
+      quote: { fixtureId: "fixture-1", status: "quote_unavailable", reason: "missing_quote" },
+    }));
+    expect(unavailable.textContent).toContain("QUOTE UNAVAILABLE");
+    expect(unavailable.querySelector('button[aria-label^="Change prediction"]')).toBeNull();
+  });
+
+  it("allows the normal change action only for a current quote", async () => {
+    const container = await render(card({
+      quoteRequired: true,
+      quote: { fixtureId: "fixture-1", status: "current", drift: 0.01 },
+    }));
+    expect(container.querySelector('button[aria-label^="Change prediction"]')).not.toBeNull();
+  });
+
   it("shows provider failure as unavailable rather than missing causal data", async () => {
     const container = await render(card({
       category: "SUPERSPORT: UNAVAILABLE",

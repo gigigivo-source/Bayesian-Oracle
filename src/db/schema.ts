@@ -640,5 +640,29 @@ export const v4Predictions = pgTable("v4_predictions", {
 });
 export type V4PredictionRow = typeof v4Predictions.$inferSelect;
 
+// ─── V8 causal slate versions ───────────────────────────────────────────────
+// Append-only, shared prediction snapshots. The payload contains the exact V8
+// rows, same-book market provenance, and causal observation timestamps. Live
+// quote checks never update this table. A separate immutable trigger prevents
+// a deployed writer from rewriting an already-published slate.
+export const v8CausalSnapshots = pgTable("v8_causal_snapshots", {
+  id:               serial("id").primaryKey(),
+  snapshotKey:      text("snapshot_key").notNull(),
+  season:           text("season").notNull(),
+  matchweek:        integer("matchweek").notNull(),
+  leagueSlug:       text("league_slug").notNull(),
+  generatedAt:      timestamp("generated_at", { withTimezone: true }).notNull(),
+  earliestKickoffAt: timestamp("earliest_kickoff_at", { withTimezone: true }).notNull(),
+  cutoffAt:         timestamp("cutoff_at", { withTimezone: true }).notNull(),
+  payload:          jsonb("payload").notNull(),
+  createdAt:        timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  uniqueIndex("v8_causal_snapshots_key_generated_uidx").on(table.snapshotKey, table.generatedAt),
+  index("v8_causal_snapshots_key_idx").on(table.snapshotKey, table.generatedAt),
+  check("v8_causal_snapshots_cutoff_check", sql`${table.generatedAt} < ${table.cutoffAt}`),
+  check("v8_causal_snapshots_lock_check", sql`${table.cutoffAt} = ${table.earliestKickoffAt} - interval '1 hour'`),
+]);
+export type V8CausalSnapshotRow = typeof v8CausalSnapshots.$inferSelect;
+
 /** Insert shape for value_bet_log (used by the batched /api/match writer). */
 export type NewValueBet = typeof valueBetLog.$inferInsert;

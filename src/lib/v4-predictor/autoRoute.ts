@@ -33,9 +33,6 @@ import {
 import { NextResponse } from "next/server";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import { settleAutoRouteResults, syncAutoRoutePredictions } from "@/lib/v4-predictor/autoPersistence";
-import type { V8PredictionResult } from "@/lib/v8-predictor";
-import type { V8IntakeDiagnostic } from "@/lib/v8-predictor-server";
-import type { ConstitutionGuardedModel } from "@/lib/backtest/constitutionGuardedModel";
 
 export const dynamic = "force-dynamic";
 
@@ -239,6 +236,12 @@ async function resolveSlateOdds(
 }
 
 export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" | "v8") {
+  if (model === "v8") {
+    // V8 has a separate shared-snapshot coordinator. Keep legacy models on the
+    // original route path so their response and persistence behavior is unchanged.
+    const { getV8CausalSnapshotRoute } = await import("@/lib/v8-causal-snapshot/route");
+    return getV8CausalSnapshotRoute(request);
+  }
   const rawWeek = new URL(request.url).searchParams.get("week");
   const requestedWeek = parseWeekParam(rawWeek);
   if (Number.isNaN(requestedWeek)) {
@@ -316,11 +319,8 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
     }));
     const isV5 = model === "v5";
     const isV6 = model === "v6";
-    const isV8 = model === "v8";
-    const context = sorted.length && !isV5 && !isV6 && !isV8 ? await buildSlateContext(sorted[0].date) : null;
+    const context = sorted.length && !isV5 && !isV6 ? await buildSlateContext(sorted[0].date) : null;
     let predictions: (Prediction | null)[];
-    let v8Results: V8PredictionResult[] = [];
-    const v8Diagnostics: V8IntakeDiagnostic[] = [];
     let slateOdds: (MatchOdds | null)[] = sorted.map(() => null);
     if (isV5) {
       // Load v5 lazily: the legacy V4 route and its regression tests must not
@@ -397,26 +397,6 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
         }
         throw error;
       }
-    } else if (isV8) {
-      // V8 is the active engine. It uses the frozen non-EPL fit and the same
-      // causal xG/bookmaker provenance as V6, plus the complete NB2 feature
-      // set. A missing input produces a row-level insufficient state.
-      const [{ generateV8Predictions }, { resolveV8SlateInputs }] = await Promise.all([
-        import("@/lib/v8-predictor"),
-        import("@/lib/v8-predictor-server"),
-      ]);
-      const inputs = await resolveV8SlateInputs(sorted, v2Fixtures, new Date(), v8Diagnostics);
-      slateOdds = inputs.map((input) => input?.market ?? null);
-      let model: ConstitutionGuardedModel | null = null;
-      try {
-        // A missing or unreadable artifact is a model_unavailable row state,
-        // not a route-wide 500 and never an invitation to use V4/V6.
-        model = (await import("@/lib/backtest/v8ProductionModel")).getV8ProductionModel();
-      } catch {
-        model = null;
-      }
-      v8Results = generateV8Predictions(v2Fixtures, inputs, model);
-      predictions = v8Results.map((result) => result.prediction);
     } else {
       // Production V4 is the normalized global-EV model, not the legacy tier
       // tree. Missing historical λ fails closed rather than restoring picks.
@@ -452,18 +432,13 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
     // V4/V5 market prices are informational only. V6 already resolved its
     // timestamped bookmaker lines above; the legacy blend must never overwrite
     // any model's choice.
-    if (!isV6 && !isV8 && MARKET_BLEND_CONFIG.enabled) {
+    if (!isV6 && MARKET_BLEND_CONFIG.enabled) {
       slateOdds = await resolveSlateOdds(sorted, v2Fixtures);
     }
 
     const result = sorted.map((fx, index) => {
       const { home: homeName, away: awayName } = v2Fixtures[index];
       const pick = predictions[index];
-      const v8Result = isV8 ? v8Results[index] : undefined;
-      const selectedBookmaker = (slateOdds[index] as { bookmaker?: string } | null | undefined)?.bookmaker ?? null;
-      const insufficient = isV8 && (!pick || !v8Result?.prediction);
-      const status = insufficient ? "data_insufficient" : "ready";
-
       const actual = postActual(fx);
 
       // Per-side form. The resolvers are already built above for the engine, so
@@ -490,25 +465,12 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
         state: fx.state,
         actual,
         prediction: pick?.Prediction ?? null,
-        category: pick?.Category ?? (isV8 ? "V8: DATA INSUFFICIENT" : "LOCK: Unknown"),
+        category: pick?.Category ?? "LOCK: Unknown",
         targetPts: pick?.Target_Pts ?? 0,
         form: { home: formOf(homeName), away: formOf(awayName) },
-        // V4/V5 prices are informational; V6/V8 use the same timestamped
-        // bookmaker line as their selectors and expose its provenance for audit.
+        // V4/V5 prices are informational; V6 uses the same timestamped
+        // bookmaker line as its selector and exposes provenance for audit.
         market: slateOdds[index] ?? null,
-        ...(isV8 ? {
-          status,
-          insufficientReason: insufficient
-            ? v8Result?.reason ?? "input_unavailable"
-            : null,
-          v8: v8Result?.diagnostics ?? null,
-          marketDiagnostics: v8Diagnostics[index] ?? {
-            fixtureId: fx.id,
-            selectedBookmaker,
-            skippedBookmakers: [],
-            issues: [],
-          },
-        } : {}),
       };
     });
 
@@ -532,22 +494,9 @@ export async function getAutoRoute(request: Request, model: "v4" | "v5" | "v6" |
         actuals: result.map((row) => row.actual),
         now: new Date(),
       });
-    } else if (isV8 && result.some((row) => row.actual !== null)) {
-      await settleAutoRouteResults({
-        week,
-        model: "v8",
-        fixtures: sorted.map((fx, index) => ({
-          home: v2Fixtures[index].home,
-          away: v2Fixtures[index].away,
-          kickoffAt: fx.date,
-          state: fx.state,
-        })),
-        actuals: result.map((row) => row.actual),
-        now: new Date(),
-      });
     }
 
-    return NextResponse.json({ week, ...(isV8 ? { engine: "v8" } : {}), fixtures: result });
+    return NextResponse.json({ week, fixtures: result });
   } catch (error) {
     if (error instanceof HistoricalLambdaUnavailableError) {
       return NextResponse.json(

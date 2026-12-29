@@ -73,11 +73,24 @@ const SLATE = {
   ],
 };
 
+const V8_SNAPSHOT = {
+  id: "snapshot-field-coverage",
+  generatedAt: "2027-10-24T13:30:00.000Z",
+  earliestKickoffAt: "2027-10-24T16:00:00.000Z",
+  cutoffAt: "2027-10-24T15:00:00.000Z",
+  locked: false,
+  nextUpdateAt: "2027-10-24T14:30:00.000Z",
+};
+
 const V8_SLATE = {
   ...SLATE,
   engine: "v8",
-  fixtures: SLATE.fixtures.map((row) => ({
+  snapshot: V8_SNAPSHOT,
+  fixtures: SLATE.fixtures.map((row, index) => ({
     ...row,
+    fixtureId: `field-fixture-${index + 1}`,
+    kickoffAt: "2027-10-24T16:00:00.000Z",
+    leagueSlug: "eng.1",
     category: "V8: NO-CHEAT ENSEMBLE",
     targetPts: 20,
     status: "ready",
@@ -110,7 +123,7 @@ vi.mock("next/navigation", () => ({
 function stubFetch(payload: unknown = SLATE) {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       // Only the bare endpoint derives a week; a `?week=` request wants the slate.
       if (url.endsWith("/api/v4-predictor/auto")) {
@@ -119,12 +132,36 @@ function stubFetch(payload: unknown = SLATE) {
       if (url.includes("/api/v8-predictor/auto")) {
         return { ok: true, status: 200, json: async () => payload === SLATE ? V8_SLATE : payload } as unknown as Response;
       }
+      if (url.includes("/api/v8-predictor/quote-check")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { snapshotId?: string; fixtureIds?: string[] };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: "ok",
+            snapshotId: body.snapshotId,
+            checks: (body.fixtureIds ?? []).map((fixtureId) => ({
+              fixtureId,
+              status: "current",
+              bookmaker: "Bet365",
+              market: "h2h",
+              selection: "Home",
+              snapshotProbability: 0.5,
+              liveProbability: 0.505,
+              drift: 0.01,
+              observedAt: "2027-10-24T13:45:00.000Z",
+            })),
+          }),
+        } as unknown as Response;
+      }
       return { ok: true, status: 200, json: async () => payload } as unknown as Response;
     }),
   );
 }
 
 beforeEach(() => {
+  window.sessionStorage.clear();
+  window.localStorage.clear();
   stubFetch();
   mockSearch = "?week=11";
 });
@@ -154,6 +191,7 @@ async function renderView(
   await act(async () => {
     await Promise.resolve();
     await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
   return container;
 }
@@ -314,6 +352,54 @@ describe("Commander view — minimal, but nothing deleted", () => {
     expect(body, "sheet: xG").toContain("1.96");
     // And the absence of market data is explained, not ignored.
     expect(body, "sheet: market reason").toContain("Market odds are not shown");
+  });
+
+  it("rejects a SuperSport fallback row inside a V8 response", async () => {
+    stubFetch({
+      ...V8_SLATE,
+      fixtures: [{
+        ...V8_SLATE.fixtures[0],
+        source: "supersport-causal-csv",
+        category: "SUPERSPORT: CAUSAL CSV EP",
+      }],
+    });
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    expect(text(container)).toContain("V8 fallback unavailable");
+    expect(text(container)).not.toContain("2-1");
+  });
+
+  it("describes an unlocked snapshot as generated rather than locked", async () => {
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    expect(text(container)).toContain("Snapshot generated at 2027-10-24 13:30 UTC");
+    expect(text(container)).not.toContain("Predictions locked at");
+  });
+
+  it("rejects a V8 response without its causal snapshot", async () => {
+    stubFetch({ ...V8_SLATE, snapshot: null });
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    expect(text(container)).toContain("V8 causal snapshot unavailable");
+    expect(text(container)).not.toContain("2-1");
+  });
+
+  it("marks a ready row without fixture identity as quote unavailable", async () => {
+    const row = { ...V8_SLATE.fixtures[0], fixtureId: undefined };
+    stubFetch({ ...V8_SLATE, fixtures: [row] });
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    expect(text(container)).toContain("QUOTE UNAVAILABLE");
+    expect(text(container)).toContain("fixture_identity_unavailable");
+    expect(container.querySelector('button[aria-label^="Change prediction"]')).toBeNull();
   });
 
   it("trusts a ready V8 row with null form even when market odds are present", async () => {

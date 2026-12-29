@@ -39,6 +39,7 @@
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { leagueOddsCache } from "@/db/schema";
+import { resilientJsonWithOutcome } from "@/lib/httpClient";
 
 export interface RealBookOdds {
   fixtureHome: string; // normalised home team name
@@ -290,36 +291,40 @@ interface OddsFetchOutcome {
   rows: RealBookOdds[] | null;
 }
 
-/** GET with a 30-second timeout. Never throws — returns null on any transport error. */
+/**
+ * GET through the shared concurrency/timeout/host-breaker boundary. The raw
+ * response observer preserves quota diagnostics without reintroducing a raw
+ * fetch path. No retries are added here: one league response is one quota cost.
+ */
 async function oddsGet(path: string): Promise<OddsFetchOutcome | null> {
   const url = `${ODDS_API_BASE}${path}`;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  let quotaRemaining: string | null = null;
+  let responseStatus: number | null = null;
   try {
-    const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
-    let quotaRemaining: string | null = null;
-    try {
-      quotaRemaining = res.headers?.get?.("x-requests-remaining") ?? null;
-    } catch {
-      quotaRemaining = null;
+    const outcome = await resilientJsonWithOutcome<unknown>(url, {
+      forceRefresh: true,
+      cacheTtlMs: 0,
+      retries: 0,
+      timeoutMs: TIMEOUT_MS,
+      totalTimeoutMs: TIMEOUT_MS,
+      onResponse: (response) => {
+        responseStatus = response.status;
+        try {
+          quotaRemaining = response.headers?.get?.("x-requests-remaining") ?? null;
+        } catch {
+          quotaRemaining = null;
+        }
+      },
+    });
+    if (outcome.kind !== "response") {
+      return { ok: false, status: responseStatus ?? 0, quotaRemaining, rows: null };
     }
-    if (!res.ok) {
-      return { ok: false, status: res.status, quotaRemaining, rows: null };
+    if (!Array.isArray(outcome.data)) {
+      return { ok: false, status: responseStatus ?? 200, quotaRemaining, rows: null };
     }
-    let body: unknown = null;
-    try {
-      body = await res.json();
-    } catch {
-      body = null;
-    }
-    if (!Array.isArray(body)) {
-      return { ok: false, status: res.status, quotaRemaining, rows: null };
-    }
-    return { ok: true, status: res.status, quotaRemaining, rows: parseLeagueOdds(body) };
+    return { ok: true, status: 200, quotaRemaining, rows: parseLeagueOdds(outcome.data) };
   } catch {
     return null;
-  } finally {
-    clearTimeout(timeout);
   }
 }
 

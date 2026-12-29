@@ -18,6 +18,7 @@ import { TeamBadge } from "@/app/_components/ui";
 import { TIER, tierFor } from "./tokens";
 import { OUTCOME_LABEL, outcomeOf, type Override } from "./useOverrides";
 import type { SlateRow } from "./useSlate";
+import type { V8QuoteCheck } from "@/lib/v8-causal-snapshot/types";
 
 export function CommanderCard({
   home,
@@ -39,9 +40,18 @@ export function CommanderCard({
   onRevert,
   index,
   model = "v8",
+  quote,
+  quoteRequired = false,
+  quoteChecking = false,
+  onCheckQuote,
 }: {
   home: string;
   model?: "v4" | "v5" | "v6" | "v8";
+  /** Option-B state; absent for legacy models/responses. */
+  quote?: V8QuoteCheck | null;
+  quoteRequired?: boolean;
+  quoteChecking?: boolean;
+  onCheckQuote?: () => void;
   away: string;
   /** Crest URL from the feed; null renders initials (see `TeamBadge`). */
   homeLogo: string | null;
@@ -67,13 +77,21 @@ export function CommanderCard({
   const style = TIER[tier];
   const unavailable = status === "unavailable";
   const insufficient = unavailable || status === "data_insufficient";
+  const quoteStatus = quoteRequired
+    ? quote?.status ?? (quoteChecking ? "checking" : "unchecked")
+    : null;
+  const quoteBlocked = quoteStatus !== null && quoteStatus !== "current";
   const isSuperSport = source === "supersport-causal-csv" || category.startsWith("SUPERSPORT:");
   const submitted = insufficient ? "—" : override?.scoreline ?? engineLine;
   const changed = !insufficient && Boolean(override) && override!.scoreline !== engineLine;
   const submittedOutcome = submitted === "—" ? null : outcomeOf(submitted);
   const badgeLabel = insufficient
     ? unavailable ? "UNAVAILABLE" : "DATA INSUFFICIENT"
-    : isSuperSport
+    : quoteStatus === "stale" ? "STALE"
+      : quoteStatus === "quote_unavailable" ? "QUOTE UNAVAILABLE"
+        : quoteStatus === "checking" ? "CHECKING QUOTE"
+          : quoteStatus === "unchecked" ? "CHECK QUOTE"
+          : isSuperSport
       ? "SUPERSPORT EP"
       : model === "v5"
         ? category === "V5: SAFETY NET" ? "SAFETY NET" : "XG GRID"
@@ -95,13 +113,22 @@ export function CommanderCard({
         : "required causal features, xG, or odds are unavailable";
   const displayReason = insufficient
     ? `${unavailable ? "Data unavailable" : "Data insufficient"} — ${insufficientDetail}`
-    : reviewReason;
+    : quoteStatus === "stale"
+      ? "STALE — live same-book implied-probability drift exceeds 5%; verify before submission."
+      : quoteStatus === "quote_unavailable"
+        ? `QUOTE UNAVAILABLE — ${quote?.reason ?? "live quote missing"}; pick is not ready for submission.`
+        : quoteStatus === "checking"
+          ? "Checking the live same-book quote."
+          : quoteStatus === "unchecked"
+          ? "Check the live same-book quote before submission."
+          : reviewReason;
 
   return (
     <li
       className={`relative overflow-hidden rounded-2xl border ${style.card} animate-[fadeUp_240ms_ease-out_backwards]`}
       style={{ animationDelay: `${Math.min(index, 8) * 40}ms` }}
       data-tier={tier}
+      data-quote-status={quoteStatus ?? undefined}
     >
       <span aria-hidden className={`absolute inset-y-0 left-0 w-1 ${style.rail}`} />
 
@@ -129,7 +156,7 @@ export function CommanderCard({
               {badgeLabel}
             </span>
             <span className={`text-[11px] font-bold tabular-nums ${style.score}`}>
-              {insufficient ? "No pick" : `${pts} pts`}
+              {insufficient ? "No pick" : quoteBlocked ? "0 pts" : `${pts} pts`}
             </span>
             {changed && (
               <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-[0.10em] text-orange-200 ring-1 ring-inset ring-orange-400/40">
@@ -157,6 +184,11 @@ export function CommanderCard({
           {isSuperSport && superSport && "expectedPoints" in superSport && !insufficient && (
             <p className="mt-0.5 font-mono text-[10px] leading-tight text-cyan-200/70">
               EP {superSport.expectedPoints.toFixed(2)} · P(outcome) {(superSport.outcomeProbability * 100).toFixed(1)}% · causal CSV
+            </p>
+          )}
+          {quote && typeof quote.drift === "number" && !insufficient && (
+            <p className={`mt-0.5 font-mono text-[10px] leading-tight ${quote.status === "stale" ? "text-red-300" : "text-emerald-300/80"}`}>
+              Same-book quote drift {(quote.drift * 100).toFixed(1)}% · {quote.selection ?? "1X2"}
             </p>
           )}
 
@@ -187,7 +219,7 @@ export function CommanderCard({
             </p>
           )}
 
-          {displayReason && !changed && (
+          {displayReason && (!changed || quoteBlocked) && (
             <p className={`mt-2 flex items-start gap-1.5 rounded-md px-2 py-1.5 text-[11px] leading-snug ring-1 ring-inset ${insufficient ? "bg-slate-700/20 text-slate-300 ring-white/10" : "bg-orange-500/10 text-orange-200 ring-orange-400/20"}`}>
               <span aria-hidden className="mt-px shrink-0">{insufficient ? "i" : "⚠"}</span>
               <span className="min-w-0">{displayReason}</span>
@@ -200,6 +232,19 @@ export function CommanderCard({
           {insufficient ? (
             <span className="rounded-lg px-2 py-2 text-[10px] font-bold uppercase text-slate-500 ring-1 ring-inset ring-white/10">
               No pick
+            </span>
+          ) : quoteStatus === "unchecked" || quoteStatus === "checking" ? (
+            <button
+              type="button"
+              onClick={onCheckQuote}
+              disabled={quoteChecking}
+              className="rounded-lg px-2.5 py-2 text-[11px] font-bold text-cyan-200 ring-1 ring-inset ring-cyan-400/30 disabled:opacity-50"
+            >
+              {quoteChecking ? "Checking…" : "Check quote"}
+            </button>
+          ) : quoteBlocked ? (
+            <span className="rounded-lg px-2 py-2 text-[10px] font-bold uppercase text-red-200 ring-1 ring-inset ring-red-400/30">
+              {quoteStatus === "stale" ? "STALE" : "Quote unavailable"}
             </span>
           ) : changed ? (
             <button

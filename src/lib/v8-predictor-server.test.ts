@@ -115,6 +115,46 @@ describe("V8 live causal input bridge", () => {
     )).toBe(true);
   });
 
+  it("retains only causal observations and rejects a snapshot cutoff crossing", () => {
+    const cutoff = new Date("2027-01-02T14:50:00.000Z");
+    const input = v8LiveInputFromResolved(
+      fixture(),
+      market,
+      statsResult(),
+      PREDICTION_AT,
+      undefined,
+      cutoff,
+    );
+    expect(input).not.toBeNull();
+    expect(input?.causalObservedAt).toContain(market.observedAt);
+    expect(input?.causalObservedAt.every((timestamp) => Date.parse(timestamp) < cutoff.getTime())).toBe(true);
+
+    const issues: string[] = [];
+    expect(v8LiveInputFromResolved(
+      fixture(),
+      market,
+      statsResult(),
+      PREDICTION_AT,
+      (issue) => issues.push(issue),
+      new Date("2027-01-02T14:45:00.000Z"),
+    )).toBeNull();
+    expect(issues).toContain("invalid_or_post_snapshot_cutoff");
+
+    const lateMarketIssues: string[] = [];
+    expect(v8LiveInputFromResolved(
+      fixture(),
+      { ...market, observedAt: "2027-01-02T14:50:00.000Z" },
+      statsResult(),
+      PREDICTION_AT,
+      (issue) => lateMarketIssues.push(issue),
+      cutoff,
+    )).toBeNull();
+    expect(lateMarketIssues).toContain("market_after_snapshot_cutoff");
+    expect(v8LiveInputFromResolved(
+      fixture(), market, statsResult(), PREDICTION_AT, undefined, new Date("invalid"),
+    )).toBeNull();
+  });
+
   it("fails closed for late, missing, wrong-state, or post-kickoff inputs", () => {
     const late = statsResult();
     const xg = late.lifecycle.team_xG;

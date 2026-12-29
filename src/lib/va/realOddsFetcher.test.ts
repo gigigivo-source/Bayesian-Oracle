@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { RealBookOdds } from "./realOddsFetcher";
+import { resetHostBreakers } from "@/lib/httpClient";
 
 // ─── Database mock ───────────────────────────────────────────────────────────
 // realOddsFetcher talks to `league_odds_cache` through drizzle. The mock is
@@ -103,6 +104,7 @@ let logs: string[] = [];
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  resetHostBreakers();
   dbState.cacheRows.clear();
   dbState.writes.length = 0;
   delete process.env.ODDS_API_KEY;

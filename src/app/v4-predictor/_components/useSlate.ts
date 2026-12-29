@@ -17,6 +17,7 @@ import type {
   SuperSportEpDiagnostics,
   SuperSportFallbackDiagnostic,
 } from "@/lib/supersport-predictor";
+import type { V8SnapshotMetadata } from "@/lib/v8-causal-snapshot/types";
 
 /** One side's recent record, as the engine saw it when it made the pick. */
 export interface SideForm {
@@ -72,8 +73,21 @@ export interface SlateRow {
    * is false — the odds fetch is skipped, so this is genuinely absent rather
    * than merely hidden.
    */
-  market: { home: number; draw: number; away: number } | null;
+  market: {
+    home: number;
+    draw: number;
+    away: number;
+    bookmaker?: string;
+    observedAt?: string;
+    probabilities?: [number, number, number];
+  } | null;
+  /** Stable identity used only by the server-side quote-check endpoint. */
+  fixtureId?: string;
+  kickoffAt?: string;
+  leagueSlug?: string;
 }
+
+export type SlateSnapshot = V8SnapshotMetadata;
 
 interface RawTeam { name?: unknown; logo?: unknown }
 interface RawForm {
@@ -101,7 +115,17 @@ interface RawFixture {
     ensembleWeight?: unknown;
   } | null;
   form?: { home?: RawForm | null; away?: RawForm | null } | null;
-  market?: { home?: unknown; draw?: unknown; away?: unknown } | null;
+  fixtureId?: unknown;
+  kickoffAt?: unknown;
+  leagueSlug?: unknown;
+  market?: {
+    home?: unknown;
+    draw?: unknown;
+    away?: unknown;
+    bookmaker?: unknown;
+    observedAt?: unknown;
+    probabilities?: unknown;
+  } | null;
 }
 
 function sideForm(raw: RawForm | null | undefined): SlateRow["form"] extends null ? never : SideForm | null {
@@ -124,7 +148,42 @@ function team(raw: RawTeam | undefined): string | null {
   return typeof raw?.name === "string" && raw.name ? raw.name : null;
 }
 
+function probabilities(raw: unknown): [number, number, number] | undefined {
+  if (!Array.isArray(raw) || raw.length !== 3 ||
+      !raw.every((value) => typeof value === "number" && Number.isFinite(value))) return undefined;
+  return [raw[0] as number, raw[1] as number, raw[2] as number];
+}
+
 export type SlateModel = "v4" | "v5" | "v6" | "v8";
+
+function snapshotMetadata(raw: unknown): SlateSnapshot | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.id !== "string" || !value.id.trim() ||
+      typeof value.generatedAt !== "string" ||
+      typeof value.earliestKickoffAt !== "string" || typeof value.cutoffAt !== "string" ||
+      typeof value.locked !== "boolean" ||
+      !(typeof value.nextUpdateAt === "string" || value.nextUpdateAt === null)) return null;
+  const generatedMs = Date.parse(value.generatedAt);
+  const earliestMs = Date.parse(value.earliestKickoffAt);
+  const cutoffMs = Date.parse(value.cutoffAt);
+  if (![generatedMs, earliestMs, cutoffMs].every(Number.isFinite) ||
+      generatedMs >= cutoffMs || cutoffMs !== earliestMs - 60 * 60_000) return null;
+  if ((value.locked && value.nextUpdateAt !== null) ||
+      (!value.locked && value.nextUpdateAt === null)) return null;
+  if (value.nextUpdateAt !== null) {
+    const nextMs = Date.parse(value.nextUpdateAt);
+    if (!Number.isFinite(nextMs) || nextMs <= generatedMs || nextMs > cutoffMs) return null;
+  }
+  return {
+    id: value.id,
+    generatedAt: value.generatedAt,
+    earliestKickoffAt: value.earliestKickoffAt,
+    cutoffAt: value.cutoffAt,
+    locked: value.locked,
+    nextUpdateAt: value.nextUpdateAt,
+  };
+}
 
 function v8Diagnostics(raw: RawFixture["v8"]): SlateRow["v8"] {
   if (!raw) return null;
@@ -143,49 +202,13 @@ function v8Diagnostics(raw: RawFixture["v8"]): SlateRow["v8"] {
   };
 }
 
-function superSportDiagnostics(raw: unknown): SlateRow["superSport"] {
-  if (!raw || typeof raw !== "object") return null;
-  const row = raw as Record<string, unknown>;
-  if (typeof row.status === "string") {
-    const reasons = Array.isArray(row.reasons)
-      ? row.reasons.filter((reason): reason is string => typeof reason === "string")
-      : [];
-    if ((row.status === "data_insufficient" || row.status === "unavailable") &&
-        (row.reason === "input_unavailable" || row.reason === "fallback_unavailable" ||
-          row.reason === "prediction_unavailable")) {
-      return {
-        status: row.status,
-        reason: row.reason,
-        reasons,
-        provenance: row.provenance && typeof row.provenance === "object"
-          ? row.provenance as SuperSportFallbackDiagnostic["provenance"]
-          : null,
-      };
-    }
-    return null;
-  }
-  const values = [
-    row.expectedPoints, row.outcomeProbability, row.exactProbability,
-    row.homeMean, row.awayMean,
-  ];
-  if (!values.every((value) => typeof value === "number" && Number.isFinite(value)) ||
-      !row.provenance || typeof row.provenance !== "object") return null;
-  return {
-    expectedPoints: row.expectedPoints as number,
-    outcomeProbability: row.outcomeProbability as number,
-    exactProbability: row.exactProbability as number,
-    homeMean: row.homeMean as number,
-    awayMean: row.awayMean as number,
-    provenance: row.provenance as SuperSportEpDiagnostics["provenance"],
-  };
-}
-
 export function useSlate(
   week: number | null,
   onResolvedWeek?: (week: number) => void,
   model: SlateModel = "v8",
 ) {
   const [rows, setRows] = useState<SlateRow[]>([]);
+  const [snapshot, setSnapshot] = useState<SlateSnapshot | null>(null);
   const [resolvedWeek, setResolvedWeek] = useState<number | null>(week);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -210,6 +233,7 @@ export function useSlate(
           week?: unknown;
           fixtures?: unknown;
           engine?: unknown;
+          snapshot?: unknown;
           error?: unknown;
           message?: unknown;
         } | null;
@@ -224,14 +248,8 @@ export function useSlate(
         if (typeof data.error === "string") {
           throw new Error(typeof data.message === "string" ? data.message : data.error);
         }
-        const validV8Engines = new Set([
-          "v8",
-          "supersport-causal-csv",
-          "v8+supersport-causal-csv",
-        ]);
-        if (model === "v8" &&
-            (typeof data.engine !== "string" || !validV8Engines.has(data.engine))) {
-          // Never relabel a V4/V6/legacy response as a V8 or SuperSport pick.
+        if (model === "v8" && data.engine !== "v8") {
+          // Never relabel a V4/V6/legacy or fallback response as a V8 pick.
           throw new Error("V8 engine unavailable");
         }
 
@@ -242,21 +260,45 @@ export function useSlate(
           onResolvedWeek?.(returnedWeek);
         }
 
+        if (model === "v8" && (!Array.isArray(data.fixtures) || data.fixtures.length === 0)) {
+          throw new Error("V8 fixture slate unavailable");
+        }
         const raw = Array.isArray(data.fixtures) ? (data.fixtures as RawFixture[]) : [];
+        const nextSnapshot = model === "v8" ? snapshotMetadata(data.snapshot) : null;
+        if (model === "v8" && !nextSnapshot) {
+          throw new Error("V8 causal snapshot unavailable");
+        }
+        setSnapshot(nextSnapshot);
         const shaped: SlateRow[] = [];
         for (const fx of raw) {
+          if (model === "v8") {
+            const fallback = fx.source === "supersport-causal-csv" ||
+              (typeof fx.category === "string" && fx.category.startsWith("SUPERSPORT:"));
+            if (fallback) throw new Error("V8 fallback unavailable");
+            if ((fx.source !== undefined && fx.source !== "v8") ||
+                typeof fx.category !== "string" || !fx.category.startsWith("V8:")) {
+              throw new Error("Invalid V8 fixture response");
+            }
+            if (fx.status !== "ready" && fx.status !== "data_insufficient" && fx.status !== "unavailable") {
+              throw new Error("Invalid V8 fixture status");
+            }
+          }
           const home = team(fx.home);
           const away = team(fx.away);
-          if (!home || !away) continue;
-          const source = model === "v8"
-            ? fx.source === "supersport-causal-csv" ||
-              (typeof fx.category === "string" && fx.category.startsWith("SUPERSPORT:"))
-              ? "supersport-causal-csv" as const
-              : "v8" as const
-            : undefined;
-          const status = fx.status === "data_insufficient" || fx.status === "unavailable"
-            ? fx.status
-            : "ready" as const;
+          if (!home || !away) {
+            if (model === "v8") throw new Error("Invalid V8 fixture identity");
+            continue;
+          }
+          const source = model === "v8" ? "v8" as const : undefined;
+          const status = model === "v8"
+            ? fx.status as "ready" | "data_insufficient" | "unavailable"
+            : fx.status === "data_insufficient" || fx.status === "unavailable"
+              ? fx.status
+              : "ready" as const;
+          if (model === "v8" && status === "ready" &&
+              (typeof fx.prediction !== "string" || !/^\d+-\d+$/.test(fx.prediction))) {
+            throw new Error("Invalid V8 prediction");
+          }
           const prediction = status === "data_insufficient"
             ? "DATA INSUFFICIENT"
             : status === "unavailable"
@@ -265,9 +307,7 @@ export function useSlate(
           const category = status !== "ready"
             ? typeof fx.category === "string" && fx.category
               ? fx.category
-              : source === "supersport-causal-csv"
-                ? status === "unavailable" ? "SUPERSPORT: UNAVAILABLE" : "SUPERSPORT: DATA INSUFFICIENT"
-                : "V8: DATA INSUFFICIENT"
+              : "V8: DATA INSUFFICIENT"
             : typeof fx.category === "string" ? fx.category : "LOCK: Unknown";
           const state =
             fx.state === "post" || fx.state === "in" ? fx.state : ("pre" as const);
@@ -298,20 +338,28 @@ export function useSlate(
               ? typeof fx.insufficientReason === "string" ? fx.insufficientReason : "input_unavailable"
               : null,
             v8: status === "ready" && source === "v8" ? v8Diagnostics(fx.v8) : null,
-            superSport: source === "supersport-causal-csv"
-              ? superSportDiagnostics(fx.superSport)
-              : null,
+            superSport: null,
             reviewReason: null,
             form: fx.form
               ? { home: sideForm(fx.form.home), away: sideForm(fx.form.away) }
               : null,
             market:
-              source !== "supersport-causal-csv" && fx.market &&
+              fx.market &&
               typeof fx.market.home === "number" &&
               typeof fx.market.draw === "number" &&
               typeof fx.market.away === "number"
-                ? { home: fx.market.home, draw: fx.market.draw, away: fx.market.away }
+                ? {
+                    home: fx.market.home,
+                    draw: fx.market.draw,
+                    away: fx.market.away,
+                    ...(typeof fx.market.bookmaker === "string" ? { bookmaker: fx.market.bookmaker } : {}),
+                    ...(typeof fx.market.observedAt === "string" ? { observedAt: fx.market.observedAt } : {}),
+                    ...(probabilities(fx.market.probabilities) ? { probabilities: probabilities(fx.market.probabilities)! } : {}),
+                  }
                 : null,
+            fixtureId: typeof fx.fixtureId === "string" ? fx.fixtureId : undefined,
+            kickoffAt: typeof fx.kickoffAt === "string" ? fx.kickoffAt : undefined,
+            leagueSlug: typeof fx.leagueSlug === "string" ? fx.leagueSlug : undefined,
           });
         }
         setRows(shaped);
@@ -319,6 +367,7 @@ export function useSlate(
         if (id !== requestRef.current) return;
         setError(caught instanceof Error ? caught.message : "Could not load fixtures.");
         setRows([]);
+        setSnapshot(null);
       } finally {
         if (id === requestRef.current) setLoading(false);
       }
@@ -338,5 +387,5 @@ export function useSlate(
     };
   }, [week, load]);
 
-  return { rows, resolvedWeek, loading, error, reload: () => load(week) };
+  return { rows, snapshot, resolvedWeek, loading, error, reload: () => load(week) };
 }
