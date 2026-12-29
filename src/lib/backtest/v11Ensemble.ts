@@ -17,6 +17,7 @@ import {
   type V8Pick,
 } from "./v8Ensemble";
 import type { V9ReplayRow } from "./v9Replay";
+import { v8PredictionInputFromReplayRow } from "./v8Replay";
 import {
   V11_FALLBACK_THRESHOLD,
   V11_ENSEMBLE_WEIGHT,
@@ -214,12 +215,7 @@ export function createV11PredictionBundle(
   row: V9ReplayRow,
   baseModel: ConstitutionGuardedModel,
 ): V11PredictionBundle {
-  const input = {
-    homeXg: row.homeXg,
-    awayXg: row.awayXg,
-    features: row.features.values,
-    market: row.market.odds,
-  };
+  const input = v8PredictionInputFromReplayRow(row);
   const reference = predictV8Ensemble(baseModel, input);
   if (!reference) throw new Error(`V8 reference prediction unavailable for ${row.id}.`);
   const v6 = normalizeDistribution(reference.v6.blendedOutcomeProbabilities);
@@ -231,8 +227,8 @@ export function createV11PredictionBundle(
   }
 
   const v6Grid = dixonColesGrid(
-    row.homeXg,
-    row.awayXg,
+    input.homeXg,
+    input.awayXg,
     baseModel.rho,
     baseModel.maxGoals,
   ).cells.map((cell) => ({

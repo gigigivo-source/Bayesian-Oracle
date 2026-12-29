@@ -265,6 +265,8 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
         currentLine={editingRow ? overrides[editingRow.key]?.scoreline ?? editingRow.prediction : ""}
         reason={editingRow?.reviewReason ?? ""}
         form={editingRow?.form ?? null}
+        market={editingRow?.market ?? null}
+        model={model}
         targetPts={editingRow?.targetPts ?? 10}
         onPick={(line) => {
           if (!editingRow) return;

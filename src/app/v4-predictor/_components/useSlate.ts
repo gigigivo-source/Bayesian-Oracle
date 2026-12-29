@@ -18,6 +18,7 @@ import type {
   SuperSportFallbackDiagnostic,
 } from "@/lib/supersport-predictor";
 import type { V8SnapshotMetadata } from "@/lib/v8-causal-snapshot/types";
+import { validV8MarketProvenance } from "@/lib/v8-predictor-provenance";
 
 /** One side's recent record, as the engine saw it when it made the pick. */
 export interface SideForm {
@@ -69,9 +70,10 @@ export interface SlateRow {
   /** Per-side form. Null side = no sample; the UI shows `—` and says why. */
   form: { home: SideForm | null; away: SideForm | null } | null;
   /**
-   * Devigged market prices. Always null while `MARKET_BLEND_CONFIG.enabled`
-   * is false — the odds fetch is skipped, so this is genuinely absent rather
-   * than merely hidden.
+   * Devigged market prices. Legacy V4/V5 rows are null while the informational
+   * `MARKET_BLEND_CONFIG.enabled` overlay is false. V8 uses its independent
+   * named-book adapter, so a valid V8 row has its own timestamped market even
+   * when that legacy flag is false.
    */
   market: {
     home: number;
@@ -252,6 +254,11 @@ export function useSlate(
           // Never relabel a V4/V6/legacy or fallback response as a V8 pick.
           throw new Error("V8 engine unavailable");
         }
+        if (model !== "v8" && data.engine !== undefined && data.engine !== model) {
+          // Legacy routes historically omit `engine`; when it is present it is
+          // still an identity check, not permission to relabel another model.
+          throw new Error(`Invalid ${model.toUpperCase()} engine response`);
+        }
 
         const returnedWeek =
           typeof data.week === "number" && Number.isInteger(data.week) ? data.week : null;
@@ -290,25 +297,35 @@ export function useSlate(
             continue;
           }
           const source = model === "v8" ? "v8" as const : undefined;
-          const status = model === "v8"
+          const reportedStatus: "ready" | "data_insufficient" | "unavailable" = model === "v8"
             ? fx.status as "ready" | "data_insufficient" | "unavailable"
             : fx.status === "data_insufficient" || fx.status === "unavailable"
               ? fx.status
               : "ready" as const;
-          if (model === "v8" && status === "ready" &&
-              (typeof fx.prediction !== "string" || !/^\d+-\d+$/.test(fx.prediction))) {
-            throw new Error("Invalid V8 prediction");
-          }
+          const v8MarketValid = model !== "v8" || validV8MarketProvenance(fx.market);
+          const invalidPrediction = reportedStatus === "ready" &&
+            (typeof fx.prediction !== "string" || !/^\d+-\d+$/.test(fx.prediction));
+          const provenanceFailure = model === "v8" && reportedStatus === "ready" &&
+            (!v8MarketValid || invalidPrediction);
+          // The server validates the ten-observation causal audit before it can
+          // publish a ready row. At this browser boundary, never display a scoreline
+          // if that server contract is visibly broken (notably a missing market).
+          // Legacy routes omit status, so an absent/malformed pick is insufficient
+          // too; their valid form evidence does not manufacture a prediction.
+          const status: "ready" | "data_insufficient" | "unavailable" =
+            invalidPrediction || provenanceFailure ? "data_insufficient" : reportedStatus;
           const prediction = status === "data_insufficient"
             ? "DATA INSUFFICIENT"
             : status === "unavailable"
               ? "UNAVAILABLE"
               : typeof fx.prediction === "string" ? fx.prediction : "—";
-          const category = status !== "ready"
-            ? typeof fx.category === "string" && fx.category
-              ? fx.category
-              : "V8: DATA INSUFFICIENT"
-            : typeof fx.category === "string" ? fx.category : "LOCK: Unknown";
+          const category = provenanceFailure
+            ? "V8: DATA INSUFFICIENT"
+            : status !== "ready"
+              ? typeof fx.category === "string" && fx.category
+                ? fx.category
+                : model === "v8" ? "V8: DATA INSUFFICIENT" : "LOCK: Unknown"
+              : typeof fx.category === "string" ? fx.category : "LOCK: Unknown";
           const state =
             fx.state === "post" || fx.state === "in" ? fx.state : ("pre" as const);
           const actual = Array.isArray(fx.actual) && fx.actual.length === 2
@@ -335,7 +352,11 @@ export function useSlate(
                 : exactTarget ? 20 : 10,
             status,
             insufficientReason: status !== "ready"
-              ? typeof fx.insufficientReason === "string" ? fx.insufficientReason : "input_unavailable"
+              ? provenanceFailure
+                ? v8MarketValid ? "prediction_unavailable" : "market_unavailable"
+                : invalidPrediction
+                  ? "prediction_unavailable"
+                  : typeof fx.insufficientReason === "string" ? fx.insufficientReason : "input_unavailable"
               : null,
             v8: status === "ready" && source === "v8" ? v8Diagnostics(fx.v8) : null,
             superSport: null,
@@ -344,10 +365,11 @@ export function useSlate(
               ? { home: sideForm(fx.form.home), away: sideForm(fx.form.away) }
               : null,
             market:
+              status === "ready" &&
               fx.market &&
-              typeof fx.market.home === "number" &&
-              typeof fx.market.draw === "number" &&
-              typeof fx.market.away === "number"
+              typeof fx.market.home === "number" && Number.isFinite(fx.market.home) &&
+              typeof fx.market.draw === "number" && Number.isFinite(fx.market.draw) &&
+              typeof fx.market.away === "number" && Number.isFinite(fx.market.away)
                 ? {
                     home: fx.market.home,
                     draw: fx.market.draw,

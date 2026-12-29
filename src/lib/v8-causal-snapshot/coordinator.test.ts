@@ -36,6 +36,13 @@ function market(home = 2): V6LiveMarket {
   };
 }
 
+function causalTimes(marketObservedAt: string): string[] {
+  return [
+    marketObservedAt,
+    ...Array.from({ length: 10 }, (_, index) => `2027-10-24T12:${String(50 + index).padStart(2, "0")}:00.000Z`),
+  ];
+}
+
 function draft(home = 2, prediction = "2-1"): V8SnapshotDraft {
   const snapshotMarket = market(home);
   const row: V8SnapshotRow = {
@@ -63,7 +70,7 @@ function draft(home = 2, prediction = "2-1"): V8SnapshotDraft {
   };
   return {
     rows: [row],
-    causalObservedAt: { "fixture-1": [snapshotMarket.observedAt] },
+    causalObservedAt: { "fixture-1": causalTimes(snapshotMarket.observedAt) },
     settlement: {
       fixtures: [{ home: "Arsenal", away: "Chelsea", kickoffAt: KICKOFF, state: "pre" }],
       predictions: [{ Match: "Arsenal vs Chelsea", Category: row.category, Prediction: prediction, Target_Pts: 20 }],
@@ -162,6 +169,19 @@ describe("coordinateV8Snapshot", () => {
     await store.insert({ key: first.record.key, payload: corrupted });
     now = new Date(first.record.payload.cutoffAt);
     const generate = vi.fn(async () => draft());
+    const result = await coordinateV8Snapshot(input(store, () => now, generate));
+    expect(result).toMatchObject({ status: "unavailable" });
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("does not serve a stored ready row with an incomplete causal audit after the cutoff", async () => {
+    const first = await run(input(store, () => now, async () => draft()));
+    const corrupted = structuredClone(first.record.payload);
+    corrupted.causalObservedAt["fixture-1"] = [corrupted.rows[0]!.market!.observedAt];
+    await store.insert({ key: first.record.key, payload: corrupted });
+    now = new Date(first.record.payload.cutoffAt);
+    const generate = vi.fn(async () => draft());
+
     const result = await coordinateV8Snapshot(input(store, () => now, generate));
     expect(result).toMatchObject({ status: "unavailable" });
     expect(generate).not.toHaveBeenCalled();

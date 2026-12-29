@@ -17,6 +17,7 @@ import {
 } from "./v5Replay";
 import {
   scoreV8Rows,
+  v8PredictionInputFromReplayRow,
   type V8ArmSummary,
   type V8ReplayRow,
 } from "./v8Replay";
@@ -159,12 +160,7 @@ export function scoreV9Rows(
   const v8Scored = scoreV8Rows(rows, model);
   return v8Scored.map((scored) => {
     const row = scored.row;
-    const v9 = predictV9Ensemble(model, {
-      homeXg: row.homeXg,
-      awayXg: row.awayXg,
-      features: row.features.values,
-      market: row.market.odds,
-    }, v6Weight);
+    const v9 = predictV9Ensemble(model, v8PredictionInputFromReplayRow(row), v6Weight);
     if (!v9) throw new Error(`V9 prediction unavailable for ${row.id} at V6 weight ${v6Weight}.`);
     const v9Prediction: Prediction = {
       Match: `${row.home} vs ${row.away}`,

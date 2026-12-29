@@ -21,6 +21,7 @@ import {
   type V6MarketDiagnostics,
 } from "./v6-predictor-server";
 import { isRealBookmakerName, type MarketBookSkip } from "./market-odds";
+import { validV8MarketProvenance } from "./v8-predictor-provenance";
 
 export interface V8LiveInput extends V8PredictionInput {
   market: V6LiveMarket;
@@ -116,13 +117,16 @@ export function v8LiveInputFromResolved(
   };
   const predictionMs = predictionAt.getTime();
   const kickoffMs = Date.parse(fixture.date);
-  const observedMs = Date.parse(market?.observedAt ?? "");
+  const observedMs = typeof market?.observedAt === "string"
+    ? Date.parse(market.observedAt)
+    : Number.NaN;
   const snapshotCutoffMs = snapshotCutoffAt?.getTime() ?? Number.NaN;
   if (snapshotCutoffAt && (!Number.isFinite(snapshotCutoffMs) || predictionMs >= snapshotCutoffMs)) {
     return reject("invalid_or_post_snapshot_cutoff");
   }
   if (!market) return reject("missing_market");
   if (!isRealBookmakerName(market.bookmaker)) return reject("non_bookmaker_market");
+  if (!validV8MarketProvenance(market)) return reject("invalid_market_provenance");
   if (!stats) return reject("missing_stats");
   if (fixture.state !== "pre") return reject("fixture_not_pre");
   if (!Number.isFinite(predictionMs) || !Number.isFinite(kickoffMs) || predictionMs >= kickoffMs) {

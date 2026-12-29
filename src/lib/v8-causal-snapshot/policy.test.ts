@@ -37,6 +37,13 @@ function market(home = 2, draw = 3.5, away = 4, observedAt = "2027-10-24T13:00:0
   };
 }
 
+function causalTimes(marketObservedAt: string): string[] {
+  return [
+    marketObservedAt,
+    ...Array.from({ length: 10 }, (_, index) => `2027-10-24T12:${String(50 + index).padStart(2, "0")}:00.000Z`),
+  ];
+}
+
 function row(): V8SnapshotRow {
   return {
     fixtureId: "fixture-1",
@@ -67,7 +74,7 @@ function draft(): V8SnapshotDraft {
   const value = row();
   return {
     rows: [value],
-    causalObservedAt: { "fixture-1": [value.market!.observedAt] },
+    causalObservedAt: { "fixture-1": causalTimes(value.market!.observedAt) },
     settlement: {
       fixtures: [{ home: "Arsenal", away: "Chelsea", kickoffAt: KICKOFF, state: "pre" }],
       predictions: [{ Match: "Arsenal vs Chelsea", Category: value.category, Prediction: "2-1", Target_Pts: 20 }],
@@ -143,6 +150,25 @@ describe("snapshot validation", () => {
     const value = draft();
     value.causalObservedAt = {};
     expect(validateSnapshotDraft(value, TIMING, GENERATED)).toBe("missing_causal_observations");
+  });
+
+  it("rejects a market-only audit instead of treating the quote as causal features", () => {
+    const value = draft();
+    value.causalObservedAt = { "fixture-1": [value.rows[0]!.market!.observedAt] };
+    expect(validateSnapshotDraft(value, TIMING, GENERATED)).toBe("incomplete_causal_observations");
+  });
+
+  it("accepts only the legacy duplicate market receipt in stored snapshots", () => {
+    const value = draft();
+    const observedAt = value.rows[0]!.market!.observedAt;
+    value.causalObservedAt["fixture-1"] = [...causalTimes(observedAt), observedAt];
+    expect(validateSnapshotDraft(value, TIMING, GENERATED)).toBeNull();
+
+    value.causalObservedAt["fixture-1"] = [
+      ...causalTimes(observedAt),
+      "2027-10-24T12:59:00.000Z",
+    ];
+    expect(validateSnapshotDraft(value, TIMING, GENERATED)).toBe("incomplete_causal_observations");
   });
 
   it("rejects malformed or duplicate fixture identities", () => {

@@ -229,4 +229,99 @@ describe("V4 prediction persistence API", () => {
       else process.env.DATABASE_URL = originalDatabaseUrl;
     }
   });
+
+  it("rejects prediction identity and model-category mismatches at both persistence boundaries", async () => {
+    const originalDatabaseUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = "postgresql://offline-test";
+    const prediction = {
+      Match: "Arsenal vs Chelsea",
+      Category: "V8: NO-CHEAT ENSEMBLE",
+      Prediction: "2-1",
+      Target_Pts: 20,
+    };
+    const input: AutoSyncInput = {
+      week: 1,
+      model: "v8",
+      fixtures: [{
+        home: "Arsenal",
+        away: "Chelsea",
+        kickoffAt: "2026-02-01T15:00:00Z",
+        state: "pre",
+      }],
+      predictions: [prediction],
+      actuals: [null],
+      now: new Date("2026-01-01T00:00:00Z"),
+    };
+    const reset = () => {
+      queryState.rows = [];
+      queryState.inserted = [];
+      queryState.updated = [];
+    };
+    try {
+      reset();
+      expect(await syncAutoRoutePredictions({
+        ...input,
+        predictions: [{ ...prediction, Match: "Liverpool vs Everton" }],
+      })).toMatchObject({ status: "error", reason: "invalid_auto_route_payload" });
+      expect(queryState.inserted).toHaveLength(0);
+
+      reset();
+      expect(await syncAutoRoutePredictions({
+        ...input,
+        predictions: [{ ...prediction, Category: "GLOBAL EV" }],
+      })).toMatchObject({ status: "error", reason: "invalid_auto_route_payload" });
+      expect(queryState.inserted).toHaveLength(0);
+
+      reset();
+      expect(await syncAutoRoutePredictions(input)).toMatchObject({ status: "persisted" });
+      queryState.rows[0]!.predictions = [{ ...prediction, Match: "Liverpool vs Everton" }];
+      expect(await settleAutoRouteResults({
+        week: 1,
+        model: "v8",
+        fixtures: [{ ...input.fixtures[0], state: "post" }],
+        actuals: [[2, 1]],
+        now: input.now,
+      })).toMatchObject({ status: "skipped", reason: "invalid_saved_snapshot" });
+      expect(queryState.updated).toHaveLength(0);
+    } finally {
+      if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = originalDatabaseUrl;
+    }
+  });
+
+  it("keeps provider results aligned when a post-match slate is reordered", async () => {
+    const originalDatabaseUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = "postgresql://offline-test";
+    const input: AutoSyncInput = {
+      week: 1,
+      model: "v8",
+      fixtures: [
+        { home: "Arsenal", away: "Chelsea", kickoffAt: "2026-02-01T15:00:00Z", state: "pre" },
+        { home: "Liverpool", away: "Everton", kickoffAt: "2026-02-02T15:00:00Z", state: "pre" },
+      ],
+      predictions: [
+        { Match: "Arsenal vs Chelsea", Category: "V8: NO-CHEAT ENSEMBLE", Prediction: "2-1", Target_Pts: 20 },
+        { Match: "Liverpool vs Everton", Category: "V8: NO-CHEAT ENSEMBLE", Prediction: "0-2", Target_Pts: 20 },
+      ],
+      actuals: [null, null],
+      now: new Date("2026-01-01T00:00:00Z"),
+    };
+    try {
+      expect(await syncAutoRoutePredictions(input)).toMatchObject({ status: "persisted" });
+      expect(await settleAutoRouteResults({
+        week: 1,
+        model: "v8",
+        fixtures: [
+          { ...input.fixtures[1], state: "post" },
+          { ...input.fixtures[0], state: "post" },
+        ],
+        actuals: [[0, 2], [2, 1]],
+        now: input.now,
+      })).toMatchObject({ status: "settled", totalScore: 40 });
+      expect(queryState.rows[0]?.actuals).toEqual([[2, 1], [0, 2]]);
+    } finally {
+      if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = originalDatabaseUrl;
+    }
+  });
 });

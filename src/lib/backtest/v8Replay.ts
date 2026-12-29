@@ -20,6 +20,7 @@ import {
   predictV8Ensemble,
   V8_CATEGORY,
   type V8Pick,
+  type V8PredictionInput,
 } from "./v8Ensemble";
 
 export type V8Split = "non_epl_train" | "non_epl_validation" | "fresh_epl_holdout";
@@ -177,18 +178,72 @@ export function compareV8Rows(scored: readonly V8ScoredRow[]): V8PairedReport {
   };
 }
 
+function sameArchivedMarket(
+  left: ArchivedDecisionMarket,
+  right: ArchivedDecisionMarket,
+): boolean {
+  if (!left || !right || !left.odds || !right.odds ||
+      !Array.isArray(left.probabilities) || !Array.isArray(right.probabilities) ||
+      left.probabilities.length !== 3 || right.probabilities.length !== 3) return false;
+  return left.fixtureId === right.fixtureId &&
+    left.bookmaker === right.bookmaker &&
+    left.observedAt === right.observedAt &&
+    left.timestampBasis === right.timestampBasis &&
+    left.source === right.source && left.sourceColumn === right.sourceColumn &&
+    left.overround === right.overround &&
+    left.odds.home === right.odds.home && left.odds.draw === right.odds.draw &&
+    left.odds.away === right.odds.away &&
+    left.probabilities.every((probability, index) => probability === right.probabilities[index]);
+}
+
+/**
+ * Build one canonical V8 input from a prepared replay row. `V8ReplayRow` retains
+ * convenient row-level copies for reporting, but those copies must not become a
+ * second, unchecked source of xG or market evidence. Archive preparation puts
+ * all three fields on the same `ConstitutionFeatureSet`; fail closed if a caller
+ * later changes only one of them.
+ */
+export function v8PredictionInputFromReplayRow(row: V8ReplayRow): V8PredictionInput {
+  const features = row?.features;
+  const market = row?.market;
+  const featureMarket = features?.market;
+  if (!features || !market || !featureMarket ||
+      row.id !== market.fixtureId || row.id !== featureMarket.fixtureId ||
+      row.homeXg !== features.homeXg || row.awayXg !== features.awayXg ||
+      !Number.isFinite(features.homeXg) || features.homeXg < 0 ||
+      !Number.isFinite(features.awayXg) || features.awayXg < 0 ||
+      !Array.isArray(features.values) || features.values.length !== 13 ||
+      !features.values.every((value) => Number.isFinite(value)) ||
+      !Array.isArray(features.observationAudit) || !sameArchivedMarket(market, featureMarket)) {
+    throw new Error(`V8 replay input mismatch for ${row?.id ?? "unknown"}.`);
+  }
+  const predictionMs = Date.parse(row.predictionAt);
+  const kickoffMs = Date.parse(row.kickoffAt);
+  const marketMs = Date.parse(featureMarket.observedAt);
+  const observationsAreCausal = features.observationAudit.every((observation) => {
+    const observedMs = Date.parse(observation.timestamp);
+    return Number.isFinite(observedMs) && observedMs <= predictionMs && observedMs < kickoffMs;
+  });
+  if (!Number.isFinite(predictionMs) || !Number.isFinite(kickoffMs) ||
+      !Number.isFinite(marketMs) || predictionMs >= kickoffMs ||
+      marketMs > predictionMs || marketMs >= kickoffMs || !observationsAreCausal) {
+    throw new Error(`V8 replay input mismatch for ${row.id}.`);
+  }
+  return {
+    homeXg: features.homeXg,
+    awayXg: features.awayXg,
+    features: features.values,
+    market: featureMarket.odds,
+  };
+}
+
 /** Score a prepared set with one already-fitted non-EPL model. */
 export function scoreV8Rows(
   rows: readonly V8ReplayRow[],
   model: ConstitutionGuardedModel,
 ): V8ScoredRow[] {
   return rows.map((row) => {
-    const v8 = predictV8Ensemble(model, {
-      homeXg: row.homeXg,
-      awayXg: row.awayXg,
-      features: row.features.values,
-      market: row.market.odds,
-    });
+    const v8 = predictV8Ensemble(model, v8PredictionInputFromReplayRow(row));
     if (!v8) throw new Error(`V8 prediction unavailable for ${row.id}.`);
     const v6 = v8.v6;
     const v6Prediction: Prediction = {

@@ -74,4 +74,15 @@ describe("V8 paired replay", () => {
     expect(second.v8.expectedPoints).toBe(first.v8.expectedPoints);
     expect(second.v6.scoreline).toBe(first.v6.scoreline);
   });
+
+  it("rejects row-level xG or market values that diverge from the causal feature set", () => {
+    const model = fitConstitutionGuardedModel(syntheticRows(), { ridgeLambda: 10 });
+    const row = replayRow("same", [2, 0]);
+    const otherMarket = {
+      ...row.market,
+      odds: { home: 3, draw: 4, away: 5 },
+    };
+    expect(() => scoreV8Rows([{ ...row, homeXg: 2.5 }], model)).toThrow(/input mismatch/i);
+    expect(() => scoreV8Rows([{ ...row, market: otherMarket }], model)).toThrow(/input mismatch/i);
+  });
 });

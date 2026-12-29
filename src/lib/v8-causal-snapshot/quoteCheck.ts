@@ -2,7 +2,7 @@ import {
   fetchLeagueRealOdds,
   type RealBookOdds,
 } from "@/lib/va/realOddsFetcher";
-import { evaluateQuoteCheck, V8_QUOTE_CACHE_TTL_MS } from "./policy";
+import { evaluateQuoteCheck, validateSnapshotPayload, V8_QUOTE_CACHE_TTL_MS } from "./policy";
 import { getV8SnapshotStore } from "./store";
 import type { V8QuoteCheck, V8SnapshotRow } from "./types";
 
@@ -86,6 +86,11 @@ export async function checkV8SnapshotQuotes(
   const store = getV8SnapshotStore();
   const record = await store.loadById(snapshotId);
   if (!record) return { status: "not_found", snapshotId };
+  // A quote check is another read path for immutable data. Revalidate the
+  // stored payload so an old market-only audit cannot unlock a current quote.
+  if (validateSnapshotPayload(record.payload) !== null) {
+    return { status: "not_found", snapshotId };
+  }
   const byId = new Map(record.payload.rows.map((row) => [row.fixtureId, row]));
   const requested = fixtureIds.map((id) => byId.get(id));
   const groups = new Map<string, V8SnapshotRow[]>();
