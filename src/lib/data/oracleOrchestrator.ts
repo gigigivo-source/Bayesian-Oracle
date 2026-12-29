@@ -18,9 +18,9 @@ import {
   type EligibleSourceFailureReason,
 } from "./oracleContract";
 
-export const MAX_SOURCE_TIMEOUT_MS = 3_000;
+export const MAX_SOURCE_TIMEOUT_MS = 30_000;
 /** Aggregate budget for bounded multi-request pre-match history providers. */
-export const MAX_HISTORY_SOURCE_TIMEOUT_MS = 10_000;
+export const MAX_HISTORY_SOURCE_TIMEOUT_MS = 30_000;
 export const CIRCUIT_BREAKER_FAILURE_THRESHOLD = 2;
 
 export type SourceSpeedTier = "fast" | "standard" | "slow";
@@ -45,10 +45,10 @@ export type MockSourceAdapterResponse =
 
 /**
  * Interface only: Phase 2 callers/tests inject mocks. Concrete providers are
- * implemented in oracleSourceAdapters.ts. Standard adapters have a 3000 ms
- * aggregate ceiling; the explicit `history` class allows bounded multi-request
- * history adapters up to 10 seconds. Each external HTTP request remains capped
- * at 3000 ms in the source context.
+ * implemented in oracleSourceAdapters.ts. Standard adapters have a 30-second
+ * aggregate ceiling; the explicit `history` class uses the same ceiling for
+ * bounded multi-request history adapters. Each external HTTP request remains
+ * capped at 30 seconds in the source context.
  */
 export interface MockSourceAdapter {
   source_name: string;

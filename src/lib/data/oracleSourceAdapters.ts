@@ -58,7 +58,7 @@ export interface OracleSourceAdapterFactoryOptions {
   on_payload?: (event: OracleSourcePayloadEvent) => void;
   /** Injectable clock for deterministic provenance in tests. */
   now?: () => number;
-  /** Aggregate budget; standard adapters cap at 3000 ms, pre-match StrikerAPI/PitchAPI history at 10000 ms. */
+  /** Aggregate budget; standard and pre-match history adapters cap at 30000 ms. */
   timeout_ms?: Partial<Record<OracleProviderSourceName, number>>;
 }
 
@@ -72,7 +72,7 @@ interface ProviderRegistration {
 /**
  * The registry's default order remains the compatibility merge priority.
  * Batches of four keep a fixture's outbound fan-out bounded; the orchestrator
- * still applies its 3-second cap to every adapter and source HTTP call.
+ * still applies its 30-second cap to every adapter and source HTTP call.
  */
 const DEFAULT_PROVIDER_PROFILE: Partial<Record<OracleProviderSourceName, {
   speed_tier: SourceSpeedTier;

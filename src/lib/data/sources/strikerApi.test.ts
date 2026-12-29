@@ -79,7 +79,7 @@ function makeContext(
       return http(url, options);
     },
     env: (name) => name === "STRIKER_API_KEY" ? apiKey : "",
-    timeoutMs: 3_000,
+    timeoutMs: 30_000,
     now: () => Date.parse("2026-08-21T20:15:00Z"),
     log: vi.fn(),
     ...extra,
@@ -149,7 +149,7 @@ describe("StrikerAPI native match-stat handler", () => {
     expect(calls[0].options).toMatchObject({
       method: "POST",
       headers: { "Content-Type": "application/json", "x-api-key": "test-key" },
-      timeoutMs: 3_000,
+      timeoutMs: 30_000,
     });
     expect(JSON.parse(String(calls[0].options?.body))).toEqual({
       league: "soccer",
@@ -160,7 +160,7 @@ describe("StrikerAPI native match-stat handler", () => {
       game_id: "provider-42",
       league: "soccer",
     });
-    expect(calls.every(({ options }) => (options?.timeoutMs ?? 4_000) <= 3_000)).toBe(true);
+    expect(calls.every(({ options }) => (options?.timeoutMs ?? 4_000) <= 30_000)).toBe(true);
     expect(context.log).toHaveBeenCalledWith(
       `[StrikerAPI] First successful API response (list_games) raw JSON: ${JSON.stringify(GAMES)}`,
     );
@@ -347,7 +347,7 @@ describe("StrikerAPI native match-stat handler", () => {
         ],
       } });
     }, {
-      timeoutMs: 10_000,
+      timeoutMs: 30_000,
       reportMeasurementBasis: reports.basis,
       reportFieldSampleSizes: reports.samples,
       reportFailure: reports.failure,
@@ -381,7 +381,7 @@ describe("StrikerAPI native match-stat handler", () => {
     expect(boxscoreRequests.every(({ options }) =>
       (JSON.parse(String(options?.body)) as { league: string }).league === "soccer",
     )).toBe(true);
-    expect(calls.every(({ options }) => (options?.timeoutMs ?? 4_000) <= 3_000)).toBe(true);
+    expect(calls.every(({ options }) => (options?.timeoutMs ?? 4_000) <= 30_000)).toBe(true);
   });
 
   it("does not make a request for missing keys, pre-match fixtures, invalid dates, or unmapped leagues", async () => {

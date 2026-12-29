@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 MAX_RESPONSE_BYTES = 1_000_000
-REQUEST_TIMEOUT_SECONDS = 2.5
+REQUEST_TIMEOUT_SECONDS = 30
 
 METRIC_FIELDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "team_xG": ("goals", ("team_xG", "team_xg", "xg", "expected_goals", "expectedGoals")),

@@ -364,10 +364,10 @@ describe("host circuit breaker", () => {
     expect(hostBreakerSnapshot().length).toBeGreaterThan(0);
   });
 
-  it("caps environment and per-call timeout overrides at 3 seconds", async () => {
-    process.env.HTTP_HARD_TIMEOUT_MS = "9000";
-    process.env.HTTP_TIMEOUT_MS = "9000";
-    process.env.HTTP_TOTAL_TIMEOUT_MS = "9000";
+  it("caps environment and per-call timeout overrides at 30 seconds", async () => {
+    process.env.HTTP_HARD_TIMEOUT_MS = "60000";
+    process.env.HTTP_TIMEOUT_MS = "60000";
+    process.env.HTTP_TOTAL_TIMEOUT_MS = "60000";
     vi.useFakeTimers();
     const { resilientJson, hostBreakerSnapshot } = await loadClient();
     const requestState: { signal?: AbortSignal } = {};
@@ -382,13 +382,13 @@ describe("host circuit breaker", () => {
     );
 
     const request = resilientJson("https://capped.example/slow", {
-      timeoutMs: 9_000,
-      totalTimeoutMs: 9_000,
+      timeoutMs: 60_000,
+      totalTimeoutMs: 60_000,
       retries: 0,
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(requestState.signal).toBeDefined();
-    await vi.advanceTimersByTimeAsync(2_999);
+    await vi.advanceTimersByTimeAsync(29_999);
     expect(requestState.signal?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     await expect(request).resolves.toBeNull();

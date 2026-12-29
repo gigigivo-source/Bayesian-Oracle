@@ -71,7 +71,7 @@ const ODDS_API_BASE = (() => {
   const raw = (process.env.ODDS_API_BASE ?? "https://api.the-odds-api.com/v4").trim();
   return raw.replace(/\/+$/, "");
 })();
-const TIMEOUT_MS = 8000;
+const TIMEOUT_MS = 30_000;
 /** Default cache TTL — one league is fetched at most once per 24 hours. */
 export const ODDS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Shortened TTL for a league whose next unpriced kickoff is inside 24 hours. */
@@ -290,7 +290,7 @@ interface OddsFetchOutcome {
   rows: RealBookOdds[] | null;
 }
 
-/** GET with an 8s timeout. Never throws — returns null on any transport error. */
+/** GET with a 30-second timeout. Never throws — returns null on any transport error. */
 async function oddsGet(path: string): Promise<OddsFetchOutcome | null> {
   const url = `${ODDS_API_BASE}${path}`;
   const controller = new AbortController();

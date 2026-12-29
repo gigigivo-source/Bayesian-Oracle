@@ -50,7 +50,7 @@ function contextFor(data: unknown): SourceContext {
   return {
     http: vi.fn(async () => ({ status: "ok" as const, data, httpStatus: 200 })),
     env: () => "",
-    timeoutMs: 3000,
+    timeoutMs: 30_000,
     now: Date.now,
     log: vi.fn(),
   };
@@ -134,7 +134,7 @@ describe("ESPN canonical stats source", () => {
 
     expect(context.http).toHaveBeenCalledWith(
       "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/summary?event=401879288",
-      { timeoutMs: 3000 },
+      { timeoutMs: 30_000 },
     );
     expect(payload?.home.goals).toBe(0);
   });

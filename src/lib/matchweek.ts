@@ -34,6 +34,8 @@
 
 import { seasonCodes } from "@/lib/data/historical";
 
+const GITHUB_REQUEST_TIMEOUT_MS = 30_000;
+
 /**
  * Last-resort week when every fixture source is unreachable AND the results
  * CSV cannot be read either.
@@ -61,7 +63,7 @@ export async function lastCompletedRound(now = new Date()): Promise<number | nul
           Accept: "application/vnd.github.raw+json",
           "User-Agent": "Mozilla/5.0 (compatible; GigiGivo/1.0)",
         },
-        signal: AbortSignal.timeout(12_000),
+        signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
       },
     );
     if (!response.ok) return null;
@@ -112,7 +114,7 @@ export async function loadSeasonSchedule(): Promise<ScheduleRow[] | null> {
           Accept: "application/vnd.github.raw+json",
           "User-Agent": "Mozilla/5.0 (compatible; GigiGivo/1.0)",
         },
-        signal: AbortSignal.timeout(12_000),
+        signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
       },
     );
     if (!response.ok) return null;

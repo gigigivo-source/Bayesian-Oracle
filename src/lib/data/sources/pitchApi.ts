@@ -33,7 +33,7 @@ import type {
 } from "../types";
 
 const BASE = "https://api.pitchapi.dev/v1";
-const MAX_REQUEST_TIMEOUT_MS = 3_000;
+const MAX_REQUEST_TIMEOUT_MS = 30_000;
 const HISTORICAL_STATS_CONCURRENCY = 4;
 const LEAGUE_MATCH_CACHE_TTL_MS = 10 * 60_000;
 const MATCH_STATS_CACHE_TTL_MS = 6 * 60 * 60_000;

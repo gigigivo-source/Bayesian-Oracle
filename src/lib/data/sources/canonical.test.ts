@@ -265,6 +265,7 @@ describe("canonical multi-feed source handlers", () => {
     });
     const adapter = adapters.find(({ source_name }) => source_name === "fotmob-live-api");
     expect(adapter?.supports).toEqual(["team_xG", "team_xGA"]);
+    expect(adapter?.timeout_ms).toBe(30_000);
     expect(adapters.some(({ source_name }) => source_name === "fotmob-live-api")).toBe(true);
 
     const response = await adapter!.fetch({

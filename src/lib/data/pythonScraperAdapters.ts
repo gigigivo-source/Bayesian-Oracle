@@ -67,7 +67,7 @@ export interface PythonSubprocessRunnerOptions {
 
 const MAX_STDOUT_BYTES = 1_000_000;
 const MAX_STDERR_BYTES = 8_000;
-const DEFAULT_PROCESS_TIMEOUT_MS = MAX_SOURCE_TIMEOUT_MS - 200;
+const DEFAULT_PROCESS_TIMEOUT_MS = MAX_SOURCE_TIMEOUT_MS;
 const PYTHON_METRICS = [
   "team_xG",
   "team_xGA",

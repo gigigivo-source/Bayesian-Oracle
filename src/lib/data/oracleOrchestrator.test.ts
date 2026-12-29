@@ -254,7 +254,7 @@ describe("Universal Ask orchestration", () => {
     expect(initialIndex).toBeLessThan(secondWaveIndex);
   });
 
-  it("enforces the 3000 ms source ceiling and aborts the timed-out mock", async () => {
+  it("enforces the 30000 ms source ceiling and aborts the timed-out mock", async () => {
     vi.useFakeTimers();
     let observedSignal: AbortSignal | undefined;
     let completionSettled = false;
@@ -262,7 +262,7 @@ describe("Universal Ask orchestration", () => {
     const source = mockSource({
       source_name: "SlowMock",
       supports: ["team_xG"],
-      timeout_ms: 20_000,
+      timeout_ms: 40_000,
       fetch: async (_request, context) => {
         observedSignal = context.signal;
         return neverCompletes;
@@ -272,12 +272,12 @@ describe("Universal Ask orchestration", () => {
     const handle = orchestrator.ask({
       fixture: FIXTURE,
       requested_fields: ["team_xG"],
-    }, [source], { global_deadline_ms: 6_000 });
+    }, [source], { global_deadline_ms: 60_000 });
     void handle.completion.then(() => {
       completionSettled = true;
     });
 
-    expect(MAX_SOURCE_TIMEOUT_MS).toBe(3_000);
+    expect(MAX_SOURCE_TIMEOUT_MS).toBe(30_000);
     await vi.advanceTimersByTimeAsync(MAX_SOURCE_TIMEOUT_MS - 1);
     expect(completionSettled).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
@@ -289,7 +289,7 @@ describe("Universal Ask orchestration", () => {
     expect(failureReasonOf(result, "team_xG")).toContain("timeout");
   });
 
-  it("allows the explicit history timeout class beyond 3000 ms without lifting the standard ceiling", async () => {
+  it("allows the explicit history timeout class up to the shared 30000 ms ceiling", async () => {
     vi.useFakeTimers();
     let observedSignal: AbortSignal | undefined;
     let markStarted: (() => void) | undefined;
@@ -313,11 +313,10 @@ describe("Universal Ask orchestration", () => {
     }, [source], { global_deadline_ms: 100 });
 
     await started;
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(MAX_SOURCE_TIMEOUT_MS - 1);
     await handle.initial;
-    await vi.advanceTimersByTimeAsync(MAX_SOURCE_TIMEOUT_MS);
 
-    expect(MAX_HISTORY_SOURCE_TIMEOUT_MS).toBe(10_000);
+    expect(MAX_HISTORY_SOURCE_TIMEOUT_MS).toBe(30_000);
     expect(observedSignal?.aborted).toBe(false);
     resolveFetch?.(observationsFor({ fixture: FIXTURE, fields: ["team_xG"] }, "HistoryBudget"));
     const result = await handle.completion;

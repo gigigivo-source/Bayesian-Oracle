@@ -180,6 +180,15 @@ describe("Python bypass subprocess adapters", () => {
     }
   });
 
+  it("uses a 30-second default budget for Python provider adapters", () => {
+    const adapter = createSoccerdataAdapter({
+      supports: ["team_xG"],
+      runner: vi.fn(),
+    });
+
+    expect(adapter.timeout_ms).toBe(30_000);
+  });
+
   it("returns a structured 403 JSON failure without retrying or disguising the denial", async () => {
     let requests = 0;
     const mockServer = await listenMockServer((_request, response) => {

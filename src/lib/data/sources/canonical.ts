@@ -244,7 +244,7 @@ function makeHandler(definition: OracleSourceDefinition): OracleCanonicalSourceH
       const token = (process.env[tokenEnvFor(definition)] ?? "").trim();
       const response = await fetchWithTimeout(endpoint, {
         method: "POST",
-        timeoutMs: 3_000,
+        timeoutMs: MAX_SOURCE_TIMEOUT_MS,
         headers: {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
