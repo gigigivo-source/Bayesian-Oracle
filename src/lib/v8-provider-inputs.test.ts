@@ -29,6 +29,7 @@ const fixture = {
   home: { name: "Arsenal FC" },
   away: { name: "Chelsea FC" },
 } as FixtureLite;
+const marketOverround = 1 / 2.2 + 1 / 3.4 + 1 / 3.1;
 const market: V6LiveMarket = {
   home: 2.2,
   draw: 3.4,
@@ -36,8 +37,12 @@ const market: V6LiveMarket = {
   bookmaker: "Bet365",
   observedAt: "2027-01-02T14:30:00.000Z",
   timestampBasis: "client-observed-response",
-  probabilities: [0.42, 0.28, 0.3],
-  overround: 1.0712,
+  probabilities: [
+    1 / 2.2 / marketOverround,
+    1 / 3.4 / marketOverround,
+    1 / 3.1 / marketOverround,
+  ],
+  overround: marketOverround,
 };
 
 const identity = canonicalIdentityForStatsQuery({
@@ -188,6 +193,15 @@ describe("V8 live provider input mapping", () => {
   it("keeps aggregate and feed labels out of the causal market input", () => {
     expect(v8LiveInputFromResolved(fixture, { ...market, bookmaker: "Bzzoiro Consensus" }, providerStats(), PREDICTION_AT)).toBeNull();
     expect(v8LiveInputFromResolved(fixture, { ...market, bookmaker: "ESPN Pickcenter" }, providerStats(), PREDICTION_AT)).toBeNull();
+  });
+
+  it("rejects a non-canonical bookmaker label instead of retaining a different selected book", () => {
+    expect(v8LiveInputFromResolved(
+      fixture,
+      { ...market, bookmaker: " Bet365 " },
+      providerStats(),
+      PREDICTION_AT,
+    )).toBeNull();
   });
 
   it("does not substitute closing-only ESPN or consensus rows for opening bookmaker quotes", () => {

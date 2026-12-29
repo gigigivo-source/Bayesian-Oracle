@@ -5,6 +5,7 @@ import type { CanonicalMetricObservation } from "@/lib/data/oracleContract";
 import type { OracleStatsFetchResult } from "@/lib/data/oracleStatsService";
 import type { V6LiveMarket } from "./v6-predictor-server";
 import { v8LiveInputFromResolved } from "./v8-predictor-server";
+import { validV8LiveInput } from "./v8-predictor-provenance";
 
 const KICKOFF = "2027-01-02T15:00:00.000Z";
 const PREDICTION_AT = new Date("2027-01-02T14:45:00.000Z");
@@ -24,6 +25,7 @@ function fixture(state: "pre" | "post" = "pre"): FixtureLite {
   };
 }
 
+const marketOverround = 1 / 2.2 + 1 / 3.4 + 1 / 3.1;
 const market: V6LiveMarket = {
   home: 2.2,
   draw: 3.4,
@@ -31,8 +33,12 @@ const market: V6LiveMarket = {
   bookmaker: "Bet365",
   observedAt: "2027-01-02T14:30:00.000Z",
   timestampBasis: "client-observed-response",
-  probabilities: [0.42, 0.28, 0.3],
-  overround: 1.0712,
+  probabilities: [
+    1 / 2.2 / marketOverround,
+    1 / 3.4 / marketOverround,
+    1 / 3.1 / marketOverround,
+  ],
+  overround: marketOverround,
 };
 
 function statsResult(): OracleStatsFetchResult {
@@ -87,9 +93,27 @@ describe("V8 live causal input bridge", () => {
     const input = v8LiveInputFromResolved(fixture(), market, statsResult(), PREDICTION_AT);
     expect(input).not.toBeNull();
     expect(input?.features).toHaveLength(13);
+    expect(validV8LiveInput(input)).toBe(true);
     expect(input?.homeXg).toBe(1.4);
     expect(input?.awayXg).toBe(1.2);
     expect(input?.market.timestampBasis).toBe("client-observed-response");
+  });
+
+  it("binds features to the retained probabilities within the market tolerance", () => {
+    const input = v8LiveInputFromResolved(fixture(), market, statsResult(), PREDICTION_AT);
+    if (!input) throw new Error("expected a complete live input");
+    const probabilities = input.market.probabilities.map((probability) =>
+      Number(probability.toFixed(6))
+    ) as [number, number, number];
+    const rounded = {
+      ...input,
+      market: { ...input.market, probabilities },
+      features: [
+        ...input.features.slice(0, 10),
+        ...probabilities.map((probability) => Math.log(probability)),
+      ],
+    };
+    expect(validV8LiveInput(rounded)).toBe(true);
   });
 
   it("reports the rejected observation basis in intake diagnostics", () => {
@@ -169,6 +193,7 @@ describe("V8 live causal input bridge", () => {
     expect(v8LiveInputFromResolved(fixture("post"), market, statsResult(), PREDICTION_AT)).toBeNull();
     expect(v8LiveInputFromResolved(fixture(), null, statsResult(), PREDICTION_AT)).toBeNull();
     expect(v8LiveInputFromResolved(fixture(), { ...market, bookmaker: "Consensus" }, statsResult(), PREDICTION_AT)).toBeNull();
+    expect(v8LiveInputFromResolved(fixture(), { ...market, observedAt: null as never }, statsResult(), PREDICTION_AT)).toBeNull();
     expect(v8LiveInputFromResolved(fixture(), { ...market, observedAt: "2027-01-02T14:46:00.000Z" }, statsResult(), PREDICTION_AT)).toBeNull();
     expect(v8LiveInputFromResolved(fixture(), market, statsResult(), new Date(KICKOFF))).toBeNull();
     const malformed = { lifecycle: { team_xG: { status: "observed", observations: null } } } as unknown as OracleStatsFetchResult;

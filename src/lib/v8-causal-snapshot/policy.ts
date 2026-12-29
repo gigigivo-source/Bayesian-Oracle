@@ -1,5 +1,9 @@
 import { normalizeBookmakerLabel } from "@/lib/bookmakerIdentity";
 import { isRealBookmakerName, sameTeam } from "@/lib/market-odds";
+import {
+  validV8MarketProvenance,
+  validV8StoredCausalObservationTimes,
+} from "@/lib/v8-predictor-provenance";
 import { fixtureKickoffsMatch, type RealBookOdds } from "@/lib/va/realOddsFetcher";
 import type { V6LiveMarket } from "@/lib/v6-predictor-server";
 import {
@@ -92,24 +96,7 @@ function validProbability(value: unknown): value is number {
 }
 
 function validMarket(market: V6LiveMarket | null): market is V6LiveMarket {
-  if (!market || !isRealBookmakerName(market.bookmaker)) return false;
-  if (![market.home, market.draw, market.away].every((odd) =>
-    typeof odd === "number" && Number.isFinite(odd) && odd > 1
-  )) return false;
-  if (!Array.isArray(market.probabilities) || market.probabilities.length !== 3 ||
-      !market.probabilities.every(validProbability)) return false;
-  const sum = market.probabilities.reduce((total, probability) => total + probability, 0);
-  if (Math.abs(sum - 1) >= 1e-6 || !Number.isFinite(Date.parse(market.observedAt))) return false;
-  const overround = 1 / market.home + 1 / market.draw + 1 / market.away;
-  if (!Number.isFinite(market.overround) || Math.abs(market.overround - overround) >= 1e-6) {
-    return false;
-  }
-  // The probabilities are model inputs, not an independent display field.
-  // Require them to be the de-vigged probabilities of this exact frozen line.
-  const expected = normalizedMarketProbabilities(market.home, market.draw, market.away);
-  return expected !== null && expected.every((probability, index) =>
-    Math.abs(probability - market.probabilities[index]!) < 1e-6
-  );
+  return validV8MarketProvenance(market);
 }
 
 /**
@@ -201,11 +188,42 @@ export function validateSnapshotDraft(
     if (row.market && !observations.includes(row.market.observedAt)) {
       return "missing_market_observation";
     }
+    if (row.status === "ready" &&
+        !validV8StoredCausalObservationTimes(observations, row.market?.observedAt)) {
+      // A market receipt alone is not evidence for the ten causal feature
+      // observations. Invalidate old/incomplete snapshots instead of serving
+      // their scorelines after the cutoff.
+      return "incomplete_causal_observations";
+    }
   }
   if (Object.keys(draft.causalObservedAt).some((id) => !fixtureIds.has(id))) {
     return "invalid_causal_observations";
   }
   return null;
+}
+
+/**
+ * Validate a persisted payload before either public serving or quote lookup.
+ * The database payload is untrusted input even when its TypeScript type says
+ * V8SnapshotPayload: older rows may predate the complete causal-audit contract.
+ */
+export function validateSnapshotPayload(payload: V8SnapshotPayload): string | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
+      payload.schemaVersion !== 1 ||
+      !Number.isInteger(payload.week) || payload.week < 1 || payload.week > 38 ||
+      typeof payload.season !== "string" || !payload.season.trim() ||
+      typeof payload.leagueSlug !== "string" || !payload.leagueSlug.trim()) {
+    return "invalid_snapshot_payload";
+  }
+  const draft: V8SnapshotDraft = {
+    rows: payload.rows,
+    causalObservedAt: payload.causalObservedAt,
+    settlement: { fixtures: [], predictions: [], actuals: [] },
+  };
+  return validateSnapshotDraft(draft, {
+    earliestKickoffAt: payload.earliestKickoffAt,
+    cutoffAt: payload.cutoffAt,
+  }, new Date(payload.generatedAt));
 }
 
 /** Exact-score picks map to their 1X2 outcome only for the quote warning. */

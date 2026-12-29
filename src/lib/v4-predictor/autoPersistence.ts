@@ -73,6 +73,35 @@ function validPrediction(value: unknown): value is Prediction {
   );
 }
 
+const MODEL_CATEGORIES: Record<Exclude<AutoPredictionModel, "v4">, readonly string[]> = {
+  v5: ["V5: XG SAFETY NET", "V5: SAFETY NET"],
+  v6: ["V6: HYBRID MARKET"],
+  v8: ["V8: NO-CHEAT ENSEMBLE"],
+};
+
+function predictionMatchesFixture(
+  prediction: Prediction,
+  fixture: { home: string; away: string } | undefined,
+): boolean {
+  if (!fixture || typeof fixture.home !== "string" || typeof fixture.away !== "string") return false;
+  const match = /^(.+?) vs (.+)$/.exec(prediction.Match);
+  if (!match) return false;
+  const home = match[1]!;
+  const away = match[2]!;
+  return Boolean(home.trim() && away.trim() && fixture.home.trim() && fixture.away.trim()) &&
+    sameTeam(home, fixture.home) && sameTeam(away, fixture.away);
+}
+
+function validPredictionForModel(value: unknown, model: AutoPredictionModel): value is Prediction {
+  if (!validPrediction(value)) return false;
+  if (model === "v4") {
+    // V4 also retains its legacy GLOBAL EV/SNIPE labels. Never let one of the
+    // newer model namespaces borrow the legacy snapshot key.
+    return !/^(?:V5|V6|V8|SUPERSPORT):/.test(value.Category);
+  }
+  return MODEL_CATEGORIES[model]?.includes(value.Category) ?? false;
+}
+
 function canonicalKickoff(value: string): string | null {
   const parsed = new Date(value);
   return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
@@ -202,6 +231,11 @@ async function settleSnapshot(
       typeof prediction.Category === "string" && prediction.Category.startsWith("SUPERSPORT:")
     )) return { status: "skipped" as const, reason: "read_only_supersport_fallback" };
     const fixtures = savedFixtures as StoredAutoFixture[];
+    const model = input.model ?? "v4";
+    if (savedPredictions.some((prediction, index) =>
+      !validPredictionForModel(prediction, model) ||
+      !predictionMatchesFixture(prediction, fixtures[index])
+    )) return { status: "skipped" as const, reason: "invalid_saved_snapshot" };
 
     // Match every stored fixture to exactly one current provider row before
     // accepting any score. A name-only or partial match must never settle a
@@ -307,14 +341,18 @@ export async function syncAutoRoutePredictions(
   // makes route tests and local offline replays truly read-only.
   if (!process.env.DATABASE_URL?.trim()) return { status: "disabled" };
   const nowMs = (input.now ?? new Date()).getTime();
+  const model = input.model ?? "v4";
   if (!Number.isFinite(nowMs) || input.fixtures.length === 0 ||
       input.fixtures.length > 20 || input.predictions.length !== input.fixtures.length ||
       input.actuals.length !== input.fixtures.length ||
-      !input.predictions.every(validPrediction)) {
+      !input.predictions.every((prediction, index) =>
+        validPredictionForModel(prediction, model) &&
+        predictionMatchesFixture(prediction, input.fixtures[index])
+      )) {
     return { status: "error", reason: "invalid_auto_route_payload" };
   }
   const firstKickoff = canonicalKickoff(input.fixtures[0].kickoffAt);
-  const key = firstKickoff ? autoMatchweekKey(input.week, firstKickoff, input.model) : null;
+  const key = firstKickoff ? autoMatchweekKey(input.week, firstKickoff, model) : null;
   if (!key) return { status: "error", reason: "invalid_kickoff" };
 
   try {

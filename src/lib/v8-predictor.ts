@@ -4,6 +4,8 @@ import {
   type V8PredictionInput,
 } from "./backtest/v8Ensemble";
 import type { ConstitutionGuardedModel } from "./backtest/constitutionGuardedModel";
+import type { V8LiveInput } from "./v8-predictor-server";
+import { validV8LiveInput } from "./v8-predictor-provenance";
 import { translateTeamName, type Prediction, type V2FixtureInput } from "./v4-predictor";
 
 export const V8_DATA_INSUFFICIENT_CATEGORY = "V8: DATA INSUFFICIENT";
@@ -37,7 +39,7 @@ function fixturePair(fixture: V2FixtureInput): [string, string] {
  */
 export function generateV8Predictions(
   fixtures: readonly V2FixtureInput[],
-  inputs: readonly (V8PredictionInput | null)[],
+  inputs: readonly (V8PredictionInput | V8LiveInput | null)[],
   model: ConstitutionGuardedModel | null,
 ): V8PredictionResult[] {
   return fixtures.map((fixture, index) => {
@@ -55,7 +57,10 @@ export function generateV8Predictions(
       return { prediction: null, reason: "model_unavailable", diagnostics: null };
     }
     const input = inputs[index];
-    if (!input) {
+    if (!input || !validV8LiveInput(input)) {
+      // The application adapter accepts resolved live inputs only. The archived
+      // backtest entry point (`predictV8Ensemble`) remains available for research;
+      // it must not become a production fallback for an unprovenanced row.
       return { prediction: null, reason: "input_unavailable", diagnostics: null };
     }
     let pick: ReturnType<typeof predictV8Ensemble>;

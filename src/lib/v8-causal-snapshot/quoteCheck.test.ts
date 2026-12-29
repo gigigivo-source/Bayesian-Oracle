@@ -28,6 +28,13 @@ function market(home = 2): V6LiveMarket {
   };
 }
 
+function causalTimes(marketObservedAt: string): string[] {
+  return [
+    marketObservedAt,
+    ...Array.from({ length: 10 }, (_, index) => `2027-10-24T12:${String(50 + index).padStart(2, "0")}:00.000Z`),
+  ];
+}
+
 function row(): V8SnapshotRow {
   return {
     fixtureId: "fixture-1",
@@ -78,7 +85,7 @@ async function publishSnapshot(): Promise<string> {
     earliestKickoffAt: KICKOFF,
     cutoffAt: "2027-10-24T15:00:00.000Z",
     rows: [value],
-    causalObservedAt: { "fixture-1": [value.market!.observedAt] },
+    causalObservedAt: { "fixture-1": causalTimes(value.market!.observedAt) },
   };
   const record = await getV8SnapshotStore().insert({
     key: "2027-28:eng.1:MW8:v8",
@@ -175,6 +182,42 @@ describe("checkV8SnapshotQuotes", () => {
     });
     expect(unknown.status === "ok" && unknown.checks[0]?.reason).toBe("fixture_not_in_snapshot");
     expect(await getV8SnapshotStore().loadById(snapshotId)).toEqual(before);
+  });
+
+  it("accepts the legacy duplicate receipt without changing the immutable pick", async () => {
+    const validId = await publishSnapshot();
+    const valid = await getV8SnapshotStore().loadById(validId);
+    if (!valid) throw new Error("missing valid snapshot");
+    const legacyPayload = structuredClone(valid.payload);
+    const observedAt = legacyPayload.rows[0]!.market!.observedAt;
+    legacyPayload.causalObservedAt["fixture-1"] = [...causalTimes(observedAt), observedAt];
+    const legacy = await getV8SnapshotStore().insert({ key: valid.key, payload: legacyPayload });
+
+    const result = await checkV8SnapshotQuotes(legacy.id, ["fixture-1"], {
+      loader: async () => liveQuotes(),
+      clock: () => NOW,
+    });
+    expect(result.status === "ok" && result.checks[0]?.status).toBe("current");
+    expect(result.status === "ok" && result.checks[0]?.snapshotProbability).toBeDefined();
+  });
+
+  it("rejects a previously stored market-only causal audit without calling the provider", async () => {
+    const validId = await publishSnapshot();
+    const valid = await getV8SnapshotStore().loadById(validId);
+    if (!valid) throw new Error("missing valid snapshot");
+    const invalidPayload = structuredClone(valid.payload);
+    invalidPayload.causalObservedAt["fixture-1"] = [invalidPayload.rows[0]!.market!.observedAt];
+    const invalid = await getV8SnapshotStore().insert({
+      key: valid.key,
+      payload: invalidPayload,
+    });
+    const loader = vi.fn(async () => liveQuotes());
+
+    await expect(checkV8SnapshotQuotes(invalid.id, ["fixture-1"], { loader })).resolves.toEqual({
+      status: "not_found",
+      snapshotId: invalid.id,
+    });
+    expect(loader).not.toHaveBeenCalled();
   });
 
   it("returns not_found for an unknown snapshot without calling the provider", async () => {

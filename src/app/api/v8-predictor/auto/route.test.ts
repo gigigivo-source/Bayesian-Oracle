@@ -126,8 +126,15 @@ describe("GET /api/v8-predictor/auto", () => {
     state.inputs = [{
       homeXg: 1.4,
       awayXg: 0.8,
-      features: [1, 1, 1, 1, 5, 1, 1, 1, 1, 5, -1, -1, -1],
+      features: [
+        1.4, 1, 1, 1, 5, 0.8, 1, 1, 1, 5,
+        ...MARKET.probabilities.map((probability) => Math.log(probability)),
+      ],
       market: MARKET,
+      causalObservedAt: [
+        MARKET.observedAt,
+        ...Array.from({ length: 10 }, (_, index) => `2027-10-24T12:${String(50 + index).padStart(2, "0")}:00.000Z`),
+      ],
     }];
     state.results = [READY];
     state.diagnostics = [];
@@ -210,6 +217,34 @@ describe("GET /api/v8-predictor/auto", () => {
       status: "data_insufficient",
       insufficientReason: "input_unavailable",
     });
+    expect(state.sync).not.toHaveBeenCalled();
+  });
+
+  it("rejects a market-only causal audit even when the engine returns a pick", async () => {
+    state.inputs = [{
+      homeXg: 1.4,
+      awayXg: 0.8,
+      features: [
+        1.4, 1, 1, 1, 5, 0.8, 1, 1, 1, 5,
+        ...MARKET.probabilities.map((probability) => Math.log(probability)),
+      ],
+      market: MARKET,
+      causalObservedAt: [MARKET.observedAt],
+    }];
+    state.results = [READY];
+    const response = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.fixtures[0]).toMatchObject({
+      prediction: null,
+      category: "V8: DATA INSUFFICIENT",
+      targetPts: 0,
+      status: "data_insufficient",
+      insufficientReason: "input_unavailable",
+      v8: null,
+      market: null,
+    });
+    expect(body.fixtures[0].marketDiagnostics.selectedBookmaker).toBeNull();
     expect(state.sync).not.toHaveBeenCalled();
   });
 

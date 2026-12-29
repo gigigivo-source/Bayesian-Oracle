@@ -82,6 +82,17 @@ const V8_SNAPSHOT = {
   nextUpdateAt: "2027-10-24T14:30:00.000Z",
 };
 
+const V8_MARKET = {
+  home: 2.2,
+  draw: 3.4,
+  away: 3.1,
+  bookmaker: "Bet365",
+  observedAt: "2027-10-24T13:00:00.000Z",
+  timestampBasis: "client-observed-response",
+  probabilities: [0.4243156199677939, 0.2745571658615137, 0.30112721417069244],
+  overround: 1 / 2.2 + 1 / 3.4 + 1 / 3.1,
+};
+
 const V8_SLATE = {
   ...SLATE,
   engine: "v8",
@@ -91,6 +102,7 @@ const V8_SLATE = {
     fixtureId: `field-fixture-${index + 1}`,
     kickoffAt: "2027-10-24T16:00:00.000Z",
     leagueSlug: "eng.1",
+    market: V8_MARKET,
     category: "V8: NO-CHEAT ENSEMBLE",
     targetPts: 20,
     status: "ready",
@@ -178,14 +190,15 @@ afterEach(async () => {
 async function renderView(
   load: () => Promise<{ default?: unknown } & Record<string, unknown>>,
   exportName: string,
+  props: Record<string, unknown> = {},
 ): Promise<HTMLElement> {
   const mod = await load();
-  const Component = mod[exportName] as () => React.JSX.Element;
+  const Component = mod[exportName] as (props: Record<string, unknown>) => React.JSX.Element;
   const container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root!.render(<Component />);
+    root!.render(<Component {...props} />);
   });
   // Let the slate fetch resolve and re-render.
   await act(async () => {
@@ -280,6 +293,44 @@ describe("Analytics view — dense, every inventoried field", () => {
     expect(select, "analytics: dropdown present").not.toBeNull();
     expect(select!.options.length, "analytics: 38 weeks").toBe(38);
   });
+
+  it("does not relabel a V8 response as legacy V4 Analytics", async () => {
+    stubFetch({ ...SLATE, engine: "v8" });
+    const container = await renderView(
+      () => import("./analytics/_components/AnalyticsView"),
+      "AnalyticsView",
+    );
+    expect(text(container)).toContain("Invalid V4 engine response");
+    expect(text(container)).not.toContain("2-1");
+  });
+
+  it("suppresses stale overrides and scoring for an insufficient legacy row", async () => {
+    window.localStorage.setItem(
+      "v4.competition.overrides.v1.11",
+      JSON.stringify({
+        "Man City|Fulham": { scoreline: "9-9", reason: "stale override", at: 1 },
+      }),
+    );
+    stubFetch({
+      ...SLATE,
+      fixtures: [{
+        ...SLATE.fixtures[0],
+        prediction: null,
+        category: "LOCK: Unknown",
+        targetPts: 0,
+      }],
+    });
+    const container = await renderView(
+      () => import("./analytics/_components/AnalyticsView"),
+      "AnalyticsView",
+    );
+    const body = text(container);
+    expect(body).toContain("DATA INSUFFICIENT");
+    expect(body).toContain("No pick");
+    expect(body).not.toContain("9-9");
+    expect(body).not.toContain("TOTAL SCORE");
+    expect([...container.querySelectorAll("button")].some((button) => button.textContent === "Change")).toBe(false);
+  });
 });
 
 describe("Commander view — minimal, but nothing deleted", () => {
@@ -329,10 +380,11 @@ describe("Commander view — minimal, but nothing deleted", () => {
     expect(text(container)).not.toContain("2-1");
   });
 
-  it("carries form and xG into the override sheet rather than dropping them", async () => {
+  it("carries legacy form and xG into the V4 override sheet", async () => {
     const container = await renderView(
       () => import("./_components/CommanderView"),
       "CommanderView",
+      { model: "v4" },
     );
 
     // Open the sheet on the first card — the gesture a user makes before
@@ -352,6 +404,23 @@ describe("Commander view — minimal, but nothing deleted", () => {
     expect(body, "sheet: xG").toContain("1.96");
     // And the absence of market data is explained, not ignored.
     expect(body, "sheet: market reason").toContain("Market odds are not shown");
+  });
+
+  it("shows V8 causal and same-book market evidence instead of the legacy disabled overlay", async () => {
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    const card = container.querySelector<HTMLElement>("li[data-tier] button");
+    expect(card).not.toBeNull();
+    await act(async () => {
+      card!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const body = text(container);
+    expect(body).toContain("V8 causal evidence");
+    expect(body).toContain("Ten pre-match team observations");
+    expect(body).toContain("Market: Bet365");
+    expect(body).not.toContain("Market odds are not shown");
   });
 
   it("rejects a SuperSport fallback row inside a V8 response", async () => {
@@ -402,6 +471,22 @@ describe("Commander view — minimal, but nothing deleted", () => {
     expect(container.querySelector('button[aria-label^="Change prediction"]')).toBeNull();
   });
 
+  it("turns a ready V8 row with missing market provenance into no pick", async () => {
+    stubFetch({
+      ...V8_SLATE,
+      fixtures: [{ ...V8_SLATE.fixtures[0], market: null }],
+    });
+    const container = await renderView(
+      () => import("./_components/CommanderView"),
+      "CommanderView",
+    );
+    const body = text(container);
+    expect(body).toContain("DATA INSUFFICIENT");
+    expect(body).toContain("No pick");
+    expect(body).not.toContain("2-1");
+    expect(container.querySelector('button[aria-label^="Change prediction"]')).toBeNull();
+  });
+
   it("trusts a ready V8 row with null form even when market odds are present", async () => {
     stubFetch({
       ...V8_SLATE,
@@ -411,7 +496,7 @@ describe("Commander view — minimal, but nothing deleted", () => {
         actual: null,
         category: "V8: DATA INSUFFICIENT",
         form: { home: null, away: null },
-        market: { home: 2.2, draw: 3.4, away: 3.1 },
+        market: V8_MARKET,
       }],
     });
     const container = await renderView(

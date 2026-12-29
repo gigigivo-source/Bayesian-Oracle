@@ -1154,6 +1154,11 @@ export interface MarketBlendConfig {
   awayLine: string;
 }
 
+/**
+ * Legacy V4-only informational overlay. V8 does not read this flag: its required
+ * market provenance comes from the independent named-book V6/V8 intake adapter.
+ * Leaving it false must never be used as a reason to publish or suppress a V8 row.
+ */
 export const MARKET_BLEND_CONFIG: MarketBlendConfig = {
   enabled: false,
   minConfidence: 0,

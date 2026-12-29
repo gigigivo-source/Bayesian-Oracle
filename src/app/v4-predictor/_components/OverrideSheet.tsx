@@ -28,6 +28,8 @@ export function OverrideSheet({
   currentLine,
   reason,
   form,
+  market = null,
+  model = "v4",
   targetPts,
   onPick,
   onClose,
@@ -45,6 +47,10 @@ export function OverrideSheet({
    * unreachable at the moment the pick is being overridden.
    */
   form: SlateRow["form"];
+  /** V8's independent named-book quote; legacy V4/V5 rows may have none. */
+  market?: SlateRow["market"];
+  /** Select the evidence contract instead of relabelling V8 as legacy V4. */
+  model?: "v4" | "v5" | "v6" | "v8";
   /** Points at stake, so the sheet states what the decision is worth. */
   targetPts: number;
   onPick: (scoreline: string) => void;
@@ -102,7 +108,7 @@ export function OverrideSheet({
           </p>
         )}
 
-        <SheetEvidence form={form} targetPts={targetPts} />
+        <SheetEvidence form={form} market={market} model={model} targetPts={targetPts} />
 
         <div className="mt-4 space-y-3">
           {options.map((outcome) => (
@@ -154,11 +160,39 @@ export function OverrideSheet({
  */
 function SheetEvidence({
   form,
+  market,
+  model,
   targetPts,
 }: {
   form: SlateRow["form"];
+  market: SlateRow["market"];
+  model: "v4" | "v5" | "v6" | "v8";
   targetPts: number;
 }) {
+  if (model === "v8") {
+    return (
+      <div className="mt-2 rounded-lg border border-white/[0.07] bg-white/[0.02] px-2.5 py-2" data-testid="v8-sheet-evidence">
+        <div className="flex items-center justify-between">
+          <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
+            V8 causal evidence
+          </p>
+          <p className="text-[10px] font-bold text-slate-400">
+            {targetPts} pts at stake
+          </p>
+        </div>
+        <p className="mt-1.5 text-[10px] leading-snug text-slate-400">
+          Ten pre-match team observations and a timestamped same-book market quote are required.
+          Legacy rolling form is not an input to V8.
+        </p>
+        <p className="mt-1.5 text-[10px] leading-snug text-slate-500">
+          {market
+            ? `Market: ${market.bookmaker ?? "named book"} · ${market.home.toFixed(2)} / ${market.draw.toFixed(2)} / ${market.away.toFixed(2)}${market.observedAt ? ` · ${market.observedAt}` : ""}`
+            : "Market unavailable — no pick"}
+        </p>
+      </div>
+    );
+  }
+
   const side = (label: string, f: SideForm | null) => (
     <div className="flex items-baseline justify-between gap-2 py-0.5">
       <span className="w-6 shrink-0 text-[10px] font-bold uppercase tracking-[0.08em] text-slate-500">

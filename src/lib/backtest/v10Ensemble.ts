@@ -3,6 +3,7 @@
 // the fixture result for scoring.
 
 import type { V9ReplayRow } from "./v9Replay";
+import { v8PredictionInputFromReplayRow } from "./v8Replay";
 import {
   predictV9Ensemble,
   type V9Pick,
@@ -109,18 +110,13 @@ export function createV10PredictionBundle(
   row: V9ReplayRow,
   baseModel: ConstitutionGuardedModel,
 ): V10PredictionBundle {
-  const input = {
-    homeXg: row.homeXg,
-    awayXg: row.awayXg,
-    features: row.features.values,
-    market: row.market.odds,
-  };
+  const input = v8PredictionInputFromReplayRow(row);
   const reference = predictV9Ensemble(baseModel, input, V10_FALLBACK_V6_WEIGHT);
   if (!reference) throw new Error(`V8 fallback prediction unavailable for ${row.id}.`);
   const context = extractV10Context({
-    homeXg: row.homeXg,
-    awayXg: row.awayXg,
-    marketProbabilities: row.market.probabilities,
+    homeXg: input.homeXg,
+    awayXg: input.awayXg,
+    marketProbabilities: row.features.market.probabilities,
     v6: reference.v6,
     ml: reference.ml,
   });

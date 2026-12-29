@@ -22,6 +22,9 @@ const SNAPSHOT = {
   nextUpdateAt: "2027-10-24T14:30:00.000Z",
 };
 
+const quoteOverround = 1 / 2 + 1 / 3.5 + 1 / 4;
+const quoteProbabilities = [1 / 2 / quoteOverround, 1 / 3.5 / quoteOverround, 1 / 4 / quoteOverround] as [number, number, number];
+
 const SLATE = {
   week: 8,
   engine: "v8",
@@ -47,7 +50,9 @@ const SLATE = {
       away: 4,
       bookmaker: "Bet365",
       observedAt: "2027-10-24T13:00:00.000Z",
-      probabilities: [0.48, 0.28, 0.24],
+      timestampBasis: "client-observed-response",
+      probabilities: quoteProbabilities,
+      overround: quoteOverround,
     },
   }],
 };

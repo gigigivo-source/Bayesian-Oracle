@@ -16,6 +16,7 @@ import {
 } from "@/lib/v4-predictor/autoPersistence";
 import type { V8PredictionResult } from "@/lib/v8-predictor";
 import type { V8IntakeDiagnostic, V8LiveInput } from "@/lib/v8-predictor-server";
+import { validV8LiveInput } from "@/lib/v8-predictor-provenance";
 import { coordinateV8Snapshot } from "./coordinator";
 import { causalSnapshotKey, slateTiming, type SlateTiming } from "./policy";
 import type { V8SnapshotDraft, V8SnapshotPayload, V8SnapshotRow } from "./types";
@@ -69,13 +70,17 @@ async function generateV8Draft(
   // check. Do not enter the prediction engine at/after the absolute cutoff.
   if (new Date().getTime() >= cutoff.getTime()) return null;
   const results: V8PredictionResult[] = generateV8Predictions(names, inputs, model);
-  const predictions = results.map((result) => result.prediction);
+  const predictions = results.map((result, index) =>
+    validV8LiveInput(inputs[index] ?? null) ? result?.prediction ?? null : null
+  );
   const rows: V8SnapshotRow[] = fixtures.map((fixture, index) => {
     const input = inputs[index] ?? null;
     const result = results[index];
+    const inputValid = validV8LiveInput(input);
     const pick = predictions[index] ?? null;
-    const readyPick = pick && result?.prediction && input?.market ? pick : null;
-    const selectedBookmaker = input?.market.bookmaker ?? null;
+    const readyPick = inputValid && pick && result?.prediction ? pick : null;
+    const selectedBookmaker = inputValid ? input?.market.bookmaker ?? null : null;
+    const diagnostic = diagnostics[index];
     return {
       fixtureId: fixture.id,
       kickoffAt: canonicalKickoff(fixture.date),
@@ -91,8 +96,13 @@ async function generateV8Draft(
       status: readyPick ? "ready" : "data_insufficient",
       insufficientReason: readyPick ? null : result?.reason ?? "input_unavailable",
       v8: readyPick && result ? result.diagnostics : null,
-      market: input?.market ?? null,
-      marketDiagnostics: diagnostics[index] ?? {
+      market: inputValid && input ? input.market : null,
+      marketDiagnostics: diagnostic ? {
+        ...diagnostic,
+        // A selected book is evidence for a ready pick, not for a rejected
+        // input. Keep skipped-book diagnostics for the operator audit.
+        selectedBookmaker: inputValid ? diagnostic.selectedBookmaker : null,
+      } : {
         fixtureId: fixture.id,
         selectedBookmaker,
         skippedBookmakers: [],
@@ -103,9 +113,17 @@ async function generateV8Draft(
   const causalObservedAt: Record<string, string[]> = {};
   fixtures.forEach((fixture, index) => {
     const input: V8LiveInput | null = inputs[index] ?? null;
-    causalObservedAt[fixture.id] = input
-      ? [...(input.causalObservedAt ?? []), ...(input.market ? [input.market.observedAt] : [])]
+    const inputValid = validV8LiveInput(input);
+    const observations = input && inputValid && Array.isArray(input.causalObservedAt)
+      ? [...input.causalObservedAt]
       : [];
+    // The live bridge already includes the market receipt in causalObservedAt.
+    // Add it only when a caller supplied a partial audit; never duplicate it.
+    // Invalid inputs contribute no market or causal evidence at all.
+    if (input && inputValid && input.market && !observations.includes(input.market.observedAt)) {
+      observations.push(input.market.observedAt);
+    }
+    causalObservedAt[fixture.id] = observations;
   });
   return {
     rows,

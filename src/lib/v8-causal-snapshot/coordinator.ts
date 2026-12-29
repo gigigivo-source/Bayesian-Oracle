@@ -3,6 +3,7 @@ import { translateTeamName, type Actual } from "@/lib/v4-predictor";
 import {
   snapshotDecision,
   validateSnapshotDraft,
+  validateSnapshotPayload,
   V8_SNAPSHOT_REFRESH_MS,
   type SlateTiming,
 } from "./policy";
@@ -87,18 +88,9 @@ function validStoredSnapshot(
   input: CoordinateV8SnapshotInput,
 ): boolean {
   const payload = record.payload;
-  if (!payload || record.key !== input.key || payload.schemaVersion !== 1 ||
-      payload.week !== input.week || payload.season !== input.season ||
-      payload.leagueSlug !== input.leagueSlug) return false;
-  const draft: V8SnapshotDraft = {
-    rows: payload.rows,
-    causalObservedAt: payload.causalObservedAt,
-    settlement: { fixtures: [], predictions: [], actuals: [] },
-  };
-  return validateSnapshotDraft(draft, {
-    earliestKickoffAt: payload.earliestKickoffAt,
-    cutoffAt: payload.cutoffAt,
-  }, new Date(payload.generatedAt)) === null;
+  if (!payload || record.key !== input.key || payload.week !== input.week ||
+      payload.season !== input.season || payload.leagueSlug !== input.leagueSlug) return false;
+  return validateSnapshotPayload(payload) === null;
 }
 
 function currentRow(

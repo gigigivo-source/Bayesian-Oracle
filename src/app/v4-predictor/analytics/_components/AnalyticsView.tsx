@@ -29,6 +29,10 @@ import { useWeekNav } from "../../_components/useWeekNav";
 
 const WEEKS = Array.from({ length: 38 }, (_, i) => i + 1);
 
+function isReadyRow(row: SlateRow): boolean {
+  return !row.status || row.status === "ready";
+}
+
 /**
  * Match status. Same three states the original dashboard showed, so the reason a
  * score is or is not present is always visible.
@@ -69,7 +73,7 @@ function StatusBadge({ state }: { state: "pre" | "in" | "post" }) {
  * shown rather than a zero: 0 means "missed", not "not yet known".
  */
 function EarnedCell({ row }: { row: SlateRow }) {
-  if (!row.actual || row.state !== "post") {
+  if (!isReadyRow(row) || !row.actual || row.state !== "post") {
     return <span className="text-slate-600">—</span>;
   }
   const prediction: Prediction = {
@@ -92,7 +96,7 @@ function EarnedCell({ row }: { row: SlateRow }) {
  * match or merely missed the exact line, so it is shown rather than collapsed.
  */
 function MissReason({ row }: { row: SlateRow }) {
-  if (!row.actual || row.state !== "post") return null;
+  if (!isReadyRow(row) || !row.actual || row.state !== "post") return null;
   const prediction: Prediction = {
     Match: `${row.home} vs ${row.away}`,
     Category: row.category,
@@ -195,6 +199,7 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
     let review = 0;
     let outstanding = 0;
     for (const row of slate) {
+      if (!isReadyRow(row)) continue;
       const { pts, tier } = tierFor(row.category, row.reviewReason, row.status);
       max += pts;
       if (tier === "snipe") snipes += 1;
@@ -206,7 +211,7 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
     return { max, snipes, review, outstanding };
   }, [slate, overrides]);
 
-  const editingRow = slate.find((r) => r.key === editing) ?? null;
+  const editingRow = slate.find((r) => r.key === editing && isReadyRow(r)) ?? null;
 
   return (
     <div className="min-h-screen bg-[#0F1117] text-slate-100">
@@ -355,8 +360,9 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
                   {slate.map((row) => {
                     const { tier, pts, label } = tierFor(row.category, row.reviewReason, row.status);
                     const style = TIER[tier];
-                    const override = overrides[row.key];
-                    const changed = Boolean(override) && override!.scoreline !== row.prediction;
+                    const ready = isReadyRow(row);
+                    const override = ready ? overrides[row.key] : undefined;
+                    const changed = ready && Boolean(override) && override!.scoreline !== row.prediction;
                     return (
                       <tr
                         key={row.key}
@@ -428,7 +434,11 @@ export function AnalyticsView({ initialWeek }: { initialWeek: number | null }) {
                           </span>
                         </td>
                         <td className="px-3 py-2 text-right">
-                          {changed ? (
+                          {!ready ? (
+                            <span className="rounded-md px-2 py-1 text-[10px] font-bold uppercase text-slate-500 ring-1 ring-inset ring-white/10">
+                              No pick
+                            </span>
+                          ) : changed ? (
                             <button
                               type="button"
                               onClick={() => clear(row.key)}
