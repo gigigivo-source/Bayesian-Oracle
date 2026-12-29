@@ -266,22 +266,40 @@ interface LiveBookLine {
   draw?: number;
   away?: number;
   invalid: boolean;
+  unavailableReason?: "different_bookmaker_quote_unavailable" | "same_bookmaker_h2h_market_unavailable";
 }
 
 function liveBookLine(
   row: V8SnapshotRow,
   rows: readonly RealBookOdds[],
 ): LiveBookLine | null {
-  const bookmaker = normalizeBookmakerLabel(row.market?.bookmaker ?? "");
-  if (!bookmaker || !row.market || !isRealBookmakerName(row.market.bookmaker)) return null;
+  const bookmakerKey = normalizeBookmakerLabel(row.market?.bookmaker ?? "");
+  if (!bookmakerKey || !row.market || !isRealBookmakerName(row.market.bookmaker)) return null;
+
+  // Identify the fixture first, then diagnose the live lookup. Derive a
+  // comparison key without rewriting the frozen exact label; canonicalize the
+  // live label case-insensitively for the same-book comparison.
+  const fixtureRows = rows.filter((quote) =>
+    fixtureKickoffsMatch(row.kickoffAt, quote.fixtureKickoff) &&
+    sameTeam(quote.fixtureHome, row.home.name) &&
+    sameTeam(quote.fixtureAway, row.away.name)
+  );
+  const bookRows = fixtureRows.filter((quote) =>
+    normalizeBookmakerLabel(quote.bookmaker) === bookmakerKey
+  );
+  if (bookRows.length === 0) {
+    return fixtureRows.length > 0
+      ? { invalid: true, unavailableReason: "different_bookmaker_quote_unavailable" }
+      : null;
+  }
+  const h2hRows = bookRows.filter((quote) => quote.marketLabel === "h2h" && quote.line === null);
+  if (h2hRows.length === 0) {
+    return { invalid: true, unavailableReason: "same_bookmaker_h2h_market_unavailable" };
+  }
+
   const line: LiveBookLine = { invalid: false };
   let recognized = 0;
-  for (const quote of rows) {
-    if (quote.marketLabel !== "h2h" || quote.line !== null ||
-        !fixtureKickoffsMatch(row.kickoffAt, quote.fixtureKickoff) ||
-        !sameTeam(quote.fixtureHome, row.home.name) ||
-        !sameTeam(quote.fixtureAway, row.away.name) ||
-        normalizeBookmakerLabel(quote.bookmaker) !== bookmaker) continue;
+  for (const quote of h2hRows) {
     const selection = quote.selection === "Home" ? "home" :
       quote.selection === "Draw" ? "draw" :
         quote.selection === "Away" ? "away" : null;
@@ -295,7 +313,12 @@ function liveBookLine(
   }
   // A different book or an incomplete book is not a substitute for the frozen
   // bookmaker's quote. `recognized` also makes an absent book explicit.
-  if (recognized === 0) return null;
+  if (recognized === 0) {
+    return { invalid: true, unavailableReason: "same_bookmaker_h2h_market_unavailable" };
+  }
+  if (line.home === undefined || line.draw === undefined || line.away === undefined) {
+    line.unavailableReason = "same_bookmaker_h2h_market_unavailable";
+  }
   return line;
 }
 
@@ -309,6 +332,8 @@ export function evaluateQuoteCheck(
   row: V8SnapshotRow,
   rows: readonly RealBookOdds[],
   observedAt: string,
+  /** Current validation time; defaults to the provider receipt for pure callers. */
+  checkedAt: string = observedAt,
 ): V8QuoteCheck {
   const base = { fixtureId: row.fixtureId, bookmaker: row.market?.bookmaker, market: "h2h" as const };
   const unavailable = (reason: string): V8QuoteCheck => ({
@@ -324,12 +349,14 @@ export function evaluateQuoteCheck(
   if (!selection) return unavailable("exact_score_mapping_unavailable");
   const kickoffMs = Date.parse(row.kickoffAt);
   const observedMs = Date.parse(observedAt);
-  if (!Number.isFinite(kickoffMs) || !Number.isFinite(observedMs) || observedMs >= kickoffMs) {
+  const checkedMs = Date.parse(checkedAt);
+  if (!Number.isFinite(kickoffMs) || !Number.isFinite(observedMs) || !Number.isFinite(checkedMs) ||
+      observedMs >= kickoffMs || checkedMs >= kickoffMs) {
     return unavailable("post_kickoff_quote");
   }
   const line = liveBookLine(row, rows);
   if (!line || line.invalid || line.home === undefined || line.draw === undefined || line.away === undefined) {
-    return unavailable("same_bookmaker_h2h_quote_unavailable");
+    return unavailable(line?.unavailableReason ?? "same_bookmaker_h2h_quote_unavailable");
   }
   const live = normalizedMarketProbabilities(line.home, line.draw, line.away);
   if (!live) return unavailable("invalid_live_market");

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { V6LiveMarket } from "@/lib/v6-predictor-server";
-import type { RealBookOdds } from "@/lib/va/realOddsFetcher";
+import type { FetchLeagueRealOddsOptions, RealBookOdds } from "@/lib/va/realOddsFetcher";
 import {
   checkV8SnapshotQuotes,
   loadLiveQuoteLeague,
@@ -8,6 +8,7 @@ import {
 } from "./quoteCheck";
 import { normalizedMarketProbabilities } from "./policy";
 import { getV8SnapshotStore, resetV8SnapshotStoreForTests } from "./store";
+import { resetHostBreakers } from "@/lib/httpClient";
 import type { V8SnapshotPayload, V8SnapshotRow } from "./types";
 
 const KICKOFF = "2027-10-24T16:00:00.000Z";
@@ -130,6 +131,99 @@ describe("V8 live quote loading", () => {
     await loadLiveQuoteLeague("eng.1", null, { loader, clock: () => NOW });
     expect(loader).toHaveBeenCalledTimes(2);
   });
+
+  it("does not retry a successful empty league response as a transient outage", async () => {
+    const loader = vi.fn(async () => []);
+    await loadLiveQuoteLeague("eng.1", null, { loader, clock: () => NOW });
+    expect(loader).toHaveBeenCalledOnce();
+  });
+
+  it("retries a thrown transient provider failure once without caching the failure", async () => {
+    const loader = vi.fn()
+      .mockRejectedValueOnce(new Error("provider 503"))
+      .mockResolvedValueOnce(liveQuotes());
+    const first = await loadLiveQuoteLeague("eng.1", null, { loader, clock: () => NOW });
+    const second = await loadLiveQuoteLeague("eng.1", null, { loader, clock: () => NOW });
+    expect(first.rows).toHaveLength(3);
+    expect(second.rows).toHaveLength(3);
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a persistent provider failure explicit and bounded", async () => {
+    const loader = vi.fn(async () => { throw new Error("provider 503"); });
+    await expect(loadLiveQuoteLeague("eng.1", null, { loader, clock: () => NOW }))
+      .rejects.toThrow("provider 503");
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a reported transient HTTP 503 and returns the recovered rows", async () => {
+    let calls = 0;
+    const loader = vi.fn(async (
+      _leagueSlug: string,
+      _earliestKickoff?: Date | null,
+      _forceRefresh?: boolean,
+      options: FetchLeagueRealOddsOptions = {},
+    ) => {
+      calls += 1;
+      if (calls === 1) {
+        options.onFailure?.({ kind: "http", status: 503 });
+        return [];
+      }
+      return liveQuotes();
+    });
+    const result = await loadLiveQuoteLeague("eng.1", null, { loader, clock: () => NOW });
+    expect(result.rows).toHaveLength(3);
+    expect(result.providerFailure).toBeUndefined();
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries the real adapter once after a transient HTTP 503", async () => {
+    const previousOddsKey = process.env.ODDS_API_KEY;
+    const previousTheOddsKey = process.env.THE_ODDS_API_KEY;
+    const response = (status: number, body: unknown) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: () => null },
+      json: async () => body,
+    }) as unknown as Response;
+    const event = {
+      home_team: "Arsenal",
+      away_team: "Chelsea",
+      commence_time: KICKOFF,
+      bookmakers: [{
+        key: "bet365",
+        title: "Bet365",
+        markets: [{
+          key: "h2h",
+          outcomes: [
+            { name: "Arsenal", price: 2 },
+            { name: "Chelsea", price: 4 },
+            { name: "Draw", price: 3.5 },
+          ],
+        }],
+      }],
+    };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response(503, { message: "temporary" }))
+      .mockResolvedValueOnce(response(200, [event]));
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.ODDS_API_KEY = "test-key";
+    delete process.env.THE_ODDS_API_KEY;
+    resetHostBreakers();
+    try {
+      const result = await loadLiveQuoteLeague("eng.1", null, { clock: () => NOW });
+      expect(result.rows).toHaveLength(3);
+      expect(result.providerFailure).toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+      resetHostBreakers();
+      if (previousOddsKey === undefined) delete process.env.ODDS_API_KEY;
+      else process.env.ODDS_API_KEY = previousOddsKey;
+      if (previousTheOddsKey === undefined) delete process.env.THE_ODDS_API_KEY;
+      else process.env.THE_ODDS_API_KEY = previousTheOddsKey;
+    }
+  });
 });
 
 describe("checkV8SnapshotQuotes", () => {
@@ -152,6 +246,23 @@ describe("checkV8SnapshotQuotes", () => {
       bookmaker: "Bet365",
       market: "h2h",
       selection: "Home",
+    });
+    expect(loader).toHaveBeenCalledOnce();
+  });
+
+  it("does not reuse a cached pre-kickoff quote after the authoritative kickoff", async () => {
+    const snapshotId = await publishSnapshot();
+    let now = new Date("2027-10-24T15:59:50.000Z");
+    const loader = vi.fn(async () => liveQuotes());
+    const options = { loader, clock: () => now };
+    const before = await checkV8SnapshotQuotes(snapshotId, ["fixture-1"], options);
+    expect(before.status === "ok" && before.checks[0]?.status).toBe("current");
+
+    now = new Date("2027-10-24T16:00:05.000Z");
+    const after = await checkV8SnapshotQuotes(snapshotId, ["fixture-1"], options);
+    expect(after.status === "ok" && after.checks[0]).toMatchObject({
+      status: "quote_unavailable",
+      reason: "post_kickoff_quote",
     });
     expect(loader).toHaveBeenCalledOnce();
   });
@@ -182,6 +293,50 @@ describe("checkV8SnapshotQuotes", () => {
     });
     expect(unknown.status === "ok" && unknown.checks[0]?.reason).toBe("fixture_not_in_snapshot");
     expect(await getV8SnapshotStore().loadById(snapshotId)).toEqual(before);
+  });
+
+  it("keeps HTTP 429 distinct from a missing market without retrying quota exhaustion", async () => {
+    const snapshotId = await publishSnapshot();
+    const loader = vi.fn(async (
+      _leagueSlug: string,
+      _earliestKickoff?: Date | null,
+      _forceRefresh?: boolean,
+      options: FetchLeagueRealOddsOptions = {},
+    ) => {
+      options.onFailure?.({ kind: "http", status: 429 });
+      return [];
+    });
+    const result = await checkV8SnapshotQuotes(snapshotId, ["fixture-1"], {
+      loader,
+      clock: () => NOW,
+    });
+    expect(result.status === "ok" && result.checks[0]).toMatchObject({
+      status: "quote_unavailable",
+      reason: "live_quote_http_429",
+    });
+    expect(loader).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a persistent HTTP 503 after exactly one retry", async () => {
+    const snapshotId = await publishSnapshot();
+    const loader = vi.fn(async (
+      _leagueSlug: string,
+      _earliestKickoff?: Date | null,
+      _forceRefresh?: boolean,
+      options: FetchLeagueRealOddsOptions = {},
+    ) => {
+      options.onFailure?.({ kind: "http", status: 503 });
+      return [];
+    });
+    const result = await checkV8SnapshotQuotes(snapshotId, ["fixture-1"], {
+      loader,
+      clock: () => NOW,
+    });
+    expect(result.status === "ok" && result.checks[0]).toMatchObject({
+      status: "quote_unavailable",
+      reason: "live_quote_http_503",
+    });
+    expect(loader).toHaveBeenCalledTimes(2);
   });
 
   it("accepts the legacy duplicate receipt without changing the immutable pick", async () => {
