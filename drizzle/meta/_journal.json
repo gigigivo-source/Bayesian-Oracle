@@ -134,6 +134,13 @@
       "when": 1798010455117,
       "tag": "0018_settled_by_provenance",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798010455118,
+      "tag": "0019_v8_causal_snapshots",
+      "breakpoints": true
     }
   ]
 }

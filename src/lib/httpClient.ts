@@ -363,6 +363,8 @@ export interface ResilientJsonOptions {
   signal?: AbortSignal;
   /** Make an explicit recovery attempt even while either host breaker is open. */
   bypassHostBreaker?: boolean;
+  /** Observe the raw response for provider metadata without bypassing the breaker. */
+  onResponse?: (response: Response) => void;
 }
 
 type FetchOpts = ResilientJsonOptions;
@@ -474,6 +476,12 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
             ? { revalidate: opts.revalidate }
             : undefined,
         });
+        try {
+          opts.onResponse?.(res);
+        } catch {
+          // Metadata observers are diagnostic only and must not change transport
+          // outcome or provider breaker accounting.
+        }
 
         if (opts.signal?.aborted) return { kind: "cancelled", data: null };
         if (requestSignal.aborted) {

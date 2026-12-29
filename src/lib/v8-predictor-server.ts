@@ -24,6 +24,8 @@ import { isRealBookmakerName, type MarketBookSkip } from "./market-odds";
 
 export interface V8LiveInput extends V8PredictionInput {
   market: V6LiveMarket;
+  /** Original provider observation/receipt times retained for snapshot audit. */
+  causalObservedAt: string[];
 }
 
 export interface V8StatsDiagnostic {
@@ -106,6 +108,7 @@ export function v8LiveInputFromResolved(
   stats: OracleStatsFetchResult | null,
   predictionAt: Date,
   onIssue?: (issue: string) => void,
+  snapshotCutoffAt?: Date,
 ): V8LiveInput | null {
   const reject = (issue: string): null => {
     onIssue?.(issue);
@@ -114,6 +117,10 @@ export function v8LiveInputFromResolved(
   const predictionMs = predictionAt.getTime();
   const kickoffMs = Date.parse(fixture.date);
   const observedMs = Date.parse(market?.observedAt ?? "");
+  const snapshotCutoffMs = snapshotCutoffAt?.getTime() ?? Number.NaN;
+  if (snapshotCutoffAt && (!Number.isFinite(snapshotCutoffMs) || predictionMs >= snapshotCutoffMs)) {
+    return reject("invalid_or_post_snapshot_cutoff");
+  }
   if (!market) return reject("missing_market");
   if (!isRealBookmakerName(market.bookmaker)) return reject("non_bookmaker_market");
   if (!stats) return reject("missing_stats");
@@ -125,6 +132,7 @@ export function v8LiveInputFromResolved(
     return reject("invalid_market_timestamp_basis");
   }
   if (!Number.isFinite(observedMs)) return reject("invalid_market_observation_time");
+  if (snapshotCutoffAt && observedMs >= snapshotCutoffMs) return reject("market_after_snapshot_cutoff");
   if (observedMs > predictionMs) return reject("market_after_forecast_cutoff");
   if (observedMs >= kickoffMs) return reject("market_after_kickoff");
 
@@ -157,6 +165,10 @@ export function v8LiveInputFromResolved(
       awayXg: features.awayXg,
       features: features.values,
       market,
+      causalObservedAt: [
+        market.observedAt,
+        ...features.observationAudit.map((observation) => observation.timestamp),
+      ],
     };
   } catch {
     // Provider payloads are untrusted at this boundary. Malformed lifecycle
@@ -177,6 +189,7 @@ export async function resolveV8SlateInputs(
   names: readonly { home: string; away: string }[],
   now: Date = new Date(),
   diagnostics?: V8IntakeDiagnostic[],
+  snapshotCutoffAt?: Date,
 ): Promise<(V8LiveInput | null)[]> {
   if (diagnostics) {
     for (let index = 0; index < fixtures.length; index += 1) {
@@ -243,6 +256,7 @@ export async function resolveV8SlateInputs(
       stats[index] ?? null,
       predictionAt,
       (issue) => issues.push(issue),
+      snapshotCutoffAt,
     );
     if (!input && issues.length === 0) issues.push("input_unavailable");
     const statsDiagnostic = !input ? makeStatsDiagnostic(stats[index] ?? null) : undefined;

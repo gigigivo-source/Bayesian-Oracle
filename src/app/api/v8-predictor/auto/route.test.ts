@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetV8SnapshotStoreForTests } from "@/lib/v8-causal-snapshot/store";
 
 const state = vi.hoisted(() => ({
   inputs: [] as unknown[],
@@ -6,6 +7,9 @@ const state = vi.hoisted(() => ({
   diagnostics: [] as Array<Record<string, unknown>>,
   model: { trainingFixtures: 2645 } as unknown,
   modelError: false,
+  resolveCalls: 0,
+  generateCalls: 0,
+  crossCutoffDuringResolve: false,
   sync: vi.fn(),
   settle: vi.fn(),
 }));
@@ -46,6 +50,10 @@ vi.mock("@/lib/v8-predictor-server", () => ({
     _now: unknown,
     diagnostics?: Array<Record<string, unknown>>,
   ) => {
+    state.resolveCalls += 1;
+    if (state.crossCutoffDuringResolve) {
+      vi.setSystemTime(new Date("2027-10-24T14:00:00.000Z"));
+    }
     if (diagnostics) {
       state.diagnostics.forEach((diagnostic, index) => {
         diagnostics[index] = diagnostic;
@@ -63,13 +71,15 @@ vi.mock("@/lib/backtest/v8ProductionModel", () => ({
 }));
 
 vi.mock("@/lib/v8-predictor", () => ({
-  generateV8Predictions: vi.fn((_fixtures: unknown, _inputs: unknown, model: unknown) =>
-    model ? state.results : state.results.map(() => ({
+  generateV8Predictions: vi.fn((_fixtures: unknown, _inputs: unknown, model: unknown) => {
+    state.generateCalls += 1;
+    if (model) return state.results;
+    return state.results.map(() => ({
       prediction: null,
       reason: "model_unavailable",
       diagnostics: null,
-    })),
-  ),
+    }));
+  }),
 }));
 
 vi.mock("@/lib/v4-predictor/autoPersistence", () => ({
@@ -84,10 +94,10 @@ const MARKET = {
   draw: 3.4,
   away: 3.1,
   bookmaker: "Bet365",
-  observedAt: "2027-10-24T14:30:00.000Z",
+  observedAt: "2027-10-24T13:30:00.000Z",
   timestampBasis: "client-observed-response",
-  probabilities: [0.42, 0.28, 0.3],
-  overround: 1.0712,
+  probabilities: [0.4243156199677939, 0.2745571658615137, 0.30112721417069244],
+  overround: 1 / 2.2 + 1 / 3.4 + 1 / 3.1,
 };
 
 const READY = {
@@ -110,6 +120,9 @@ const READY = {
 
 describe("GET /api/v8-predictor/auto", () => {
   beforeEach(() => {
+    resetV8SnapshotStoreForTests();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-10-24T13:45:00.000Z"));
     state.inputs = [{
       homeXg: 1.4,
       awayXg: 0.8,
@@ -119,6 +132,9 @@ describe("GET /api/v8-predictor/auto", () => {
     state.results = [READY];
     state.diagnostics = [];
     state.modelError = false;
+    state.resolveCalls = 0;
+    state.generateCalls = 0;
+    state.crossCutoffDuringResolve = false;
     state.sync.mockReset();
     state.settle.mockReset();
     state.sync.mockResolvedValue({ status: "persisted" });
@@ -127,9 +143,15 @@ describe("GET /api/v8-predictor/auto", () => {
 
   it("uses the V8 engine and writes a V8-namespaced complete snapshot", async () => {
     const response = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
-    expect(response.status).toBe(200);
+    expect(response.status, await response.clone().text()).toBe(200);
     const body = await response.json();
     expect(body).toMatchObject({ week: 8, engine: "v8" });
+    expect(body.snapshot).toMatchObject({
+      earliestKickoffAt: "2027-10-24T15:00:00.000Z",
+      cutoffAt: "2027-10-24T14:00:00.000Z",
+      locked: false,
+    });
+    expect(body.fixtures[0].form).toEqual({ home: null, away: null });
     expect(body.fixtures[0]).toMatchObject({
       category: "V8: NO-CHEAT ENSEMBLE",
       prediction: "2-1",
@@ -172,6 +194,21 @@ describe("GET /api/v8-predictor/auto", () => {
       prediction: null,
       status: "data_insufficient",
       insufficientReason: "model_unavailable",
+    });
+    expect(state.sync).not.toHaveBeenCalled();
+  });
+
+  it("does not persist a raw pick attached to an insufficient snapshot row", async () => {
+    state.inputs = [null];
+    // A mocked engine result must not bypass the row's missing-market state.
+    state.results = [READY];
+    const response = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.fixtures[0]).toMatchObject({
+      prediction: null,
+      status: "data_insufficient",
+      insufficientReason: "input_unavailable",
     });
     expect(state.sync).not.toHaveBeenCalled();
   });
@@ -223,5 +260,54 @@ describe("GET /api/v8-predictor/auto", () => {
     expect(body.fixtures[0]).not.toHaveProperty("superSport");
     expect(state.sync).not.toHaveBeenCalled();
     expect(state.settle).not.toHaveBeenCalled();
+  });
+
+  it("reuses one immutable snapshot on cache hits and freezes it at the cutoff", async () => {
+    const first = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
+    const firstBody = await first.json();
+    expect(firstBody.snapshot.id).toBeTruthy();
+
+    state.results = [{
+      ...READY,
+      prediction: { ...READY.prediction, Prediction: "0-1" },
+    }];
+    vi.setSystemTime(new Date("2027-10-24T13:50:00.000Z"));
+    const cached = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
+    const cachedBody = await cached.json();
+    expect(cachedBody.snapshot.id).toBe(firstBody.snapshot.id);
+    expect(cachedBody.fixtures[0].prediction).toBe("2-1");
+    expect(state.resolveCalls).toBe(1);
+    expect(state.generateCalls).toBe(1);
+
+    vi.setSystemTime(new Date(firstBody.snapshot.cutoffAt));
+    const frozen = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
+    const frozenBody = await frozen.json();
+    expect(frozenBody.snapshot).toMatchObject({ locked: true, nextUpdateAt: null });
+    expect(frozenBody.fixtures[0].prediction).toBe("2-1");
+    expect(state.resolveCalls).toBe(1);
+    expect(state.generateCalls).toBe(1);
+  });
+
+  it("does not enter the prediction engine when provider resolution crosses the freeze", async () => {
+    state.crossCutoffDuringResolve = true;
+    const response = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
+    expect(response.status).toBe(503);
+    expect(state.resolveCalls).toBe(1);
+    expect(state.generateCalls).toBe(0);
+    expect(state.sync).not.toHaveBeenCalled();
+  });
+
+  it("does not generate or persist a first snapshot at or after the absolute freeze", async () => {
+    vi.setSystemTime(new Date("2027-10-24T14:00:00.000Z"));
+    const response = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
+    expect(response.status).toBe(503);
+    expect(state.resolveCalls).toBe(0);
+    expect(state.generateCalls).toBe(0);
+    expect(state.sync).not.toHaveBeenCalled();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    resetV8SnapshotStoreForTests();
   });
 });

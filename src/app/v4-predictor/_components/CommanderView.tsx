@@ -26,8 +26,16 @@ import { useWeekNav } from "./useWeekNav";
 import { fixtureKey, useOverrides } from "./useOverrides";
 import { REVIEW_FLAGS } from "./reviewFlags";
 import { useSlate } from "./useSlate";
+import { useQuoteChecks } from "./useQuoteChecks";
 import { Scorecard } from "./Scorecard";
 import { tierFor } from "./tokens";
+
+function formatSnapshotTime(value: string): string {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime())
+    ? `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`
+    : "unknown";
+}
 
 export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "v8" } = {}) {
   const { weekFromUrl, goToWeek } = useWeekNav();
@@ -51,7 +59,8 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
     setCurrentWeek((prev) => (prev === null ? resolved : prev));
   }, []);
 
-  const { rows, resolvedWeek, loading, error, reload } = useSlate(week, onResolvedWeek, model);
+  const { rows, snapshot, resolvedWeek, loading, error, reload } = useSlate(week, onResolvedWeek, model);
+  const { checkQuote, quoteFor, checkingFor } = useQuoteChecks(rows, snapshot, model);
   const activeWeek = resolvedWeek ?? week ?? 0;
   const { overrides, set, clear } = useOverrides(activeWeek, model);
 
@@ -79,16 +88,23 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
     let outstanding = 0;
     for (const row of slate) {
       if (row.status === "data_insufficient" || row.status === "unavailable") continue;
+      const quote = snapshot && model === "v8" ? quoteFor(row) : null;
+      const quoteBlocked = Boolean(snapshot && model === "v8" && quote?.status !== "current");
+      if (quoteBlocked) {
+        outstanding += 1;
+        continue;
+      }
       const { pts } = tierFor(row.category, row.reviewReason, row.status);
       const changed = overrides[row.key] !== undefined;
       total += pts;
       if (row.reviewReason && !changed) outstanding += 1;
     }
     return { total, outstanding };
-  }, [slate, overrides]);
+  }, [slate, overrides, quoteFor, snapshot, model]);
 
   const editingRow = slate.find((r) => r.key === editing &&
-    (!r.status || r.status === "ready")) ?? null;
+    (!r.status || r.status === "ready") &&
+                    (!snapshot || model !== "v8" || (Boolean(r.fixtureId) && quoteFor(r)?.status === "current"))) ?? null;
 
   const jumpToReview = () => {
     document.querySelector('[data-tier="review"]')?.scrollIntoView({
@@ -147,6 +163,27 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
           </p>
         )}
 
+        {!loading && !error && model === "v8" && snapshot && (
+          <div
+            className="mb-3 rounded-xl border border-cyan-400/20 bg-cyan-500/[0.06] p-3 text-[11px] leading-relaxed text-cyan-100"
+            data-testid="v8-snapshot-lock"
+          >
+            <p className="font-bold">
+              {snapshot.locked
+                ? `Predictions permanently frozen at ${formatSnapshotTime(snapshot.cutoffAt)}.`
+                : `Snapshot generated at ${formatSnapshotTime(snapshot.generatedAt)}.`}
+            </p>
+            <p className="mt-0.5 text-cyan-200/80">
+              {snapshot.locked
+                ? `Causal cutoff ${formatSnapshotTime(snapshot.cutoffAt)}; no new predictions will be generated.`
+                : snapshot.nextUpdateAt
+                  ? `Next snapshot update at ${formatSnapshotTime(snapshot.nextUpdateAt)}.`
+                  : "Next update unavailable."}
+            </p>
+            <p className="mt-1 font-mono text-[9px] text-cyan-300/60">Snapshot {snapshot.id}</p>
+          </div>
+        )}
+
         {!loading && !error && slate.length > 0 && (
           <ul className="space-y-2">
             {slate.map((row, i) => (
@@ -168,9 +205,16 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
                 superSport={row.superSport}
                 source={row.source}
                 reviewReason={row.reviewReason}
+                quote={quoteFor(row)}
+                quoteRequired={model === "v8" && Boolean(snapshot)}
+                quoteChecking={checkingFor(row)}
+                onCheckQuote={() => { void checkQuote(row); }}
                 override={overrides[row.key] ?? null}
                 onChange={() => {
-                  if (!row.status || row.status === "ready") setEditing(row.key);
+                  if ((!row.status || row.status === "ready") &&
+                      (!snapshot || model !== "v8" || (Boolean(row.fixtureId) && quoteFor(row)?.status === "current"))) {
+                    setEditing(row.key);
+                  }
                 }}
                 onRevert={() => clear(row.key)}
               />
