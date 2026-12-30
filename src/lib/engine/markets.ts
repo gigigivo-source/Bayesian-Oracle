@@ -1,9 +1,11 @@
-// ĞIGI GIVØ — Explicit Market Registry Engine (14 Market Families, 285 markets)
+// ĞIGI GIVØ — Explicit Market Registry Engine (14 Market Families, 279–283 markets)
 //
 // F1  Goals            —115 lines (Total O/U, Team O/U, BTTS, 1X2, DC, Exact, CS 0-0…8-8, Halves)
 // F2  Corners          — 26 lines (Total O/U ×15, Team O/U ×3×2, Most, Race ×3)
 // F3  Yellow Cards     —  9 lines (Total O/U ×3, Team O/U ×3×2)
-// F4  Shots on Target  — 25 lines (Total O/U ×17, Team O/U ×4×2)
+// F4  Shots on Target  — 19–23 lines (Total O/U ×15–17: Over floored at 7.5,
+//                        Under capped at 14.5; Team O/U ×2–3×2: Over floored
+//                        and Under capped at 5.5 — see buildSot)
 // F5  Shots Towards Goal—43 lines (Total O/U ×21, Team O/U ×11×2)
 // F6  Offsides         —  7 lines (Total O/U ×7)
 // F7  Goal Kicks       —  9 lines (Total O/U ×7, Team ×2)
@@ -16,7 +18,8 @@
 // F14 Consecutive Goals—  3 lines (Chip-only markets — Team A/B/Either "No",
 //                        scored by every engine factor but NEVER ranked into
 //                        top1/top3/top5/top10 — see selector.isRankingExcluded)
-// TOTAL: 284 (one race-to-corners per-match adds 1 = 285)
+// TOTAL: 279–283 (the range is the SOT line boundaries collapsing grid lines
+// onto 14.5 / 7.5 / 5.5, depending on the per-match SOT λ values)
 
 import {
   poissonPmf,
@@ -66,6 +69,45 @@ const SCORE_GRID_MAX_GOALS = 10;
  * Dixon–Coles corrected scale as the 1X2 split.
  */
 export const CORRECT_SCORE_MAX_GOALS = 8;
+
+/**
+ * Market rules — Shots on Target line boundaries.
+ *
+ * Total SOT:   "Over" lines are floored at 7.5 and "Under" lines capped at
+ *              14.5. Team SOT (either side): "Over" lines are floored at 5.5
+ *              and "Under" lines capped at 5.5.
+ *
+ * Any calculated or incoming line outside its selection's boundary is moved
+ * to the boundary (e.g. Total Over 6.5 → 7.5, Team Over 4.5 → 5.5, Team Under
+ * 7.5 → 5.5, Total Under 15.5 → 14.5), with the probability re-derived at the
+ * bounded line. Lines already inside the boundary are unchanged. Every other
+ * market family is unaffected. Enforced at generation in buildSot() below
+ * (and oracle.ts), and when an incoming/frozen SOT line is priced in
+ * selector.deriveLockInputs.
+ */
+export const SOT_TOTAL_OVER_MIN_LINE = 7.5;
+export const SOT_TOTAL_UNDER_MAX_LINE = 14.5;
+export const SOT_TEAM_OVER_MIN_LINE = 5.5;
+export const SOT_TEAM_UNDER_MAX_LINE = 5.5;
+
+/** Apply the Total SOT line boundaries for a selection side. */
+export function applySotTotalLineRules(line: number, side: "Over" | "Under"): number {
+  return side === "Over"
+    ? Math.max(line, SOT_TOTAL_OVER_MIN_LINE)
+    : Math.min(line, SOT_TOTAL_UNDER_MAX_LINE);
+}
+
+/** Apply the Team SOT line boundaries for a selection side. */
+export function applyTeamSotLineRules(line: number, side: "Over" | "Under"): number {
+  return side === "Over"
+    ? Math.max(line, SOT_TEAM_OVER_MIN_LINE)
+    : Math.min(line, SOT_TEAM_UNDER_MAX_LINE);
+}
+
+/** Apply the Total-SOT Under line cap: Under lines > 14.5 become 14.5. */
+export function capSotTotalUnderLine(line: number, side: "Over" | "Under"): number {
+  return side === "Under" ? Math.min(line, SOT_TOTAL_UNDER_MAX_LINE) : line;
+}
 
 export interface ScoreCell {
   homeGoals: number;
@@ -555,18 +597,68 @@ export class MarketEngine {
     }
   }
 
-  // ─── FAMILY 4: SHOTS ON TARGET (25 lines) ─────────────────────────────────
-  private buildSot() {
-    const F     = "Shots on Target";
-    const total = this.lam.homeSot + this.lam.awaySot;
-    // Total O/U: 17
-    for (const l of [7.5, 8.0, 8.5, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0, 14.5, 15.0, 15.5]) {
-      this.ou("SOT_TOT", "Total SOT", F, l, poissonOver(l, total), total, poissonUnder(l, total));
+  /**
+   * One SOT O/U grid line with the Shots on Target line boundaries applied
+   * (SOT_TOTAL_* / SOT_TEAM_* constants above): the favoured side is chosen
+   * exactly as in ou() (ties go to Over), then its line is floored/capped to
+   * the boundary for that selection with the probability re-derived at the
+   * bounded line. Grid lines that collapse onto an already-published
+   * (market, line, side) are duplicates and skipped.
+   */
+  private sotOu(
+    idPrefix:  string,
+    label:     string,
+    lambda:    number,
+    line:      number,
+    scope:     "total" | "team",
+    published: Set<string>,
+  ) {
+    const F         = "Shots on Target";
+    const overProb  = poissonOver(line, lambda);
+    const underProb = poissonUnder(line, lambda);
+    const side      = underProb > overProb ? "Under" : "Over";
+    const bounded   = scope === "total"
+      ? applySotTotalLineRules(line, side)
+      : applyTeamSotLineRules(line, side);
+    const key = `${label}|${bounded.toFixed(1)}|${side}`;
+    if (published.has(key)) return;
+    published.add(key);
+    if (bounded === line) {
+      this.ou(idPrefix, label, F, line, overProb, lambda, underProb);
+      return;
     }
-    // Team O/U: 4 × 2 = 8
+    const prob      = side === "Over" ? poissonOver(bounded, lambda) : poissonUnder(bounded, lambda);
+    const diff      = Math.abs(lambda - bounded).toFixed(1);
+    const direction = lambda >= bounded ? `+${diff} above` : `${diff} below`;
+    const rule      = scope === "total"
+      ? side === "Over"
+        ? `floored at ${SOT_TOTAL_OVER_MIN_LINE.toFixed(1)}`
+        : `capped at ${SOT_TOTAL_UNDER_MAX_LINE.toFixed(1)}`
+      : side === "Over"
+        ? `floored at ${SOT_TEAM_OVER_MIN_LINE.toFixed(1)}`
+        : `capped at ${SOT_TEAM_UNDER_MAX_LINE.toFixed(1)}`;
+    this.add(idPrefix, `${label} O/U ${bounded.toFixed(1)}`, F,
+      `${side} ${bounded.toFixed(1)}`, `${side === "Over" ? "Under" : "Over"} ${bounded.toFixed(1)}`,
+      prob, true, {
+      whyQualified:        "Poisson/negative-binomial model estimate. No empirical confidence interval or market-specific grade is available.",
+      whySelectedForMatch: `Expected match intensity for ${label} is λ=${lambda.toFixed(2)}, sitting ${direction} the ${bounded.toFixed(1)} line for ${this.match.homeTeam} vs ${this.match.awayTeam}. (Grid line ${line.toFixed(1)} ${rule} for the ${side} selection per the Shots on Target line boundary rules.)`,
+      whyOutcomePossible:  `Probability density function calculates a ${(prob * 100).toFixed(1)}% mathematical likelihood for ${side} ${bounded.toFixed(1)}.`,
+    });
+  }
+
+  // ─── FAMILY 4: SHOTS ON TARGET (19–23 lines) ──────────────────────────────
+  private buildSot() {
+    const total     = this.lam.homeSot + this.lam.awaySot;
+    const published = new Set<string>();
+    // Total O/U: 17 grid lines — Over floored at 7.5 (the grid already starts
+    // there), Under capped at 14.5 (15.0/15.5 collapse onto Under 14.5).
+    for (const l of [7.5, 8.0, 8.5, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0, 14.5, 15.0, 15.5]) {
+      this.sotOu("SOT_TOT", "Total SOT", total, l, "total", published);
+    }
+    // Team O/U: 4 grid lines × 2 — Over floored at 5.5, Under capped at 5.5.
     for (const l of [3.5, 4.5, 5.5, 6.5]) {
-      this.ou("SOT_T1", `${this.match.homeTeam} SOT`, F, l, poissonOver(l, this.lam.homeSot), this.lam.homeSot);
-      this.ou("SOT_T2", `${this.match.awayTeam} SOT`, F, l, poissonOver(l, this.lam.awaySot), this.lam.awaySot);
+      this.sotOu("SOT_T1", `${this.match.homeTeam} SOT`, this.lam.homeSot, l, "team", published);
+      this.sotOu("SOT_T2", `${this.match.awayTeam} SOT`, this.lam.awaySot, l, "team", published);
     }
   }
 
@@ -745,7 +837,7 @@ export class MarketEngine {
     this.buildGoals();       // F1  —115 lines
     this.buildCorners();     // F2  — 26 lines
     this.buildCards();       // F3  —  9 lines
-    this.buildSot();         // F4  — 25 lines
+    this.buildSot();         // F4  — 19–23 lines (SOT line boundaries)
     this.buildShots();       // F5  — 43 lines
     this.buildOffsides();    // F6  —  7 lines
     this.buildGoalKicks();   // F7  —  9 lines

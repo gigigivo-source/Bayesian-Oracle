@@ -89,11 +89,15 @@ describe("probRunOfAtLeast / probRunOfEither (run-length model)", () => {
 });
 
 describe("MarketEngine Consecutive Goals registry integration", () => {
-  it("builds exactly 285 markets including the 3 chip-only markets", () => {
+  it("builds exactly 280 markets including the 3 chip-only markets", () => {
     const engine = new MarketEngine(lockedMatch(), lambdas());
     const markets = engine.buildAll();
-    // 220 + the expanded Correct Score grid: 4×4 → 9×9 adds 65 lines.
-    expect(markets).toHaveLength(285);
+    // 220 + the expanded Correct Score grid: 4×4 → 9×9 adds 65 lines, less 5
+    // from the Shots on Target line boundaries (see
+    // markets.sotUnderCap.test.ts): with total SOT λ=9.3 grid lines 15.0/15.5
+    // collapse onto Under 14.5 (−2), and the team grids collapse onto the 5.5
+    // boundary — Arsenal 4→2 (−2) and Chelsea 4→3 (−1) at λ 5.1/4.2.
+    expect(markets).toHaveLength(280);
     expect(markets.filter((m) => m.name.startsWith("Correct Score"))).toHaveLength(81);
 
     const consec = markets.filter((m) => m.family === "Consecutive Goals");

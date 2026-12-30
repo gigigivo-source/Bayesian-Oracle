@@ -55,3 +55,32 @@ describe("runOracle final-score validation", () => {
     expect(result.top10.some((pick) => pick.outcome === "HIT" || pick.outcome === "MISS")).toBe(true);
   });
 });
+
+describe("runOracle Shots on Target line boundaries", () => {
+  it("publishes no Team SOT Over below 5.5 or Under above 5.5, and no duplicates", () => {
+    const result = runOracle(fixture("0", "0"));
+    const teamSot = result.markets.filter(
+      (m) => m.name.includes(" SOT O/U") && !m.name.startsWith("Total SOT"),
+    );
+    expect(teamSot.length).toBeGreaterThan(0);
+    for (const m of teamSot) {
+      const line = Number.parseFloat(m.selection.replace(/^(Over|Under)\s+/, ""));
+      expect(Number.isFinite(line)).toBe(true);
+      if (m.selection.startsWith("Over")) expect(line).toBeGreaterThanOrEqual(5.5);
+      else expect(line).toBeLessThanOrEqual(5.5);
+    }
+    const keys = teamSot.map((m) => `${m.name}|${m.selection}`);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it("keeps Total SOT Over at/above 7.5 and Under at/below 14.5", () => {
+    const result = runOracle(fixture("0", "0"));
+    const totalSot = result.markets.filter((m) => m.name.startsWith("Total SOT O/U"));
+    expect(totalSot.length).toBeGreaterThan(0);
+    for (const m of totalSot) {
+      const line = Number.parseFloat(m.selection.replace(/^(Over|Under)\s+/, ""));
+      if (m.selection.startsWith("Over")) expect(line).toBeGreaterThanOrEqual(7.5);
+      else expect(line).toBeLessThanOrEqual(14.5);
+    }
+  });
+});

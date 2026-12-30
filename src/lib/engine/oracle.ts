@@ -26,7 +26,12 @@ import {
   type MatchConfidence,
   resolveRankingMode,
 } from "./selector";
-import { probRunOfAtLeast, probRunOfEither } from "./markets";
+import {
+  probRunOfAtLeast,
+  probRunOfEither,
+  applySotTotalLineRules,
+  applyTeamSotLineRules,
+} from "./markets";
 import type { RankingMode } from "./selector";
 import { getStandings } from "../footballData";
 import { fetchOracleStats } from "../data/oracleStatsService";
@@ -1808,12 +1813,20 @@ export function runOracle(
   }
 
   // ── FAMILY 5: Shots & SOT ────────────────────────────────────────────────────
+  // Shots on Target line boundaries apply here too: Total Over floored at 7.5 /
+  // Under capped at 14.5; Team Over floored at 5.5 / Under capped at 5.5 (see
+  // markets.applySotTotalLineRules / applyTeamSotLineRules). The Total grid
+  // already sits inside its boundaries; the team grid's low Over lines floor
+  // onto 5.5 and collapse to a single market per team.
   for (const line of [7.5, 8.5, 9.5, 10.5]) {
     const op = poissonGe(expSot, Math.ceil(line));
-    const sel = op >= 0.5 ? `Over ${line}` : `Under ${line}`;
+    const side = op >= 0.5 ? "Over" : "Under";
+    const boundedLine = applySotTotalLineRules(line, side);
+    const boundedOp = boundedLine === line ? op : poissonGe(expSot, Math.ceil(boundedLine));
+    const sel = `${side} ${boundedLine}`;
     markets.push(mkMarket(
-      `Total SOT O/U ${line}`, sel, op >= 0.5 ? op : 1 - op, "shots",
-      `Expected ${expSot.toFixed(1)} SOT → P(>${line})=${(op*100).toFixed(0)}%`,
+      `Total SOT O/U ${boundedLine}`, sel, side === "Over" ? boundedOp : 1 - boundedOp, "shots",
+      `Expected ${expSot.toFixed(1)} SOT → P(>${boundedLine})=${(boundedOp*100).toFixed(0)}%`,
       "PENDING"
     ));
   }
@@ -1826,13 +1839,20 @@ export function runOracle(
       "PENDING"
     ));
   }
+  const publishedTeamSot = new Set<string>();
   for (const [nm, exp] of [[hn, expHSot], [an, expASot]] as [string, number][]) {
     for (const line of [2.5, 3.5, 4.5]) {
       const op = poissonGe(exp, Math.ceil(line));
-      const sel = op >= 0.5 ? `Over ${line}` : `Under ${line}`;
+      const side = op >= 0.5 ? "Over" : "Under";
+      const boundedLine = applyTeamSotLineRules(line, side);
+      const key = `${nm}|${side}|${boundedLine.toFixed(1)}`;
+      if (publishedTeamSot.has(key)) continue; // floored onto the same market
+      publishedTeamSot.add(key);
+      const boundedOp = boundedLine === line ? op : poissonGe(exp, Math.ceil(boundedLine));
+      const sel = `${side} ${boundedLine}`;
       markets.push(mkMarket(
-        `${nm} SOT O/U ${line}`, sel, op >= 0.5 ? op : 1 - op, "shots",
-        `Expected ${exp.toFixed(1)} → P(>${line})=${(op*100).toFixed(0)}%`,
+        `${nm} SOT O/U ${boundedLine}`, sel, side === "Over" ? boundedOp : 1 - boundedOp, "shots",
+        `Expected ${exp.toFixed(1)} → P(>${boundedLine})=${(boundedOp*100).toFixed(0)}%`,
         "PENDING"
       ));
     }
