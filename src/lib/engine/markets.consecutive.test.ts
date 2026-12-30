@@ -89,11 +89,14 @@ describe("probRunOfAtLeast / probRunOfEither (run-length model)", () => {
 });
 
 describe("MarketEngine Consecutive Goals registry integration", () => {
-  it("builds exactly 285 markets including the 3 chip-only markets", () => {
+  it("builds exactly 283 markets including the 3 chip-only markets", () => {
     const engine = new MarketEngine(lockedMatch(), lambdas());
     const markets = engine.buildAll();
-    // 220 + the expanded Correct Score grid: 4×4 → 9×9 adds 65 lines.
-    expect(markets).toHaveLength(285);
+    // 220 + the expanded Correct Score grid: 4×4 → 9×9 adds 65 lines, less 2:
+    // with total SOT λ=9.3 the favoured side at grid lines 15.0/15.5 is Under,
+    // and the Shots on Target Total Under cap (14.5) collapses both onto the
+    // already-published Under 14.5 market (see markets.sotUnderCap.test.ts).
+    expect(markets).toHaveLength(283);
     expect(markets.filter((m) => m.name.startsWith("Correct Score"))).toHaveLength(81);
 
     const consec = markets.filter((m) => m.family === "Consecutive Goals");

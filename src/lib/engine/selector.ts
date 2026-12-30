@@ -111,6 +111,7 @@ import {
   round,
 } from "./stats";
 import { marketReliability, calibrateAgainstBacktest, type MatchVolatility } from "./calibration";
+import { capSotTotalUnderLine } from "./markets";
 import type { Market, RankEVaultStatus, SafestLock, LambdaUncertaintyBand } from "./types";
 import type { LambdaSet } from "./lambdas";
 import { LEAGUE_ANCHORS, getAnchors } from "./statisticalAnchors";
@@ -4078,7 +4079,11 @@ function deriveLockInputs(
     const isTotal = m.name.startsWith("Total SOT");
     const lambda = sideOf(p, isTotal, p[0] + p[1]);
     if (lambda === null) return null;
-    return { familyKey: "sot", line, lambda, side, model: "poisson", n: 0, unit: "shots on target" };
+    // Shots on Target Total market rule: an incoming/frozen Under line above
+    // 14.5 is priced at the capped 14.5 line (generated markets already
+    // comply — see markets.buildSot). Over and team lines are unchanged.
+    const cappedLine = isTotal ? capSotTotalUnderLine(line, side) : line;
+    return { familyKey: "sot", line: cappedLine, lambda, side, model: "poisson", n: 0, unit: "shots on target" };
   }
   if (m.family === "Shots Towards Goal") {
     // Only the total carries a stored λ ("λ Total Shots"); team shots have no

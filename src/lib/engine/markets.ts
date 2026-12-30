@@ -1,9 +1,10 @@
-// ĞIGI GIVØ — Explicit Market Registry Engine (14 Market Families, 285 markets)
+// ĞIGI GIVØ — Explicit Market Registry Engine (14 Market Families, 283–285 markets)
 //
 // F1  Goals            —115 lines (Total O/U, Team O/U, BTTS, 1X2, DC, Exact, CS 0-0…8-8, Halves)
 // F2  Corners          — 26 lines (Total O/U ×15, Team O/U ×3×2, Most, Race ×3)
 // F3  Yellow Cards     —  9 lines (Total O/U ×3, Team O/U ×3×2)
-// F4  Shots on Target  — 25 lines (Total O/U ×17, Team O/U ×4×2)
+// F4  Shots on Target  — 23–25 lines (Total O/U ×15–17 with the Under line capped
+//                        at 14.5, Team O/U ×4×2 — see buildSot)
 // F5  Shots Towards Goal—43 lines (Total O/U ×21, Team O/U ×11×2)
 // F6  Offsides         —  7 lines (Total O/U ×7)
 // F7  Goal Kicks       —  9 lines (Total O/U ×7, Team ×2)
@@ -16,7 +17,8 @@
 // F14 Consecutive Goals—  3 lines (Chip-only markets — Team A/B/Either "No",
 //                        scored by every engine factor but NEVER ranked into
 //                        top1/top3/top5/top10 — see selector.isRankingExcluded)
-// TOTAL: 284 (one race-to-corners per-match adds 1 = 285)
+// TOTAL: 282–284 (one race-to-corners per-match adds 1 = 283–285; the range is
+// the Total-SOT Under cap collapsing grid lines 15.0/15.5 onto 14.5)
 
 import {
   poissonPmf,
@@ -66,6 +68,24 @@ const SCORE_GRID_MAX_GOALS = 10;
  * Dixon–Coles corrected scale as the 1X2 split.
  */
 export const CORRECT_SCORE_MAX_GOALS = 8;
+
+/**
+ * Market rule — Shots on Target Total (Under) line cap.
+ *
+ * The "Under" line for the Total SOT market is capped at 14.5: any calculated
+ * or incoming line above 14.5 (15.5, 16.5, …) is published as 14.5, with the
+ * probability re-derived at the capped line. Lines at or below 14.5 are
+ * unchanged, and the "Over" selection is never capped. Team SOT lines and
+ * every other market family are likewise unaffected. Enforced at generation
+ * in buildSot() below and when an incoming/frozen Total SOT line is priced
+ * in selector.deriveLockInputs.
+ */
+export const SOT_TOTAL_UNDER_MAX_LINE = 14.5;
+
+/** Apply the Total-SOT Under line cap: Under lines > 14.5 become 14.5. */
+export function capSotTotalUnderLine(line: number, side: "Over" | "Under"): number {
+  return side === "Under" ? Math.min(line, SOT_TOTAL_UNDER_MAX_LINE) : line;
+}
 
 export interface ScoreCell {
   homeGoals: number;
@@ -555,13 +575,40 @@ export class MarketEngine {
     }
   }
 
-  // ─── FAMILY 4: SHOTS ON TARGET (25 lines) ─────────────────────────────────
+  // ─── FAMILY 4: SHOTS ON TARGET (23–25 lines) ──────────────────────────────
   private buildSot() {
     const F     = "Shots on Target";
     const total = this.lam.homeSot + this.lam.awaySot;
-    // Total O/U: 17
+    // Total O/U: 17 grid lines, with the Shots on Target Total Under cap
+    // (SOT_TOTAL_UNDER_MAX_LINE) applied: a grid line above 14.5 whose favoured
+    // side is Under is published once at the capped 14.5 line — probability
+    // re-derived at 14.5 — instead of Under 15.0/15.5; further grid lines
+    // capping onto that same Under market are duplicates and skipped. Over
+    // selections above the cap, and lines at or below it, are unchanged.
+    let underCapPublished = false;
     for (const l of [7.5, 8.0, 8.5, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0, 14.5, 15.0, 15.5]) {
-      this.ou("SOT_TOT", "Total SOT", F, l, poissonOver(l, total), total, poissonUnder(l, total));
+      const overProb  = poissonOver(l, total);
+      const underProb = poissonUnder(l, total);
+      if (l > SOT_TOTAL_UNDER_MAX_LINE && underProb > overProb) {
+        if (underCapPublished) continue; // same capped Under 14.5 market
+        underCapPublished = true;
+        const cap           = SOT_TOTAL_UNDER_MAX_LINE;
+        const cappedUnder   = poissonUnder(cap, total);
+        const diff          = Math.abs(total - cap).toFixed(1);
+        const direction     = total >= cap ? `+${diff} above` : `${diff} below`;
+        this.add("SOT_TOT", `Total SOT O/U ${cap.toFixed(1)}`, F,
+          `Under ${cap.toFixed(1)}`, `Over ${cap.toFixed(1)}`,
+          cappedUnder, true, {
+          whyQualified:        "Poisson/negative-binomial model estimate. No empirical confidence interval or market-specific grade is available.",
+          whySelectedForMatch: `Expected match intensity for Total SOT is λ=${total.toFixed(2)}, sitting ${direction} the ${cap.toFixed(1)} line for ${this.match.homeTeam} vs ${this.match.awayTeam}. (Grid line ${l.toFixed(1)} capped at ${cap.toFixed(1)} for the Under selection per the Shots on Target Total market rule.)`,
+          whyOutcomePossible:  `Probability density function calculates a ${(cappedUnder * 100).toFixed(1)}% mathematical likelihood for Under ${cap.toFixed(1)}.`,
+        });
+        continue;
+      }
+      // An Under selection already published at the cap line itself makes any
+      // later capped publication an exact duplicate.
+      if (l === SOT_TOTAL_UNDER_MAX_LINE && underProb > overProb) underCapPublished = true;
+      this.ou("SOT_TOT", "Total SOT", F, l, overProb, total, underProb);
     }
     // Team O/U: 4 × 2 = 8
     for (const l of [3.5, 4.5, 5.5, 6.5]) {
@@ -745,7 +792,7 @@ export class MarketEngine {
     this.buildGoals();       // F1  —115 lines
     this.buildCorners();     // F2  — 26 lines
     this.buildCards();       // F3  —  9 lines
-    this.buildSot();         // F4  — 25 lines
+    this.buildSot();         // F4  — 23–25 lines (Under cap at 14.5)
     this.buildShots();       // F5  — 43 lines
     this.buildOffsides();    // F6  —  7 lines
     this.buildGoalKicks();   // F7  —  9 lines
