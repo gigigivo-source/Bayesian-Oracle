@@ -4,7 +4,12 @@
 // family) and the λ override from real canonical stats — including the
 // historical-average fallback when the per-match stat is null.
 
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+// Factor-attachment tests: opt out of the hard Vault-integrity feed filter
+// (covered in selector.vaultIntegrity.test.ts).
+beforeAll(() => { process.env.VAULT_FEED_MIN_GATES = "0"; });
+afterAll(() => { delete process.env.VAULT_FEED_MIN_GATES; });
 import {
   statFieldFor,
   statConfidenceFor,

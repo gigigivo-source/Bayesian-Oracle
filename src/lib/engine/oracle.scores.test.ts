@@ -1,4 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+// Final-score validation tests predate the hard Vault-integrity feed filter;
+// opt this file's pools out of it (filter covered in selector.vaultIntegrity.test.ts).
+beforeAll(() => { process.env.VAULT_FEED_MIN_GATES = "0"; });
+afterAll(() => { delete process.env.VAULT_FEED_MIN_GATES; });
 import type { FixtureLite } from "../espn";
 import { runOracle } from "./oracle";
 

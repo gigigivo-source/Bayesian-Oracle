@@ -13,7 +13,13 @@
 // No probability floor and no diversity dedupe: eligibility gates still
 // define the pool, ordering is pure probability.
 
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+// Ordering-contract tests use synthetic pools without matched book quotes;
+// opt out of the hard Vault-integrity feed filter (covered in
+// selector.vaultIntegrity.test.ts) so ordering remains the behaviour under test.
+beforeAll(() => { process.env.VAULT_FEED_MIN_GATES = "0"; });
+afterAll(() => { delete process.env.VAULT_FEED_MIN_GATES; });
 import { selectTopPicks } from "./selector";
 import type { LambdaSet } from "./lambdas";
 import type { Market } from "./types";
