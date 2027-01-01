@@ -327,7 +327,7 @@ describe("home feed hook order", () => {
   });
 
   it("still renders fixtures when the feed returns data", async () => {
-    // The Top feed keeps a module-level 20 s response cache; earlier cases in
+    // The Top feed keeps a module-level 30 s response cache; earlier cases in
     // this file already filled it with an empty payload. Reset the module
     // registry so this case starts from a genuinely cold cache.
     vi.resetModules();

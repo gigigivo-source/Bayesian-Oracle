@@ -293,7 +293,7 @@ const ALL_TABS: readonly Tab[] = ["top", "live", "accumulators", "performance", 
 // Live tab polls it. Without coordination, switching tabs or a slow response
 // stacked overlapping requests on top of each other. One in-flight request is
 // shared by every caller, and a short TTL serves tab switches from memory.
-const TOP_TTL_MS = 20_000;
+const TOP_TTL_MS = 30_000;
 let topCache: { at: number; data: TopData } | null = null;
 let topInFlight: Promise<TopData> | null = null;
 
