@@ -225,6 +225,22 @@ const MIN_CALIBRATION_HIT_RATE = 0.85;
  *  is reported to the confidence gate as the backfill-picks count. */
 const MIN_BACKFILL_CALIBRATION_HIT_RATE = 0.55;
 
+/**
+ * Minimum Vault-integrity gates (0..4) a served A–D pick must pass to enter
+ * the Top feed — a hard, fail-closed eligibility filter (see
+ * vaultIntegrityStatus). Defaults to all 4 gates; override without a code
+ * change via the VAULT_FEED_MIN_GATES environment variable (clamped 0..4;
+ * 0 disables the filter).
+ */
+export function vaultFeedMinGates(): number {
+  const raw = typeof process !== "undefined" && process.env
+    ? process.env.VAULT_FEED_MIN_GATES
+    : undefined;
+  if (raw === undefined || raw.trim() === "") return 4;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? clamp(Math.round(parsed), 0, 4) : 4;
+}
+
 // ─── Under 4.5 probability calibration (Part 2) ──────────────────────────────
 // Raw hit rates above this floor are penalised for Under 4.5 (Total or Team)
 // markets so the ranking stops overvaluing their extreme probabilities.
@@ -834,6 +850,12 @@ export interface SelectOptions {
    * old results → band 0 (no measurable disagreement recorded).
    */
   lambdaUncertainty?: LambdaUncertaintyBand;
+  /**
+   * Internal: bypass the hard Vault-integrity feed filter. Set only by
+   * rankVault's A–D leader probes so Rank E's unanimity gate keeps its
+   * pre-filter meaning; served-feed callers never set this.
+   */
+  bypassVaultIntegrityFilter?: boolean;
 }
 
 // ─── Factor scorers (each returns a 0..1 score + optional gap log) ────────────
@@ -1974,13 +1996,19 @@ export function selectTopPicksClassic(
     return EMPTY_SELECTION("No verifiable market remains after scoring and hard safety filters — match skipped.", [...gapLog]);
   }
 
+  // Hard Vault-integrity eligibility (fail-closed) before ordering.
+  const integrityRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
+  if (integrityRanked.length === 0) {
+    return EMPTY_SELECTION("No market remains after Vault integrity gates — feed suppressed (fail-closed).", [...gapLog]);
+  }
+
   // Top-10 = the ten highest model probabilities among eligible markets.
   // The section label ("TOP 10 HIGHEST HIT RATE MARKETS") is the contract:
   // hit rate (model probability) descending and nothing else — no
   // calibration floor, no trusted/backfill tier padding, no composite
   // ordering, no diversity dedupe. The gates above still define
   // eligibility; ordering is pure probability.
-  const top10Scores = top10ByHitRate(verifiableRanked);
+  const top10Scores = top10ByHitRate(integrityRanked);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter((s) => s.effectiveHitRate < MIN_CALIBRATION_HIT_RATE).length;
@@ -2328,6 +2356,41 @@ function top10ByHitRate<T extends { market: Market }>(pool: T[]): T[] {
       return a.market.id.localeCompare(b.market.id);
     })
     .slice(0, 10);
+}
+
+/**
+ * Hard Vault-integrity eligibility filter for the served A–D feed: drops any
+ * candidate below `vaultFeedMinGates()` (default all 4 gates) BEFORE the
+ * Step-6 `top10ByHitRate` ordering, so ordering stays pure probability among
+ * integrity-validated picks only. Fail-closed: an emptied pool is handled by
+ * the caller via the standard EMPTY_SELECTION payload. Rank E leader probes
+ * opt out via `bypassVaultIntegrityFilter` (see SelectOptions).
+ */
+function applyVaultIntegrityFeedFilter<T extends { market: Market }>(
+  pool: T[],
+  lam: LambdaSet,
+  homeName: string,
+  awayName: string,
+  opts: SelectOptions | undefined,
+  gapLog: Set<string>,
+): T[] {
+  if (opts?.bypassVaultIntegrityFilter) return pool;
+  const minGates = vaultFeedMinGates();
+  if (minGates <= 0) return pool;
+  return pool.filter((s) => {
+    const status = vaultIntegrityStatus(s.market, {
+      lam,
+      stats: opts?.stats ?? null,
+      homeName,
+      awayName,
+      context: opts?.context ?? null,
+    });
+    if (status.passedGates >= minGates) return true;
+    gapLog.add(
+      `vault integrity filter skipped ${s.market.id}: ${status.passedGates}/${status.totalGates} integrity gates passed (minimum ${minGates}; failed: ${status.failed.join("; ")})`,
+    );
+    return false;
+  });
 }
 
 // ─── Match-level confidence gate ──────────────────────────────────────────────
@@ -2872,12 +2935,21 @@ export function rankNew(
     );
   }
 
+  // ── Step 5b: Hard Vault-integrity eligibility (fail-closed) ───────────────
+  const integrityRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
+  if (integrityRanked.length === 0) {
+    return EMPTY_SELECTION(
+      "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
+      [...gapLog],
+    );
+  }
+
   // ── Step 6: Top-10 = ten highest model probabilities (label contract) ─────
   // The section is labelled "TOP 10 HIGHEST HIT RATE MARKETS": ordering is
   // hit rate (model probability) descending and nothing else — no
   // calibration floor, no trusted/backfill tier padding, no composite
   // ordering, no diversity dedupe. The gates above still define eligibility.
-  const top10Scores = top10ByHitRate(verifiableRanked);
+  const top10Scores = top10ByHitRate(integrityRanked);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter(
@@ -3215,12 +3287,21 @@ export function rankHybrid(
     );
   }
 
+  // ── Step 5b: Hard Vault-integrity eligibility (fail-closed) ───────────────
+  const integrityRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
+  if (integrityRanked.length === 0) {
+    return EMPTY_SELECTION(
+      "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
+      [...gapLog],
+    );
+  }
+
   // ── Step 6: Top-10 = ten highest model probabilities (label contract) ─────
   // The section is labelled "TOP 10 HIGHEST HIT RATE MARKETS": ordering is
   // hit rate (model probability) descending and nothing else — no
   // calibration floor, no trusted/backfill tier padding, no composite
   // ordering, no diversity dedupe. The gates above still define eligibility.
-  const top10Scores = top10ByHitRate(verifiableRanked);
+  const top10Scores = top10ByHitRate(integrityRanked);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter(
@@ -3498,11 +3579,28 @@ export function rankConsensus(
     };
   });
 
+  // Hard Vault-integrity eligibility (fail-closed) before ordering. The
+  // A/B/C pipelines already apply the same filter; this keeps Consensus
+  // fail-closed even if its candidate set is built any other way.
+  const vaultGapLog = new Set<string>();
+  const integrityScored = applyVaultIntegrityFeedFilter(scored, lam, homeName, awayName, opts, vaultGapLog);
+  if (integrityScored.length === 0) {
+    return EMPTY_SELECTION(
+      "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
+      [
+        ...(resultA.gaps ?? []),
+        ...(resultB.gaps ?? []),
+        ...(resultC.gaps ?? []),
+        ...vaultGapLog,
+      ],
+    );
+  }
+
   // The label ("TOP 10 HIGHEST HIT RATE MARKETS") governs the served order:
   // consensus avgRank only defines the CANDIDATE SET (the A/B/C top-10
   // union); the list itself is the ten highest model probabilities, strictly
   // descending — no avgRank/composite ordering of the served list.
-  const top10Scores = top10ByHitRate(scored);
+  const top10Scores = top10ByHitRate(integrityScored);
   // Chip-only families (Consecutive Goals) never enter a consensus ranked
   // output — defence in depth: the A/B/C pipelines already exclude them.
   let finalPicks = top10Scores.map((s) => s.market).filter((m) => !isRankingExcluded(m));
@@ -3738,6 +3836,98 @@ function vaultOddsDidNotDriftAgainstSelection(
   return move === 0;
 }
 
+/** Inputs for the shared Vault-integrity predicate (pure; no I/O). */
+export interface VaultIntegrityContext {
+  lam: LambdaSet;
+  stats?: CanonicalMatchStats | null;
+  homeName: string;
+  awayName: string;
+  context?: RankingContext | null;
+  /** Rank E only: whether this market is the unanimous A–D final Top 1. */
+  unanimousTop1?: boolean;
+}
+
+export interface VaultIntegrityStatus {
+  /** Feed-gate count (0..4): λ divergence, matched quote, edge ≥ 0.20, movement. */
+  passedGates: number;
+  totalGates: 4;
+  /** Feed-gate failure reasons (quote and edge listed separately). */
+  failed: string[];
+  lambdaDivergence: boolean;
+  hasMatchedQuote: boolean;
+  valueEdge: boolean;
+  favorableMovement: boolean;
+  unanimousTop1: boolean;
+  impliedProbability: number | null;
+  modelEdge: number | null;
+}
+
+/**
+ * Shared pure Vault-integrity predicate: the single evaluation of the four
+ * data-integrity gates used both by Rank E (which additionally counts its
+ * unanimity gate and bundles quote+edge as its original Gate 3 — see
+ * rankVault) and by the hard fail-closed feed filter in modes A–D.
+ * No new math: λ divergence, matched-quote lookups, the 0.20 edge test and
+ * the six-hour movement test are the existing Vault definitions verbatim.
+ */
+export function vaultIntegrityStatus(market: Market, ctx: VaultIntegrityContext): VaultIntegrityStatus {
+  const effectiveLam = effectiveLambdas(ctx.lam, ctx.stats ?? null);
+  const highLambda = Math.max(effectiveLam.homeGoals, effectiveLam.awayGoals);
+  const lowLambda = Math.min(effectiveLam.homeGoals, effectiveLam.awayGoals);
+  const lambdaDivergence =
+    Number.isFinite(effectiveLam.homeGoals) &&
+    Number.isFinite(effectiveLam.awayGoals) &&
+    effectiveLam.homeGoals >= 0 &&
+    effectiveLam.awayGoals >= 0 &&
+    highLambda > VAULT_DOMINANT_LAMBDA_MIN &&
+    lowLambda < VAULT_OPPOSING_LAMBDA_MAX;
+
+  const context = ctx.context ?? null;
+  const impliedProbability = vaultMarketImpliedProbability(market, ctx.homeName, ctx.awayName, context);
+  const validModelRate = Number.isFinite(market.hitRate) && market.hitRate >= 0 && market.hitRate <= 1;
+  const modelEdge = impliedProbability !== null && validModelRate
+    ? market.hitRate - impliedProbability
+    : null;
+  const hasMatchedQuote = impliedProbability !== null;
+  const valueEdge = modelEdge !== null && modelEdge + Number.EPSILON >= VAULT_MIN_VALUE_EDGE;
+  const favorableMovement = vaultOddsDidNotDriftAgainstSelection(market, context);
+
+  const failed: string[] = [];
+  if (!lambdaDivergence) {
+    failed.push(
+      `goal λ divergence not met (requires max > ${VAULT_DOMINANT_LAMBDA_MIN} and min < ${VAULT_OPPOSING_LAMBDA_MAX})`,
+    );
+  }
+  if (!hasMatchedQuote) {
+    failed.push("no directly matched current bookmaker quote");
+  }
+  if (!valueEdge) {
+    failed.push(
+      impliedProbability === null
+        ? "model edge unavailable without a directly matched current bookmaker quote"
+        : validModelRate
+          ? `direct model edge is below ${(VAULT_MIN_VALUE_EDGE * 100).toFixed(0)} percentage points`
+          : "model hit rate is invalid",
+    );
+  }
+  if (!favorableMovement) {
+    failed.push("six-hour movement is missing or drifting against the selection");
+  }
+
+  return {
+    passedGates: 4 - failed.length,
+    totalGates: 4,
+    failed,
+    lambdaDivergence,
+    hasMatchedQuote,
+    valueEdge,
+    favorableMovement,
+    unanimousTop1: ctx.unanimousTop1 ?? false,
+    impliedProbability,
+    modelEdge,
+  };
+}
+
 function vaultRejected(reason: string, upstreamGaps: string[]): SelectionResult {
   return EMPTY_SELECTION(`Rank E has no eligible candidates: ${reason}`, [
     ...new Set([...upstreamGaps, `Rank E could not build a shortlist: ${reason}`]),
@@ -3760,10 +3950,14 @@ export function rankVault(
   // Run the established modes independently on clones. Their final Top-1
   // agreement remains one of Vault's original qualification gates, but it is
   // not used as the candidate-pool boundary: doing so caps Rank E at one pick.
-  const resultA = rankClassic(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts);
-  const resultB = rankNew(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts);
-  const resultC = rankHybrid(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts);
-  const resultD = rankConsensus(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts);
+  // Leader probes bypass the hard Vault-integrity feed filter: Gate 1
+  // (unanimous A–D Top 1) must keep its pre-filter meaning, exactly as
+  // before the feed filter existed. Served-feed callers never bypass.
+  const probeOpts: SelectOptions = { ...opts, bypassVaultIntegrityFilter: true };
+  const resultA = rankClassic(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts);
+  const resultB = rankNew(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts);
+  const resultC = rankHybrid(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts);
+  const resultD = rankConsensus(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts);
   const upstreamGaps = [...new Set([
     ...(resultA.gaps ?? []),
     ...(resultB.gaps ?? []),
@@ -3781,17 +3975,6 @@ export function rankVault(
   const hasUnanimousTop1 = Boolean(
     unanimousId && leaders.every(({ market }) => market?.id === unanimousId),
   );
-
-  const effectiveLam = effectiveLambdas(lam, opts?.stats);
-  const highLambda = Math.max(effectiveLam.homeGoals, effectiveLam.awayGoals);
-  const lowLambda = Math.min(effectiveLam.homeGoals, effectiveLam.awayGoals);
-  const lambdaDivergence =
-    Number.isFinite(effectiveLam.homeGoals) &&
-    Number.isFinite(effectiveLam.awayGoals) &&
-    effectiveLam.homeGoals >= 0 &&
-    effectiveLam.awayGoals >= 0 &&
-    highLambda > VAULT_DOMINANT_LAMBDA_MIN &&
-    lowLambda < VAULT_OPPOSING_LAMBDA_MAX;
 
   const context = opts?.context ?? null;
   const eligibleMarkets = markets.filter((candidate) =>
@@ -3813,30 +3996,35 @@ export function rankVault(
   }
 
   const assessed: VaultCandidateAssessment[] = eligibleMarkets.map((candidate) => {
-    const impliedProbability = vaultMarketImpliedProbability(candidate, homeName, awayName, context);
+    // Shared pure predicate (same evaluation the A–D feed filter uses).
+    // Rank E's status keeps its original four-gate counting verbatim:
+    // Gate 1 unanimity, Gate 2 λ divergence, Gate 3 quote+edge combined,
+    // Gate 4 movement.
+    const integrity = vaultIntegrityStatus(candidate, {
+      lam,
+      stats: opts?.stats ?? null,
+      homeName,
+      awayName,
+      context,
+      unanimousTop1: hasUnanimousTop1 && candidate.id === unanimousId,
+    });
     const validModelRate = Number.isFinite(candidate.hitRate) && candidate.hitRate >= 0 && candidate.hitRate <= 1;
-    const modelEdge = impliedProbability !== null && validModelRate
-      ? candidate.hitRate - impliedProbability
-      : null;
-    const valueEdge = modelEdge !== null && modelEdge + Number.EPSILON >= VAULT_MIN_VALUE_EDGE;
-    const unanimousTop1 = hasUnanimousTop1 && candidate.id === unanimousId;
-    const favorableMovement = vaultOddsDidNotDriftAgainstSelection(candidate, context);
 
     const failedGates: string[] = [];
-    if (!unanimousTop1) failedGates.push("not unanimous Rank A–D final Top 1");
-    if (!lambdaDivergence) {
+    if (!integrity.unanimousTop1) failedGates.push("not unanimous Rank A–D final Top 1");
+    if (!integrity.lambdaDivergence) {
       failedGates.push(
         `goal λ divergence not met (requires max > ${VAULT_DOMINANT_LAMBDA_MIN} and min < ${VAULT_OPPOSING_LAMBDA_MAX})`,
       );
     }
-    if (!valueEdge) {
-      failedGates.push(impliedProbability === null
+    if (!integrity.valueEdge) {
+      failedGates.push(integrity.impliedProbability === null
         ? "no directly matched current bookmaker quote"
         : validModelRate
           ? `direct model edge is below ${(VAULT_MIN_VALUE_EDGE * 100).toFixed(0)} percentage points`
           : "model hit rate is invalid");
     }
-    if (!favorableMovement) {
+    if (!integrity.favorableMovement) {
       failedGates.push("six-hour movement is missing or drifting against the selection");
     }
 
@@ -3844,13 +4032,13 @@ export function rankVault(
       qualified: failedGates.length === 0,
       passedGates: 4 - failedGates.length,
       totalGates: 4,
-      unanimousTop1,
-      lambdaDivergence,
-      valueEdge,
-      favorableMovement,
+      unanimousTop1: integrity.unanimousTop1,
+      lambdaDivergence: integrity.lambdaDivergence,
+      valueEdge: integrity.valueEdge,
+      favorableMovement: integrity.favorableMovement,
       failedGates,
-      impliedProbability,
-      modelEdge,
+      impliedProbability: integrity.impliedProbability,
+      modelEdge: integrity.modelEdge,
     };
     return { market: candidate, status };
   });
