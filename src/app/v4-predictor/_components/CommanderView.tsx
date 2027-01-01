@@ -120,6 +120,8 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
         reviewsOutstanding={stats.outstanding}
         total={stats.total}
         model={model}
+        deadlineIso={model === "v8" ? snapshot?.cutoffAt ?? null : undefined}
+        deadlinePassed={model === "v8" && snapshot ? snapshot.locked : undefined}
         nav={
           <WeekNav
             week={activeWeek || null}

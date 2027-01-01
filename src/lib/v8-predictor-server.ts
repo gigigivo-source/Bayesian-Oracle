@@ -21,6 +21,7 @@ import {
   type V6MarketDiagnostics,
 } from "./v6-predictor-server";
 import { isRealBookmakerName, type MarketBookSkip } from "./market-odds";
+import type { FreshLeagueOddsResult } from "./va/realOddsFetcher";
 import { validV8MarketProvenance } from "./v8-predictor-provenance";
 
 export interface V8LiveInput extends V8PredictionInput {
@@ -44,6 +45,11 @@ export interface V8IntakeDiagnostic {
   skippedBookmakers: MarketBookSkip[];
   issues: string[];
   statsDiagnostics?: V8StatsDiagnostic;
+}
+
+export interface ResolveV8SlateInputsOptions {
+  strictFreshMarkets?: boolean;
+  onFreshResponse?: (result: FreshLeagueOddsResult) => void;
 }
 
 function makeStatsDiagnostic(
@@ -194,6 +200,7 @@ export async function resolveV8SlateInputs(
   now: Date = new Date(),
   diagnostics?: V8IntakeDiagnostic[],
   snapshotCutoffAt?: Date,
+  options: ResolveV8SlateInputsOptions = {},
 ): Promise<(V8LiveInput | null)[]> {
   if (diagnostics) {
     for (let index = 0; index < fixtures.length; index += 1) {
@@ -213,7 +220,13 @@ export async function resolveV8SlateInputs(
   }
   const marketDiagnostics: V6MarketDiagnostics[] = [];
   const [markets, stats] = await Promise.all([
-    resolveV6SlateMarkets(fixtures, names, now, marketDiagnostics).catch(() => fixtures.map(() => null)),
+    resolveV6SlateMarkets(fixtures, names, now, marketDiagnostics, {
+      strictFresh: options.strictFreshMarkets,
+      onFreshResponse: options.onFreshResponse,
+    }).catch((error) => {
+      if (options.strictFreshMarkets) throw error;
+      return fixtures.map(() => null);
+    }),
     Promise.all(fixtures.map(async (fixture) => {
       if (fixture.state !== "pre") return null;
       try {

@@ -1,0 +1,9 @@
+npm notice run dev
+npm notice run next dev --webpack
+▲ Next.js 16.2.6 (webpack)
+- Local:         http://localhost:3000
+- Network:       http://10.65.181.123:3000
+- Environments: .env.local
+✓ Ready in 1229ms
+  Skipping creating a lockfile at /data/data/com.termux/files/home/project/.next/dev/lock because we're using WASM bindings
+

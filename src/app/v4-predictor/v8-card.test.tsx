@@ -162,4 +162,25 @@ describe("V8 CommanderCard", () => {
     expect(container.textContent).toContain("No pick");
     expect(container.textContent).not.toContain("20 pts");
   });
+  it("shows N/A when a quote is unavailable instead of inventing zero drift", async () => {
+    const container = await render(card({
+      quoteRequired: true,
+      quote: {
+        fixtureId: "fixture-1",
+        status: "quote_unavailable",
+        reason: "no_comparable_previous_quote",
+      },
+    }));
+    expect(container.textContent).toContain("Same-book quote drift N/A");
+    expect(container.textContent).not.toContain("Same-book quote drift 0.0%");
+  });
+
+  it("keeps a valid numeric zero drift visible as 0.0%", async () => {
+    const container = await render(card({
+      quoteRequired: true,
+      quote: { fixtureId: "fixture-1", status: "current", drift: 0 },
+    }));
+    expect(container.textContent).toContain("Same-book quote drift 0.0%");
+  });
+
 });

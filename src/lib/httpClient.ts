@@ -355,6 +355,10 @@ export interface ResilientJsonOptions {
   cacheTtlMs?:    number;
   /** Bypass the in-memory and framework fetch caches for an explicit refresh. */
   forceRefresh?:  boolean;
+  /** Bypass memory-cache reads and in-flight coalescing for a strict fresh request. */
+  bypassSingleFlight?: boolean;
+  /** Observe immediately before each actual network attempt. */
+  onRequest?: () => void;
   /** Per-attempt network timeout override (ms), capped at 30 seconds for every provider. */
   timeoutMs?:     number;
   /** Whole-call timeout override (ms), capped at 30 seconds for every provider. */
@@ -464,6 +468,11 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
       let retryAfterMs = backoffFor(attempt);
 
       try {
+        try {
+          opts.onRequest?.();
+        } catch {
+          // Diagnostic observers must not change the transport outcome.
+        }
         const res = await fetch(url, {
           headers: {
             "User-Agent": "Mozilla/5.0 (compatible; GigiGivo/1.0)",
@@ -576,7 +585,7 @@ export async function resilientJsonWithOutcome<T>(
   if (opts.signal?.aborted) return { kind: "cancelled", data: null };
 
   const ttl = opts.cacheTtlMs ?? MEM_TTL_MS;
-  const cached = opts.forceRefresh ? undefined : memCache.get(url);
+  const cached = opts.forceRefresh || opts.bypassSingleFlight ? undefined : memCache.get(url);
   if (cached) {
     const age = Date.now() - cached.at;
     if (cached.kind === "response" && age < ttl) {
@@ -602,6 +611,9 @@ export async function resilientJsonWithOutcome<T>(
     }
     return result;
   };
+
+  // A strict caller must not share an earlier request or its outcome.
+  if (opts.bypassSingleFlight) return request();
 
   if (opts.signal) {
     let scopedFlights = inFlightBySignal.get(opts.signal);

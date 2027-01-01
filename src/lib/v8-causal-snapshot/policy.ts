@@ -144,7 +144,8 @@ export function validateSnapshotDraft(
         !row.actual.every((score) => Number.isSafeInteger(score) && score >= 0))) {
       return "invalid_fixture_result";
     }
-    if (row.status !== "ready" && row.status !== "data_insufficient" && row.status !== "unavailable") {
+    if (row.status !== "ready" && row.status !== "data_insufficient" &&
+        row.status !== "unavailable" && row.status !== "suppressed") {
       return "invalid_snapshot_status";
     }
     if (row.form?.home !== null || row.form?.away !== null) return "invalid_form_provenance";

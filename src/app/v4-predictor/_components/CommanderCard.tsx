@@ -186,9 +186,11 @@ export function CommanderCard({
               EP {superSport.expectedPoints.toFixed(2)} · P(outcome) {(superSport.outcomeProbability * 100).toFixed(1)}% · causal CSV
             </p>
           )}
-          {quote && typeof quote.drift === "number" && !insufficient && (
+          {quote && !insufficient && (
             <p className={`mt-0.5 font-mono text-[10px] leading-tight ${quote.status === "stale" ? "text-red-300" : "text-emerald-300/80"}`}>
-              Same-book quote drift {(quote.drift * 100).toFixed(1)}% · {quote.selection ?? "1X2"}
+              Same-book quote drift {typeof quote.drift === "number" && Number.isFinite(quote.drift)
+                ? `${(quote.drift * 100).toFixed(1)}%`
+                : "N/A"} · {quote.selection ?? "1X2"}
             </p>
           )}
 

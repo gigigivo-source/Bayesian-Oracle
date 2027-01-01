@@ -655,6 +655,7 @@ export const v8CausalSnapshots = pgTable("v8_causal_snapshots", {
   earliestKickoffAt: timestamp("earliest_kickoff_at", { withTimezone: true }).notNull(),
   cutoffAt:         timestamp("cutoff_at", { withTimezone: true }).notNull(),
   payload:          jsonb("payload").notNull(),
+  quoteProvenance:  jsonb("quote_provenance"),
   createdAt:        timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
   uniqueIndex("v8_causal_snapshots_key_generated_uidx").on(table.snapshotKey, table.generatedAt),

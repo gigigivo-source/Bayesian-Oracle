@@ -18,6 +18,8 @@ import {
 } from "@/lib/market-odds";
 import {
   fetchLeagueRealOdds,
+  fetchLeagueRealOddsFresh,
+  type FreshLeagueOddsResult,
   type RealBookOdds,
 } from "@/lib/va/realOddsFetcher";
 import {
@@ -42,6 +44,11 @@ export interface V6LiveMarket extends MatchOdds {
 }
 
 export type V6MarketDiagnostics = MarketPriceDiagnostics & { fixtureId: string };
+
+export interface ResolveV6SlateMarketsOptions {
+  strictFresh?: boolean;
+  onFreshResponse?: (result: FreshLeagueOddsResult) => void;
+}
 
 /** Explicit V6 alias; the implementation remains canonical-first V5 logic. */
 export function v6XgFromCanonicalStats(inputs: RealEngineInputs): XgPair | null {
@@ -158,6 +165,7 @@ export async function resolveV6SlateMarkets(
   names: readonly { home: string; away: string }[],
   now: Date = new Date(),
   diagnostics?: V6MarketDiagnostics[],
+  options: ResolveV6SlateMarketsOptions = {},
 ): Promise<(V6LiveMarket | null)[]> {
   if (diagnostics) {
     for (let index = 0; index < fixtures.length; index += 1) {
@@ -179,6 +187,13 @@ export async function resolveV6SlateMarkets(
     .map((fixture) => Date.parse(fixture.date))
     .filter((value) => Number.isFinite(value) && value > now.getTime());
   const earliest = kickoffs.length > 0 ? new Date(Math.min(...kickoffs)) : null;
+  if (options.strictFresh) {
+    const fresh = await fetchLeagueRealOddsFresh("eng.1", earliest);
+    options.onFreshResponse?.(fresh);
+    // Use the strict response receipt, never a cached row's timestamp.
+    const observedAt = new Date(fresh.observedAt);
+    return v6MarketsFromRows(fresh.rows, fixtures, names, observedAt, now, diagnostics);
+  }
   const rows = await fetchLeagueRealOdds("eng.1", earliest, false, { usePersistentCache: false });
   // Receipt time is after the provider response and before predictions are
   // generated. It is explicitly not relabelled as a source-reported time.

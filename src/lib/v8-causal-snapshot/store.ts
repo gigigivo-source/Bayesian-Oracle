@@ -13,6 +13,14 @@ function clonePayload(payload: V8SnapshotPayload): V8SnapshotPayload {
   return JSON.parse(JSON.stringify(payload)) as V8SnapshotPayload;
 }
 
+function cloneQuoteProvenance(
+  value: V8SnapshotRecord["quoteProvenance"],
+): V8SnapshotRecord["quoteProvenance"] {
+  return value == null
+    ? null
+    : JSON.parse(JSON.stringify(value)) as NonNullable<V8SnapshotRecord["quoteProvenance"]>;
+}
+
 function validPayload(value: unknown): value is V8SnapshotPayload {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const payload = value as Partial<V8SnapshotPayload>;
@@ -51,13 +59,21 @@ export class MemoryV8SnapshotStore implements V8SnapshotStore {
   async loadLatest(key: string): Promise<V8SnapshotRecord | null> {
     const rows = this.records.get(key) ?? [];
     const row = rows[rows.length - 1];
-    return row ? { ...row, payload: clonePayload(row.payload) } : null;
+    return row ? {
+      ...row,
+      payload: clonePayload(row.payload),
+      quoteProvenance: cloneQuoteProvenance(row.quoteProvenance),
+    } : null;
   }
 
   async loadById(id: string): Promise<V8SnapshotRecord | null> {
     for (const rows of this.records.values()) {
       const row = rows.find((candidate) => candidate.id === id);
-      if (row) return { ...row, payload: clonePayload(row.payload) };
+      if (row) return {
+        ...row,
+        payload: clonePayload(row.payload),
+        quoteProvenance: cloneQuoteProvenance(row.quoteProvenance),
+      };
     }
     return null;
   }
@@ -67,6 +83,7 @@ export class MemoryV8SnapshotStore implements V8SnapshotStore {
       ...record,
       id: `memory-${this.nextId++}`,
       payload: clonePayload(record.payload),
+      quoteProvenance: cloneQuoteProvenance(record.quoteProvenance),
     };
     const rows = this.records.get(record.key) ?? [];
     rows.push(saved);
@@ -75,7 +92,11 @@ export class MemoryV8SnapshotStore implements V8SnapshotStore {
       a.id.localeCompare(b.id, undefined, { numeric: true })
     );
     this.records.set(record.key, rows);
-    return { ...saved, payload: clonePayload(saved.payload) };
+    return {
+      ...saved,
+      payload: clonePayload(saved.payload),
+      quoteProvenance: cloneQuoteProvenance(saved.quoteProvenance),
+    };
   }
 
   async withLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
@@ -114,10 +135,18 @@ export class PostgresV8SnapshotStore implements V8SnapshotStore {
     id: number;
     snapshotKey: string;
     payload: unknown;
+    quoteProvenance: unknown;
   }): V8SnapshotRecord | null {
     const payload = parsePayload(row.payload);
     if (!payload) return null;
-    return { id: String(row.id), key: row.snapshotKey, payload };
+    return {
+      id: String(row.id),
+      key: row.snapshotKey,
+      payload,
+      quoteProvenance: Array.isArray(row.quoteProvenance)
+        ? row.quoteProvenance as NonNullable<V8SnapshotRecord["quoteProvenance"]>
+        : null,
+    };
   }
 
   async loadLatest(key: string): Promise<V8SnapshotRecord | null> {
@@ -152,7 +181,13 @@ export class PostgresV8SnapshotStore implements V8SnapshotStore {
       earliestKickoffAt: new Date(payload.earliestKickoffAt),
       cutoffAt: new Date(payload.cutoffAt),
       payload,
-    }).returning({ id: table.id, snapshotKey: table.snapshotKey, payload: table.payload });
+      quoteProvenance: record.quoteProvenance ?? null,
+    }).returning({
+      id: table.id,
+      snapshotKey: table.snapshotKey,
+      payload: table.payload,
+      quoteProvenance: table.quoteProvenance,
+    });
     if (!row) throw new Error("V8 causal snapshot insert returned no row");
     const saved = this.toRecord(row);
     if (!saved) throw new Error("V8 causal snapshot insert returned an invalid payload");

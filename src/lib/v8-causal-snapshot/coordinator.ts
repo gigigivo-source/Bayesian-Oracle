@@ -1,6 +1,9 @@
 import type { FixtureLite } from "@/lib/espn";
 import { translateTeamName, type Actual } from "@/lib/v4-predictor";
 import {
+  exactScoreSelection,
+  normalizedMarketProbabilities,
+  relativeProbabilityDrift,
   snapshotDecision,
   validateSnapshotDraft,
   validateSnapshotPayload,
@@ -11,6 +14,7 @@ import { getV8SnapshotStore, type V8SnapshotStore } from "./store";
 import type {
   V8SnapshotDraft,
   V8SnapshotPayload,
+  V8SnapshotQuoteProvenance,
   V8SnapshotRecord,
   V8SnapshotResponse,
   V8SnapshotRow,
@@ -25,6 +29,10 @@ export interface CoordinateV8SnapshotInput {
   actuals: readonly (Actual | null)[];
   timing: SlateTiming;
   generate: () => Promise<V8SnapshotDraft | null>;
+  /** Force a new candidate instead of serving a reusable snapshot. */
+  forceRefresh?: boolean;
+  /** Never fall back to an older snapshot after a strict generation failure. */
+  failClosed?: boolean;
   store?: V8SnapshotStore;
   /** Injectable clock for deterministic cutoff tests. */
   clock?: () => Date;
@@ -93,6 +101,48 @@ function validStoredSnapshot(
   return validateSnapshotPayload(payload) === null;
 }
 
+function withDrift(
+  draft: V8SnapshotDraft,
+  previous: V8SnapshotRecord | null,
+): V8SnapshotQuoteProvenance[] | null {
+  if (!draft.quoteProvenance) return draft.quoteProvenance ?? null;
+  const previousRows = new Map<string, V8SnapshotRow>();
+  if (previous) {
+    for (const row of previous.payload.rows) previousRows.set(row.fixtureId, row);
+  }
+  return draft.quoteProvenance.map((entry) => {
+    const before = previousRows.get(entry.fixture_id);
+    const current = draft.rows.find((row) => row.fixtureId === entry.fixture_id);
+    const beforeMarket = before?.market;
+    const currentMarket = current?.market;
+    if (!beforeMarket || !currentMarket || beforeMarket.bookmaker !== currentMarket.bookmaker) {
+      return entry;
+    }
+    const selection = exactScoreSelection(before?.prediction ?? null);
+    if (!selection) return entry;
+    const beforeProbabilities = normalizedMarketProbabilities(
+      beforeMarket.home,
+      beforeMarket.draw,
+      beforeMarket.away,
+    );
+    const currentProbabilities = normalizedMarketProbabilities(
+      currentMarket.home,
+      currentMarket.draw,
+      currentMarket.away,
+    );
+    if (!beforeProbabilities || !currentProbabilities) return entry;
+    const index = selection === "Home" ? 0 : selection === "Draw" ? 1 : 2;
+    const drift = relativeProbabilityDrift(
+      beforeProbabilities[index],
+      currentProbabilities[index],
+    );
+    return {
+      ...entry,
+      drift_percentage: drift === null ? null : drift * 100,
+    };
+  });
+}
+
 function currentRow(
   stored: V8SnapshotRow,
   fixtures: readonly FixtureLite[],
@@ -152,6 +202,7 @@ export async function coordinateV8Snapshot(
 ): Promise<V8SnapshotCoordinationResult> {
   const store = input.store ?? getV8SnapshotStore();
   const clock = input.clock ?? (() => new Date());
+  let previous: V8SnapshotRecord | null = null;
   const currentCutoffMs = Date.parse(input.timing.cutoffAt);
   if (!Number.isFinite(currentCutoffMs)) return unavailable("invalid_snapshot_cutoff");
 
@@ -174,6 +225,7 @@ export async function coordinateV8Snapshot(
   > => {
     const latest = await store.loadLatest(input.key);
     const nowMs = clock().getTime();
+    previous = null;
     if (!latest) {
       return nowMs >= currentCutoffMs
         ? { kind: "unavailable", record: null }
@@ -183,6 +235,12 @@ export async function coordinateV8Snapshot(
       return nowMs >= currentCutoffMs
         ? { kind: "unavailable", record: latest }
         : { kind: "refresh", record: latest };
+    }
+    previous = latest;
+    if (input.forceRefresh) {
+      return nowMs < currentCutoffMs
+        ? { kind: "refresh", record: latest }
+        : { kind: "unavailable", record: latest };
     }
     const decision = snapshotDecision(latest.payload, nowMs, currentCutoffMs);
     if (decision === "serve") return { kind: "serve", record: latest };
@@ -213,6 +271,7 @@ export async function coordinateV8Snapshot(
     try {
       draft = await input.generate();
     } catch (error) {
+      if (input.failClosed) return unavailable("snapshot_generation_failed");
       // A failed refresh must not displace an already valid version, but an old
       // version for a different schedule is never a safe fallback.
       const reusable = await serveReusable();
@@ -220,7 +279,7 @@ export async function coordinateV8Snapshot(
       throw error;
     }
     if (!draft) {
-      const reusable = await serveReusable();
+      const reusable = input.failClosed ? null : await serveReusable();
       return reusable ?? unavailable("snapshot_generation_unavailable");
     }
 
@@ -250,7 +309,7 @@ export async function coordinateV8Snapshot(
       invalid = "invalid_snapshot_draft";
     }
     if (invalid || !payload) {
-      const reusable = await serveReusable();
+      const reusable = input.failClosed ? null : await serveReusable();
       return reusable ?? unavailable(invalid ?? "invalid_snapshot_draft");
     }
 
@@ -259,10 +318,14 @@ export async function coordinateV8Snapshot(
     // candidate's own timestamps happened to be captured just before it.
     const publicationMs = clock().getTime();
     if (!Number.isFinite(publicationMs) || publicationMs >= currentCutoffMs) {
-      const reusable = await serveReusable();
+      const reusable = input.failClosed ? null : await serveReusable();
       return reusable ?? unavailable("snapshot_lock_passed");
     }
-    const record = await store.insert({ key: input.key, payload });
+    const record = await store.insert({
+      key: input.key,
+      payload,
+      quoteProvenance: withDrift(draft, previous),
+    });
     return {
       status: "published",
       record,

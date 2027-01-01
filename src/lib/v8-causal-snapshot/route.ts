@@ -19,7 +19,13 @@ import type { V8IntakeDiagnostic, V8LiveInput } from "@/lib/v8-predictor-server"
 import { validV8LiveInput } from "@/lib/v8-predictor-provenance";
 import { coordinateV8Snapshot } from "./coordinator";
 import { causalSnapshotKey, slateTiming, type SlateTiming } from "./policy";
-import type { V8SnapshotDraft, V8SnapshotPayload, V8SnapshotRow } from "./types";
+import type { FreshLeagueOddsResult } from "@/lib/va/realOddsFetcher";
+import type {
+  V8SnapshotDraft,
+  V8SnapshotPayload,
+  V8SnapshotQuoteProvenance,
+  V8SnapshotRow,
+} from "./types";
 
 function parseWeekParam(raw: string | null): number | null {
   if (raw === null || raw.trim() === "") return null;
@@ -38,6 +44,66 @@ function canonicalKickoff(value: string): string {
   return new Date(value).toISOString();
 }
 
+function quoteProvenanceFor(
+  fixtures: readonly FixtureLite[],
+  fresh: FreshLeagueOddsResult | null,
+): V8SnapshotQuoteProvenance[] {
+  return fixtures.map((fixture) => ({
+    fixture_id: fixture.id,
+    live_fetch_timestamp: fresh?.liveFetchTimestamp ?? null,
+    cache_hit: fresh?.cacheHit ?? null,
+    // A fresh response is not, by itself, a drift measurement. Compute drift
+    // only when the coordinator has a comparable previous same-book market.
+    drift_percentage: null,
+  }));
+}
+
+function suppressedV8Draft(
+  fixtures: readonly FixtureLite[],
+  names: readonly { home: string; away: string }[],
+  fresh: FreshLeagueOddsResult | null,
+  reason: string,
+): V8SnapshotDraft {
+  const rows: V8SnapshotRow[] = fixtures.map((fixture, index) => ({
+    fixtureId: fixture.id,
+    kickoffAt: canonicalKickoff(fixture.date),
+    leagueSlug: fixture.leagueSlug,
+    home: { name: names[index]!.home, logo: fixture.home.logo ?? null },
+    away: { name: names[index]!.away, logo: fixture.away.logo ?? null },
+    state: fixture.state,
+    actual: postActual(fixture),
+    form: { home: null, away: null },
+    prediction: null,
+    category: "V8: SUPPRESSED",
+    targetPts: 0,
+    status: "suppressed",
+    insufficientReason: reason,
+    v8: null,
+    market: null,
+    marketDiagnostics: {
+      fixtureId: fixture.id,
+      selectedBookmaker: null,
+      skippedBookmakers: [],
+      issues: [reason],
+    },
+  }));
+  return {
+    rows,
+    causalObservedAt: Object.fromEntries(fixtures.map((fixture) => [fixture.id, []])),
+    quoteProvenance: quoteProvenanceFor(fixtures, fresh),
+    settlement: {
+      fixtures: fixtures.map((fixture, index) => ({
+        home: names[index]!.home,
+        away: names[index]!.away,
+        kickoffAt: canonicalKickoff(fixture.date),
+        state: fixture.state,
+      })),
+      predictions: fixtures.map(() => null),
+      actuals: rows.map((row) => row.actual),
+    },
+  };
+}
+
 /** Generate a candidate only; the coordinator alone decides whether it may publish. */
 async function generateV8Draft(
   fixtures: readonly FixtureLite[],
@@ -52,13 +118,26 @@ async function generateV8Draft(
     import("@/lib/v8-predictor-server"),
   ]);
   const diagnostics: V8IntakeDiagnostic[] = [];
-  const inputs = await resolveV8SlateInputs(
-    fixtures,
-    names,
-    new Date(),
-    diagnostics,
-    cutoff,
-  );
+  let freshResponse: FreshLeagueOddsResult | null = null;
+  let inputs: (V8LiveInput | null)[];
+  try {
+    inputs = await resolveV8SlateInputs(
+      fixtures,
+      names,
+      new Date(),
+      diagnostics,
+      cutoff,
+      {
+        strictFreshMarkets: true,
+        onFreshResponse: (result) => { freshResponse = result; },
+      },
+    );
+  } catch {
+    return suppressedV8Draft(fixtures, names, freshResponse, "fresh_quote_fetch_failed");
+  }
+  if (inputs.length !== fixtures.length || inputs.some((input) => !validV8LiveInput(input))) {
+    return suppressedV8Draft(fixtures, names, freshResponse, "causal_input_unavailable");
+  }
   let model = null;
   try {
     model = (await import("@/lib/backtest/v8ProductionModel")).getV8ProductionModel();
@@ -70,6 +149,9 @@ async function generateV8Draft(
   // check. Do not enter the prediction engine at/after the absolute cutoff.
   if (new Date().getTime() >= cutoff.getTime()) return null;
   const results: V8PredictionResult[] = generateV8Predictions(names, inputs, model);
+  if (results.length !== fixtures.length || results.some((result) => !result.prediction)) {
+    return suppressedV8Draft(fixtures, names, freshResponse, "prediction_unavailable");
+  }
   const predictions = results.map((result, index) =>
     validV8LiveInput(inputs[index] ?? null) ? result?.prediction ?? null : null
   );
@@ -125,9 +207,13 @@ async function generateV8Draft(
     }
     causalObservedAt[fixture.id] = observations;
   });
+  if (rows.some((row) => row.status !== "ready")) {
+    return suppressedV8Draft(fixtures, names, freshResponse, "prediction_unavailable");
+  }
   return {
     rows,
     causalObservedAt,
+    quoteProvenance: quoteProvenanceFor(fixtures, freshResponse),
     settlement: {
       fixtures: fixtures.map((fixture, index) => ({
         home: names[index]!.home,
@@ -177,6 +263,8 @@ async function persistPublishedDraft(
 /** V8-only HTTP entry point; legacy models continue through autoRoute. */
 export async function getV8CausalSnapshotRoute(request: Request): Promise<NextResponse> {
   const rawWeek = new URL(request.url).searchParams.get("week");
+  // Server-only emergency refresh; never expose a quota-consuming public query flag.
+  const forceFresh = process.env.V8_FORCE_FRESH === "1";
   const requestedWeek = parseWeekParam(rawWeek);
   if (Number.isNaN(requestedWeek)) {
     return NextResponse.json(
@@ -251,6 +339,8 @@ export async function getV8CausalSnapshotRoute(request: Request): Promise<NextRe
         actuals,
         timing,
         generate: () => generateV8Draft(fixtures, names, timing),
+        forceRefresh: forceFresh,
+        failClosed: true,
       });
     } catch (error) {
       console.error("V8 causal snapshot coordination failed", error);

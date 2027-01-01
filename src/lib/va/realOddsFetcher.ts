@@ -297,13 +297,18 @@ interface OddsFetchOutcome {
  * fetch path. No retries are added here: one league response is one quota cost.
  * The V8 quote loader may explicitly retry at its own league boundary.
  */
-async function oddsGet(path: string): Promise<OddsFetchOutcome | null> {
+async function oddsGet(
+  path: string,
+  options: Pick<FetchLeagueRealOddsOptions, "bypassSingleFlight" | "onRequest" | "onResponse"> = {},
+): Promise<OddsFetchOutcome | null> {
   const url = `${ODDS_API_BASE}${path}`;
   let quotaRemaining: string | null = null;
   let responseStatus: number | null = null;
   try {
     const outcome = await resilientJsonWithOutcome<unknown>(url, {
       forceRefresh: true,
+      bypassSingleFlight: options.bypassSingleFlight,
+      onRequest: options.onRequest,
       cacheTtlMs: 0,
       retries: 0,
       timeoutMs: TIMEOUT_MS,
@@ -314,6 +319,11 @@ async function oddsGet(path: string): Promise<OddsFetchOutcome | null> {
           quotaRemaining = response.headers?.get?.("x-requests-remaining") ?? null;
         } catch {
           quotaRemaining = null;
+        }
+        try {
+          options.onResponse?.(response);
+        } catch {
+          // Metadata observers are diagnostic only.
         }
       },
     });
@@ -471,6 +481,12 @@ export interface FetchLeagueRealOddsOptions {
   usePersistentCache?: boolean;
   /** Observe a fail-soft provider failure without changing the [] return contract. */
   onFailure?: (failure: RealOddsProviderFailure) => void;
+  /** Bypass HTTP memory-cache reads and in-flight coalescing. */
+  bypassSingleFlight?: boolean;
+  /** Observe the actual network attempt, not a cache or breaker short-circuit. */
+  onRequest?: () => void;
+  /** Observe the provider response headers/status. */
+  onResponse?: (response: Response) => void;
 }
 
 function reportProviderFailure(
@@ -536,7 +552,7 @@ export async function fetchLeagueRealOdds(
     `&oddsFormat=decimal` +
     `&dateFormat=iso`;
 
-  const outcome = await oddsGet(path);
+  const outcome = await oddsGet(path, options);
   if (!outcome || !outcome.ok || outcome.rows === null) {
     const status = outcome?.status ?? 0;
     const kind: RealOddsProviderFailureKind = !outcome || status === 0
@@ -563,6 +579,61 @@ export async function fetchLeagueRealOdds(
 
   if (usePersistentCache) await writeCache(leagueSlug, sportKey, rows, ttlMs);
   return rows;
+}
+
+export interface FreshLeagueOddsResult {
+  rows: RealBookOdds[];
+  /** Timestamp immediately before the actual HTTP request. */
+  liveFetchTimestamp: string;
+  /** Client receipt time after the complete provider response was parsed. */
+  observedAt: string;
+  cacheHit: false;
+}
+
+/**
+ * Strict fresh provider fetch for causal snapshot generation. Unlike the
+ * fail-soft adapter, this function throws unless exactly one real HTTP request
+ * produced a non-empty, parseable response. Neither DB nor process caches are
+ * consulted, and the persistent league cache is not written.
+ */
+export async function fetchLeagueRealOddsFresh(
+  leagueSlug: string,
+  earliestKickoff: Date | null = null,
+  loader: typeof fetchLeagueRealOdds = fetchLeagueRealOdds,
+): Promise<FreshLeagueOddsResult> {
+  let failure: RealOddsProviderFailure | undefined;
+  let liveFetchTimestamp: string | null = null;
+  let responseReceived = false;
+  let requests = 0;
+  const rows = await loader(leagueSlug, earliestKickoff, true, {
+    usePersistentCache: false,
+    bypassSingleFlight: true,
+    onRequest: () => {
+      requests += 1;
+      liveFetchTimestamp = new Date().toISOString();
+    },
+    onResponse: () => { responseReceived = true; },
+    onFailure: (value) => { failure = value; },
+  });
+  const observedAt = new Date().toISOString();
+  if (requests !== 1 || !liveFetchTimestamp || !responseReceived || failure || rows.length === 0) {
+    const reason = requests === 0
+      ? "no_http_request"
+      : requests !== 1
+        ? "unexpected_request_count"
+        : failure
+          ? `${failure.kind}${failure.status > 0 ? `_${failure.status}` : ""}`
+          : rows.length === 0
+            ? "empty_response"
+            : "missing_response_receipt";
+    throw new Error(`fresh_odds_fetch_failed:${reason}`);
+  }
+  return {
+    rows,
+    liveFetchTimestamp: liveFetchTimestamp!,
+    observedAt,
+    cacheHit: false,
+  };
 }
 
 // ─── Matching ────────────────────────────────────────────────────────────────

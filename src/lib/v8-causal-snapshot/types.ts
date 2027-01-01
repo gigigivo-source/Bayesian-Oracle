@@ -18,7 +18,7 @@ export interface V8SnapshotRow {
   prediction: string | null;
   category: string;
   targetPts: number;
-  status: "ready" | "data_insufficient" | "unavailable";
+  status: "ready" | "data_insufficient" | "unavailable" | "suppressed";
   insufficientReason: string | null;
   v8: V8PredictionDiagnostics | null;
   market: V6LiveMarket | null;
@@ -41,10 +41,20 @@ export interface V8SnapshotSettlement {
  * metadata. `causalObservedAt` contains provider observation/receipt timestamps,
  * not the time at which a browser happened to request the route.
  */
+export interface V8SnapshotQuoteProvenance {
+  fixture_id: string;
+  live_fetch_timestamp: string | null;
+  cache_hit: boolean | null;
+  /** Null until a comparable same-book previous quote is available. */
+  drift_percentage: number | null;
+}
+
 export interface V8SnapshotDraft {
   rows: V8SnapshotRow[];
   settlement: V8SnapshotSettlement;
   causalObservedAt: Record<string, string[]>;
+  /** Per-fixture provider provenance persisted with the immutable slate. */
+  quoteProvenance?: V8SnapshotQuoteProvenance[] | null;
 }
 
 export interface V8SnapshotPayload {
@@ -63,6 +73,7 @@ export interface V8SnapshotRecord {
   id: string;
   key: string;
   payload: V8SnapshotPayload;
+  quoteProvenance?: V8SnapshotQuoteProvenance[] | null;
 }
 
 export interface V8SnapshotMetadata {
