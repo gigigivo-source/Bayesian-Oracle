@@ -230,22 +230,6 @@ const MIN_CALIBRATION_HIT_RATE = 0.85;
  *  is reported to the confidence gate as the backfill-picks count. */
 const MIN_BACKFILL_CALIBRATION_HIT_RATE = 0.55;
 
-/**
- * Minimum Vault-integrity gates (0..4) a served A–D pick must pass to enter
- * the Top feed — a hard, fail-closed eligibility filter (see
- * vaultIntegrityStatus). Defaults to all 4 gates; override without a code
- * change via the VAULT_FEED_MIN_GATES environment variable (clamped 0..4;
- * 0 disables the filter).
- */
-export function vaultFeedMinGates(): number {
-  const raw = typeof process !== "undefined" && process.env
-    ? process.env.VAULT_FEED_MIN_GATES
-    : undefined;
-  if (raw === undefined || raw.trim() === "") return 4;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) ? clamp(Math.round(parsed), 0, 4) : 4;
-}
-
 // ─── Under 4.5 probability calibration (Part 2) ──────────────────────────────
 // Raw hit rates above this floor are penalised for Under 4.5 (Total or Team)
 // markets so the ranking stops overvaluing their extreme probabilities.
@@ -855,12 +839,6 @@ export interface SelectOptions {
    * old results → band 0 (no measurable disagreement recorded).
    */
   lambdaUncertainty?: LambdaUncertaintyBand;
-  /**
-   * Internal escape hatch for the hard Vault-integrity feed filter. Rank E
-   * leader probes must not use it: unanimity is evaluated against the same
-   * integrity-filtered A–D ranking results, before response-level withholding.
-   */
-  bypassVaultIntegrityFilter?: boolean;
 }
 
 // ─── Factor scorers (each returns a 0..1 score + optional gap log) ────────────
@@ -2001,19 +1979,13 @@ export function selectTopPicksClassic(
     return EMPTY_SELECTION("No verifiable market remains after scoring and hard safety filters — match skipped.", [...gapLog]);
   }
 
-  // Hard Vault-integrity eligibility (fail-closed) before ordering.
-  const integrityRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
-  if (integrityRanked.length === 0) {
-    return EMPTY_SELECTION("No market remains after Vault integrity gates — feed suppressed (fail-closed).", [...gapLog]);
-  }
-
   // Top-10 = the ten highest model probabilities among eligible markets.
   // The section label ("TOP 10 HIGHEST HIT RATE MARKETS") is the contract:
   // hit rate (model probability) descending and nothing else — no
   // calibration floor, no trusted/backfill tier padding, no composite
   // ordering, no diversity dedupe. The gates above still define
   // eligibility; ordering is pure probability.
-  const top10Scores = top10ByHitRate(integrityRanked);
+  const top10Scores = top10ByHitRate(verifiableRanked);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter((s) => s.effectiveHitRate < MIN_CALIBRATION_HIT_RATE).length;
@@ -2361,53 +2333,6 @@ function top10ByHitRate<T extends { market: Market }>(pool: T[]): T[] {
       return a.market.id.localeCompare(b.market.id);
     })
     .slice(0, 10);
-}
-
-/**
- * Hard Vault-integrity eligibility filter for the served A–D feed: drops any
- * candidate below `vaultFeedMinGates()` (default all 4 gates) BEFORE the
- * Step-6 `top10ByHitRate` ordering, so ordering stays pure probability among
- * integrity-validated picks only. Fail-closed: an emptied pool is handled by
- * the caller via the standard EMPTY_SELECTION payload. Rank E must evaluate its
- * unanimity gate against these same filtered A–D results, not a bypassed probe;
- * response-level withholding remains a separate boundary.
- */
-function applyVaultIntegrityFeedFilter<T extends { market: Market }>(
-  pool: T[],
-  lam: LambdaSet,
-  homeName: string,
-  awayName: string,
-  opts: SelectOptions | undefined,
-  gapLog: Set<string>,
-): T[] {
-  if (opts?.bypassVaultIntegrityFilter) return pool;
-  const minGates = vaultFeedMinGates();
-  if (minGates <= 0) return pool;
-  const filtered = pool.filter((s) => {
-    const status = vaultIntegrityStatus(s.market, {
-      lam,
-      stats: opts?.stats ?? null,
-      homeName,
-      awayName,
-      context: opts?.context ?? null,
-    });
-    if (status.passedGates >= minGates) return true;
-    gapLog.add(
-      `vault integrity filter skipped ${s.market.id}: ${status.passedGates}/${status.totalGates} integrity gates passed (minimum ${minGates}; failed: ${status.failed.join("; ")})`,
-    );
-    return false;
-  });
-  const inputIds = pool.map((s) => s.market.id);
-  const outputIds = filtered.map((s) => s.market.id);
-  recordDiagnosticObservation("selector.integrity", {
-    inputCount: inputIds.length,
-    outputCount: outputIds.length,
-    inputIds,
-    outputIds,
-    filteredIds: inputIds.filter((id) => !outputIds.includes(id)),
-    minGates,
-  });
-  return filtered;
 }
 
 // ─── Match-level confidence gate ──────────────────────────────────────────────
@@ -2970,21 +2895,12 @@ export function rankNew(
     );
   }
 
-  // ── Step 5b: Hard Vault-integrity eligibility (fail-closed) ───────────────
-  const integrityRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
-  if (integrityRanked.length === 0) {
-    return EMPTY_SELECTION(
-      "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
-      [...gapLog],
-    );
-  }
-
   // ── Step 6: Top-10 = ten highest model probabilities (label contract) ─────
   // The section is labelled "TOP 10 HIGHEST HIT RATE MARKETS": ordering is
   // hit rate (model probability) descending and nothing else — no
   // calibration floor, no trusted/backfill tier padding, no composite
   // ordering, no diversity dedupe. The gates above still define eligibility.
-  const top10Scores = top10ByHitRate(integrityRanked);
+  const top10Scores = top10ByHitRate(verifiableRanked);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter(
@@ -3322,21 +3238,12 @@ export function rankHybrid(
     );
   }
 
-  // ── Step 5b: Hard Vault-integrity eligibility (fail-closed) ───────────────
-  const integrityRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
-  if (integrityRanked.length === 0) {
-    return EMPTY_SELECTION(
-      "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
-      [...gapLog],
-    );
-  }
-
   // ── Step 6: Top-10 = ten highest model probabilities (label contract) ─────
   // The section is labelled "TOP 10 HIGHEST HIT RATE MARKETS": ordering is
   // hit rate (model probability) descending and nothing else — no
   // calibration floor, no trusted/backfill tier padding, no composite
   // ordering, no diversity dedupe. The gates above still define eligibility.
-  const top10Scores = top10ByHitRate(integrityRanked);
+  const top10Scores = top10ByHitRate(verifiableRanked);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter(
@@ -3614,28 +3521,11 @@ export function rankConsensus(
     };
   });
 
-  // Hard Vault-integrity eligibility (fail-closed) before ordering. The
-  // A/B/C pipelines already apply the same filter; this keeps Consensus
-  // fail-closed even if its candidate set is built any other way.
-  const vaultGapLog = new Set<string>();
-  const integrityScored = applyVaultIntegrityFeedFilter(scored, lam, homeName, awayName, opts, vaultGapLog);
-  if (integrityScored.length === 0) {
-    return EMPTY_SELECTION(
-      "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
-      [
-        ...(resultA.gaps ?? []),
-        ...(resultB.gaps ?? []),
-        ...(resultC.gaps ?? []),
-        ...vaultGapLog,
-      ],
-    );
-  }
-
   // The label ("TOP 10 HIGHEST HIT RATE MARKETS") governs the served order:
   // consensus avgRank only defines the CANDIDATE SET (the A/B/C top-10
   // union); the list itself is the ten highest model probabilities, strictly
   // descending — no avgRank/composite ordering of the served list.
-  const top10Scores = top10ByHitRate(integrityScored);
+  const top10Scores = top10ByHitRate(scored);
   // Chip-only families (Consecutive Goals) never enter a consensus ranked
   // output — defence in depth: the A/B/C pipelines already exclude them.
   let finalPicks = top10Scores.map((s) => s.market).filter((m) => !isRankingExcluded(m));
@@ -4028,24 +3918,21 @@ export function rankVault(
   // Run the established modes independently on clones. Their final Top-1
   // agreement remains one of Vault's original qualification gates, but it is
   // not used as the candidate-pool boundary: doing so caps Rank E at one pick.
-  // Gate 1 must use the same integrity-filtered A–D ranking results as the
-  // A–D selectors. In particular, do not bypass the integrity filter here: a
-  // probe that agrees on a suppressed market is not evidence of an A–D Top 1.
-  // Response-level withholding is a separate boundary, not unanimity evidence.
-  const probeOpts: SelectOptions = { ...opts, bypassVaultIntegrityFilter: false };
+  // Gate 1 uses the standard A–D ranking results; response-level withholding
+  // remains a separate boundary and is not unanimity evidence.
   const probeLabel = currentDiagnosticLabel() ?? "rankVault";
   recordDiagnosticObservation("vault.input", {
     inputCount: markets.length,
     inputIds: markets.map((market) => market.id),
   });
   const resultA = withDiagnosticLabel(`${probeLabel}.A`, () =>
-    rankClassic(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts));
+    rankClassic(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts));
   const resultB = withDiagnosticLabel(`${probeLabel}.B`, () =>
-    rankNew(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts));
+    rankNew(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts));
   const resultC = withDiagnosticLabel(`${probeLabel}.C`, () =>
-    rankHybrid(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts));
+    rankHybrid(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts));
   const resultD = withDiagnosticLabel(`${probeLabel}.D`, () =>
-    rankConsensus(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts));
+    rankConsensus(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts));
   const upstreamGaps = [...new Set([
     ...(resultA.gaps ?? []),
     ...(resultB.gaps ?? []),
@@ -4099,7 +3986,7 @@ export function rankVault(
       ? "UNKNOWN"
       : unanimousTop1Gate === true && candidate.id === unanimousId;
 
-    // Shared pure predicate (same evaluation the A–D feed filter uses).
+    // Shared pure predicate for Rank E's Vault-only evidence.
     // Rank E's status keeps its original four-gate counting verbatim:
     // Gate 1 unanimity, Gate 2 λ divergence, Gate 3 quote+edge combined,
     // Gate 4 movement. UNKNOWN is not a boolean pass.

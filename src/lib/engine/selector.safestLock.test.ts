@@ -11,13 +11,8 @@
 //   (g() caps a 1.00 claim at 0.85, so a calibrated ≥0.85 bar is
 //   unreachable — the bar sits on pWorst and the card displays g(pWorst)).
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
-// SAFEST LOCK contract tests: opt out of the hard Vault-integrity feed
-// filter (covered in selector.vaultIntegrity.test.ts) so the lock derives
-// from the same ranked pools as before.
-beforeAll(() => { process.env.VAULT_FEED_MIN_GATES = "0"; });
-afterAll(() => { delete process.env.VAULT_FEED_MIN_GATES; });
 import {
   selectTop1Lock,
   selectTopPicks,

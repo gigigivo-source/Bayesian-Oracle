@@ -1,7 +1,7 @@
 import { db } from "@/db";
 import { and, eq, isNull } from "drizzle-orm";
 import { performanceLog, predictions, valueBetLog } from "@/db/schema";
-import { fetchScoreboard, fetchSummary, type FixtureLite } from "@/lib/espn";
+import { fetchScoreboard, fetchSummary, type FixtureLite, type OddsInfo } from "@/lib/espn";
 import type { RankingMode } from "@/lib/engine/selector";
 import { ALL_RANKING_MODES, resolveRankingMode, selectTop1Lock } from "@/lib/engine/selector";
 import {
@@ -252,8 +252,17 @@ function runEngineForMode(
   liveStats: Record<string, number> | null,
   rankingMode: RankingMode,
   inputs: RealEngineInputs,
+  bookOdds: BookmakerOdds | null = null,
 ): Promise<EngineResult> {
-  return runEngineFromRealWithProfiles(fixture, summary, liveStats, rankingMode, undefined, inputs);
+  // The odds enrichment above is shared by all ranking modes, but the engine
+  // previously received only the original ESPN summary. Put the selected,
+  // same-book line on both engine inputs so directly matched quotes are
+  // available to the selector and lambda builder. Do not merge books or
+  // infer missing movement from opening-to-current prices.
+  const rankingOdds: OddsInfo | null = bookOdds ? { ...bookOdds } : null;
+  const engineFixture = rankingOdds ? { ...fixture, odds: rankingOdds } : fixture;
+  const engineSummary = rankingOdds && summary ? { ...summary, odds: rankingOdds } : summary;
+  return runEngineFromRealWithProfiles(engineFixture, engineSummary, liveStats, rankingMode, undefined, inputs);
 }
 
 function withholdModelOnlyPicks(prediction: EngineResult, rankingMode: RankingMode): EngineResult {
@@ -1501,7 +1510,7 @@ async function handlePost(req: Request): Promise<Response> {
   const predictions = new Map<RankingMode, EngineResult>();
   for (const mode of modes) {
     const prediction = await withDiagnosticLabel(mode, async () => {
-      const raw = await runEngineForMode(fixture, summary, liveStats, mode, engineInputs);
+      const raw = await runEngineForMode(fixture, summary, liveStats, mode, engineInputs, bookOdds);
       return withoutUnsupportedDoubleChance(withholdModelOnlyPicks(raw, mode));
     });
     predictions.set(mode, prediction);

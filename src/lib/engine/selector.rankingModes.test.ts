@@ -1,9 +1,5 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
-// Mode-separation tests: opt out of the hard Vault-integrity feed filter
-// (covered in selector.vaultIntegrity.test.ts).
-beforeAll(() => { process.env.VAULT_FEED_MIN_GATES = "0"; });
-afterAll(() => { delete process.env.VAULT_FEED_MIN_GATES; });
 import {
   RANKING_WEIGHTS,
   RANKING_WEIGHTS_CLASSIC,
