@@ -93,6 +93,42 @@ function marketIds(value: unknown): unknown[] {
   });
 }
 
+/**
+ * Read the final Rank E assessment from either served or rank-only response
+ * tiers. The route withholds model-only picks into rankOnlyMarkets, so looking
+ * only at top10 would hide the gate evidence.
+ */
+function vaultStatusReport(prediction: JsonObject | null | undefined): JsonObject[] {
+  if (!prediction) return [];
+
+  const candidates = [
+    ...arrayValue(prediction.top10),
+    ...arrayValue(prediction.rankOnlyMarkets),
+    ...arrayValue(prediction.top1),
+  ];
+  const seen = new Set<string>();
+  const statuses: JsonObject[] = [];
+
+  for (const [index, entry] of candidates.entries()) {
+    const market = objectValue(entry);
+    const status = objectValue(market?.rankEStatus);
+    if (!market || !status) continue;
+
+    const id = market.id;
+    const key = typeof id === "string" ? `id:${id}` : `index:${index}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    statuses.push({
+      marketId: jsonSafe(id),
+      unanimousTop1: jsonSafe(status.unanimousTop1),
+      qualified: jsonSafe(status.qualified),
+      passedGates: jsonSafe(status.passedGates),
+    });
+  }
+
+  return statuses;
+}
+
 function typeName(value: unknown): string {
   if (value === undefined) return "undefined";
   if (value === null) return "null";
@@ -464,6 +500,7 @@ function buildModeReport(
     selectorPickLeaderIds: mode === "E" ? jsonSafeLeaderValues(marketIds(selectorResult?.data.leaderIds)) : null,
     vaultLeaderIds: mode === "E" && vaultLeaders ? jsonSafeLeaderValues(arrayValue(vaultLeaders.data.leaderIds)) : null,
     vaultLeaderEntries: mode === "E" && vaultLeaders ? jsonSafe(vaultLeaders.data.leaders) : null,
+    vaultStatus: mode === "E" ? vaultStatusReport(responsePrediction) : null,
     pickValidation,
     sourceVersusSelector: {
       sourceInput: jsonSafe(sourceInput ?? null),
