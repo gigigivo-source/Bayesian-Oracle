@@ -1476,6 +1476,7 @@ async function handlePost(req: Request): Promise<Response> {
   // partial response does not hide newly available source fields.
   const engineInputs = await loadRealEngineInputs(fixture, undefined, {
     forceRefresh: forceSourceRefresh,
+    ...(diagnosticMode === "live" ? { readOnly: true } : {}),
   });
   if (isDiagnosticReadOnly()) {
     const profileHome = engineInputs.profiles?.home;

@@ -1256,6 +1256,9 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     }, { databaseClient: {} as PoolClient });
 
     expect(response?.status).toBe(200);
+    expect(mocks.loadRealEngineInputs).toHaveBeenCalledWith(
+      expect.anything(), undefined, expect.objectContaining({ forceRefresh: true, readOnly: true }),
+    );
     expect(mocks.runEngineFromRealWithProfiles).toHaveBeenCalledTimes(1);
     expect(dbMocks.insertTables).toEqual([]);
     expect(vi.mocked(scheduleEnsureSettled)).not.toHaveBeenCalled();

@@ -97,6 +97,18 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
     expect(mocks.fetchOracleStats).toHaveBeenCalledWith(expect.any(Object), {});
   });
 
+  it("passes read-only through profile and canonical stats loaders", async () => {
+    await loadRealEngineInputs(fixture, undefined, { readOnly: true });
+
+    expect(mocks.getCachedMeshProfileWithStatus).toHaveBeenCalledWith(
+      "Crystal Palace", "eng.1", undefined, false, expect.any(AbortSignal), { readOnly: true },
+    );
+    expect(mocks.getCachedMeshProfileWithStatus).toHaveBeenCalledWith(
+      "Manchester United", "eng.1", undefined, false, expect.any(AbortSignal), { readOnly: true },
+    );
+    expect(mocks.fetchOracleStats).toHaveBeenCalledWith(expect.any(Object), { readOnly: true });
+  });
+
   it("allows a bounded pre-match history source to finish beyond the old 4s cutoff", async () => {
     vi.useFakeTimers();
     mocks.fetchOracleStats.mockImplementation(() => new Promise((resolve) => {

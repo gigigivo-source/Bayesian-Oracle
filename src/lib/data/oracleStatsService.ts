@@ -155,6 +155,8 @@ export interface OracleStatsFetchOptions {
   global_deadline_ms?: number;
   /** Offline/test source mesh; when present, no registered provider or Academy adapter is constructed. */
   provider_adapters?: readonly OracleStatsProviderAdapter[];
+  /** Disable production result/in-flight caches and non-persistent source fallbacks. */
+  readOnly?: boolean;
 }
 
 export interface OracleSourceReadiness {
@@ -872,9 +874,13 @@ export async function fetchOracleStats(
   options: OracleStatsFetchOptions = {},
 ): Promise<OracleStatsFetchResult> {
   const cacheKey = oracleStatsCacheKey(match, options);
+  const readOnly = options.readOnly === true || isDiagnosticReadOnly();
+  const effectiveOptions = readOnly && options.readOnly !== true
+    ? { ...options, readOnly: true }
+    : options;
   // Never join or populate the production result/in-flight caches during a
   // diagnostic run. The source walk still executes with its real adapters.
-  const cacheEnabled = options.provider_adapters === undefined && !isDiagnosticReadOnly();
+  const cacheEnabled = options.provider_adapters === undefined && !readOnly;
   if (cacheEnabled && !options.force) {
     const cached = peekOracleStats(match, options);
     if (cached && (!options.refreshIfEmpty || hasCanonicalObservations(cached.lifecycle))) {
@@ -887,7 +893,7 @@ export async function fetchOracleStats(
   const existing = cacheEnabled ? inFlight.get(cacheKey) : undefined;
   if (existing) return cloneResult(await existing, false);
 
-  const pending = runOracleStatsAsk(match, cacheKey, options).finally(() => {
+  const pending = runOracleStatsAsk(match, cacheKey, effectiveOptions).finally(() => {
     if (inFlight.get(cacheKey) === pending) inFlight.delete(cacheKey);
   });
   if (cacheEnabled) inFlight.set(cacheKey, pending);
@@ -953,7 +959,11 @@ async function runOracleStatsAsk(
         ...pythonBypassAdapters,
         ...configuredCatalogStatsAdapters,
       ];
-  const academyAdapter = injectedAdapters ? null : createOracleAcademyAdapter({ match });
+  const readOnly = options.readOnly === true || isDiagnosticReadOnly();
+  const academyAdapter = injectedAdapters ? null : createOracleAcademyAdapter({
+    match,
+    ...(readOnly ? { readOnly: true } : {}),
+  });
   const adapters: MockSourceAdapter[] = [
     ...providerAdapters,
     ...(academyAdapter ? [academyAdapter] : []),

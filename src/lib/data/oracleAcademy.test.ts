@@ -206,6 +206,20 @@ describe("Oracle Academy point-in-time historical baselines", () => {
     }]);
   });
 
+  it("propagates read-only to the default historical loader", async () => {
+    const academy = createOracleAcademyAdapter({ match: MATCH, readOnly: true });
+
+    await academy.fetch(
+      { fixture: FIXTURE, fields: ["team_xG"] },
+      { signal: new AbortController().signal },
+    );
+
+    expect(historyMocks.loadHistoricalMatches).toHaveBeenCalledWith(expect.objectContaining({
+      layers: ["database"],
+      readOnly: true,
+    }));
+  });
+
   it("runs after exhausted live sources and returns validated historical observations", async () => {
     const academy = createOracleAcademyAdapter({
       match: MATCH,

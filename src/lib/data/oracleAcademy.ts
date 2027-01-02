@@ -62,6 +62,11 @@ export interface OracleAcademyDatasetLoader {
   (match: MatchStatsQuery): Promise<readonly OracleAcademyHistoricalMatch[]>;
 }
 
+export interface OracleAcademyDatasetOptions {
+  /** Keep the historical load isolated from shared cache state. */
+  readOnly?: boolean;
+}
+
 interface ParsedAvailability {
   epoch_ms: number;
   utc_date: string;
@@ -334,6 +339,7 @@ export function queryOracleAcademy(
  */
 export async function loadOracleAcademyDataset(
   match: MatchStatsQuery,
+  options: OracleAcademyDatasetOptions = {},
 ): Promise<readonly OracleAcademyHistoricalMatch[]> {
   const cutoff = parseAsOfCutoff(match.date);
   if (!cutoff) return [];
@@ -344,6 +350,7 @@ export async function loadOracleAcademyDataset(
     minMatches: 1,
     maxMatches: MAX_LOCAL_HISTORY_MATCHES,
     layers: ["database"],
+    ...(options.readOnly === true ? { readOnly: true } : {}),
   });
   return historical.matches
     .map((row: HistoricalMatch) => ({
@@ -364,13 +371,16 @@ export interface OracleAcademyAdapterOptions {
   match: MatchStatsQuery;
   dataset_loader?: OracleAcademyDatasetLoader;
   now?: () => number;
+  /** Prevent the default historical loader from populating shared caches. */
+  readOnly?: boolean;
 }
 
 /** Build the conditional, final-fallback adapter consumed by Universal Ask. */
 export function createOracleAcademyAdapter(
   options: OracleAcademyAdapterOptions,
 ): MockSourceAdapter {
-  const datasetLoader = options.dataset_loader ?? loadOracleAcademyDataset;
+  const datasetLoader = options.dataset_loader ?? ((match: MatchStatsQuery) =>
+    loadOracleAcademyDataset(match, options.readOnly === true ? { readOnly: true } : {}));
   return {
     source_name: ORACLE_ACADEMY_SOURCE,
     supports: [

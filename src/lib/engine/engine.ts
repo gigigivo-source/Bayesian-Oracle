@@ -262,6 +262,8 @@ const TEAM_PROFILE_LOOKUP_BUDGET_MS = 25_000;
 export interface LoadRealEngineInputsOptions {
   /** Re-query canonical provider statistics instead of using the result cache. */
   forceRefresh?: boolean;
+  /** Load engine inputs without persistent profile, stats, or historical cache writes. */
+  readOnly?: boolean;
 }
 
 interface TeamProfileLookupResult {
@@ -273,6 +275,7 @@ async function fetchTeamProfilesWithBudget(
   fx: FixtureLite,
   beforeDate: string | undefined,
   forceRefresh: boolean,
+  readOnly: boolean,
 ): Promise<TeamProfileLookupResult> {
   const profiles: RealProfiles = { home: null, away: null };
   const teams: TeamProfileLookupProvenance["teams"] = {
@@ -289,13 +292,13 @@ async function fetchTeamProfilesWithBudget(
   const loadTeam = async (side: "home" | "away"): Promise<void> => {
     const name = fx[side].name;
     try {
-      const result = await getCachedMeshProfileWithStatus(
-        name,
-        fx.leagueSlug,
-        beforeDate,
-        forceRefresh,
-        controller.signal,
-      );
+      const result = readOnly
+        ? await getCachedMeshProfileWithStatus(
+            name, fx.leagueSlug, beforeDate, forceRefresh, controller.signal, { readOnly: true },
+          )
+        : await getCachedMeshProfileWithStatus(
+            name, fx.leagueSlug, beforeDate, forceRefresh, controller.signal,
+          );
       if (controller.signal.aborted) return;
       const profile = result.profile;
       profiles[side] = profile;
@@ -382,6 +385,7 @@ async function fetchTeamProfilesWithBudget(
 async function fetchCanonicalStatsWithBudget(
   fixture: FixtureLite,
   forceRefresh = false,
+  readOnly = false,
 ): Promise<{ stats: CanonicalMatchStats | null; lookup: OracleStatsLookupProvenance }> {
   const query: MatchStatsQuery = {
     leagueSlug: fixture.leagueSlug,
@@ -391,7 +395,10 @@ async function fetchCanonicalStatsWithBudget(
     date: fixture.date,
     state: fixture.state,
   };
-  const work = fetchOracleStats(query, forceRefresh ? { force: true } : {}).then(
+  const statsOptions: { force?: boolean; readOnly?: boolean } = {};
+  if (forceRefresh) statsOptions.force = true;
+  if (readOnly) statsOptions.readOnly = true;
+  const work = fetchOracleStats(query, statsOptions).then(
     (result) => ({ kind: "complete" as const, result }),
     (error: unknown) => ({ kind: "failed" as const, error }),
   );
@@ -402,7 +409,7 @@ async function fetchCanonicalStatsWithBudget(
   let outcome = await Promise.race([work, deadline]);
   // Use a completed source walk in a diagnostic run, but never wait forever
   // for a stalled adapter after the ordinary response budget expires.
-  if (isDiagnosticReadOnly() && await waitForDiagnosticWork(work, "canonical-stats")) {
+  if (readOnly && await waitForDiagnosticWork(work, "canonical-stats")) {
     outcome = await work;
   }
   if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
@@ -499,13 +506,14 @@ export async function loadRealEngineInputs(
   options: LoadRealEngineInputsOptions = {},
 ): Promise<RealEngineInputs> {
   const forceRefresh = options.forceRefresh === true;
+  const readOnly = options.readOnly === true || isDiagnosticReadOnly();
   // Team profiles and canonical stats are independent squads. Start both at
   // once, and give profile fan-out its own hard response budget so an ESPN
   // schedule/boxscore walk cannot hold the match API open indefinitely.
   const [profiles, stats] = await Promise.all([
-    fetchTeamProfilesWithBudget(fx, beforeDate, forceRefresh),
+    fetchTeamProfilesWithBudget(fx, beforeDate, forceRefresh, readOnly),
     beforeDate === undefined
-      ? fetchCanonicalStatsWithBudget(fx, forceRefresh)
+      ? fetchCanonicalStatsWithBudget(fx, forceRefresh, readOnly)
       : Promise.resolve(null),
   ]);
 

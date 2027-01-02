@@ -22,7 +22,7 @@ import { ESPN_REQUEST_TIMEOUT_MS, resilientJsonWithOutcome } from "./httpClient"
 import { db } from "@/db";
 import { teamProfiles } from "@/db/schema";
 import { eq, desc } from "drizzle-orm";
-import { isDiagnosticReadOnly, suppressDiagnosticWrite } from "../diagnosticReadOnly";
+import { isDiagnosticReadOnly } from "../diagnosticReadOnly";
 
 const ESPN_CORE = "https://sports.core.api.espn.com/v2/sports/soccer";
 const TSDB      = "https://www.thesportsdb.com/api/v1/json/3";
@@ -374,14 +374,21 @@ function profileLookupResult(
  * providers and persists it. Database-cache failures remain fail-soft and do
  * not imply that source-backed profile providers were exhausted.
  */
+export interface MeshProfileLookupOptions {
+  /** Return provider data without entering the persistent write-through path. */
+  readOnly?: boolean;
+}
+
 export async function getCachedMeshProfileWithStatus(
   teamName:   string,
   leagueSlug: string,
   beforeDate?: string,
   forceRefresh = false,
   signal?: AbortSignal,
+  options: MeshProfileLookupOptions = {},
 ): Promise<MeshProfileLookupResult> {
   const diagnostics: ProfileBuildDiagnostics = { failedProviders: new Set() };
+  const readOnly = options.readOnly === true || isDiagnosticReadOnly();
   if (signal?.aborted) return profileLookupResult(null, diagnostics, signal);
   if (beforeDate !== undefined) {
     const profile = await buildMeshProfile(
@@ -422,16 +429,14 @@ export async function getCachedMeshProfileWithStatus(
   const fresh = await buildMeshProfile(
     teamName, leagueSlug, undefined, forceRefresh, signal, diagnostics,
   );
-  if (!fresh || !canUsePersistentCache || signal?.aborted) {
+  // Read-only callers use the fresh provider result as request-local data.
+  // Do not even enter the write-through branch or record a blocked upsert.
+  if (!fresh || !canUsePersistentCache || signal?.aborted || readOnly) {
     return profileLookupResult(fresh, diagnostics, signal);
   }
 
   // 3. Persist — best-effort upsert by team key. Diagnostic runs may read
   // stored profiles, but must never turn a fresh provider result into a write.
-  if (isDiagnosticReadOnly()) {
-    suppressDiagnosticWrite("database", "teamProfiles.upsert");
-    return profileLookupResult(fresh, diagnostics, signal);
-  }
   try {
     const existing = await db
       .select({ id: teamProfiles.id })
@@ -463,9 +468,10 @@ export async function getCachedMeshProfile(
   beforeDate?: string,
   forceRefresh = false,
   signal?: AbortSignal,
+  options: MeshProfileLookupOptions = {},
 ): Promise<MeshProfile | null> {
   const result = await getCachedMeshProfileWithStatus(
-    teamName, leagueSlug, beforeDate, forceRefresh, signal,
+    teamName, leagueSlug, beforeDate, forceRefresh, signal, options,
   );
   return result.profile;
 }
