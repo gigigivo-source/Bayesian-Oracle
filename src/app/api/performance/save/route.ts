@@ -5,6 +5,7 @@ import { ALL_RANKING_MODES, type RankingMode } from "@/lib/engine/selector";
 import { asNumber, asRecord, roundTo } from "@/lib/data/sources/shared";
 import { requireAppAuth } from "@/lib/apiAuth";
 import { isDoubleChanceMarket } from "@/lib/engine/unsupportedMarkets";
+import { rollupPerformancePicks } from "@/lib/performance/performanceRollup";
 
 export const dynamic = "force-dynamic";
 
@@ -214,10 +215,8 @@ export async function POST(req: Request) {
       factors:     p.factors,
     }));
 
-    const hits    = top10picks.filter((p) => p.outcome === "HIT").length;
-    const misses  = top10picks.filter((p) => p.outcome === "MISS").length;
-    const pending = top10picks.filter((p) => p.outcome === "PENDING").length;
-    const verified = hits + misses;
+    const rollup = rollupPerformancePicks(top10picks);
+    const { hits, misses, pending } = rollup;
 
     // This legacy payload has no trusted prediction-time state, so it is not
     // covered by the verified pre-match unique index or the A/B/C/D report.
@@ -242,7 +241,7 @@ export async function POST(req: Request) {
         hits,
         misses,
         pending,
-        accuracy:    verified > 0 ? hits / verified : 0,
+        accuracy:    rollup.accuracy ?? 0,
         top10Detail: top10picks,
         rankingMode,
         // The payload has no trusted prediction-time state, so keep it out of

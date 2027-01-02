@@ -2,6 +2,7 @@ import { db } from "@/db";
 import { performanceLog } from "@/db/schema";
 import { and, eq, gt, sql } from "drizzle-orm";
 import { requireAppAuth } from "@/lib/apiAuth";
+import { rollupPerformancePicks } from "@/lib/performance/performanceRollup";
 
 export const dynamic = "force-dynamic";
 
@@ -73,15 +74,9 @@ export async function POST(req: Request) {
     // snapshot. This prevents a concurrent settlement/verifier from being
     // overwritten after the row was selected above.
     detail[pickIndex].outcome = outcome;
-    let hits = 0, misses = 0, pending = 0;
-    for (const pick of detail) {
-      const status = (pick.outcome ?? "PENDING").toUpperCase();
-      if      (status === "HIT")  hits++;
-      else if (status === "MISS") misses++;
-      else                              pending++;
-    }
-    const verified = hits + misses;
-    const accuracy = verified > 0 ? hits / verified : 0;
+    const rollup = rollupPerformancePicks(detail);
+    const { hits, misses, pending } = rollup;
+    const accuracy = rollup.accuracy ?? 0;
 
     const updated = await db
       .update(performanceLog)
