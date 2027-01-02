@@ -192,20 +192,24 @@ describe("GET /api/v8-predictor/auto", () => {
     expect(body.fixtures[0].marketDiagnostics).toEqual(state.diagnostics[0]);
   });
 
-  it("turns an unavailable model into data insufficient rather than a 500", async () => {
+  it("suppresses an unavailable model rather than returning a 500", async () => {
     state.modelError = true;
     const response = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.fixtures[0]).toMatchObject({
+      category: "V8: SUPPRESSED",
       prediction: null,
-      status: "data_insufficient",
-      insufficientReason: "model_unavailable",
+      targetPts: 0,
+      status: "suppressed",
+      insufficientReason: "prediction_unavailable",
+      v8: null,
+      market: null,
     });
     expect(state.sync).not.toHaveBeenCalled();
   });
 
-  it("does not persist a raw pick attached to an insufficient snapshot row", async () => {
+  it("does not persist a raw pick attached to a suppressed snapshot row", async () => {
     state.inputs = [null];
     // A mocked engine result must not bypass the row's missing-market state.
     state.results = [READY];
@@ -213,9 +217,13 @@ describe("GET /api/v8-predictor/auto", () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.fixtures[0]).toMatchObject({
+      category: "V8: SUPPRESSED",
       prediction: null,
-      status: "data_insufficient",
-      insufficientReason: "input_unavailable",
+      targetPts: 0,
+      status: "suppressed",
+      insufficientReason: "causal_input_unavailable",
+      v8: null,
+      market: null,
     });
     expect(state.sync).not.toHaveBeenCalled();
   });
@@ -237,10 +245,10 @@ describe("GET /api/v8-predictor/auto", () => {
     const body = await response.json();
     expect(body.fixtures[0]).toMatchObject({
       prediction: null,
-      category: "V8: DATA INSUFFICIENT",
+      category: "V8: SUPPRESSED",
       targetPts: 0,
-      status: "data_insufficient",
-      insufficientReason: "input_unavailable",
+      status: "suppressed",
+      insufficientReason: "causal_input_unavailable",
       v8: null,
       market: null,
     });
@@ -248,7 +256,7 @@ describe("GET /api/v8-predictor/auto", () => {
     expect(state.sync).not.toHaveBeenCalled();
   });
 
-  it("returns data insufficient without a fallback or a new snapshot", async () => {
+  it("returns suppressed without a fallback or a new snapshot", async () => {
     state.inputs = [null];
     state.results = [{ prediction: null, reason: "input_unavailable", diagnostics: null }];
     const response = await GET(new Request("http://localhost/api/v8-predictor/auto?week=8"));
@@ -256,17 +264,18 @@ describe("GET /api/v8-predictor/auto", () => {
     const body = await response.json();
     expect(body.fixtures[0]).toMatchObject({
       prediction: null,
-      category: "V8: DATA INSUFFICIENT",
+      category: "V8: SUPPRESSED",
       targetPts: 0,
-      status: "data_insufficient",
-      insufficientReason: "input_unavailable",
+      status: "suppressed",
+      insufficientReason: "causal_input_unavailable",
       v8: null,
+      market: null,
     });
     expect(state.sync).not.toHaveBeenCalled();
     expect(state.settle).not.toHaveBeenCalled();
   });
 
-  it("does not expose legacy fallback diagnostics as V8 engine states", async () => {
+  it("does not expose legacy fallback diagnostics in suppressed V8 states", async () => {
     state.inputs = [null];
     state.results = [{
       prediction: null,
@@ -284,12 +293,13 @@ describe("GET /api/v8-predictor/auto", () => {
     const body = await response.json();
     expect(body.engine).toBe("v8");
     expect(body.fixtures[0]).toMatchObject({
-      category: "V8: DATA INSUFFICIENT",
+      category: "V8: SUPPRESSED",
       prediction: null,
       targetPts: 0,
-      status: "data_insufficient",
-      insufficientReason: "input_unavailable",
+      status: "suppressed",
+      insufficientReason: "causal_input_unavailable",
       v8: null,
+      market: null,
     });
     expect(body.fixtures[0]).not.toHaveProperty("source");
     expect(body.fixtures[0]).not.toHaveProperty("superSport");
