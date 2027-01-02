@@ -1,12 +1,18 @@
 #!/usr/bin/env tsx
 /**
- * Resolve the known Brighton vs Manchester United MW19 fixture from Postgres,
- * then exercise the real match POST handler in frozen and live diagnostic
- * scopes. No browser payload, event-ID constant, synthetic fallback, or manual
- * SQL is required from the operator.
+ * Resolve a fixture from Postgres, then exercise the real match POST handler
+ * in frozen and live diagnostic scopes. The default remains the known Brighton
+ * vs Manchester United MW19 fixture; --team or --event-id can select another
+ * fixture without guessing when a team matches multiple events.
  *
  * Usage:
  *   npx tsx scripts/diagnose-match-leaders.ts
+ *   npx tsx scripts/diagnose-match-leaders.ts --team "Tottenham Hotspur"
+ *   npx tsx scripts/diagnose-match-leaders.ts --event-id "<event-id>"
+ *
+ * Stdout is reserved for one JSON report. Application logs and warnings are
+ * redirected to stderr so `> oracle-probe.json` captures valid JSON. If a team
+ * matches multiple events, the error lists the IDs; rerun with --event-id.
  *
  * DATABASE_URL is loaded from .env.local/.env or the environment. All route DB
  * reads share one verified BEGIN READ ONLY connection. The transaction is
@@ -15,6 +21,14 @@
  * suppressed and recorded; the frozen scope never enters the engine.
  */
 
+// This import must remain first: it installs the stdout guard before any
+// application module can emit import-time logging.
+import { diagnosticOutput } from "../src/lib/diagnosticOutputGuard";
+import {
+  DIAGNOSTIC_PROBE_USAGE,
+  parseDiagnosticProbeArgs,
+  type DiagnosticProbeOptions,
+} from "../src/lib/diagnosticProbeOptions";
 import dotenv from "dotenv";
 import { resolve } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
@@ -71,12 +85,38 @@ interface ResolvedFixture {
   eventId: string;
   kickoffAt: string;
   leagueSlug: string;
+  season: string;
+  matchweek: number;
   state: FixtureLite["state"];
   home: string;
   away: string;
   snapshotId: number;
   generatedAt: string;
   identityVersions: Array<{ kickoffAt: string; state: string; snapshotId: number; generatedAt: string }>;
+}
+
+function isDefaultSelection(options: DiagnosticProbeOptions): boolean {
+  return options.team === null && options.eventId === null;
+}
+
+function selectionLabel(options: DiagnosticProbeOptions): string {
+  if (isDefaultSelection(options)) return `${HOME} vs ${AWAY} (default MW19 fixture)`;
+  const selectors = [
+    options.team ? `team=${options.team}` : null,
+    options.eventId ? `event_id=${options.eventId}` : null,
+  ].filter((value): value is string => value !== null);
+  return selectors.join(", ");
+}
+
+function requestedFixtureReport(options: DiagnosticProbeOptions): JsonObject {
+  if (isDefaultSelection(options)) {
+    return { home: HOME, away: AWAY, season: SEASON, matchweek: MATCHWEEK, league_slug: LEAGUE_SLUG };
+  }
+  return {
+    selection: selectionLabel(options),
+    ...(options.team ? { team: options.team } : {}),
+    ...(options.eventId ? { event_id: options.eventId } : {}),
+  };
 }
 
 function objectValue(value: unknown): JsonObject | null {
@@ -179,12 +219,11 @@ function safeError(error: unknown): string {
     .replace(/([?&](?:apiKey|api_key)=)[^&\s]+/gi, "$1[redacted]");
 }
 
-function normalizedTeam(value: string): string {
-  return value.toLowerCase().replace(/&/g, "and").replace(/[^a-z0-9]/g, "").replace(/(fc|afc)$/, "");
-}
-
 function teamMatches(actual: string, expected: string): boolean {
-  return sameTeam(actual, expected) || normalizedTeam(actual) === normalizedTeam(expected);
+  // The shared alias table deliberately rejects unknown/partial club names.
+  // Never add a fuzzy fallback here: selecting the wrong Spurs fixture is
+  // worse than returning an explicit no-match or ambiguity error.
+  return sameTeam(actual, expected);
 }
 
 function asFixtureState(value: string): FixtureLite["state"] {
@@ -192,14 +231,26 @@ function asFixtureState(value: string): FixtureLite["state"] {
   throw new Error(`Unsupported fixture state in V8 payload: ${value}`);
 }
 
-/** Resolve identity only from the immutable MW19 rows in the live DB. */
-async function resolveFixture(client: PoolClient): Promise<ResolvedFixture> {
+/** Resolve identity only from immutable rows in the live DB. */
+async function resolveFixture(
+  client: PoolClient,
+  options: DiagnosticProbeOptions,
+): Promise<ResolvedFixture> {
   const auditDb = drizzle(client);
-  const rows = await auditDb.select().from(v8CausalSnapshots).where(and(
-    eq(v8CausalSnapshots.season, SEASON),
-    eq(v8CausalSnapshots.matchweek, MATCHWEEK),
-    eq(v8CausalSnapshots.leagueSlug, LEAGUE_SLUG),
-  )).orderBy(desc(v8CausalSnapshots.generatedAt), desc(v8CausalSnapshots.id));
+  const defaultSelection = isDefaultSelection(options);
+  // The default retains its original bounded MW19 query. Explicit selectors
+  // search all immutable snapshots so a Tottenham event is not silently
+  // restricted to Brighton's league/matchweek.
+  const where = defaultSelection
+    ? and(
+        eq(v8CausalSnapshots.season, SEASON),
+        eq(v8CausalSnapshots.matchweek, MATCHWEEK),
+        eq(v8CausalSnapshots.leagueSlug, LEAGUE_SLUG),
+      )
+    : undefined;
+  const rows = await auditDb.select().from(v8CausalSnapshots)
+    .where(where)
+    .orderBy(desc(v8CausalSnapshots.generatedAt), desc(v8CausalSnapshots.id));
 
   const candidates: Array<{
     row: typeof v8CausalSnapshots.$inferSelect;
@@ -217,13 +268,23 @@ async function resolveFixture(client: PoolClient): Promise<ResolvedFixture> {
       const homeName = stringValue(home?.name);
       const awayName = stringValue(away?.name);
       if (!homeName || !awayName) continue;
-      if (!teamMatches(homeName, HOME) || !teamMatches(awayName, AWAY)) continue;
+      const eventId = stringValue(item.fixtureId);
+      if (defaultSelection) {
+        if (!teamMatches(homeName, HOME) || !teamMatches(awayName, AWAY)) continue;
+      } else {
+        if (options.eventId !== null && eventId !== options.eventId) continue;
+        if (options.team !== null &&
+            !teamMatches(homeName, options.team) && !teamMatches(awayName, options.team)) continue;
+      }
       candidates.push({ row, value: item, home: home!, away: away! });
     }
   }
 
   if (candidates.length === 0) {
-    throw new Error(`No ${HOME} vs ${AWAY} fixture found in ${SEASON} MW${MATCHWEEK} ${LEAGUE_SLUG} V8 rows (${rows.length} rows inspected).`);
+    const scope = defaultSelection
+      ? `${SEASON} MW${MATCHWEEK} ${LEAGUE_SLUG}`
+      : "all immutable V8 snapshots";
+    throw new Error(`No fixture matching ${selectionLabel(options)} found in ${scope} (${rows.length} rows inspected).`);
   }
   const incomplete = candidates.filter(({ value }) =>
     !stringValue(value.fixtureId) || !stringValue(value.kickoffAt) || !stringValue(value.state)
@@ -233,12 +294,32 @@ async function resolveFixture(client: PoolClient): Promise<ResolvedFixture> {
   }
   const eventIds = [...new Set(candidates.map(({ value }) => stringValue(value.fixtureId)).filter((id): id is string => id !== null))];
   if (eventIds.length !== 1) {
-    throw new Error(`Fixture resolution was ambiguous; expected one event ID, found ${eventIds.length}: ${eventIds.join(", ") || "missing"}.`);
+    throw new Error(`Fixture resolution for ${selectionLabel(options)} was ambiguous; expected one event ID, found ${eventIds.length}: ${eventIds.join(", ") || "missing"}. Use --event-id to select one exact event.`);
   }
 
   const kickoffs = new Set(candidates.map(({ value }) => stringValue(value.kickoffAt)).filter((value): value is string => value !== null));
   if (kickoffs.size !== 1) {
     throw new Error(`Fixture resolution found conflicting kickoff timestamps: ${[...kickoffs].join(", ") || "missing"}.`);
+  }
+  const leagueSlugs = new Set(candidates.map(({ row, value }) =>
+    stringValue(value.leagueSlug) ?? row.leagueSlug
+  ));
+  if (leagueSlugs.size !== 1) {
+    throw new Error(`Fixture resolution found conflicting league identities: ${[...leagueSlugs].join(", ") || "missing"}.`);
+  }
+  const slateIdentities = new Set(candidates.map(({ row }) => `${row.season}|${row.matchweek}`));
+  if (slateIdentities.size !== 1) {
+    throw new Error(`Fixture resolution found conflicting season/matchweek identities: ${[...slateIdentities].join(", ") || "missing"}.`);
+  }
+  const firstCandidate = candidates[0]!;
+  const firstHome = stringValue(firstCandidate.home.name) ?? "";
+  const firstAway = stringValue(firstCandidate.away.name) ?? "";
+  const conflictingPairing = candidates.some(({ home, away }) =>
+    !teamMatches(stringValue(home.name) ?? "", firstHome) ||
+    !teamMatches(stringValue(away.name) ?? "", firstAway)
+  );
+  if (conflictingPairing) {
+    throw new Error(`Fixture resolution for ${selectionLabel(options)} found conflicting home/away pairings; refusing to guess.`);
   }
 
   candidates.sort((left, right) => {
@@ -251,7 +332,11 @@ async function resolveFixture(client: PoolClient): Promise<ResolvedFixture> {
   if (!Number.isFinite(Date.parse(kickoffAt))) throw new Error(`Invalid kickoffAt for event ${eventId}.`);
   const state = asFixtureState(stringValue(selected.value.state) ?? "");
   const leagueSlug = stringValue(selected.value.leagueSlug) ?? selected.row.leagueSlug;
-  if (leagueSlug !== LEAGUE_SLUG) throw new Error(`Unexpected league slug for event ${eventId}: ${leagueSlug}.`);
+  if (leagueSlug !== selected.row.leagueSlug) {
+    throw new Error(`Unexpected league slug for event ${eventId}: ${leagueSlug} (snapshot row: ${selected.row.leagueSlug}).`);
+  }
+  const season = selected.row.season;
+  const matchweek = selected.row.matchweek;
   const home = stringValue(selected.home.name)!;
   const away = stringValue(selected.away.name)!;
   const identityVersions = candidates.map(({ row, value }) => ({
@@ -291,7 +376,7 @@ async function resolveFixture(client: PoolClient): Promise<ResolvedFixture> {
     neutralSite: false,
     home: team(home, "home", selected.home, scores.home),
     away: team(away, "away", selected.away, scores.away),
-    matchweek: MATCHWEEK,
+    matchweek,
   };
 
   return {
@@ -299,6 +384,8 @@ async function resolveFixture(client: PoolClient): Promise<ResolvedFixture> {
     eventId,
     kickoffAt,
     leagueSlug,
+    season,
+    matchweek,
     state,
     home,
     away,
@@ -555,13 +642,13 @@ function buildRunReport(run: RunResult, isRegisteredMarketId: (id: string) => bo
   };
 }
 
-async function run(): Promise<number> {
+async function run(options: DiagnosticProbeOptions): Promise<number> {
   let pool: Pool | undefined;
   let client: PoolClient | undefined;
   let transactionOpen = false;
   let report: JsonObject = {
     schema: "match-leader-diagnostic-v1",
-    fixture: { home: HOME, away: AWAY, season: SEASON, matchweek: MATCHWEEK, league_slug: LEAGUE_SLUG },
+    fixture: requestedFixtureReport(options),
     safety: { database_writes: 0, transaction_rolled_back: false },
   };
   type Outcome = { code: 0 | 2; report: JsonObject };
@@ -610,7 +697,7 @@ async function run(): Promise<number> {
       throw new Error(`expected transaction_read_only=on, received ${readOnly.rows[0]?.setting ?? "unknown"}`);
     }
 
-    const resolved = await resolveFixture(client);
+    const resolved = await resolveFixture(client, options);
     const transactionProof = await proveDiagnosticTransaction(client, resolved.snapshotId);
     (report.safety as JsonObject).transaction_proof = jsonSafe(transactionProof);
     if (!transactionProof.passed) {
@@ -650,8 +737,9 @@ async function run(): Promise<number> {
         state: resolved.state,
         home: resolved.home,
         away: resolved.away,
-        season: SEASON,
-        matchweek: MATCHWEEK,
+        season: resolved.season,
+        matchweek: resolved.matchweek,
+        selection: isDefaultSelection(options) ? "default-mw19" : selectionLabel(options),
         identity_source: "v8_causal_snapshots",
         identity_snapshot_id: resolved.snapshotId,
         identity_generated_at: resolved.generatedAt,
@@ -735,21 +823,33 @@ async function run(): Promise<number> {
     outcome = { code: 2, report: failureReport(finalDatabaseError.error) };
   }
 
-  // Keep the report on stdout so `> oracle-probe.json` captures failures too.
-  console.log(JSON.stringify(jsonSafe(outcome.report), null, 2));
+  // Use the saved native stream: console.log and direct stdout writes from
+  // application/dependency code have been forwarded to stderr by the guard.
+  diagnosticOutput.writeJson(jsonSafe(outcome.report));
   return outcome.code;
 }
 
-if (process.argv.includes("--help") || process.argv.includes("-h")) {
-  console.log("Usage: npx tsx scripts/diagnose-match-leaders.ts\nRequires DATABASE_URL; resolves the MW19 fixture from Postgres and prints the full frozen/live diagnostic report to stdout.");
+const parsedArguments = parseDiagnosticProbeArgs(process.argv.slice(2));
+if (parsedArguments.kind === "help") {
+  process.stderr.write(`${DIAGNOSTIC_PROBE_USAGE}\n`);
+} else if (parsedArguments.kind === "error") {
+  diagnosticOutput.writeJson(jsonSafe({
+    schema: "match-leader-diagnostic-v1",
+    fixture: { selection: "invalid arguments" },
+    error: parsedArguments.error,
+    conclusion: "ERROR",
+    usage: DIAGNOSTIC_PROBE_USAGE,
+  }));
+  process.exitCode = 2;
 } else {
-  run().then((code) => { process.exitCode = code; }).catch((error: unknown) => {
+  run(parsedArguments.options).then((code) => { process.exitCode = code; }).catch((error: unknown) => {
     const failure = {
       schema: "match-leader-diagnostic-v1",
+      fixture: requestedFixtureReport(parsedArguments.options),
       error: safeError(error),
       conclusion: "ERROR",
     };
-    console.log(JSON.stringify(jsonSafe(failure), null, 2));
+    diagnosticOutput.writeJson(jsonSafe(failure));
     process.exitCode = 2;
   });
 }
