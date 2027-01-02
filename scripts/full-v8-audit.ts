@@ -10,6 +10,7 @@
  *
  * Options:
  *   --season=2026-27  --week=20  --league=eng.1
+ *   Space-separated forms such as --week 19 are also accepted.
  *   --budget=20       Conservative MW20 credit reserve (also V8_AUDIT_MW20_BUDGET)
  *   --json            Machine-readable report instead of the terminal dashboard
  *   --no-color        Disable ANSI colors (NO_COLOR is also respected)
@@ -280,19 +281,56 @@ function parseOptions(argv: string[]): Options | null {
     week: Number(process.env.V8_AUDIT_WEEK || DEFAULT_WEEK),
     league: process.env.V8_AUDIT_LEAGUE?.trim() || DEFAULT_LEAGUE,
     budget: Number(process.env.V8_AUDIT_MW20_BUDGET || DEFAULT_MW20_BUDGET),
-    json: argv.includes("--json"),
-    offline: argv.includes("--offline"),
-    liveOdds: argv.includes("--live-odds"),
+    json: false,
+    offline: false,
+    liveOdds: false,
   };
-  for (const argument of argv) {
+  const valueFlags = ["--season", "--week", "--league", "--budget"] as const;
+  const readValue = (index: number, flag: string): { value: string; nextIndex: number } => {
+    const argument = argv[index];
+    if (argument.startsWith(`${flag}=`)) {
+      const value = argument.slice(flag.length + 1).trim();
+      if (!value) throw new Error(`${flag} requires a value`);
+      return { value, nextIndex: index };
+    }
+    const value = argv[index + 1];
+    if (!value || value.startsWith("-")) {
+      throw new Error(`${flag} requires a value`);
+    }
+    return { value: value.trim(), nextIndex: index + 1 };
+  };
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
     if (argument === "--help" || argument === "-h") {
-      console.log("Usage: tsx scripts/full-v8-audit.ts [--json] [--offline] [--live-odds] [--season=YYYY-YY] [--week=1-38] [--league=eng.1] [--budget=20] [--no-color]");
+      console.log("Usage: tsx scripts/full-v8-audit.ts [--json] [--offline] [--live-odds] [--season YYYY-YY] [--week 1-38] [--league eng.1] [--budget 20] [--no-color]\nEquals forms such as --week=19 are also accepted.");
       return null;
     }
-    if (argument.startsWith("--season=")) options.season = argument.slice(9).trim();
-    if (argument.startsWith("--week=")) options.week = Number(argument.slice(7));
-    if (argument.startsWith("--league=")) options.league = argument.slice(9).trim();
-    if (argument.startsWith("--budget=")) options.budget = Number(argument.slice(9));
+    if (argument === "--json") {
+      options.json = true;
+      continue;
+    }
+    if (argument === "--offline") {
+      options.offline = true;
+      continue;
+    }
+    if (argument === "--live-odds") {
+      options.liveOdds = true;
+      continue;
+    }
+    if (argument === "--no-color") continue;
+
+    const flag = valueFlags.find((candidate) =>
+      argument === candidate || argument.startsWith(`${candidate}=`));
+    if (!flag) throw new Error(`Unknown option: ${argument}`);
+    const { value, nextIndex } = readValue(index, flag);
+    switch (flag) {
+      case "--season": options.season = value; break;
+      case "--week": options.week = Number(value); break;
+      case "--league": options.league = value; break;
+      case "--budget": options.budget = Number(value); break;
+    }
+    index = nextIndex;
   }
   if (options.offline && options.liveOdds) {
     throw new Error("--offline and --live-odds are mutually exclusive");
@@ -1448,7 +1486,7 @@ async function auditDatabase(context: Context, client: PoolClient): Promise<Data
     `${record.season}/MW${record.week}/${record.league}`).slice(0, 8);
   checks.push(check(`MW${context.options.week} target snapshot presence`, targetCount > 0,
     targetCount > 0 ? `${targetCount} target snapshot(s) found` :
-      `no rows for ${context.options.season} MW${context.options.week} ${context.options.league}; available: ${availableTargets.length ? availableTargets.join(", ") : "none"}; use --season/--week/--league to select an existing target`));
+      `no rows for ${context.options.season} MW${context.options.week} ${context.options.league}; available: ${availableTargets.length ? availableTargets.join(", ") : "none"}; use --season 2026-27 --week 19 --league eng.1 (or --week=19) to select an existing target`));
 
   const rawCache = await client.query<CacheDbRow>(
     `SELECT league_slug, sport_key, response_json, fetched_at, expires_at
