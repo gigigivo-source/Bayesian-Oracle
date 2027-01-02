@@ -114,6 +114,8 @@ import { marketReliability, calibrateAgainstBacktest, type MatchVolatility } fro
 import { applySotTotalLineRules, applyTeamSotLineRules } from "./markets";
 import type { Market, RankEVaultStatus, SafestLock, LambdaUncertaintyBand, UnanimousTop1Gate } from "./types";
 import type { LambdaSet } from "./lambdas";
+import { isProvisionalPick } from "./degradation";
+export { isProvisionalPick } from "./degradation";
 import { LEAGUE_ANCHORS, getAnchors } from "./statisticalAnchors";
 import { analyseFormationMismatch } from "./players";
 import type { OddsInfo } from "../espn";
@@ -861,6 +863,13 @@ export interface SelectOptions {
    * integrity-filtered A–D ranking results, before response-level withholding.
    */
   bypassVaultIntegrityFilter?: boolean;
+  /**
+   * Internal strict-probe control. The default enables the A–D provisional
+   * statistical fallback only after the active integrity filter returns zero.
+   * Rank E sets this to false for its A–D unanimity probes; this never disables
+   * or bypasses the integrity filter itself.
+   */
+  allowVaultIntegrityFallback?: boolean;
 }
 
 // ─── Factor scorers (each returns a 0..1 score + optional gap log) ────────────
@@ -2001,10 +2010,20 @@ export function selectTopPicksClassic(
     return EMPTY_SELECTION("No verifiable market remains after scoring and hard safety filters — match skipped.", [...gapLog]);
   }
 
-  // Hard Vault-integrity eligibility (fail-closed) before ordering.
-  const integrityRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
-  if (integrityRanked.length === 0) {
-    return EMPTY_SELECTION("No market remains after Vault integrity gates — feed suppressed (fail-closed).", [...gapLog]);
+  // Hard Vault-integrity eligibility (fail-closed) before ordering. Only an
+  // empty strict result may enter the explicitly provisional fallback.
+  const filteredRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
+  const vaultSelection = selectVaultIntegrityCandidates(
+    verifiableRanked, filteredRanked, lam, homeName, awayName, opts, gapLog,
+  );
+  const rankedForSelection = vaultSelection.ranked;
+  if (rankedForSelection.length === 0) {
+    return EMPTY_SELECTION(
+      vaultSelection.degraded
+        ? VAULT_FALLBACK_EMPTY_REASON
+        : "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
+      [...gapLog],
+    );
   }
 
   // Top-10 = the ten highest model probabilities among eligible markets.
@@ -2013,7 +2032,7 @@ export function selectTopPicksClassic(
   // calibration floor, no trusted/backfill tier padding, no composite
   // ordering, no diversity dedupe. The gates above still define
   // eligibility; ordering is pure probability.
-  const top10Scores = top10ByHitRate(integrityRanked);
+  const top10Scores = top10ByHitRate(rankedForSelection);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter((s) => s.effectiveHitRate < MIN_CALIBRATION_HIT_RATE).length;
@@ -2093,7 +2112,7 @@ export function selectTopPicksClassic(
         [...gapLog],
       ),
       rankingNotes: top10.map((m) => {
-        const s = scored.find((x) => x.market === m);
+        const s = scored.find((x) => x.market.id === m.id);
         return s ? s.notes : `${m.name} · ${m.selection}`;
       }),
       weightLog,
@@ -2104,10 +2123,12 @@ export function selectTopPicksClassic(
   }
 
   // Strict hit-rate order is the contract — no post-ranking reordering.
-  const orderedPicks = finalPicks;
+  const orderedPicks = vaultSelection.degraded
+    ? markProvisionalPicks(finalPicks, (market) => vaultIntegrityFallbackReason(market, lam, homeName, awayName, opts))
+    : finalPicks;
 
   for (const m of orderedPicks) {
-    const s = scored.find((x) => x.market === m);
+    const s = scored.find((x) => x.market.id === m.id);
     if (!s) continue;
     m.factors = labelledFactorsClassic(s);
     m.compositeScore = Math.round(s.composite * 100) / 100;
@@ -2125,7 +2146,7 @@ export function selectTopPicksClassic(
     top10: orderedPicks,
     gaps:         [...gapLog],
     rankingNotes: orderedPicks.map((m) => {
-      const s = scored.find((x) => x.market === m);
+      const s = scored.find((x) => x.market.id === m.id);
       return s ? s.notes : `${m.name} · ${m.selection}`;
     }),
     weightLog,
@@ -2367,10 +2388,11 @@ function top10ByHitRate<T extends { market: Market }>(pool: T[]): T[] {
  * Hard Vault-integrity eligibility filter for the served A–D feed: drops any
  * candidate below `vaultFeedMinGates()` (default all 4 gates) BEFORE the
  * Step-6 `top10ByHitRate` ordering, so ordering stays pure probability among
- * integrity-validated picks only. Fail-closed: an emptied pool is handled by
- * the caller via the standard EMPTY_SELECTION payload. Rank E must evaluate its
- * unanimity gate against these same filtered A–D results, not a bypassed probe;
- * response-level withholding remains a separate boundary.
+ * integrity-validated picks only. The strict filter remains fail-closed: its
+ * caller must handle an empty result explicitly. A–D may then use the separate,
+ * explicitly marked statistical fallback; Rank E must evaluate its unanimity
+ * gate against these same filtered A–D results, not a bypassed probe.
+ * Response-level withholding remains a separate boundary.
  */
 function applyVaultIntegrityFeedFilter<T extends { market: Market }>(
   pool: T[],
@@ -2409,6 +2431,86 @@ function applyVaultIntegrityFeedFilter<T extends { market: Market }>(
   });
   return filtered;
 }
+
+interface VaultCandidateSelection<T> {
+  ranked: T[];
+  /** True when the zero-candidate fallback path was selected. */
+  degraded: boolean;
+}
+
+/**
+ * Reuse the already scored, safety-checked statistical pool only when the
+ * active Vault filter produced no candidates. This is deliberately not a
+ * second integrity bypass: the strict filter has already run and its failure
+ * is retained in the per-pick degradation reason.
+ */
+function selectVaultIntegrityCandidates<T extends { market: Market }>(
+  statisticalRanked: T[],
+  integrityRanked: T[],
+  lam: LambdaSet,
+  homeName: string,
+  awayName: string,
+  opts: SelectOptions | undefined,
+  gapLog: Set<string>,
+): VaultCandidateSelection<T> {
+  const filterActive = !opts?.bypassVaultIntegrityFilter && vaultFeedMinGates() > 0;
+  if (
+    integrityRanked.length > 0 ||
+    !filterActive ||
+    opts?.allowVaultIntegrityFallback === false
+  ) {
+    return { ranked: integrityRanked, degraded: false };
+  }
+
+  // Rank E's shared backfill floor remains a lower bound for the provisional
+  // pool. The incoming A–D pool has already passed injury, safety-net and
+  // verifiability checks; no new market probabilities are synthesized here.
+  const fallbackRanked = statisticalRanked.filter((candidate) => {
+    const hitRate = candidate.market.hitRate;
+    return Number.isFinite(hitRate) && hitRate >= MIN_BACKFILL_CALIBRATION_HIT_RATE && hitRate <= 1;
+  });
+  if (fallbackRanked.length === 0) return { ranked: [], degraded: true };
+
+  gapLog.add(
+    `Vault integrity returned zero candidates; using ${fallbackRanked.length} existing statistical/calibration candidate(s) as PROVISIONAL fallback`,
+  );
+  return { ranked: fallbackRanked, degraded: true };
+}
+
+function vaultIntegrityFallbackReason(
+  market: Market,
+  lam: LambdaSet,
+  homeName: string,
+  awayName: string,
+  opts: SelectOptions | undefined,
+): string {
+  const status = vaultIntegrityStatus(market, {
+    lam,
+    stats: opts?.stats ?? null,
+    homeName,
+    awayName,
+    context: opts?.context ?? null,
+  });
+  const failedEvidence = status.failed.length > 0
+    ? status.failed.join("; ")
+    : "the strict integrity evidence did not qualify this market";
+  return `PROVISIONAL statistical/calibration fallback: the strict Vault integrity filter returned zero candidates; this pick passed ${status.passedGates}/${status.totalGates} gates. Missing/failed evidence: ${failedEvidence}. Existing model scores were reused; this is not Vault-qualified.`;
+}
+
+function markProvisionalPicks(
+  markets: Market[],
+  reasonFor: (market: Market) => string,
+): Market[] {
+  return markets.map((market) => ({
+    ...market,
+    status: "PROVISIONAL",
+    degraded: true,
+    degradationReason: reasonFor(market),
+  }));
+}
+
+const VAULT_FALLBACK_EMPTY_REASON =
+  "No market remains after Vault integrity gates and no statistical/calibration candidate passed the fallback calibration floor.";
 
 // ─── Match-level confidence gate ──────────────────────────────────────────────
 //
@@ -2870,8 +2972,10 @@ export function selectTopPicks(
   // SAFEST LOCK (contract Option A): the ranked list above stays pure
   // hit-rate — the lock is a SEPARATE robust pick computed from the full
   // eligible pool, never from the list itself. Modes A–D only. Skipped
-  // matches (empty Top-10) never crown a lock.
-  result.lock = result.top10.length > 0
+  // matches (empty Top-10) never crown a lock. A provisional integrity
+  // fallback also abstains: its robust lock must not look Vault-qualified.
+  const hasProvisionalFallback = result.top10.some(isProvisionalPick);
+  result.lock = result.top10.length > 0 && !hasProvisionalFallback
     ? selectTop1Lock(markets, lambdaDisplayMap(lam), opts, result.top10, homeName, awayName)
     : null;
   return result;
@@ -2971,10 +3075,16 @@ export function rankNew(
   }
 
   // ── Step 5b: Hard Vault-integrity eligibility (fail-closed) ───────────────
-  const integrityRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
-  if (integrityRanked.length === 0) {
+  const filteredRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
+  const vaultSelection = selectVaultIntegrityCandidates(
+    verifiableRanked, filteredRanked, lam, homeName, awayName, opts, gapLog,
+  );
+  const rankedForSelection = vaultSelection.ranked;
+  if (rankedForSelection.length === 0) {
     return EMPTY_SELECTION(
-      "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
+      vaultSelection.degraded
+        ? VAULT_FALLBACK_EMPTY_REASON
+        : "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
       [...gapLog],
     );
   }
@@ -2984,7 +3094,7 @@ export function rankNew(
   // hit rate (model probability) descending and nothing else — no
   // calibration floor, no trusted/backfill tier padding, no composite
   // ordering, no diversity dedupe. The gates above still define eligibility.
-  const top10Scores = top10ByHitRate(integrityRanked);
+  const top10Scores = top10ByHitRate(rankedForSelection);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter(
@@ -3079,7 +3189,7 @@ export function rankNew(
         [...gapLog],
       ),
       rankingNotes: top10.map((m) => {
-        const s = scored.find((x) => x.market === m);
+        const s = scored.find((x) => x.market.id === m.id);
         return s ? s.notes : `${m.name} · ${m.selection}`;
       }),
       weightLog,
@@ -3090,14 +3200,16 @@ export function rankNew(
   }
 
   // Strict hit-rate order is the contract — no post-ranking reordering.
-  const orderedPicks = finalPicks;
+  const orderedPicks = vaultSelection.degraded
+    ? markProvisionalPicks(finalPicks, (market) => vaultIntegrityFallbackReason(market, lam, homeName, awayName, opts))
+    : finalPicks;
 
   // ── Step 10: Factor transparency ──────────────────────────────────────────
   // Attach the 12-factor breakdown + composite score to every returned pick as
   // NEW additive fields (`factors` + `compositeScore`). No existing field is
   // renamed, removed or restructured — the Top-10 array shape is unchanged.
   for (const m of orderedPicks) {
-    const s = scored.find((x) => x.market === m);
+    const s = scored.find((x) => x.market.id === m.id);
     if (!s) continue;
     m.factors = labelledFactors(s);
     m.compositeScore = Math.round(s.composite * 100) / 100;
@@ -3115,7 +3227,7 @@ export function rankNew(
     top10: orderedPicks,
     gaps:         [...gapLog],
     rankingNotes: orderedPicks.map((m) => {
-      const s = scored.find((x) => x.market === m);
+      const s = scored.find((x) => x.market.id === m.id);
       return s ? s.notes : `${m.name} · ${m.selection}`;
     }),
     weightLog,
@@ -3323,10 +3435,16 @@ export function rankHybrid(
   }
 
   // ── Step 5b: Hard Vault-integrity eligibility (fail-closed) ───────────────
-  const integrityRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
-  if (integrityRanked.length === 0) {
+  const filteredRanked = applyVaultIntegrityFeedFilter(verifiableRanked, lam, homeName, awayName, opts, gapLog);
+  const vaultSelection = selectVaultIntegrityCandidates(
+    verifiableRanked, filteredRanked, lam, homeName, awayName, opts, gapLog,
+  );
+  const rankedForSelection = vaultSelection.ranked;
+  if (rankedForSelection.length === 0) {
     return EMPTY_SELECTION(
-      "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
+      vaultSelection.degraded
+        ? VAULT_FALLBACK_EMPTY_REASON
+        : "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
       [...gapLog],
     );
   }
@@ -3336,7 +3454,7 @@ export function rankHybrid(
   // hit rate (model probability) descending and nothing else — no
   // calibration floor, no trusted/backfill tier padding, no composite
   // ordering, no diversity dedupe. The gates above still define eligibility.
-  const top10Scores = top10ByHitRate(integrityRanked);
+  const top10Scores = top10ByHitRate(rankedForSelection);
   const top10 = top10Scores.map((s) => s.market);
 
   const backfilledCount = top10Scores.filter(
@@ -3432,7 +3550,7 @@ export function rankHybrid(
         [...gapLog],
       ),
       rankingNotes: top10.map((m) => {
-        const s = scored.find((x) => x.market === m);
+        const s = scored.find((x) => x.market.id === m.id);
         return s ? hybridNote(s) : `${m.name} · ${m.selection}`;
       }),
       weightLog,
@@ -3443,13 +3561,15 @@ export function rankHybrid(
   }
 
   // Strict hit-rate order is the contract — no post-ranking reordering.
-  const orderedPicks = finalPicks;
+  const orderedPicks = vaultSelection.degraded
+    ? markProvisionalPicks(finalPicks, (market) => vaultIntegrityFallbackReason(market, lam, homeName, awayName, opts))
+    : finalPicks;
 
   // ── Step 10: Factor transparency ───────────────────────────────────────────
   // Attach the hybrid composite (averaged score) to every returned pick; the
   // per-factor breakdown shown is the 12-Factor (Rank B) scorecard.
   for (const m of orderedPicks) {
-    const s = scored.find((x) => x.market === m);
+    const s = scored.find((x) => x.market.id === m.id);
     if (!s) continue;
     m.factors = labelledFactors(s.balanced);
     m.compositeScore = Math.round(s.composite * 100) / 100;
@@ -3462,7 +3582,7 @@ export function rankHybrid(
     top10: orderedPicks,
     gaps:         [...gapLog],
     rankingNotes: orderedPicks.map((m) => {
-      const s = scored.find((x) => x.market === m);
+      const s = scored.find((x) => x.market.id === m.id);
       return s ? hybridNote(s) : `${m.name} · ${m.selection}`;
     }),
     weightLog,
@@ -3487,10 +3607,17 @@ interface ConsensusScore {
 }
 
 function cloneMarketForRanking(m: Market): Market {
-  return {
+  const clone: Market = {
     ...m,
     factors: m.factors ? { ...m.factors } : undefined,
   };
+  // Degradation belongs to one served A–D result. Never let an internal clone
+  // turn a previous provisional result into strict Vault/unanimity evidence.
+  // Clear only our marker rather than deleting unrelated status values.
+  if (clone.status === "PROVISIONAL") delete clone.status;
+  delete clone.degraded;
+  delete clone.degradationReason;
+  return clone;
 }
 
 function cloneMarketsForRanking(markets: Market[]): Market[] {
@@ -3573,9 +3700,30 @@ export function rankConsensus(
   confidenceMap?: Record<string, number>,
   opts?:          SelectOptions,
 ): SelectionResult {
-  const resultA = rankClassic(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts);
-  const resultB = rankNew(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts);
-  const resultC = rankHybrid(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, opts);
+  // Consensus evidence must come from strict A/B/C results. Run those probes
+  // with fallback disabled first; only if all three are empty may we run the
+  // existing statistical fallback pipelines for a provisional D result.
+  const strictOpts: SelectOptions = { ...opts, allowVaultIntegrityFallback: false };
+  let resultA = rankClassic(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, strictOpts);
+  let resultB = rankNew(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, strictOpts);
+  let resultC = rankHybrid(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, strictOpts);
+
+  const fallbackAllowed =
+    opts?.allowVaultIntegrityFallback !== false &&
+    !opts?.bypassVaultIntegrityFilter &&
+    vaultFeedMinGates() > 0;
+  const strictSkip = [resultA, resultB, resultC].some((result) => result.confidence?.action === "skipped");
+  if (fallbackAllowed && !strictSkip && ![resultA, resultB, resultC].some((result) => result.top10.length > 0)) {
+    const fallbackOpts: SelectOptions = { ...opts, allowVaultIntegrityFallback: true };
+    const fallbackA = rankClassic(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, fallbackOpts);
+    const fallbackB = rankNew(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, fallbackOpts);
+    const fallbackC = rankHybrid(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, fallbackOpts);
+    if ([fallbackA, fallbackB, fallbackC].some((result) => result.top10.length > 0)) {
+      resultA = fallbackA;
+      resultB = fallbackB;
+      resultC = fallbackC;
+    }
+  }
 
   const ranksA = marketRankMap(resultA);
   const ranksB = marketRankMap(resultB);
@@ -3615,13 +3763,20 @@ export function rankConsensus(
   });
 
   // Hard Vault-integrity eligibility (fail-closed) before ordering. The
-  // A/B/C pipelines already apply the same filter; this keeps Consensus
-  // fail-closed even if its candidate set is built any other way.
+  // strict A/B/C probes above use the same filter; this keeps Consensus
+  // fail-closed even if its candidate set is built any other way. Only a zero
+  // strict result can enter the explicitly provisional fallback below.
   const vaultGapLog = new Set<string>();
-  const integrityScored = applyVaultIntegrityFeedFilter(scored, lam, homeName, awayName, opts, vaultGapLog);
-  if (integrityScored.length === 0) {
+  const filteredScored = applyVaultIntegrityFeedFilter(scored, lam, homeName, awayName, opts, vaultGapLog);
+  const vaultSelection = selectVaultIntegrityCandidates(
+    scored, filteredScored, lam, homeName, awayName, opts, vaultGapLog,
+  );
+  const rankedForSelection = vaultSelection.ranked;
+  if (rankedForSelection.length === 0) {
     return EMPTY_SELECTION(
-      "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
+      vaultSelection.degraded
+        ? VAULT_FALLBACK_EMPTY_REASON
+        : "No market remains after Vault integrity gates — feed suppressed (fail-closed).",
       [
         ...(resultA.gaps ?? []),
         ...(resultB.gaps ?? []),
@@ -3635,7 +3790,7 @@ export function rankConsensus(
   // consensus avgRank only defines the CANDIDATE SET (the A/B/C top-10
   // union); the list itself is the ten highest model probabilities, strictly
   // descending — no avgRank/composite ordering of the served list.
-  const top10Scores = top10ByHitRate(integrityScored);
+  const top10Scores = top10ByHitRate(rankedForSelection);
   // Chip-only families (Consecutive Goals) never enter a consensus ranked
   // output — defence in depth: the A/B/C pipelines already exclude them.
   let finalPicks = top10Scores.map((s) => s.market).filter((m) => !isRankingExcluded(m));
@@ -3697,6 +3852,11 @@ export function rankConsensus(
     };
   }
 
+  if (vaultSelection.degraded) {
+    finalPicks = markProvisionalPicks(finalPicks, (market) =>
+      vaultIntegrityFallbackReason(market, lam, homeName, awayName, opts));
+  }
+
   for (const m of finalPicks) {
     const s = top10Scores.find((x) => x.market.id === m.id);
     if (!s) continue;
@@ -3722,7 +3882,7 @@ export function rankConsensus(
     top3:  finalPicks.slice(0, 3),
     top5:  finalPicks.slice(0, 5),
     top10: finalPicks,
-    gaps: [...new Set([...(resultA.gaps ?? []), ...(resultB.gaps ?? []), ...(resultC.gaps ?? [])])],
+    gaps: [...new Set([...(resultA.gaps ?? []), ...(resultB.gaps ?? []), ...(resultC.gaps ?? []), ...vaultGapLog])],
     rankingNotes: finalPicks.map((m) => {
       const s = top10Scores.find((x) => x.market.id === m.id);
       return s ? consensusNote(s) : `${m.name} · ${m.selection}`;
@@ -4032,7 +4192,11 @@ export function rankVault(
   // A–D selectors. In particular, do not bypass the integrity filter here: a
   // probe that agrees on a suppressed market is not evidence of an A–D Top 1.
   // Response-level withholding is a separate boundary, not unanimity evidence.
-  const probeOpts: SelectOptions = { ...opts, bypassVaultIntegrityFilter: false };
+  const probeOpts: SelectOptions = {
+    ...opts,
+    bypassVaultIntegrityFilter: false,
+    allowVaultIntegrityFallback: false,
+  };
   const probeLabel = currentDiagnosticLabel() ?? "rankVault";
   recordDiagnosticObservation("vault.input", {
     inputCount: markets.length,

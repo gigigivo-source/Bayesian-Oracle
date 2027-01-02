@@ -138,6 +138,43 @@ function settledResponse() {
   return response;
 }
 
+function qualifiedProvisionalResponse() {
+  const response = pendingResponse("rank-only");
+  const candidate = {
+    ...response.rankings.A.prediction.rankOnlyMarkets![0]!,
+    id: "statistical-fallback",
+    status: "PROVISIONAL",
+    degraded: true,
+    degradationReason: "Strict Vault integrity evidence was missing; existing statistical scores were reused.",
+  } as EngineResult["markets"][number];
+
+  for (const { prediction } of Object.values(response.rankings)) {
+    const provenance = prediction.deepStats?.provenance;
+    if (!provenance) continue;
+    provenance.status = "qualified";
+    provenance.hasUsableEvidence = true;
+    provenance.dataQuality = "Real";
+    provenance.reason = null;
+    provenance.advancedEvidence.qualified = true;
+    provenance.statsLookup = {
+      status: "exhausted",
+      reason: "Eligible canonical providers completed.",
+      sourcesAttempted: ["StatsBomb"],
+      sourcesContributed: ["StatsBomb"],
+      fieldStatuses: { team_xG: "exhausted" },
+    };
+    prediction.markets = [candidate];
+    prediction.rankOnlyMarkets = [];
+    prediction.top1 = [candidate];
+    prediction.top3 = [candidate];
+    prediction.top5 = [candidate];
+    prediction.top10 = [candidate];
+    prediction.totalMarkets = 1;
+    prediction.qualifiedMarkets = 1;
+  }
+  return response;
+}
+
 async function flushPromises(): Promise<void> {
   for (let i = 0; i < 8; i += 1) await Promise.resolve();
 }
@@ -250,6 +287,42 @@ describe("MatchDetail Rank E empty state", () => {
     expect(container?.textContent).toContain("direct model edge is below 20 percentage points");
     expect(container?.textContent).toContain("Informational only—not a Vault-qualified bet; outcomes are not guaranteed.");
     expect(container?.textContent).not.toContain("NO ELIGIBLE CANDIDATES");
+  });
+});
+
+describe("MatchDetail A–D statistical fallback", () => {
+  it("renders a visual warning and withholds the qualified Top-10 banner", async () => {
+    const response = qualifiedProvisionalResponse();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ json: async () => response })));
+
+    await mountMatchDetail();
+
+    expect(container?.textContent).toContain("PROVISIONAL · STATISTICAL FALLBACK");
+    expect(container?.textContent).toContain("Strict Vault integrity evidence was missing");
+    expect(container?.textContent).toContain("Informational only—not Vault-qualified");
+    expect(container?.textContent).toContain("PROVISIONAL TOP PICK · NO SAFE LOCK");
+    expect(container?.textContent).not.toContain("HIGH-LIKELIHOOD TOP PICK");
+    expect(container?.querySelectorAll('[data-testid="provisional-degradation"]').length).toBeGreaterThan(0);
+  });
+
+  it("shows the fallback reason in the withheld rank-only surface", async () => {
+    const response = pendingResponse("rank-only");
+    const candidate = {
+      ...response.rankings.A.prediction.rankOnlyMarkets![0]!,
+      status: "PROVISIONAL",
+      degraded: true,
+      degradationReason: "No directly matched current bookmaker quote; not Vault-qualified.",
+    } as EngineResult["markets"][number];
+    for (const { prediction } of Object.values(response.rankings)) {
+      prediction.rankOnlyMarkets = [candidate];
+    }
+    vi.stubGlobal("fetch", vi.fn(async () => ({ json: async () => response })));
+
+    await mountMatchDetail();
+
+    expect(container?.textContent).toContain("PROVISIONAL STATISTICAL FALLBACK");
+    expect(container?.textContent).toContain("No directly matched current bookmaker quote");
+    expect(container?.textContent).toContain("Informational only—not Vault-qualified");
   });
 });
 

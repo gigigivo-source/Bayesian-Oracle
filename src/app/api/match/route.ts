@@ -26,6 +26,7 @@ import { captureError, withMonitoring } from "@/lib/monitoring";
 import { simulateMatch } from "@/lib/data/monteCarlo";
 import { getRhoForLeague } from "@/lib/data/dixonColes";
 import type { DeepStatsVector, PickOutcome } from "@/lib/engine/types";
+import { provisionalMarkets } from "@/lib/engine/degradation";
 import { MATCH_STAT_FIELDS, nonNullFieldCount, type StatKey } from "@/lib/data/types";
 import {
   currentDiagnosticMode,
@@ -260,6 +261,7 @@ function withholdModelOnlyPicks(prediction: EngineResult, rankingMode: RankingMo
   const provenance = prediction.deepStats?.provenance;
   const rawLeaderIds = prediction.top1.map((market) => market.id);
   const rawTop10Ids = prediction.top10.map((market) => market.id);
+  const provisional = provisionalMarkets(prediction);
   // Advanced-source evidence is the only gate for betting-qualified Top Picks.
   // A pending lookup may coexist with qualified evidence; keep those picks, but
   // leave overall status pending. Partial/model-only results stay in the
@@ -279,7 +281,7 @@ function withholdModelOnlyPicks(prediction: EngineResult, rankingMode: RankingMo
 
   const reason = provenance?.reason ??
     "No usable source-backed inputs were available; model-only picks are withheld.";
-  const rankOnlyMarkets = rankingMode === "E" && prediction.top10.length > 0
+  const existingRankOnlyMarkets = rankingMode === "E" && prediction.top10.length > 0
     ? prediction.top10.slice(0, 3)
     : provenance?.hasUsableEvidence
       ? prediction.rankOnlyMarkets?.length
@@ -291,6 +293,15 @@ function withholdModelOnlyPicks(prediction: EngineResult, rankingMode: RankingMo
               .sort((a, b) => b.hitRate - a.hitRate || a.name.localeCompare(b.name))
               .slice(0, 10)
       : [];
+  // Never let the generic no-data/partial-evidence fallback erase an explicitly
+  // degraded A–D pick. It remains informational and is never a tracked bet.
+  const provisionalIds = new Set(provisional.map((market) => market.id));
+  const rankOnlyMarkets = provisional.length > 0
+    ? [
+        ...provisional,
+        ...existingRankOnlyMarkets.filter((market) => !provisionalIds.has(market.id)),
+      ].slice(0, rankingMode === "E" ? 3 : 10)
+    : existingRankOnlyMarkets;
   const withheld: EngineResult = {
     ...prediction,
     lambdas: provenance?.status === "pending" || !provenance?.hasUsableEvidence ? {} : prediction.lambdas,
@@ -337,7 +348,12 @@ async function persistAndEvaluate(
 ): Promise<{ boxscore: Record<string, number> | null; forecastSnapshotId: number | null }> {
   // Persist/evaluate only a betting-qualified result with a settled lookup.
   // Rank-Only candidates are informational and never become tracked Top Picks.
+  // The same applies to an explicitly degraded A–D fallback, even when the
+  // advanced-source gate itself is qualified.
   const provenance = prediction.deepStats?.provenance;
+  if (provisionalMarkets(prediction).length > 0) {
+    return { boxscore: null, forecastSnapshotId: null };
+  }
   if (
     !provenance?.hasUsableEvidence ||
     !provenance.advancedEvidence.qualified ||
@@ -1522,9 +1538,10 @@ async function handlePost(req: Request): Promise<Response> {
     const pred = predictions.get(mode);
     if (!pred) continue;
     const evidenceQualified = pred.deepStats?.provenance?.advancedEvidence.qualified === true;
+    const hasProvisionalFallback = mode !== "E" && provisionalMarkets(pred).length > 0;
     valueBetsByMode.set(
       mode,
-      evidenceQualified
+      evidenceQualified && !hasProvisionalFallback
         ? computeValueBets(
             pred,
             bookOdds,

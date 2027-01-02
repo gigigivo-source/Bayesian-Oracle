@@ -75,4 +75,23 @@ describe("evaluateFinishedMatch boxscore availability", () => {
     expect(result.hitCount).toBe(1);
     expect(result.evaluatedCount).toBe(1);
   });
+
+  it("does not settle or count a degraded fallback clone", () => {
+    const registryMarket = totalShotsMarket();
+    const fallback = {
+      ...registryMarket,
+      status: "PROVISIONAL",
+      degraded: true,
+      degradationReason: "Strict Vault integrity evidence was missing.",
+    } as Market;
+    const result = resultFor(fallback);
+    result.markets = [registryMarket];
+
+    evaluateFinishedMatch(fixture(), result, { homeShots: 0, awayShots: 0 });
+
+    expect(registryMarket.outcome).toBeUndefined();
+    expect(fallback.outcome).toBeUndefined();
+    expect(result.hitCount).toBe(0);
+    expect(result.evaluatedCount).toBe(0);
+  });
 });

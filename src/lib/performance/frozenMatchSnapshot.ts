@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { predictions, rankingForecastSnapshots } from "@/db/schema";
 import type { RankingMode } from "@/lib/engine/selector";
 import type { EngineResult } from "@/lib/engine/types";
+import { provisionalMarkets } from "@/lib/engine/degradation";
 
 /**
  * Read-only loader for the immutable pre-match view of a match.
@@ -69,6 +70,13 @@ function isServableFrozenSource(
   eventId: string,
   origin: FrozenMatchSourceKind,
 ): boolean {
+  if (provisionalMarkets(prediction).length > 0) {
+    console.warn(
+      `[frozen] Rejected degraded ${origin} record for event ${eventId}: ` +
+        "informational A–D fallback picks are not qualified pre-match forecasts.",
+    );
+    return false;
+  }
   if (mode === "E" && prediction.top10.length > RANK_E_MAX_PICKS) {
     console.warn(
       `[frozen] Rejected Rank E ${origin} record for event ${eventId}: ` +

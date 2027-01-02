@@ -105,6 +105,24 @@ describe("immutable ranking forecast candidate", () => {
     expect(buildForecastSnapshotCandidate(input, NOW)).toBeNull();
   });
 
+  it("refuses to freeze an informational A–D fallback pick", () => {
+    const input = forecastInput();
+    const pick = {
+      ...input.prediction.top10[0],
+      id: "statistical-fallback",
+      status: "PROVISIONAL",
+      degraded: true,
+      degradationReason: "Strict Vault integrity evidence was missing.",
+    } as EngineResult["markets"][number];
+    input.prediction.markets = [pick];
+    input.prediction.top1 = [pick];
+    input.prediction.top3 = [pick];
+    input.prediction.top5 = [pick];
+    input.prediction.top10 = [pick];
+
+    expect(buildForecastSnapshotCandidate(input, NOW)).toBeNull();
+  });
+
   it("strips unsupported Double Chance from the frozen prediction and display rows", () => {
     const input = forecastInput();
     const supported = input.prediction.top10[0];

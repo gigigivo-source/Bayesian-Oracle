@@ -15,6 +15,7 @@ import {
   type TeamFormSignal,
   type RankingMode,
 } from "./selector";
+import { isProvisionalPick, provisionalMarkets } from "./degradation";
 import { fetchOracleStats, ORACLE_TEAM_METRIC_FIELDS, type OracleStatsFetchResult } from "../data/oracleStatsService";
 import type { CanonicalMatchStats, MatchStatsQuery } from "../data/types";
 import type {
@@ -111,6 +112,20 @@ function assemble(
 
   const selection = selectTopPicks(qualified, lam, match.homeTeam, match.awayTeam, confidenceMap, opts);
   const { top10, top5, top3, top1 } = selection;
+
+  // Keep the registry rows carrying the same explicit degradation metadata as
+  // the served picks. This lets a later withholding layer recover the fallback
+  // even after it clears the ordinary Top-N arrays.
+  const provisionalById = new Map(
+    selection.top10.filter(isProvisionalPick).map((market) => [market.id, market] as const),
+  );
+  for (const market of markets) {
+    const provisional = provisionalById.get(market.id);
+    if (!provisional) continue;
+    market.status = provisional.status;
+    market.degraded = provisional.degraded;
+    market.degradationReason = provisional.degradationReason;
+  }
 
   // Compatibility fields only. Confidence-bound "safe" tiers are disabled;
   // a model point estimate alone is not a safety qualification.
@@ -553,6 +568,13 @@ function withholdUnavailablePrediction(
 ): EngineResult {
   const reason = result.deepStats?.provenance?.reason ??
     "No usable source-backed evidence remains; model-only predictions are withheld.";
+  // A Vault-degraded statistical pick is informational, not a betting-qualified
+  // prediction. Preserve it in the rank-only surface instead of losing the
+  // fallback when the ordinary Top-N arrays are cleared.
+  const provisional = provisionalMarkets({
+    ...result,
+    rankOnlyMarkets: [...(result.rankOnlyMarkets ?? []), ...rankOnlyMarkets],
+  });
   const withheld: EngineResult = {
     ...result,
     lambdas: {},
@@ -562,7 +584,7 @@ function withholdUnavailablePrediction(
     top3: [],
     top5: [],
     top10: [],
-    rankOnlyMarkets,
+    rankOnlyMarkets: provisional.length > 0 ? provisional.slice(0, 10) : rankOnlyMarkets,
     safeMode: [],
     ultraSafe: [],
     rejected: [],
@@ -577,7 +599,7 @@ function withholdUnavailablePrediction(
     rawTop10Ids: result.top10.map((market) => market.id),
     servedLeaderIds: withheld.top1.map((market) => market.id),
     servedTop10Ids: withheld.top10.map((market) => market.id),
-    rankOnlyIds: rankOnlyMarkets.map((market) => market.id),
+    rankOnlyIds: withheld.rankOnlyMarkets?.map((market) => market.id) ?? [],
   });
   return withheld;
 }

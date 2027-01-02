@@ -98,6 +98,13 @@ export interface Market {
   compositeScore?:   number;
   /** Rank E's Vault qualification status; absent on A–D and non-E markets. */
   rankEStatus?:      RankEVaultStatus;
+  /**
+   * Additive degradation markers for A–D statistical fallback picks. These
+   * picks remain informational: they did not pass the strict Vault gate.
+   */
+  status?:           "PROVISIONAL";
+  degraded?:         boolean;
+  degradationReason?: string;
 }
 
 /**

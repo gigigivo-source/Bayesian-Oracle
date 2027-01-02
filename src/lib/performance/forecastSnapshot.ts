@@ -4,6 +4,7 @@ import type { FixtureLite } from "@/lib/espn";
 import { canCapturePreMatchForecast } from "./provenance";
 import type { RankingMode } from "@/lib/engine/selector";
 import type { EngineResult, Market } from "@/lib/engine/types";
+import { provisionalMarkets } from "@/lib/engine/degradation";
 import { isDoubleChanceMarket, withoutUnsupportedDoubleChance } from "@/lib/engine/unsupportedMarkets";
 
 export const FORECAST_MODEL_VERSION = (process.env.ORACLE_MODEL_VERSION ?? "").trim() || "bayesian-oracle-v1";
@@ -190,6 +191,11 @@ export function buildForecastSnapshotCandidate(
   const kickoffAt = new Date(input.fixture.kickoffAt);
   const capturedAt = new Date(now.getTime());
   if (!(capturedAt.getTime() < kickoffAt.getTime())) return null;
+
+  // Degraded A–D fallback picks are informational only. Keep them out of the
+  // immutable tracking boundary even when another caller invokes this helper
+  // directly instead of going through the match route's persistence gate.
+  if (provisionalMarkets(input.prediction).length > 0) return null;
 
   // Match-route callers already filter these markets, but snapshot capture is
   // also a tracking boundary: sanitize the frozen payload itself so another

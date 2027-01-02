@@ -145,7 +145,7 @@ describe("Rank E / Vault shortlist", () => {
     expect(source.compositeScore).toBeUndefined();
   });
 
-  it("returns UNKNOWN and 0/4 when A–D evidence is empty", () => {
+  it("returns provisional A–D fallback while Rank E keeps UNKNOWN when strict evidence is empty", () => {
     for (const rankingMode of ["A", "B", "C", "D"] as const) {
       const served = selectTopPicks(
         [market()],
@@ -155,8 +155,10 @@ describe("Rank E / Vault shortlist", () => {
         undefined,
         { rankingMode, confidence: { policy: "flag" } },
       );
-      expect(served.top1, `mode ${rankingMode}`).toEqual([]);
-      expect(served.top10, `mode ${rankingMode}`).toEqual([]);
+      expect(served.top1.map((pick) => pick.id), `mode ${rankingMode}`).toEqual(["home-win"]);
+      expect(served.top10.map((pick) => pick.id), `mode ${rankingMode}`).toEqual(["home-win"]);
+      expect(served.top10[0].degraded, `mode ${rankingMode}`).toBe(true);
+      expect(served.top10[0].status, `mode ${rankingMode}`).toBe("PROVISIONAL");
     }
 
     const result = selectTopPicks(

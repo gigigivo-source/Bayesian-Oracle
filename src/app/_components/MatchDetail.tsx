@@ -9,6 +9,7 @@ import type {
   Market,
 } from "@/lib/engine/types";
 import type { FixtureLite, MatchSummary, TeamForm } from "@/lib/espn";
+import { isProvisionalPick } from "@/lib/engine/degradation";
 import type { BookmakerOdds } from "@/lib/engine/value";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import {
@@ -113,6 +114,24 @@ function RankEVaultStatusView({ market }: { market: Market }) {
       ) : (
         <div className="mt-1 text-slate-300">Passed the Vault rules; this is not a guarantee of a winning outcome.</div>
       )}
+    </div>
+  );
+}
+
+function ProvisionalDegradationView({ market }: { market: Market }) {
+  if (!isProvisionalPick(market)) return null;
+
+  return (
+    <div
+      role="status"
+      data-testid="provisional-degradation"
+      className="rounded-md border border-amber-500/50 bg-amber-500/10 p-2 text-[11px] font-mono text-amber-200"
+    >
+      <div className="font-bold">⚠ PROVISIONAL · STATISTICAL FALLBACK</div>
+      <div className="mt-1 text-slate-300">
+        {market.degradationReason ?? "Strict Vault integrity evidence was unavailable; existing statistical/calibration scores were reused."}
+      </div>
+      <div className="mt-1 text-slate-400">Informational only—not Vault-qualified; outcomes are not guaranteed.</div>
     </div>
   );
 }
@@ -589,11 +608,20 @@ function RankOnlyMarketsPanel({
   pending: boolean;
 }) {
   if (markets.length === 0) return null;
+  const hasProvisionalFallback = markets.some(isProvisionalPick);
 
   return (
     <Section
-      title={pending ? "RANK-ONLY CANDIDATES — PROVIDER LOOKUP PENDING" : "RANK-ONLY CANDIDATES — LOW CONFIDENCE"}
-      subtitle="Partial source-backed evidence only. These are informational rankings, not betting-qualified Top Picks."
+      title={hasProvisionalFallback
+        ? pending
+          ? "PROVISIONAL STATISTICAL FALLBACK — PROVIDER LOOKUP PENDING"
+          : "PROVISIONAL STATISTICAL FALLBACK — RANK-ONLY"
+        : pending
+          ? "RANK-ONLY CANDIDATES — PROVIDER LOOKUP PENDING"
+          : "RANK-ONLY CANDIDATES — LOW CONFIDENCE"}
+      subtitle={hasProvisionalFallback
+        ? "The strict Vault integrity filter returned zero candidates. Existing statistical/calibration picks are informational only."
+        : "Partial source-backed evidence only. These are informational rankings, not betting-qualified Top Picks."}
     >
       <div data-testid="rank-only-candidates" role="region" aria-label="Rank-only candidates">
         <p className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs leading-relaxed text-amber-100/90">
@@ -610,6 +638,9 @@ function RankOnlyMarketsPanel({
                   <div className="text-xs text-slate-400">{market.family} · {market.selection}</div>
                   {market.rankEStatus ? (
                     <div className="mt-2"><RankEVaultStatusView market={market} /></div>
+                  ) : null}
+                  {isProvisionalPick(market) ? (
+                    <div className="mt-2"><ProvisionalDegradationView market={market} /></div>
                   ) : null}
                 </div>
               </div>
@@ -1029,28 +1060,28 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
           <RankingChip
             mode="A"
             label="Classic A"
-            description="Classic 11-factor calibration"
+            description="Classic 11-factor calibration; statistical fallback is flagged when Vault evidence is missing"
             active={selectedMode === 'A'}
             onSelect={setSelectedMode}
           />
           <RankingChip
             mode="B"
             label="12-Factor B"
-            description="Balanced 12-factor"
+            description="Balanced 12-factor; statistical fallback is flagged when Vault evidence is missing"
             active={selectedMode === 'B'}
             onSelect={setSelectedMode}
           />
           <RankingChip
             mode="C"
             label="Hybrid C"
-            description="Hybrid (A + B averaged)"
+            description="Hybrid (A + B averaged); statistical fallback is flagged when Vault evidence is missing"
             active={selectedMode === 'C'}
             onSelect={setSelectedMode}
           />
           <RankingChip
             mode="D"
             label="Consensus D"
-            description="Consensus — strongest agreement across all systems"
+            description="Consensus — agreement across strict qualified systems only; statistical fallback is flagged when Vault evidence is missing"
             active={selectedMode === 'D'}
             onSelect={setSelectedMode}
           />
@@ -1393,14 +1424,18 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
             ) : selectedMode !== "E" && result.top10.length > 0 ? (
               <Section
                 id="sec-top-pick"
-                title="NO SAFE LOCK THIS MATCH"
+                title={result.top10.some(isProvisionalPick) ? "PROVISIONAL TOP PICK · NO SAFE LOCK" : "NO SAFE LOCK THIS MATCH"}
                 subtitle={`Data Completeness ${result.match.dataCompletenessScore}% · ${result.qualifiedMarkets}/${result.totalMarkets} Markets Scanned`}
               >
                 <div className="rounded-lg border border-slate-600 bg-slate-800/60 p-5 shadow-inner">
-                  <p className="text-sm text-slate-300">
-                    No O/U market cleared the worst-case probability bar — the engine abstains rather than
-                    forcing a weak pick into the crown slot. The Top 10 below is ranked by hit rate.
-                  </p>
+                  {result.top10.some(isProvisionalPick) ? (
+                    <ProvisionalDegradationView market={result.top10[0]!} />
+                  ) : (
+                    <p className="text-sm text-slate-300">
+                      No O/U market cleared the worst-case probability bar — the engine abstains rather than
+                      forcing a weak pick into the crown slot. The Top 10 below is ranked by hit rate.
+                    </p>
+                  )}
                 </div>
               </Section>
             ) : null}
@@ -1466,10 +1501,12 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                     ? "3 goals in a row without opponent scoring in between — scored by every engine factor, but never ranked into the Top 10"
                     : selectedMode === "E"
                       ? "Original Vault gates still define qualification. If fewer than three pass, provisional candidates are shown with each failed gate disclosed."
-                      : "Every pick contains rationale: Why Qualified · Why Selected · Why Outcome is Possible"
+                      : result.top10.some(isProvisionalPick)
+                        ? "PROVISIONAL statistical fallback — the strict Vault integrity filter returned zero qualified candidates."
+                        : "Every pick contains rationale: Why Qualified · Why Selected · Why Outcome is Possible"
                 }
               >
-                {!consecutiveView ? (
+                {!consecutiveView && !result.top10.some(isProvisionalPick) ? (
                   <Top10PredictionBanner result={result} fixture={fixture} />
                 ) : null}
                 <MarketTable
@@ -1477,8 +1514,9 @@ export function MatchDetail({ fixture, onClose }: { fixture: FixtureLite; onClos
                   showDeepExplanation={true}
                   renderPickFooter={(m) => (
                     <>
+                      <ProvisionalDegradationView market={m} />
                       {selectedMode === "E" ? <RankEVaultStatusView market={m} /> : null}
-                      <div className={selectedMode === "E" ? "mt-2" : undefined}>
+                      <div className={selectedMode === "E" || isProvisionalPick(m) ? "mt-2" : undefined}>
                         <RankingFactorsToggle market={m} />
                       </div>
                     </>

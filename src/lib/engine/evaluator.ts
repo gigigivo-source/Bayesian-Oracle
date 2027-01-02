@@ -8,6 +8,7 @@
 
 import type { FixtureLite } from "../espn";
 import type { EngineResult, Market } from "./types";
+import { provisionalMarkets } from "./degradation";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
 import {
   resolveMarketDefinition,
@@ -63,18 +64,24 @@ export function evaluateFinishedMatch(
     m.outcome = outcome;
   };
 
+  // Never settle a degraded fallback, including a clone whose registry row was
+  // marked but whose Top-N object was not. Rank E uses rankEStatus and is not
+  // affected by this A–D marker.
+  const degradedIds = new Set(provisionalMarkets(res).map((market) => market.id));
+
   // Evaluate every market object, including Rank D consensus clones in
   // top10 / top5 / top3 / top1 that are not the same references as `markets`.
   const seen = new Set<Market>();
   for (const m of [...res.markets, ...res.top10, ...res.top5, ...res.top3, ...res.top1]) {
-    if (seen.has(m)) continue;
+    if (degradedIds.has(m.id) || seen.has(m)) continue;
     seen.add(m);
     settleMarket(m);
   }
 
-  // Tally Top-10 outcomes
+  // Tally Top-10 outcomes, excluding informational fallback picks.
   let t10Hits = 0, t10Eval = 0;
   for (const m of res.top10) {
+    if (degradedIds.has(m.id)) continue;
     if      (m.outcome === "HIT")  { t10Eval++; t10Hits++; }
     else if (m.outcome === "MISS") { t10Eval++; }
     // PENDING stays — it means the stat source didn't have it

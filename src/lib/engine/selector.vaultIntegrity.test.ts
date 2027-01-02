@@ -1,8 +1,10 @@
 // Tests for the hard Vault-integrity feed filter: modes A–D drop any
 // candidate below `vaultFeedMinGates()` passed integrity gates (default:
 // all 4) before the Step-6 hit-rate ordering. A source-less, zero-edge
-// Total SOT Under 14.5 must be suppressed; a fully validated mid-range
-// pick must survive with its probability unchanged. Rank E is unaffected.
+// Total SOT Under 14.5 never enters the strict result; if that result is empty,
+// only an explicitly provisional statistical fallback may return it. A fully
+// validated mid-range pick survives with its probability unchanged. Rank E is
+// unaffected.
 
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -120,15 +122,22 @@ describe("vaultIntegrityStatus (shared pure predicate)", () => {
 });
 
 describe("hard Vault-integrity feed filter (modes A–D)", () => {
-  it("suppresses the source-less Total SOT Under 14.5 in every mode A–D", () => {
+  it("uses a flagged statistical fallback for the source-less pick in every mode A–D", () => {
     for (const rankingMode of ["A", "B", "C", "D"] as const) {
       const result = selectTopPicks([sourceLessSot()], lambdas(), HOME, AWAY, undefined, {
         rankingMode,
         context: favorableContext,
         confidence: { policy: "flag" },
       });
-      expect(result.top1, `mode ${rankingMode}`).toEqual([]);
-      expect(result.top10, `mode ${rankingMode}`).toEqual([]);
+      expect(result.top1.map((pick) => pick.id), `mode ${rankingMode}`).toEqual(["sot-under-14-5"]);
+      expect(result.top10.map((pick) => pick.id), `mode ${rankingMode}`).toEqual(["sot-under-14-5"]);
+      expect(result.top10[0]).toMatchObject({
+        status: "PROVISIONAL",
+        degraded: true,
+      });
+      expect(result.top10[0].degradationReason).toContain("no directly matched current bookmaker quote");
+      expect(result.top10[0].degradationReason).toContain("not Vault-qualified");
+      expect(result.lock, `mode ${rankingMode}`).toBeNull();
     }
   });
 
@@ -141,13 +150,28 @@ describe("hard Vault-integrity feed filter (modes A–D)", () => {
     expect(result.top10.map((p) => p.id)).toEqual(["home-win"]);
     expect(result.top1[0].id).toBe("home-win");
     expect(result.top10[0].hitRate).toBe(0.65);
+    expect(result.top10[0].status).toBeUndefined();
+    expect(result.top10[0].degraded).toBeUndefined();
   });
 
-  it("returns the standard suppressed (empty) payload when the pool empties — no throw", () => {
+  it("keeps Rank D on strict consensus evidence when another candidate needs fallback", () => {
+    const result = selectTopPicks([sourceLessSot(), market()], lambdas(), HOME, AWAY, undefined, {
+      rankingMode: "D",
+      context: favorableContext,
+      confidence: { policy: "flag" },
+    });
+
+    expect(result.top10.map((pick) => pick.id)).toEqual(["home-win"]);
+    expect(result.top10[0].status).toBeUndefined();
+    expect(result.top10[0].degraded).toBeUndefined();
+  });
+
+  it("retains the strict empty payload when fallback is disabled for a probe", () => {
     const result = selectTopPicks([sourceLessSot()], lambdas(), HOME, AWAY, undefined, {
       rankingMode: "B",
       context: favorableContext,
       confidence: { policy: "flag" },
+      allowVaultIntegrityFallback: false,
     });
     expect(result.top1).toEqual([]);
     expect(result.top3).toEqual([]);
@@ -156,7 +180,30 @@ describe("hard Vault-integrity feed filter (modes A–D)", () => {
     expect(result.skipped).toContain("Vault integrity gates");
   });
 
-  it("VAULT_FEED_MIN_GATES env override dials the threshold without a code change", () => {
+  it("does not use fallback to bypass the calibration floor or verifiability gate", () => {
+    const belowFloor = selectTopPicks(
+      [{ ...sourceLessSot(), hitRate: 0.4 }],
+      lambdas(), HOME, AWAY, undefined,
+      { rankingMode: "B", context: favorableContext, confidence: { policy: "flag" } },
+    );
+    expect(belowFloor.top10).toEqual([]);
+    expect(belowFloor.skipped).toContain("fallback calibration floor");
+
+    const unverifiable = selectTopPicks(
+      [{
+        ...sourceLessSot(),
+        name: "Correct Score: 2-1",
+        family: "Correct Score",
+        selection: "2-1",
+      }],
+      lambdas(), HOME, AWAY, undefined,
+      { rankingMode: "B", context: favorableContext, confidence: { policy: "flag" } },
+    );
+    expect(unverifiable.top10).toEqual([]);
+    expect(unverifiable.skipped).toContain("verifiable");
+  });
+
+  it("keeps the legacy env override distinct from provisional fallback", () => {
     expect(vaultFeedMinGates()).toBe(4);
     process.env.VAULT_FEED_MIN_GATES = "0";
     expect(vaultFeedMinGates()).toBe(0);
@@ -166,6 +213,8 @@ describe("hard Vault-integrity feed filter (modes A–D)", () => {
       confidence: { policy: "flag" },
     });
     expect(result.top1.map((p) => p.id)).toEqual(["sot-under-14-5"]);
+    expect(result.top10[0].status).toBeUndefined();
+    expect(result.top10[0].degraded).toBeUndefined();
     process.env.VAULT_FEED_MIN_GATES = "not-a-number";
     expect(vaultFeedMinGates()).toBe(4);
   });
@@ -180,5 +229,7 @@ describe("hard Vault-integrity feed filter (modes A–D)", () => {
     // explicitly marked unqualified — the hard filter applies to A–D feeds.
     expect(result.top10.map((p) => p.id)).toEqual(["sot-under-14-5"]);
     expect(result.top10[0].rankEStatus?.qualified).toBe(false);
+    expect(result.top10[0].status).toBeUndefined();
+    expect(result.top10[0].degraded).toBeUndefined();
   });
 });

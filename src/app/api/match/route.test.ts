@@ -270,6 +270,39 @@ function pendingPredictionWithMarkets(): EngineResult {
   return prediction;
 }
 
+function provisionalPrediction(): EngineResult {
+  const prediction = noEvidencePrediction();
+  const candidate = {
+    id: "statistical-fallback",
+    name: "Total Goals O/U 2.5",
+    family: "Goals",
+    selection: "Over 2.5",
+    hitRate: 0.72,
+    ciLower: null,
+    ciUpper: null,
+    ciWidth: null,
+    fairOddsBest: null,
+    fairOddsWorst: null,
+    mqs: null,
+    grade: "B",
+    confidence: "MEDIUM",
+    disagreementIndex: null,
+    rejected: false,
+    niche: false,
+    status: "PROVISIONAL",
+    degraded: true,
+    degradationReason: "Strict Vault integrity filter returned zero candidates; matched quote and movement evidence are missing.",
+  } as unknown as EngineResult["markets"][number];
+  prediction.markets = [candidate];
+  prediction.top1 = [candidate];
+  prediction.top3 = [candidate];
+  prediction.top5 = [candidate];
+  prediction.top10 = [candidate];
+  prediction.totalMarkets = 1;
+  prediction.qualifiedMarkets = 1;
+  return prediction;
+}
+
 function requestForMode(mode: "A" | "B" | "E", fx: FixtureLite = upcomingFixture()): Request {
   return new Request(`http://localhost/api/match?ranking=${mode}`, {
     method: "POST",
@@ -441,6 +474,49 @@ describe("POST /api/match ranking mode isolation", () => {
     expect(response.status).toBe(200);
     expect(body.rankingMode).toBe("E");
     expect(mocks.runEngineFromRealWithProfiles.mock.calls[0]?.[3]).toBe("E");
+  });
+
+  it("preserves A–D provisional fallback metadata in rank-only JSON without tracking it", async () => {
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(provisionalPrediction());
+
+    const response = await POST(requestForMode("A"));
+    const body = await response.json() as { prediction: EngineResult; valueBets: unknown[] };
+
+    expect(response.status).toBe(200);
+    expect(body.prediction.top1).toEqual([]);
+    expect(body.prediction.top10).toEqual([]);
+    expect(body.prediction.rankOnlyMarkets?.map((market) => market.id)).toEqual(["statistical-fallback"]);
+    expect(body.prediction.rankOnlyMarkets?.[0]).toMatchObject({
+      status: "PROVISIONAL",
+      degraded: true,
+      degradationReason: expect.stringContaining("matched quote and movement evidence are missing"),
+    });
+    expect(body.valueBets).toEqual([]);
+    expect(dbMocks.insertTables).not.toContain("predictions");
+  });
+
+  it("does not treat a provisional fallback as a qualified bet when evidence is qualified", async () => {
+    const prediction = provisionalPrediction();
+    const provenance = prediction.deepStats?.provenance;
+    if (!provenance) throw new Error("Expected test prediction provenance.");
+    provenance.hasUsableEvidence = true;
+    provenance.advancedEvidence.qualified = true;
+    provenance.dataQuality = "Real";
+    provenance.status = "qualified";
+    provenance.reason = null;
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(prediction);
+
+    const response = await POST(requestForMode("A"));
+    const body = await response.json() as { prediction: EngineResult; valueBets: unknown[] };
+
+    expect(response.status).toBe(200);
+    expect(body.prediction.top10[0]).toMatchObject({
+      id: "statistical-fallback",
+      status: "PROVISIONAL",
+      degraded: true,
+    });
+    expect(body.valueBets).toEqual([]);
+    expect(dbMocks.insertTables).not.toContain("predictions");
   });
 
   it("keeps Rank E's three provisional candidates visible when model-only picks are withheld", async () => {
@@ -1109,6 +1185,29 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     // stale payload.
     const eOnly = await POST(matchRequest(fixture(), "E"));
     expect(eOnly.status).toBe(404);
+  });
+
+  it("rejects a degraded A–D frozen payload instead of serving it as qualified", async () => {
+    const validB = qualifiedFrozenPrediction();
+    const degradedA = qualifiedFrozenPrediction();
+    const pick = degradedA.top10[0]!;
+    pick.status = "PROVISIONAL";
+    pick.degraded = true;
+    pick.degradationReason = "Strict Vault integrity evidence was missing.";
+
+    dbMocks.snapshotRows = [
+      snapshotRow("A", degradedA, 1, 95),
+      snapshotRow("B", validB, 2, 80),
+    ];
+
+    const all = await POST(matchRequest(fixture(), "all"));
+    const allBody = await all.json() as { rankings?: Record<string, unknown> };
+    expect(all.status).toBe(200);
+    expect(allBody.rankings?.A).toBeUndefined();
+    expect(allBody.rankings?.B).toBeDefined();
+
+    const aOnly = await POST(matchRequest(fixture(), "A"));
+    expect(aOnly.status).toBe(404);
   });
 
   it("falls back to the newest pre-kickoff prediction row and never serves a post-kickoff recalculation", async () => {
