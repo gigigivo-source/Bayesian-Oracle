@@ -3966,16 +3966,34 @@ export function vaultIntegrityStatus(market: Market, ctx: VaultIntegrityContext)
   };
 }
 
+// Serialized missing-value markers are not market IDs. In particular, the
+// diagnostic report encodes an undefined leader as "__undefined__"; treating
+// that non-empty string as a leader would turn four missing leaders into a
+// false unanimous result.
+const NON_PICK_LEADER_IDS: ReadonlySet<string> = new Set([
+  "__undefined__",
+  "__null__",
+  "undefined",
+  "null",
+]);
+
+function isUsableLeaderId(id: string | null | undefined): id is string {
+  if (typeof id !== "string") return false;
+  const normalized = id.trim().toLowerCase();
+  return normalized.length > 0 && !NON_PICK_LEADER_IDS.has(normalized);
+}
+
 /**
  * Resolve A–D Top-1 agreement without vacuous truth on missing evidence.
- * Exactly four nonempty leader IDs are required; incomplete evidence is UNKNOWN.
+ * Exactly four non-empty, non-placeholder leader IDs are required; incomplete
+ * or serialized-missing evidence is UNKNOWN.
  */
 export function resolveUnanimousTop1(
   leaderIds: readonly (string | null | undefined)[],
 ): { gate: UnanimousTop1Gate; unanimousId?: string } {
   if (
     leaderIds.length !== ALL_RANKING_MODES.length ||
-    leaderIds.some((id) => typeof id !== "string" || id.length === 0)
+    leaderIds.some((id) => !isUsableLeaderId(id))
   ) {
     return { gate: "UNKNOWN" };
   }
