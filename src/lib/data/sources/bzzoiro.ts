@@ -5,6 +5,7 @@
 // the target kickoff, averaged from each team's perspective. The target event
 // is never allowed to contribute its own (not-yet-populated) stats.
 
+import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../../diagnosticReadOnly";
 import type { SourceContext, SourceHandler } from "./context";
 import { asArray, asNumber, asRecord, asString, teamNamesMatch } from "./shared";
 import type {
@@ -41,8 +42,8 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
-const eventCache = new Map<string, CacheEntry<BzzoiroEvent[]>>();
-const xgCache = new Map<string, CacheEntry<{ homeXg: number | null; awayXg: number | null } | null>>();
+const eventCache = diagnosticCacheMap<string, CacheEntry<BzzoiroEvent[]>>();
+const xgCache = diagnosticCacheMap<string, CacheEntry<{ homeXg: number | null; awayXg: number | null } | null>>();
 
 /** Reset the bounded provider-response caches for isolated tests. */
 export function resetBzzoiroSourceStateForTests(): void {
@@ -201,7 +202,8 @@ async function fetchEvents(
 ): Promise<BzzoiroEvent[] | null> {
   const cacheKey = `${base}|${from}|${to}`;
   const now = context.now();
-  const cached = eventCache.get(cacheKey);
+  const readOnly = isDiagnosticReadOnly();
+  const cached = readOnly ? undefined : eventCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached.value;
   if (cached) eventCache.delete(cacheKey);
 
@@ -217,7 +219,11 @@ async function fetchEvents(
   }
 
   const rows = rowsFrom(response.data);
-  eventCache.set(cacheKey, { value: rows, expiresAt: now + EVENT_CACHE_TTL_MS });
+  if (readOnly) {
+    suppressDiagnosticWrite("cache", "Bzzoiro.eventCache.set");
+  } else {
+    eventCache.set(cacheKey, { value: rows, expiresAt: now + EVENT_CACHE_TTL_MS });
+  }
   return rows;
 }
 
@@ -305,7 +311,8 @@ async function fetchEventXg(
 ): Promise<{ homeXg: number | null; awayXg: number | null } | null> {
   const cacheKey = `${base}|${id}`;
   const now = context.now();
-  const cached = xgCache.get(cacheKey);
+  const readOnly = isDiagnosticReadOnly();
+  const cached = readOnly ? undefined : xgCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached.value;
   if (cached) xgCache.delete(cacheKey);
 
@@ -326,7 +333,11 @@ async function fetchEventXg(
     awayXg: xgValue(away?.xg),
   };
   if (result.homeXg === null && result.awayXg === null) return null;
-  xgCache.set(cacheKey, { value: result, expiresAt: now + XG_CACHE_TTL_MS });
+  if (readOnly) {
+    suppressDiagnosticWrite("cache", "Bzzoiro.xgCache.set");
+  } else {
+    xgCache.set(cacheKey, { value: result, expiresAt: now + XG_CACHE_TTL_MS });
+  }
   return result;
 }
 

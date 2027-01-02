@@ -1,3 +1,5 @@
+import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../../diagnosticReadOnly";
+
 // ĞIGI GIVØ — legacy TheSportsDB stats normaliser (free tier key).
 //
 // This normalizer is retained for reference/regression tests but is not in
@@ -49,7 +51,7 @@ export const FREE_TEST_KEY = "3";
 
 const REQUEST_LIMIT_PER_MINUTE = 30;
 const REQUEST_WINDOW_MS = 60_000;
-const requestTimesByKey = new Map<string, number[]>();
+const requestTimesByKey = diagnosticCacheMap<string, number[]>();
 
 let freeKeyNoticeLogged = false;
 
@@ -57,7 +59,8 @@ function resolveKey(ctx: { env: (name: string) => string; log: (m: string) => vo
   const key = ctx.env("THESPORTSDB_KEY");
   if (key) return key;
   if (!freeKeyNoticeLogged) {
-    freeKeyNoticeLogged = true;
+    if (isDiagnosticReadOnly()) suppressDiagnosticWrite("cache", "freeKeyNoticeLogged");
+    else freeKeyNoticeLogged = true;
     ctx.log("[TheSportsDB] Using free test key (rate-limited). Set THESPORTSDB_KEY in .env.local (free signup: https://www.thesportsdb.com/api.php) to lift the limit.");
   }
   return FREE_TEST_KEY;
@@ -77,6 +80,9 @@ function withTheSportsDbRateLimit(ctx: SourceContext, key: string): SourceContex
   return {
     ...ctx,
     http: async (url, options) => {
+      // The limiter mutates the cached array in place before Map.set. Do not
+      // touch that shared state during a read-only diagnostic walk.
+      if (isDiagnosticReadOnly()) return ctx.http(url, options);
       const currentTime = ctx.now();
       const now = Number.isFinite(currentTime) ? currentTime : Date.now();
       const recent = (requestTimesByKey.get(key) ?? [])

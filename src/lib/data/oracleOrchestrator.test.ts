@@ -10,6 +10,7 @@ import {
   type OracleOrchestratorEvent,
 } from "./oracleOrchestrator";
 import { SOURCE_FAILURE_REASONS, type CanonicalFixtureIdentity, type SourceFailureReason } from "./oracleContract";
+import { runDiagnosticReadOnly } from "../diagnosticReadOnly";
 
 const FIXTURE: CanonicalFixtureIdentity = {
   canonical_competition_id: "league-1",
@@ -383,6 +384,41 @@ describe("Universal Ask orchestration", () => {
     expect(orchestrator.circuit_breakers.getState("TwoStrikes")).toEqual({
       status: "closed",
       consecutive_failures: 0,
+    });
+  });
+
+  it("runs a diagnostic provider walk without consuming an open circuit", async () => {
+    let calls = 0;
+    const source = mockSource({
+      source_name: "DiagnosticCircuit",
+      supports: ["team_xG"],
+      fetch: async (request) => {
+        calls += 1;
+        return observationsFor(request, "DiagnosticCircuit");
+      },
+    });
+    const orchestrator = createUniversalAskOrchestrator({
+      cooldown_ms: 5_000,
+      now: () => 1_000,
+    });
+    orchestrator.circuit_breakers.recordFailure(source.source_name);
+    orchestrator.circuit_breakers.recordFailure(source.source_name);
+    expect(orchestrator.circuit_breakers.canAttempt(source.source_name)).toBe(false);
+
+    await runDiagnosticReadOnly("live", async () => {
+      const result = await orchestrator.ask(
+        { fixture: FIXTURE, requested_fields: ["team_xG"] },
+        [source],
+        { global_deadline_ms: 500 },
+      ).completion;
+      expect(statusOf(result, "team_xG")).toBe("observed");
+    });
+
+    expect(calls).toBe(1);
+    expect(orchestrator.circuit_breakers.getState(source.source_name)).toEqual({
+      status: "open",
+      consecutive_failures: 2,
+      cooldown_until_ms: 6_000,
     });
   });
 

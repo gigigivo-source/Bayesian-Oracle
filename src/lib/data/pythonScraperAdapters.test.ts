@@ -16,6 +16,7 @@ import {
   type OracleOrchestratorEvent,
 } from "./oracleOrchestrator";
 import type { CanonicalFixtureIdentity } from "./oracleContract";
+import { diagnosticObservations, runDiagnosticReadOnly } from "../diagnosticReadOnly";
 
 const FIXTURE: CanonicalFixtureIdentity = {
   canonical_competition_id: "competition:eng-1",
@@ -178,6 +179,28 @@ describe("Python bypass subprocess adapters", () => {
     } finally {
       await mockServer.close();
     }
+  });
+
+  it("does not invoke a configured Python runner inside a diagnostic scope", async () => {
+    const runner = vi.fn();
+    const adapter = createSoccerdataAdapter({
+      supports: ["team_xG"],
+      runner,
+    });
+
+    await runDiagnosticReadOnly("live", async () => {
+      const result = await adapter.fetch(
+        { fixture: FIXTURE, fields: ["team_xG"] },
+        { signal: new AbortController().signal },
+      );
+      expect(result).toEqual({ kind: "failure", reason: "environment-unreachable" });
+      expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
+        kind: "diagnostic.subprocess_blocked",
+        data: { source: "soccerdata" },
+      }));
+    });
+
+    expect(runner).not.toHaveBeenCalled();
   });
 
   it("uses a 30-second default budget for Python provider adapters", () => {

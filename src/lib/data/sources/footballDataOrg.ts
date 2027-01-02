@@ -12,6 +12,7 @@
 // response across fixture lookups, coalesce concurrent requests, keep a short
 // cache, and decline rather than retry when the local request budget is spent.
 
+import { diagnosticCacheMap, isDiagnosticReadOnly } from "../../diagnosticReadOnly";
 import type { HttpResult } from "../http";
 import type { SourceContext, SourceHandler } from "./context";
 import { asArray, asNumber, asRecord, asString, teamNamesMatch } from "./shared";
@@ -58,10 +59,10 @@ interface ResponseCacheEntry {
   result: HttpResult;
 }
 
-const responseCache = new Map<string, ResponseCacheEntry>();
-const pendingResponses = new Map<string, Promise<HttpResult>>();
-const requestTimesByToken = new Map<string, number[]>();
-const lastRequestAtByToken = new Map<string, number>();
+const responseCache = diagnosticCacheMap<string, ResponseCacheEntry>();
+const pendingResponses = diagnosticCacheMap<string, Promise<HttpResult>>();
+const requestTimesByToken = diagnosticCacheMap<string, number[]>();
+const lastRequestAtByToken = diagnosticCacheMap<string, number>();
 
 function endpointKey(competition: string, day: string): string {
   return `${competition}|${day}`;
@@ -94,6 +95,7 @@ function cachedResponse(key: string, now: number): HttpResult | null {
 }
 
 function consumeRequestBudget(token: string, now: number): boolean {
+  if (isDiagnosticReadOnly()) return true;
   const recent = (requestTimesByToken.get(token) ?? []).filter((at) => now - at < REQUEST_WINDOW_MS);
   const last = lastRequestAtByToken.get(token);
   if (recent.length >= MAX_REQUESTS_PER_MINUTE || (last !== undefined && now - last < REQUEST_GAP_MS)) {
@@ -114,9 +116,9 @@ async function fetchCompetitionDay(
 ): Promise<HttpResult> {
   const key = endpointKey(competition, day);
   const now = ctx.now();
-  const cached = cachedResponse(key, now);
+  const cached = isDiagnosticReadOnly() ? null : cachedResponse(key, now);
   if (cached) return cached;
-  const pending = pendingResponses.get(key);
+  const pending = isDiagnosticReadOnly() ? undefined : pendingResponses.get(key);
   if (pending) return pending;
   if (!consumeRequestBudget(token, now)) {
     return { status: "rate-limited", httpStatus: 429 };

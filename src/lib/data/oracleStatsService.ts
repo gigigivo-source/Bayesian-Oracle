@@ -52,6 +52,7 @@ import { SOURCE_HANDLERS, REGISTERED_SOURCES } from "./sources";
 import { STRIKER_API_KEY_ENV_ALIASES } from "./sources/strikerApi";
 import { fetchWithTimeout, type HttpResult } from "./http";
 import type { SourceContext } from "./sources/context";
+import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../diagnosticReadOnly";
 import type {
   AggregatorDiagnostics,
   SourceAttempt as LegacyStatsAttempt,
@@ -208,9 +209,9 @@ interface SourceEventTrace {
   cooldownUntil?: number;
 }
 
-const resultCache = new Map<string, CachedResult>();
-const inFlight = new Map<string, Promise<OracleStatsFetchResult>>();
-const sourceHealth = new Map<string, SourceHealthState>();
+const resultCache = diagnosticCacheMap<string, CachedResult>();
+const inFlight = diagnosticCacheMap<string, Promise<OracleStatsFetchResult>>();
+const sourceHealth = diagnosticCacheMap<string, SourceHealthState>();
 const optionalProviderCredentialWarnings = new Set<string>();
 
 export const oracleOrchestrator = createUniversalAskOrchestrator({
@@ -672,6 +673,7 @@ function updateHealth(
   priority: readonly string[],
   attempts: readonly LegacyStatsAttempt[],
 ): void {
+  if (isDiagnosticReadOnly()) return;
   const at = nowIso();
   for (const source of priority) {
     const attempt = attempts.find((candidate) => candidate.source === source);
@@ -721,6 +723,7 @@ function recordDiagnostics(
   stats: CanonicalMatchStats | null,
   attempts: readonly LegacyStatsAttempt[],
 ): void {
+  if (isDiagnosticReadOnly()) return;
   const failures = buildFailureRecords(attempts);
   const fieldCount = stats ? nonNullFieldCount(stats) : 0;
   lastWalk = {
@@ -869,7 +872,9 @@ export async function fetchOracleStats(
   options: OracleStatsFetchOptions = {},
 ): Promise<OracleStatsFetchResult> {
   const cacheKey = oracleStatsCacheKey(match, options);
-  const cacheEnabled = options.provider_adapters === undefined;
+  // Never join or populate the production result/in-flight caches during a
+  // diagnostic run. The source walk still executes with its real adapters.
+  const cacheEnabled = options.provider_adapters === undefined && !isDiagnosticReadOnly();
   if (cacheEnabled && !options.force) {
     const cached = peekOracleStats(match, options);
     if (cached && (!options.refreshIfEmpty || hasCanonicalObservations(cached.lifecycle))) {
@@ -969,7 +974,8 @@ async function runOracleStatsAsk(
             (event.source_name === "StrikerAPI" || event.source_name === "PitchAPI") &&
             !optionalProviderCredentialWarnings.has(event.source_name)
           ) {
-            optionalProviderCredentialWarnings.add(event.source_name);
+            if (isDiagnosticReadOnly()) suppressDiagnosticWrite("cache", "optionalProviderCredentialWarnings.add");
+            else optionalProviderCredentialWarnings.add(event.source_name);
             const requiredKey = event.source_name === "StrikerAPI"
               ? "STRIKER_API_KEY (or STRIKERAPI_API_KEY, STRIKERAPI_KEY, STRIKER_API_TOKEN)"
               : "PITCH_API_KEY";
@@ -1050,6 +1056,7 @@ async function runOracleStatsAsk(
   if (
     result.stats &&
     injectedAdapters === undefined &&
+    !isDiagnosticReadOnly() &&
     !hasIncompleteOracleStatsLifecycle(result.lifecycle)
   ) {
     resultCache.set(cacheKey, {
@@ -1062,7 +1069,8 @@ async function runOracleStatsAsk(
 }
 
 function pruneCache(): void {
-  if (resultCache.size <= MAX_CACHE_ENTRIES) return;
+  // Suppressed deletions must never leave a full cache stuck in a pruning loop.
+  if (isDiagnosticReadOnly() || resultCache.size <= MAX_CACHE_ENTRIES) return;
   const now = Date.now();
   for (const [key, entry] of resultCache) {
     if (entry.expires_at <= now) resultCache.delete(key);

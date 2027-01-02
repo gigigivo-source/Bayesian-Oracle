@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveRankingMode, selectTopPicks } from "./selector";
+import { resolveRankingMode, resolveUnanimousTop1, selectTopPicks } from "./selector";
 import type { Market } from "./types";
 import type { LambdaSet } from "./lambdas";
 
@@ -72,6 +72,22 @@ const favorableContext = {
   },
 };
 
+describe("resolveUnanimousTop1", () => {
+  it("returns UNKNOWN for empty, partial, or missing A–D leaders", () => {
+    expect(resolveUnanimousTop1([]).gate).toBe("UNKNOWN");
+    expect(resolveUnanimousTop1(["home"]).gate).toBe("UNKNOWN");
+    expect(resolveUnanimousTop1(["home", undefined, "home", "home"]).gate).toBe("UNKNOWN");
+  });
+
+  it("returns true only for four identical leaders and false for disagreement", () => {
+    expect(resolveUnanimousTop1(["home", "home", "home", "home"])).toEqual({
+      gate: true,
+      unanimousId: "home",
+    });
+    expect(resolveUnanimousTop1(["home", "away", "home", "home"]).gate).toBe(false);
+  });
+});
+
 describe("Rank E / Vault shortlist", () => {
   it("resolves explicit and environment-selected E mode", () => {
     expect(resolveRankingMode({ rankingMode: "E" })).toBe("E");
@@ -106,6 +122,7 @@ describe("Rank E / Vault shortlist", () => {
       qualified: true,
       passedGates: 4,
       totalGates: 4,
+      unanimousTop1: true,
     });
     expect(result.top10[0].factors).toEqual({
       "Unanimous Rank A-D Top 1": 1,
@@ -116,6 +133,42 @@ describe("Rank E / Vault shortlist", () => {
     // The upstream scoring passes work on clones and do not decorate the input.
     expect(source.factors).toBeUndefined();
     expect(source.compositeScore).toBeUndefined();
+  });
+
+  it("returns UNKNOWN and 0/4 when A–D evidence is empty", () => {
+    for (const rankingMode of ["A", "B", "C", "D"] as const) {
+      const served = selectTopPicks(
+        [market()],
+        lambdas(2, 2),
+        HOME,
+        AWAY,
+        undefined,
+        { rankingMode, confidence: { policy: "flag" } },
+      );
+      expect(served.top1, `mode ${rankingMode}`).toEqual([]);
+      expect(served.top10, `mode ${rankingMode}`).toEqual([]);
+    }
+
+    const result = selectTopPicks(
+      [market()],
+      lambdas(2, 2),
+      HOME,
+      AWAY,
+      undefined,
+      { rankingMode: "E", confidence: { policy: "flag" } },
+    );
+
+    expect(result.top10).toHaveLength(1);
+    expect(result.top10[0].rankEStatus).toMatchObject({
+      qualified: false,
+      passedGates: 0,
+      totalGates: 4,
+      unanimousTop1: "UNKNOWN",
+    });
+    expect(result.top10[0].rankEStatus?.failedGates).toContain(
+      "Rank A–D Top-1 evidence unavailable; unanimity not evaluated (UNKNOWN)",
+    );
+    expect(result.top10[0].factors?.["Unanimous Rank A-D Top 1"]).toBe(0);
   });
 
   it("fails the 20-percentage-point edge gate (85% model vs 80% implied)", () => {
@@ -322,6 +375,10 @@ describe("Rank E / Vault shortlist", () => {
 
     expect(result.top10).toHaveLength(1);
     expect(result.top10[0].rankEStatus?.lambdaDivergence).toBe(false);
-    expect(result.top10[0].rankEStatus?.failedGates[0]).toContain("goal λ divergence not met");
+    expect(
+      result.top10[0].rankEStatus?.failedGates.some((reason) =>
+        reason.includes("goal λ divergence not met"),
+      ),
+    ).toBe(true);
   });
 });

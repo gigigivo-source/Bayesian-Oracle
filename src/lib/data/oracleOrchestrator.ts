@@ -17,6 +17,7 @@ import {
   type SourceFailureReason,
   type EligibleSourceFailureReason,
 } from "./oracleContract";
+import { isDiagnosticReadOnly, suppressDiagnosticWrite } from "../diagnosticReadOnly";
 
 export const MAX_SOURCE_TIMEOUT_MS = 30_000;
 /** Aggregate budget for bounded multi-request pre-match history providers. */
@@ -101,6 +102,12 @@ export class ProviderCircuitBreakers {
   }
 
   getState(sourceName: string): ProviderCircuitState {
+    // A diagnostic must execute the real provider walk rather than inherit a
+    // process-local failure from earlier requests. The open state remains
+    // untouched and is still visible to normal requests after this scope ends.
+    if (isDiagnosticReadOnly()) {
+      return { status: "closed", consecutive_failures: 0 };
+    }
     const state = this.states.get(sourceName);
     if (state?.status === "open" && this.now() >= state.cooldown_until_ms) {
       const closed: ProviderCircuitState = { status: "closed", consecutive_failures: 0 };
@@ -124,16 +131,22 @@ export class ProviderCircuitBreakers {
           cooldown_until_ms: this.now() + this.cooldownMs,
         }
       : { status: "closed", consecutive_failures: consecutiveFailures };
-    this.states.set(sourceName, next);
+    if (isDiagnosticReadOnly()) suppressDiagnosticWrite("cache", `circuit.recordFailure(${sourceName})`);
+    else this.states.set(sourceName, next);
     return next;
   }
 
   recordSuccess(sourceName: string): void {
-    this.states.set(sourceName, { status: "closed", consecutive_failures: 0 });
+    if (isDiagnosticReadOnly()) suppressDiagnosticWrite("cache", `circuit.recordSuccess(${sourceName})`);
+    else this.states.set(sourceName, { status: "closed", consecutive_failures: 0 });
   }
 
   /** Clear process-local state for isolated test runs and administrative reset. */
   reset(): void {
+    if (isDiagnosticReadOnly()) {
+      suppressDiagnosticWrite("cache", "circuit.reset");
+      return;
+    }
     this.states.clear();
   }
 }

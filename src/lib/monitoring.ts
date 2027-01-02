@@ -4,12 +4,15 @@
 
 import { db } from "@/db";
 import { errorLog } from "@/db/schema";
+import { diagnosticModeFromRequest, isDiagnosticReadOnly, suppressDiagnosticWrite } from "./diagnosticReadOnly";
 
 export type LogLevel = "error" | "warn" | "info";
 
 interface CaptureOpts {
   level?:   LogLevel;
   context?: Record<string, unknown>;
+  /** Explicitly suppress the error_log insert for a diagnostic request. */
+  readOnly?: boolean;
 }
 
 /**
@@ -26,6 +29,10 @@ export async function captureError(
     const stack   = err instanceof Error ? (err.stack ?? null) : null;
     // Surface to server logs for real-time visibility.
     console.error(`[${opts.level ?? "error"}] ${source}: ${message}`);
+    if (opts.readOnly || isDiagnosticReadOnly()) {
+      suppressDiagnosticWrite("monitoring", "error_log.insert");
+      return;
+    }
     await db.insert(errorLog).values({
       level:   opts.level ?? "error",
       source,
@@ -50,9 +57,11 @@ export function withMonitoring<T extends unknown[]>(
     try {
       return await handler(...args);
     } catch (err) {
-      const url = args[0] instanceof Request ? args[0].url : undefined;
+      const request = args[0] instanceof Request ? args[0] : undefined;
+      const url = request?.url;
       await captureError(source, err, {
         context: url ? { url } : undefined,
+        readOnly: request ? diagnosticModeFromRequest(request) !== null : false,
       });
       return Response.json({ error: "Internal error", monitored: true }, { status: 500 });
     }

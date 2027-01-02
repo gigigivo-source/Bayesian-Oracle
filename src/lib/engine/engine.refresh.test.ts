@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { PoolClient } from "pg";
+import { diagnosticObservations, runDiagnosticReadOnly } from "../diagnosticReadOnly";
 
 const mocks = vi.hoisted(() => ({
   fetchOracleStats: vi.fn(),
@@ -250,6 +252,28 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
       expect(result.statsLookup.status).toBe("exhausted");
       expect(signals).toHaveLength(2);
       expect(signals.every((signal) => signal.aborted)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds diagnostic settle time and records stalled provider work", async () => {
+    vi.useFakeTimers();
+    mocks.getCachedMeshProfileWithStatus.mockImplementation(() => new Promise(() => undefined));
+    let observations: ReturnType<typeof diagnosticObservations> = [];
+    try {
+      const pending = runDiagnosticReadOnly("live", async () => {
+        const loaded = await loadRealEngineInputs(fixture);
+        observations = [...diagnosticObservations()];
+        return loaded;
+      }, { databaseClient: {} as PoolClient });
+      // Advance the ordinary profile budget and the diagnostic settle grace.
+      await vi.advanceTimersByTimeAsync(30_000);
+      const loaded = await pending;
+      expect(loaded.teamProfileLookup.status).toBe("deferred");
+      expect(observations.some((observation) =>
+        observation.kind === "diagnostic.background" && observation.data.label === "team-profiles"
+      )).toBe(true);
     } finally {
       vi.useRealTimers();
     }

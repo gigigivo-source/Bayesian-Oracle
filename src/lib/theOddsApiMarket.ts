@@ -1,5 +1,6 @@
 import { pricesForFixture } from "@/lib/market-odds";
 import { fetchLeagueRealOdds } from "@/lib/va/realOddsFetcher";
+import { isDiagnosticReadOnly } from "@/lib/diagnosticReadOnly";
 import type { MarketBookPrice } from "@/lib/market-odds";
 
 /**
@@ -20,7 +21,12 @@ export async function fetchTheOddsApiBookPrices(
   if (!Number.isFinite(kickoff.getTime())) return [];
 
   try {
-    const rows = await fetchLeagueRealOdds(leagueSlug, kickoff, false);
+    const rows = await fetchLeagueRealOdds(
+      leagueSlug,
+      kickoff,
+      false,
+      isDiagnosticReadOnly() ? { usePersistentCache: false, bypassSingleFlight: true } : {},
+    );
     return pricesForFixture(rows, home, away, kickoff);
   } catch {
     return [];

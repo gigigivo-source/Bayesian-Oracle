@@ -1,3 +1,5 @@
+import { diagnosticCacheMap, isDiagnosticReadOnly, recordDiagnosticObservation } from "./diagnosticReadOnly";
+
 // ĞIGI GIVØ — Shared resilient HTTP client.
 // Protects external providers (ESPN, mesh) from 429s via:
 //   • a global concurrency limiter (max N in-flight requests)
@@ -126,10 +128,11 @@ interface HostLatency {
   slowUntil: number;
 }
 
-const hostLatency = new Map<string, HostLatency>();
+const hostLatency = diagnosticCacheMap<string, HostLatency>();
 
 /** Record a successful call's duration and demote the host if it is too slow. */
 function recordLatency(host: string, ms: number): void {
+  if (isDiagnosticReadOnly()) return;
   const latencyBudgetMs = latencyBudgetForHost(host);
   const entry = hostLatency.get(host) ?? { samples: [], slowUntil: 0 };
   entry.samples.push(ms);
@@ -158,6 +161,7 @@ function recordLatency(host: string, ms: number): void {
 }
 
 function slowHostIsOpen(host: string): boolean {
+  if (isDiagnosticReadOnly()) return false;
   const entry = hostLatency.get(host);
   if (!entry) return false;
   if (entry.slowUntil === 0) return false;
@@ -186,7 +190,7 @@ interface HostState {
   openedAt: number | null;
 }
 
-const hostStates = new Map<string, HostState>();
+const hostStates = diagnosticCacheMap<string, HostState>();
 
 function hostOf(url: string): string {
   try {
@@ -197,6 +201,7 @@ function hostOf(url: string): string {
 }
 
 function hostIsOpen(host: string): boolean {
+  if (isDiagnosticReadOnly()) return false;
   const state = hostStates.get(host);
   if (!state) return false;
   if (state.openUntil === 0) return false;
@@ -210,6 +215,7 @@ function hostIsOpen(host: string): boolean {
 }
 
 function recordTransportFailure(host: string): void {
+  if (isDiagnosticReadOnly()) return;
   const state = hostStates.get(host) ?? { failures: 0, openUntil: 0, openedAt: null };
   state.failures++;
   if (state.failures >= HOST_FAILURE_THRESHOLD) {
@@ -223,6 +229,7 @@ function recordTransportFailure(host: string): void {
 }
 
 function recordSuccess(host: string): void {
+  if (isDiagnosticReadOnly()) return;
   const state = hostStates.get(host);
   if (!state) return;
   if (state.failures > 0 || state.openUntil > 0) {
@@ -265,6 +272,9 @@ export function resetHostBreakers(): void {
 
 function acquire(signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(false);
+  // Do not mutate the process-global queue for a diagnostic request. Provider
+  // fan-out remains bounded by the engine/source deadlines.
+  if (isDiagnosticReadOnly()) return Promise.resolve(true);
   if (inFlight < MAX_CONCURRENT) {
     inFlight++;
     return Promise.resolve(true);
@@ -287,6 +297,7 @@ function acquire(signal?: AbortSignal): Promise<boolean> {
 }
 
 function release(): void {
+  if (isDiagnosticReadOnly()) return;
   inFlight--;
   while (queue.length > 0) {
     const next = queue.shift()!;
@@ -329,7 +340,7 @@ interface CacheEntry {
   /** Whether the provider returned a successful JSON response (including JSON null). */
   kind: "response" | "transport-error" | "http-error";
 }
-const memCache = new Map<string, CacheEntry>();
+const memCache = diagnosticCacheMap<string, CacheEntry>();
 const MEM_TTL_MS = 60 * 1000; // 60 s for successful responses
 
 // Negative cache: a provider that just failed 4 times will almost certainly
@@ -343,7 +354,7 @@ const MEM_TTL_MS = 60 * 1000; // 60 s for successful responses
 const NEG_TTL_MS = Number(process.env.HTTP_NEGATIVE_TTL_MS ?? 5_000);
 
 // Single-flight: identical concurrent GETs share one network round trip.
-const inFlightByUrl = new Map<string, Promise<unknown>>();
+const inFlightByUrl = diagnosticCacheMap<string, Promise<unknown>>();
 // Signal-bound callers only share work when they share the exact cancellation
 // scope; aborting one request must not cancel an unrelated caller's flight.
 const inFlightBySignal = new WeakMap<AbortSignal, Map<string, Promise<unknown>>>();
@@ -385,7 +396,7 @@ export type ResilientJsonOutcome<T> =
   | { kind: "cancelled"; data: null };
 
 function pruneCache(): void {
-  if (memCache.size <= 500) return;
+  if (isDiagnosticReadOnly() || memCache.size <= 500) return;
   const now = Date.now();
   for (const [k, v] of memCache) {
     const ttl = v.kind === "response" ? MEM_TTL_MS : NEG_TTL_MS;
@@ -419,7 +430,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
   if (opts.signal?.aborted) return { kind: "cancelled", data: null };
   // A breaker-open host is not exhausted. It was skipped because prior
   // transport failures made it temporarily ineligible.
-  if (!opts.bypassHostBreaker && (hostIsOpen(host) || slowHostIsOpen(host))) {
+  if (!isDiagnosticReadOnly() && !opts.bypassHostBreaker && (hostIsOpen(host) || slowHostIsOpen(host))) {
     return { kind: "transport-error", data: null };
   }
 
@@ -431,6 +442,18 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
   if (opts.signal?.aborted) abortFromCaller();
   const callTimeoutId = setTimeout(() => callController.abort(), totalMs);
   const requestSignal = callController.signal;
+  let diagnosticPendingRecorded = false;
+  const recordAttemptPending = (reason: "caller-abort" | "timeout", timeoutMs: number): void => {
+    if (!isDiagnosticReadOnly() || diagnosticPendingRecorded) return;
+    diagnosticPendingRecorded = true;
+    recordDiagnosticObservation("diagnostic.background", {
+      label: "http-client",
+      status: "pending",
+      reason,
+      timeoutMs,
+      host,
+    });
+  };
   const clearCallDeadline = () => {
     clearTimeout(callTimeoutId);
     opts.signal?.removeEventListener("abort", abortFromCaller);
@@ -459,10 +482,31 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
       const attemptStartedAt = Date.now();
       const attemptMs = attemptTimeoutMs(opts, deadline, host);
       const controller = new AbortController();
-      const abortFromCall = () => controller.abort(requestSignal.reason);
+      let rejectAttemptDeadline: (reason?: unknown) => void = () => undefined;
+      const attemptDeadline = new Promise<never>((_resolve, reject) => {
+        rejectAttemptDeadline = reject;
+      });
+      // The race below handles the rejection; this branch also covers an
+      // already-aborted signal before the fetch race is attached.
+      void attemptDeadline.catch(() => undefined);
+      const withinAttemptDeadline = <T>(operation: Promise<T>): Promise<T> =>
+        isDiagnosticReadOnly() ? Promise.race([operation, attemptDeadline]) : operation;
+      const abortFromCall = () => {
+        const callerAborted = opts.signal?.aborted === true;
+        controller.abort(requestSignal.reason);
+        rejectAttemptDeadline(Object.assign(
+          new Error(callerAborted ? "Request cancelled" : `Request exceeded ${totalMs}ms`),
+          { name: callerAborted ? "AbortError" : "TimeoutError" },
+        ));
+        recordAttemptPending(callerAborted ? "caller-abort" : "timeout", callerAborted ? attemptMs : totalMs);
+      };
       requestSignal.addEventListener("abort", abortFromCall, { once: true });
       if (requestSignal.aborted) abortFromCall();
-      const timeoutId = setTimeout(() => controller.abort(), attemptMs);
+      const timeoutId = setTimeout(() => {
+        controller.abort();
+        rejectAttemptDeadline(Object.assign(new Error(`Request exceeded ${attemptMs}ms`), { name: "TimeoutError" }));
+        recordAttemptPending("timeout", attemptMs);
+      }, attemptMs);
 
       let shouldRetry = false;
       let retryAfterMs = backoffFor(attempt);
@@ -473,18 +517,18 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
         } catch {
           // Diagnostic observers must not change the transport outcome.
         }
-        const res = await fetch(url, {
+        const res = await withinAttemptDeadline(fetch(url, {
           headers: {
             "User-Agent": "Mozilla/5.0 (compatible; GigiGivo/1.0)",
             Accept:       "application/json",
             ...(opts.headers ?? {}),
           },
           signal: controller.signal,
-          cache: opts.forceRefresh ? "no-store" : undefined,
-          next: !opts.forceRefresh && opts.revalidate !== undefined
+          cache: opts.forceRefresh || isDiagnosticReadOnly() ? "no-store" : undefined,
+          next: !opts.forceRefresh && !isDiagnosticReadOnly() && opts.revalidate !== undefined
             ? { revalidate: opts.revalidate }
             : undefined,
-        });
+        }));
         try {
           opts.onResponse?.(res);
         } catch {
@@ -512,7 +556,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
         // URL is not. It is a completed provider response, not a network outage.
         if (!res.ok) return { kind: "http-error", data: null };
 
-        const data = (await res.json()) as T | null;
+        const data = (await withinAttemptDeadline(res.json())) as T | null;
         if (opts.signal?.aborted) return { kind: "cancelled", data: null };
         if (requestSignal.aborted) {
           recordTransportFailure(host);
@@ -584,8 +628,9 @@ export async function resilientJsonWithOutcome<T>(
 ): Promise<ResilientJsonOutcome<T>> {
   if (opts.signal?.aborted) return { kind: "cancelled", data: null };
 
+  const readOnly = isDiagnosticReadOnly();
   const ttl = opts.cacheTtlMs ?? MEM_TTL_MS;
-  const cached = opts.forceRefresh || opts.bypassSingleFlight ? undefined : memCache.get(url);
+  const cached = readOnly || opts.forceRefresh || opts.bypassSingleFlight ? undefined : memCache.get(url);
   if (cached) {
     const age = Date.now() - cached.at;
     if (cached.kind === "response" && age < ttl) {
@@ -602,18 +647,21 @@ export async function resilientJsonWithOutcome<T>(
 
   const request = async (): Promise<ResilientJsonOutcome<T>> => {
     const result = await performRequest<T>(url, opts);
-    if (result.kind === "response") {
-      memCache.set(url, { at: Date.now(), data: result.data, kind: "response" });
-      pruneCache();
-    } else if (result.kind !== "cancelled") {
-      memCache.set(url, { at: Date.now(), data: null, kind: result.kind });
-      pruneCache();
+    if (!readOnly) {
+      if (result.kind === "response") {
+        memCache.set(url, { at: Date.now(), data: result.data, kind: "response" });
+        pruneCache();
+      } else if (result.kind !== "cancelled") {
+        memCache.set(url, { at: Date.now(), data: null, kind: result.kind });
+        pruneCache();
+      }
     }
     return result;
   };
 
-  // A strict caller must not share an earlier request or its outcome.
-  if (opts.bypassSingleFlight) return request();
+  // Diagnostic work must not share an earlier request whose cache writes were
+  // outside this read-only scope. Strict callers already use this branch.
+  if (readOnly || opts.bypassSingleFlight) return request();
 
   if (opts.signal) {
     let scopedFlights = inFlightBySignal.get(opts.signal);

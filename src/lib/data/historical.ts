@@ -1,3 +1,5 @@
+import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../diagnosticReadOnly";
+
 // ĞIGI GIVØ — Historical match aggregator.
 //
 // This module is the data foundation of the "supercomputer" correct-score
@@ -953,7 +955,7 @@ function cacheKey(options: HistoricalLoadOptions): string {
   ].join("|");
 }
 
-const cache = new Map<string, { at: number; dataset: HistoricalDataset }>();
+const cache = diagnosticCacheMap<string, { at: number; dataset: HistoricalDataset }>();
 
 /**
  * Load completed matches, walking the sourcing layers until `minMatches` have
@@ -970,7 +972,7 @@ export async function loadHistoricalMatches(
   const leagueSlug = options.leagueSlug ?? null;
   const layers = options.layers ?? DEFAULT_LAYERS;
 
-  if (!options.force) {
+  if (!options.force && !isDiagnosticReadOnly()) {
     const cached = cache.get(cacheKey(options));
     if (cached && now.getTime() - cached.at < CACHE_TTL_MS) return cached.dataset;
   }
@@ -1049,7 +1051,11 @@ export async function loadHistoricalMatches(
   if (ordered.length > maxMatches) ordered = ordered.slice(ordered.length - maxMatches);
 
   const dataset = datasetFromMatches(ordered, reports, now);
-  cache.set(cacheKey(options), { at: now.getTime(), dataset });
+  if (isDiagnosticReadOnly()) {
+    suppressDiagnosticWrite("cache", "historical.loadHistoricalMatches.set");
+  } else {
+    cache.set(cacheKey(options), { at: now.getTime(), dataset });
+  }
   return dataset;
 }
 

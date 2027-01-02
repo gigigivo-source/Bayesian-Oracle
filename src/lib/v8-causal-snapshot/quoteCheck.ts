@@ -1,3 +1,4 @@
+import { diagnosticCacheMap } from "@/lib/diagnosticReadOnly";
 import {
   fetchLeagueRealOdds,
   type FetchLeagueRealOddsOptions,
@@ -23,8 +24,8 @@ interface QuoteCacheEntry extends LiveLeagueQuote {
   expiresAt: number;
 }
 
-const quoteCache = new Map<string, QuoteCacheEntry>();
-const quoteFlights = new Map<string, Promise<LiveLeagueQuote>>();
+const quoteCache = diagnosticCacheMap<string, QuoteCacheEntry>();
+const quoteFlights = diagnosticCacheMap<string, Promise<LiveLeagueQuote>>();
 const QUOTE_LOADER_ATTEMPTS = 2;
 const QUOTE_RETRY_BACKOFF_MS = 100;
 

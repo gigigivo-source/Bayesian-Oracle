@@ -100,6 +100,11 @@ function RankEVaultStatusView({ market }: { market: Market }) {
           ? `VAULT QUALIFIED · ${status.passedGates}/${status.totalGates} GATES`
           : `PROVISIONAL VAULT CANDIDATE · ${status.passedGates}/${status.totalGates} GATES`}
       </div>
+      {status.unanimousTop1 === "UNKNOWN" ? (
+        <div className="mt-1 font-bold text-amber-200">
+          Unanimous Rank A–D Top 1: UNKNOWN — A–D evidence is missing; not counted as passed.
+        </div>
+      ) : null}
       {status.failedGates.length > 0 ? (
         <>
           <div className="mt-1 text-slate-300">Not passed: {status.failedGates.join(" · ")}</div>
@@ -119,8 +124,15 @@ function RankingFactorsToggle({ market }: { market: Market }) {
   // Optional by design: picks without a factor breakdown render nothing.
   if (!factors || Object.keys(factors).length === 0) return null;
 
-  const entries = Object.entries(factors);
+  const entries = Object.entries(factors).map(([name, value]) => ({
+    name,
+    value,
+    unknownUnanimity:
+      name === "Unanimous Rank A-D Top 1" &&
+      market.rankEStatus?.unanimousTop1 === "UNKNOWN",
+  }));
   const composite = market.compositeScore;
+  const unanimityUnknown = market.rankEStatus?.unanimousTop1 === "UNKNOWN";
 
   return (
     <div>
@@ -146,24 +158,26 @@ function RankingFactorsToggle({ market }: { market: Market }) {
             )}
           </div>
           <ul className="space-y-1.5">
-            {entries.map(([name, value]) => (
+            {entries.map(({ name, value, unknownUnanimity }) => (
               <li key={name} className="flex items-center gap-2 text-xs">
                 <span className="w-44 shrink-0 truncate text-slate-300 font-mono">{name}</span>
                 <span className="flex-1 h-2 rounded-full bg-slate-800 overflow-hidden">
                   <span
-                    className={`block h-full rounded-full ${factorBarColor(value)}`}
-                    style={{ width: `${Math.round(Math.min(1, Math.max(0, value)) * 100)}%` }}
+                    className={`block h-full rounded-full ${unknownUnanimity ? "bg-amber-400" : factorBarColor(value)}`}
+                    style={{ width: `${unknownUnanimity ? 0 : Math.round(Math.min(1, Math.max(0, value)) * 100)}%` }}
                   />
                 </span>
-                <span className="w-12 shrink-0 text-right font-mono font-bold text-slate-200">
-                  {(value * 100).toFixed(0)}%
+                <span className="w-16 shrink-0 text-right font-mono font-bold text-slate-200">
+                  {unknownUnanimity ? "UNKNOWN" : `${(value * 100).toFixed(0)}%`}
                 </span>
               </li>
             ))}
           </ul>
           <p className="mt-2 text-[10px] text-slate-500 font-mono">
             {"Unanimous Rank A-D Top 1" in factors
-              ? "Every gate is shown separately. Provisional candidates have not passed all Vault qualification rules."
+              ? unanimityUnknown
+                ? "Unanimous Rank A-D Top 1 is UNKNOWN because A–D evidence is missing; its numeric factor is 0, not a pass."
+                : "Every gate is shown separately. Provisional candidates have not passed all Vault qualification rules."
               : "Unavailable factors are excluded and their weight redistributed — real data only."}
           </p>
         </div>

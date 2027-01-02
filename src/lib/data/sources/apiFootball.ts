@@ -1,3 +1,5 @@
+import { diagnosticCacheMap, isDiagnosticReadOnly } from "../../diagnosticReadOnly";
+
 // ĞIGI GIVØ — API-Football (RapidAPI) stats normaliser.
 //
 // Endpoints (https://api-football-v1.p.rapidapi.com/v3):
@@ -200,7 +202,7 @@ interface FixtureCacheEntry {
   rejected?: boolean;
 }
 
-const fixtureIdCache = new Map<string, FixtureCacheEntry>();
+const fixtureIdCache = diagnosticCacheMap<string, FixtureCacheEntry>();
 
 function resolutionCacheKey(match: MatchStatsQuery): string {
   return [
@@ -251,7 +253,7 @@ function handle403(
   url: string,
   body: string | undefined,
 ): boolean {
-  const passState = apiFootballPassStates.get(ctx);
+  const passState = isDiagnosticReadOnly() ? undefined : apiFootballPassStates.get(ctx);
   if (passState?.reported403) return passState.rateLimited;
   const kind = body ? classifyApiFootballError(body) : "provider-error";
   if (passState) {
@@ -291,7 +293,7 @@ async function resolveFixture(
   headers: Record<string, string>,
 ): Promise<{ fixture: ResolvedFixture | null; rateLimited: boolean; rejected: boolean }> {
   const ck = resolutionCacheKey(match);
-  const cached = fixtureIdCache.get(ck);
+  const cached = isDiagnosticReadOnly() ? undefined : fixtureIdCache.get(ck);
   if (cached) {
     const ttl = cached.hit ? RESOLUTION_CACHE_TTL_MS : RESOLUTION_NEGATIVE_TTL_MS;
     if (Date.now() - cached.at < ttl) {
@@ -378,7 +380,7 @@ async function resolveFixture(
     fixtureIdCache.set(ck, { at: Date.now(), hit });
     return { fixture: hit, rateLimited: false, rejected: false };
   }
-  const passState = apiFootballPassStates.get(ctx);
+  const passState = isDiagnosticReadOnly() ? undefined : apiFootballPassStates.get(ctx);
   if (passState?.rejected) rejected = true;
   if (passState?.rateLimited) rateLimited = true;
   // A terminal provider envelope is not evidence that this fixture is absent.
@@ -401,7 +403,7 @@ const TEAM_ID_TTL_MS = 30 * 24 * 60 * 60_000;
 /** Misses are retried every 24h (the API's team catalogue can grow). */
 const TEAM_ID_NEGATIVE_TTL_MS = 24 * 60 * 60_000;
 
-const teamIdCache = new Map<string, TeamIdCacheEntry>();
+const teamIdCache = diagnosticCacheMap<string, TeamIdCacheEntry>();
 
 /** Provider search spellings that commonly differ from ESPN fixture labels. */
 const TEAM_SEARCH_ALIASES: Record<string, readonly string[]> = {
@@ -466,7 +468,7 @@ async function resolveTeamId(
   headers: Record<string, string>,
 ): Promise<number | null> {
   const ck = `${leagueId ?? "any"}|${leagueId == null ? "any-season" : season}|${normalizeName(teamName)}`;
-  const cached = teamIdCache.get(ck);
+  const cached = isDiagnosticReadOnly() ? undefined : teamIdCache.get(ck);
   if (cached) {
     const ttl = cached.teamId != null ? TEAM_ID_TTL_MS : TEAM_ID_NEGATIVE_TTL_MS;
     if (Date.now() - cached.at < ttl) {
@@ -521,7 +523,8 @@ async function resolveTeamId(
   }
   // Do not turn a terminal plan/entitlement envelope into a permanent ordinary
   // team-name miss. A later pass may retry after the provider/circuit cooldown.
-  if (!apiFootballPassStates.get(ctx)?.rejected) teamIdCache.set(ck, { at: Date.now(), teamId });
+  const passState = isDiagnosticReadOnly() ? undefined : apiFootballPassStates.get(ctx);
+  if (!passState?.rejected) teamIdCache.set(ck, { at: Date.now(), teamId });
   return teamId;
 }
 
@@ -1048,7 +1051,7 @@ function createApiFootballPassContext(ctx: SourceContext): {
       return { status: "http-error" as const, httpStatus: result.httpStatus, body: message };
     },
   };
-  apiFootballPassStates.set(passCtx, state);
+  if (!isDiagnosticReadOnly()) apiFootballPassStates.set(passCtx, state);
   return { ctx: passCtx, state };
 }
 

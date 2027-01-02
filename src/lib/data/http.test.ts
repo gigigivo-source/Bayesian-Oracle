@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fetchWithTimeout } from "./http";
+import { diagnosticObservations, runDiagnosticReadOnly } from "../diagnosticReadOnly";
 
 function never(): Promise<never> {
   return new Promise<never>(() => undefined);
@@ -20,6 +21,19 @@ describe("fetchWithTimeout", () => {
 
     await expect(fetchWithTimeout("https://provider.invalid/fixture", { timeoutMs: 10 }))
       .resolves.toEqual({ status: "timeout", httpStatus: null });
+  });
+
+  it("records pending diagnostic work when an abort-ignoring fetch never settles", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => never()));
+
+    await runDiagnosticReadOnly("live", async () => {
+      await expect(fetchWithTimeout("https://provider.invalid/fixture", { timeoutMs: 10 }))
+        .resolves.toEqual({ status: "timeout", httpStatus: null });
+      expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
+        kind: "diagnostic.background",
+        data: expect.objectContaining({ label: "http", status: "pending", reason: "timeout" }),
+      }));
+    });
   });
 
   it("returns a hard timeout when a successful response body never settles", async () => {

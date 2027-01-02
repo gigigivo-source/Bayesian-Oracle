@@ -29,6 +29,7 @@ import type {
 } from "./types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
 import { parseNonNegativeIntegerScore } from "../performance/resultState";
+import { isDiagnosticReadOnly, recordDiagnosticObservation } from "../diagnosticReadOnly";
 
 const AGENTS: AgentSignal[] = [
   { name: "Statistical Agent",    weight: 0.16, description: "Poisson/NegBin/Beta on split λ from real form." },
@@ -94,6 +95,13 @@ function assemble(
   const scoreGrid  = engine.correctScoreGrid();
   const qualified  = markets.filter((m) => !m.rejected);
   const rejected   = markets.filter((m) => m.rejected);
+  recordDiagnosticObservation("engine.input", {
+    builtCount: markets.length,
+    qualifiedCount: qualified.length,
+    builtIds: markets.map((market) => market.id),
+    qualifiedIds: qualified.map((market) => market.id),
+    rejectedIds: rejected.map((market) => market.id),
+  });
 
   const rankOrder = rankByHit(qualified, qualified.length);
   const confidenceMap: Record<string, number> = {};
@@ -215,6 +223,35 @@ export interface RealEngineInputs {
 // declared provider budgets with additional time for slower responses, while
 // still returning a bounded result.
 const REAL_STATS_LOOKUP_BUDGET_MS = 30_000;
+const DIAGNOSTIC_WORK_GRACE_MS = 5_000;
+
+/**
+ * Let diagnostic provider work settle without allowing a stalled adapter to
+ * hold the probe forever. The ALS scope remains attached to detached work, so
+ * its database/cache guards stay active; the observation makes any pending
+ * work visible in the final report.
+ */
+async function waitForDiagnosticWork(work: Promise<unknown>, label: string): Promise<boolean> {
+  if (!isDiagnosticReadOnly()) return true;
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<false>((resolve) => {
+    timeoutHandle = setTimeout(() => resolve(false), DIAGNOSTIC_WORK_GRACE_MS);
+  });
+  const completed = await Promise.race([
+    work.then(() => true, () => true),
+    timeout,
+  ]);
+  if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+  if (!completed) {
+    recordDiagnosticObservation("diagnostic.background", {
+      label,
+      status: "pending",
+      graceMs: DIAGNOSTIC_WORK_GRACE_MS,
+    });
+  }
+  return completed;
+}
+
 // An ESPN team profile is a multi-step walk: team resolution, schedule lookup,
 // then up to 20 match boxscores in bounded batches. Every HTTP call still keeps
 // the repository's 3s cap; a 3s aggregate race aborted this walk at its first
@@ -296,6 +333,9 @@ async function fetchTeamProfilesWithBudget(
     }, TEAM_PROFILE_LOOKUP_BUDGET_MS);
   });
   await Promise.race([work, deadline]);
+  // Diagnostic work gets a bounded settle grace; normal requests retain the
+  // original budget race behavior.
+  await waitForDiagnosticWork(work, "team-profiles");
   if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
 
   const pendingTeams = (["home", "away"] as const)
@@ -360,7 +400,12 @@ async function fetchCanonicalStatsWithBudget(
   const deadline = new Promise<{ kind: "deferred" }>((resolve) => {
     timeoutHandle = setTimeout(() => resolve({ kind: "deferred" }), REAL_STATS_LOOKUP_BUDGET_MS);
   });
-  const outcome = await Promise.race([work, deadline]);
+  let outcome = await Promise.race([work, deadline]);
+  // Use a completed source walk in a diagnostic run, but never wait forever
+  // for a stalled adapter after the ordinary response budget expires.
+  if (isDiagnosticReadOnly() && await waitForDiagnosticWork(work, "canonical-stats")) {
+    outcome = await work;
+  }
   if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
 
   if (outcome.kind === "deferred") {
@@ -501,7 +546,7 @@ function withholdUnavailablePrediction(
 ): EngineResult {
   const reason = result.deepStats?.provenance?.reason ??
     "No usable source-backed evidence remains; model-only predictions are withheld.";
-  return {
+  const withheld: EngineResult = {
     ...result,
     lambdas: {},
     scoreGrid: undefined,
@@ -519,6 +564,15 @@ function withholdUnavailablePrediction(
     qualifiedMarkets: 0,
     calibrationNotes: [...result.calibrationNotes, reason],
   };
+  recordDiagnosticObservation("engine.withhold", {
+    reason,
+    rawLeaderIds: result.top1.map((market) => market.id),
+    rawTop10Ids: result.top10.map((market) => market.id),
+    servedLeaderIds: withheld.top1.map((market) => market.id),
+    servedTop10Ids: withheld.top10.map((market) => market.id),
+    rankOnlyIds: rankOnlyMarkets.map((market) => market.id),
+  });
+  return withheld;
 }
 
 export async function runEngineFromRealWithProfiles(

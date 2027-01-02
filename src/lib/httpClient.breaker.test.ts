@@ -66,6 +66,24 @@ describe("host circuit breaker", () => {
     expect(open[0].failures).toBeGreaterThanOrEqual(2);
   });
 
+  it("bounds an abort-ignoring fetch and records diagnostic pending work", async () => {
+    const { resilientJsonWithOutcome } = await loadClient();
+    const { diagnosticObservations, runDiagnosticReadOnly } = await import("./diagnosticReadOnly");
+    vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<never>(() => undefined));
+
+    await runDiagnosticReadOnly("live", async () => {
+      await expect(resilientJsonWithOutcome("https://slow.example/a", {
+        retries: 0,
+        timeoutMs: 10,
+        totalTimeoutMs: 50,
+      })).resolves.toEqual({ kind: "transport-error", data: null });
+      expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
+        kind: "diagnostic.background",
+        data: expect.objectContaining({ label: "http-client", status: "pending", reason: "timeout" }),
+      }));
+    });
+  });
+
   it("stops dialling a tripped host and returns null immediately", async () => {
     const { resilientJson } = await loadClient();
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ENOTFOUND"));

@@ -1,5 +1,12 @@
 import { desc, eq } from "drizzle-orm";
+import { isDiagnosticReadOnly, suppressDiagnosticWrite } from "@/lib/diagnosticReadOnly";
 import type { V8SnapshotPayload, V8SnapshotRecord } from "./types";
+
+function refuseDiagnosticSnapshotWrite(operation: string): void {
+  if (!isDiagnosticReadOnly()) return;
+  suppressDiagnosticWrite("database", operation);
+  throw new Error(`Read-only diagnostic refused V8 snapshot ${operation}`);
+}
 
 export interface V8SnapshotStore {
   loadLatest(key: string): Promise<V8SnapshotRecord | null>;
@@ -79,6 +86,7 @@ export class MemoryV8SnapshotStore implements V8SnapshotStore {
   }
 
   async insert(record: Omit<V8SnapshotRecord, "id">): Promise<V8SnapshotRecord> {
+    refuseDiagnosticSnapshotWrite("insert");
     const saved: V8SnapshotRecord = {
       ...record,
       id: `memory-${this.nextId++}`,
@@ -100,6 +108,7 @@ export class MemoryV8SnapshotStore implements V8SnapshotStore {
   }
 
   async withLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    refuseDiagnosticSnapshotWrite("advisory lock");
     const previous = this.locks.get(key) ?? Promise.resolve();
     let release: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -170,6 +179,7 @@ export class PostgresV8SnapshotStore implements V8SnapshotStore {
   }
 
   async insert(record: Omit<V8SnapshotRecord, "id">): Promise<V8SnapshotRecord> {
+    refuseDiagnosticSnapshotWrite("insert");
     const { db, table } = await this.table();
     const payload = clonePayload(record.payload);
     const [row] = await db.insert(table).values({
@@ -195,6 +205,7 @@ export class PostgresV8SnapshotStore implements V8SnapshotStore {
   }
 
   async withLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    refuseDiagnosticSnapshotWrite("advisory lock");
     const { pool } = await import("@/db");
     const client = await pool.connect();
     let locked = false;
@@ -219,6 +230,9 @@ let memoryStore: MemoryV8SnapshotStore | null = null;
 let postgresStore: PostgresV8SnapshotStore | null = null;
 
 export function getV8SnapshotStore(): V8SnapshotStore {
+  if (isDiagnosticReadOnly() && !process.env.DATABASE_URL?.trim()) {
+    throw new Error("Diagnostic V8 snapshot reads require DATABASE_URL; in-memory fallback is prohibited.");
+  }
   if (process.env.DATABASE_URL?.trim()) {
     postgresStore ??= new PostgresV8SnapshotStore();
     return postgresStore;

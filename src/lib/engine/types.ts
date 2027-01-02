@@ -101,6 +101,13 @@ export interface Market {
 }
 
 /**
+ * Result of the A–D unanimity gate. `false` means complete evidence showed
+ * disagreement; `"UNKNOWN"` means at least one A–D Top-1 is missing and the
+ * gate cannot be evaluated. Neither value is a pass.
+ */
+export type UnanimousTop1Gate = boolean | "UNKNOWN";
+
+/**
  * Rank E's per-market Vault assessment. `qualified` means all four original
  * Vault gates passed; provisional shortlist entries remain visibly unqualified.
  */
@@ -108,7 +115,7 @@ export interface RankEVaultStatus {
   qualified: boolean;
   passedGates: number;
   totalGates: number;
-  unanimousTop1: boolean;
+  unanimousTop1: UnanimousTop1Gate;
   lambdaDivergence: boolean;
   valueEdge: boolean;
   favorableMovement: boolean;

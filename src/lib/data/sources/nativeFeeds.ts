@@ -1,6 +1,7 @@
 // Native feed handlers for the public/free context and market sources.
 // These are direct provider calls, not generic operator-sidecar adapters.
 
+import { diagnosticCacheMap, isDiagnosticReadOnly } from "@/lib/diagnosticReadOnly";
 import { fetchLeagueRealOdds, getOddsApiKey } from "@/lib/va/realOddsFetcher";
 import { fetchOddsForEvent, isBzzoiroConfigured, resolveBzzoiroEvent } from "@/lib/va/oddsFetcher";
 import { fetchWithTimeout, type HttpResult } from "../http";
@@ -20,10 +21,10 @@ interface CacheEntry<T> {
   value: T;
 }
 
-const fplCache = new Map<string, CacheEntry<unknown>>();
-const fplPending = new Map<string, Promise<HttpResult>>();
-const weatherCache = new Map<string, CacheEntry<OracleCanonicalSourceResult>>();
-const weatherPending = new Map<string, Promise<OracleCanonicalSourceResult>>();
+const fplCache = diagnosticCacheMap<string, CacheEntry<unknown>>();
+const fplPending = diagnosticCacheMap<string, Promise<HttpResult>>();
+const weatherCache = diagnosticCacheMap<string, CacheEntry<OracleCanonicalSourceResult>>();
+const weatherPending = diagnosticCacheMap<string, Promise<OracleCanonicalSourceResult>>();
 
 function record(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -134,10 +135,10 @@ export async function fetchOpenMeteo(request: OracleCanonicalSourceRequest): Pro
   }
 
   const cacheKey = `${isHistorical ? "archive" : "forecast"}|${latitude.toFixed(4)}|${longitude.toFixed(4)}|${targetDay}`;
-  const cached = weatherCache.get(cacheKey);
+  const cached = isDiagnosticReadOnly() ? undefined : weatherCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached.value;
   if (cached) weatherCache.delete(cacheKey);
-  const pending = weatherPending.get(cacheKey);
+  const pending = isDiagnosticReadOnly() ? undefined : weatherPending.get(cacheKey);
   if (pending) return pending;
 
   const weatherRequest = (async (): Promise<OracleCanonicalSourceResult> => {
@@ -215,11 +216,11 @@ export async function fetchOpenMeteo(request: OracleCanonicalSourceRequest): Pro
 
 async function cachedFplJson(url: string): Promise<HttpResult> {
   const now = Date.now();
-  const cached = fplCache.get(url);
+  const cached = isDiagnosticReadOnly() ? undefined : fplCache.get(url);
   if (cached && cached.expiresAt > now) return { status: "ok", data: cached.value, httpStatus: 200 };
   if (cached) fplCache.delete(url);
 
-  const pending = fplPending.get(url);
+  const pending = isDiagnosticReadOnly() ? undefined : fplPending.get(url);
   if (pending) return pending;
   const request = fetchWithTimeout(url, { timeoutMs: FEED_TIMEOUT_MS });
   fplPending.set(url, request);

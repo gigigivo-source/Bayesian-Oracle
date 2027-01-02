@@ -1,4 +1,5 @@
 import { spawn, type SpawnOptions } from "node:child_process";
+import { isDiagnosticReadOnly, recordDiagnosticObservation } from "../diagnosticReadOnly";
 import {
   CANONICAL_METRIC_KEYS,
   SOURCE_FAILURE_REASONS,
@@ -136,7 +137,15 @@ export function createPythonSubprocessRunner(
   sourceName: PythonScraperToolName,
   options: PythonSubprocessRunnerOptions,
 ): PythonScraperRunner {
-  return (request) => new Promise<MockSourceAdapterResponse>((resolveResponse) => {
+  return (request) => {
+    if (isDiagnosticReadOnly()) {
+      recordDiagnosticObservation("diagnostic.subprocess_blocked", { source: sourceName });
+      return Promise.resolve<MockSourceAdapterResponse>({
+        kind: "failure",
+        reason: "environment-unreachable",
+      });
+    }
+    return new Promise<MockSourceAdapterResponse>((resolveResponse) => {
     const timeoutMs = Math.min(
       Math.max(1, options.timeout_ms ?? DEFAULT_PROCESS_TIMEOUT_MS),
       MAX_SOURCE_TIMEOUT_MS,
@@ -280,7 +289,8 @@ export function createPythonSubprocessRunner(
       // The close handler below reports a structured failure; EPIPE is expected if a script exits early.
     });
     stdinStream.end(input);
-  });
+    });
+  };
 }
 
 export function createPythonScraperAdapter(
@@ -305,6 +315,10 @@ export function createPythonScraperAdapter(
       ? { fallback_on_http_status: options.fallback_on_http_status }
       : {}),
     fetch: async ({ fixture, fields }, { signal }): Promise<MockSourceAdapterResponse> => {
+      if (isDiagnosticReadOnly()) {
+        recordDiagnosticObservation("diagnostic.subprocess_blocked", { source: sourceName });
+        return { kind: "failure", reason: "environment-unreachable" };
+      }
       if (!options.runner) return { kind: "failure", reason: "environment-unreachable" };
       if (signal.aborted) return { kind: "failure", reason: "timeout" };
 

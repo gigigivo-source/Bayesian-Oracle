@@ -11,6 +11,7 @@
 // are parsed only for recognized stat keys/titles; half-period totals are not
 // mistaken for full-match observations.
 
+import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../../diagnosticReadOnly";
 import type { HttpResult } from "../http";
 import type { SourceContext, SourceHandler } from "./context";
 import { reportSourceHttpFailure } from "./httpDiagnostics";
@@ -146,8 +147,8 @@ interface TimedPayload {
   expiresAt: number;
 }
 
-const leagueMatchCache = new Map<string, TimedPayload>();
-const matchStatsCache = new Map<string, TimedPayload>();
+const leagueMatchCache = diagnosticCacheMap<string, TimedPayload>();
+const matchStatsCache = diagnosticCacheMap<string, TimedPayload>();
 
 /** Clear provider subrequest caches between deterministic adapter tests. */
 export function clearPitchApiCachesForTests(): void {
@@ -444,6 +445,7 @@ function mapPitchApiStats(
 }
 
 function readTimedPayload(cache: Map<string, TimedPayload>, key: string): unknown | undefined {
+  if (isDiagnosticReadOnly()) return undefined;
   const entry = cache.get(key);
   if (!entry) return undefined;
   if (Date.now() >= entry.expiresAt) {
@@ -459,6 +461,10 @@ function writeTimedPayload(
   payload: unknown,
   ttlMs: number,
 ): void {
+  if (isDiagnosticReadOnly()) {
+    suppressDiagnosticWrite("cache", "PitchAPI.timedPayload.set");
+    return;
+  }
   cache.set(key, { payload: structuredClone(payload), expiresAt: Date.now() + ttlMs });
   while (cache.size > MAX_PITCHAPI_CACHE_ENTRIES) {
     const oldest = cache.keys().next().value as string | undefined;

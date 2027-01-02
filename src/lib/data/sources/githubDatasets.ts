@@ -9,6 +9,7 @@
 // The normalisers are pure and defensive. The source is season/state-gated so
 // the historical dataset is never queried as if it contained upcoming fixtures.
 
+import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../../diagnosticReadOnly";
 import type { SourceHandler, SourceContext } from "./context";
 import { asNumberLoose, asRecord, asString, namesMatch, roundTo } from "./shared";
 import { parseNonNegativeIntegerScore } from "../../performance/resultState";
@@ -25,9 +26,10 @@ const DATASET_CACHE_LIMIT = 6;
 const MIN_DATASET_SEASON = 2014;
 const MAX_DATASET_SEASON = 2024;
 
-const datasetCache = new Map<string, { body: string; expiresAt: number }>();
+const datasetCache = diagnosticCacheMap<string, { body: string; expiresAt: number }>();
 
 function cachedDataset(url: string): string | null {
+  if (isDiagnosticReadOnly()) return null;
   const entry = datasetCache.get(url);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
@@ -41,6 +43,10 @@ function cachedDataset(url: string): string | null {
 }
 
 function rememberDataset(url: string, body: string): void {
+  if (isDiagnosticReadOnly()) {
+    suppressDiagnosticWrite("cache", "GitHubDatasets.datasetCache.set");
+    return;
+  }
   datasetCache.delete(url);
   while (datasetCache.size >= DATASET_CACHE_LIMIT) {
     const oldest = datasetCache.keys().next().value;

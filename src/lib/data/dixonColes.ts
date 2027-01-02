@@ -1,3 +1,5 @@
+import { diagnosticCacheMap } from "../diagnosticCache";
+
 // ĞIGI GIVØ — Dixon–Coles low-score correction.
 //
 // Independent Poisson assumes the two teams' goal counts are independent, which
@@ -381,7 +383,7 @@ export function estimateRho(matches: HistoricalMatch[], lambdaFor: LambdaProvide
 
 // ─── Per-league cache ─────────────────────────────────────────────────────────
 
-const rhoByLeague = new Map<string, { rho: number; estimate: RhoEstimate; at: number }>();
+const rhoByLeague = diagnosticCacheMap<string, { rho: number; estimate: RhoEstimate; at: number }>();
 const RHO_TTL_MS = 60 * 60_000;
 
 /** Cache an estimate so repeated requests do not re-run the grid search. */
