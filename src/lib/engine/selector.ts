@@ -112,11 +112,16 @@ import {
 } from "./stats";
 import { marketReliability, calibrateAgainstBacktest, type MatchVolatility } from "./calibration";
 import { applySotTotalLineRules, applyTeamSotLineRules } from "./markets";
-import type { Market, RankEVaultStatus, SafestLock, LambdaUncertaintyBand } from "./types";
+import type { Market, RankEVaultStatus, SafestLock, LambdaUncertaintyBand, UnanimousTop1Gate } from "./types";
 import type { LambdaSet } from "./lambdas";
 import { LEAGUE_ANCHORS, getAnchors } from "./statisticalAnchors";
 import { analyseFormationMismatch } from "./players";
 import type { OddsInfo } from "../espn";
+import {
+  currentDiagnosticLabel,
+  recordDiagnosticObservation,
+  withDiagnosticLabel,
+} from "../diagnosticReadOnly";
 import {
   STAT_FIELDS,
   nonNullFieldCount,
@@ -851,9 +856,9 @@ export interface SelectOptions {
    */
   lambdaUncertainty?: LambdaUncertaintyBand;
   /**
-   * Internal: bypass the hard Vault-integrity feed filter. Set only by
-   * rankVault's A–D leader probes so Rank E's unanimity gate keeps its
-   * pre-filter meaning; served-feed callers never set this.
+   * Internal escape hatch for the hard Vault-integrity feed filter. Rank E
+   * leader probes must not use it: unanimity is evaluated against the same
+   * integrity-filtered A–D ranking results, before response-level withholding.
    */
   bypassVaultIntegrityFilter?: boolean;
 }
@@ -2363,8 +2368,9 @@ function top10ByHitRate<T extends { market: Market }>(pool: T[]): T[] {
  * candidate below `vaultFeedMinGates()` (default all 4 gates) BEFORE the
  * Step-6 `top10ByHitRate` ordering, so ordering stays pure probability among
  * integrity-validated picks only. Fail-closed: an emptied pool is handled by
- * the caller via the standard EMPTY_SELECTION payload. Rank E leader probes
- * opt out via `bypassVaultIntegrityFilter` (see SelectOptions).
+ * the caller via the standard EMPTY_SELECTION payload. Rank E must evaluate its
+ * unanimity gate against these same filtered A–D results, not a bypassed probe;
+ * response-level withholding remains a separate boundary.
  */
 function applyVaultIntegrityFeedFilter<T extends { market: Market }>(
   pool: T[],
@@ -2377,7 +2383,7 @@ function applyVaultIntegrityFeedFilter<T extends { market: Market }>(
   if (opts?.bypassVaultIntegrityFilter) return pool;
   const minGates = vaultFeedMinGates();
   if (minGates <= 0) return pool;
-  return pool.filter((s) => {
+  const filtered = pool.filter((s) => {
     const status = vaultIntegrityStatus(s.market, {
       lam,
       stats: opts?.stats ?? null,
@@ -2391,6 +2397,17 @@ function applyVaultIntegrityFeedFilter<T extends { market: Market }>(
     );
     return false;
   });
+  const inputIds = pool.map((s) => s.market.id);
+  const outputIds = filtered.map((s) => s.market.id);
+  recordDiagnosticObservation("selector.integrity", {
+    inputCount: inputIds.length,
+    outputCount: outputIds.length,
+    inputIds,
+    outputIds,
+    filteredIds: inputIds.filter((id) => !outputIds.includes(id)),
+    minGates,
+  });
+  return filtered;
 }
 
 // ─── Match-level confidence gate ──────────────────────────────────────────────
@@ -2819,9 +2836,21 @@ export function selectTopPicks(
 
   const rankingMode = resolveRankingMode(opts);
   console.log(rankingModeLogLine(rankingMode));
+  recordDiagnosticObservation("selector.input", {
+    rankingMode,
+    inputCount: markets.length,
+    inputIds: markets.map((market) => market.id),
+  });
   if (rankingMode === 'E') {
     // Rank E keeps the Vault card contract — no SAFEST LOCK attachment.
-    return rankVault(markets, lam, homeName, awayName, confidenceMap, opts);
+    const result = rankVault(markets, lam, homeName, awayName, confidenceMap, opts);
+    recordDiagnosticObservation("selector.result", {
+      rankingMode,
+      leaderIds: result.top1.map((market) => market.id),
+      top10Ids: result.top10.map((market) => market.id),
+      gaps: result.gaps ?? [],
+    });
+    return result;
   }
 
   const result = rankingMode === 'A'
@@ -2831,6 +2860,12 @@ export function selectTopPicks(
       : rankingMode === 'D'
         ? rankConsensus(markets, lam, homeName, awayName, confidenceMap, opts)
         : rankNew(markets, lam, homeName, awayName, confidenceMap, opts);
+  recordDiagnosticObservation("selector.result", {
+    rankingMode,
+    leaderIds: result.top1.map((market) => market.id),
+    top10Ids: result.top10.map((market) => market.id),
+    gaps: result.gaps ?? [],
+  });
 
   // SAFEST LOCK (contract Option A): the ranked list above stays pure
   // hit-rate — the lock is a SEPARATE robust pick computed from the full
@@ -3843,8 +3878,8 @@ export interface VaultIntegrityContext {
   homeName: string;
   awayName: string;
   context?: RankingContext | null;
-  /** Rank E only: whether this market is the unanimous A–D final Top 1. */
-  unanimousTop1?: boolean;
+  /** Rank E only: the A–D unanimity result, including unavailable evidence. */
+  unanimousTop1?: UnanimousTop1Gate;
 }
 
 export interface VaultIntegrityStatus {
@@ -3857,7 +3892,7 @@ export interface VaultIntegrityStatus {
   hasMatchedQuote: boolean;
   valueEdge: boolean;
   favorableMovement: boolean;
-  unanimousTop1: boolean;
+  unanimousTop1: UnanimousTop1Gate;
   impliedProbability: number | null;
   modelEdge: number | null;
 }
@@ -3922,9 +3957,34 @@ export function vaultIntegrityStatus(market: Market, ctx: VaultIntegrityContext)
     hasMatchedQuote,
     valueEdge,
     favorableMovement,
-    unanimousTop1: ctx.unanimousTop1 ?? false,
+    // The feed filter uses only the four fields above for eligibility. The
+    // unanimity field is informational here; Rank E supplies its own tri-state
+    // result and never treats an omitted/missing leader as a pass.
+    unanimousTop1: ctx.unanimousTop1 ?? "UNKNOWN",
     impliedProbability,
     modelEdge,
+  };
+}
+
+/**
+ * Resolve A–D Top-1 agreement without vacuous truth on missing evidence.
+ * Exactly four nonempty leader IDs are required; incomplete evidence is UNKNOWN.
+ */
+export function resolveUnanimousTop1(
+  leaderIds: readonly (string | null | undefined)[],
+): { gate: UnanimousTop1Gate; unanimousId?: string } {
+  if (
+    leaderIds.length !== ALL_RANKING_MODES.length ||
+    leaderIds.some((id) => typeof id !== "string" || id.length === 0)
+  ) {
+    return { gate: "UNKNOWN" };
+  }
+
+  const unanimousId = leaderIds[0]!;
+  const unanimous = leaderIds.every((id) => id === unanimousId);
+  return {
+    gate: unanimous ? true : false,
+    unanimousId: unanimous ? unanimousId : undefined,
   };
 }
 
@@ -3950,14 +4010,24 @@ export function rankVault(
   // Run the established modes independently on clones. Their final Top-1
   // agreement remains one of Vault's original qualification gates, but it is
   // not used as the candidate-pool boundary: doing so caps Rank E at one pick.
-  // Leader probes bypass the hard Vault-integrity feed filter: Gate 1
-  // (unanimous A–D Top 1) must keep its pre-filter meaning, exactly as
-  // before the feed filter existed. Served-feed callers never bypass.
-  const probeOpts: SelectOptions = { ...opts, bypassVaultIntegrityFilter: true };
-  const resultA = rankClassic(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts);
-  const resultB = rankNew(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts);
-  const resultC = rankHybrid(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts);
-  const resultD = rankConsensus(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts);
+  // Gate 1 must use the same integrity-filtered A–D ranking results as the
+  // A–D selectors. In particular, do not bypass the integrity filter here: a
+  // probe that agrees on a suppressed market is not evidence of an A–D Top 1.
+  // Response-level withholding is a separate boundary, not unanimity evidence.
+  const probeOpts: SelectOptions = { ...opts, bypassVaultIntegrityFilter: false };
+  const probeLabel = currentDiagnosticLabel() ?? "rankVault";
+  recordDiagnosticObservation("vault.input", {
+    inputCount: markets.length,
+    inputIds: markets.map((market) => market.id),
+  });
+  const resultA = withDiagnosticLabel(`${probeLabel}.A`, () =>
+    rankClassic(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts));
+  const resultB = withDiagnosticLabel(`${probeLabel}.B`, () =>
+    rankNew(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts));
+  const resultC = withDiagnosticLabel(`${probeLabel}.C`, () =>
+    rankHybrid(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts));
+  const resultD = withDiagnosticLabel(`${probeLabel}.D`, () =>
+    rankConsensus(cloneMarketsForRanking(markets), lam, homeName, awayName, confidenceMap, probeOpts));
   const upstreamGaps = [...new Set([
     ...(resultA.gaps ?? []),
     ...(resultB.gaps ?? []),
@@ -3971,10 +4041,19 @@ export function rankVault(
     { mode: "C", market: resultC.top1[0] },
     { mode: "D", market: resultD.top1[0] },
   ] as const;
-  const unanimousId = leaders[0].market?.id;
-  const hasUnanimousTop1 = Boolean(
-    unanimousId && leaders.every(({ market }) => market?.id === unanimousId),
-  );
+  const leaderIds = leaders.map(({ market }) => market?.id);
+  recordDiagnosticObservation("vault.leaders", {
+    leaderIds,
+    leaderIdTypes: leaderIds.map((id) => id === undefined ? "undefined" : id === null ? "null" : typeof id),
+    leaders: leaders.map(({ mode, market }) => ({
+      mode,
+      id: market?.id,
+      idType: market?.id === undefined ? "undefined" : typeof market?.id,
+      name: market?.name,
+      selection: market?.selection,
+    })),
+  });
+  const { gate: unanimousTop1Gate, unanimousId } = resolveUnanimousTop1(leaderIds);
 
   const context = opts?.context ?? null;
   const eligibleMarkets = markets.filter((candidate) =>
@@ -3996,22 +4075,38 @@ export function rankVault(
   }
 
   const assessed: VaultCandidateAssessment[] = eligibleMarkets.map((candidate) => {
+    // A missing leader makes the global gate UNKNOWN for every candidate;
+    // otherwise only the actual common leader can pass this candidate gate.
+    const candidateUnanimousTop1: UnanimousTop1Gate = unanimousTop1Gate === "UNKNOWN"
+      ? "UNKNOWN"
+      : unanimousTop1Gate === true && candidate.id === unanimousId;
+
     // Shared pure predicate (same evaluation the A–D feed filter uses).
     // Rank E's status keeps its original four-gate counting verbatim:
     // Gate 1 unanimity, Gate 2 λ divergence, Gate 3 quote+edge combined,
-    // Gate 4 movement.
+    // Gate 4 movement. UNKNOWN is not a boolean pass.
     const integrity = vaultIntegrityStatus(candidate, {
       lam,
       stats: opts?.stats ?? null,
       homeName,
       awayName,
       context,
-      unanimousTop1: hasUnanimousTop1 && candidate.id === unanimousId,
+      unanimousTop1: candidateUnanimousTop1,
     });
     const validModelRate = Number.isFinite(candidate.hitRate) && candidate.hitRate >= 0 && candidate.hitRate <= 1;
+    const gatePasses = [
+      candidateUnanimousTop1 === true,
+      integrity.lambdaDivergence,
+      integrity.valueEdge,
+      integrity.favorableMovement,
+    ];
 
     const failedGates: string[] = [];
-    if (!integrity.unanimousTop1) failedGates.push("not unanimous Rank A–D final Top 1");
+    if (candidateUnanimousTop1 === "UNKNOWN") {
+      failedGates.push("Rank A–D Top-1 evidence unavailable; unanimity not evaluated (UNKNOWN)");
+    } else if (!candidateUnanimousTop1) {
+      failedGates.push("not unanimous Rank A–D final Top 1");
+    }
     if (!integrity.lambdaDivergence) {
       failedGates.push(
         `goal λ divergence not met (requires max > ${VAULT_DOMINANT_LAMBDA_MIN} and min < ${VAULT_OPPOSING_LAMBDA_MAX})`,
@@ -4029,8 +4124,8 @@ export function rankVault(
     }
 
     const status: RankEVaultStatus = {
-      qualified: failedGates.length === 0,
-      passedGates: 4 - failedGates.length,
+      qualified: gatePasses.every(Boolean),
+      passedGates: gatePasses.filter(Boolean).length,
       totalGates: 4,
       unanimousTop1: integrity.unanimousTop1,
       lambdaDivergence: integrity.lambdaDivergence,
@@ -4078,7 +4173,7 @@ export function rankVault(
     delete pick.compositeScore; // E is a protocol shortlist, not a weighted composite.
     pick.rankEStatus = status;
     pick.factors = {
-      "Unanimous Rank A-D Top 1": status.unanimousTop1 ? 1 : 0,
+      "Unanimous Rank A-D Top 1": status.unanimousTop1 === true ? 1 : 0,
       "Extreme λ divergence": status.lambdaDivergence ? 1 : 0,
       "Model edge ≥20 percentage points": status.valueEdge ? 1 : 0,
       "Odds not drifting against selection": status.favorableMovement ? 1 : 0,

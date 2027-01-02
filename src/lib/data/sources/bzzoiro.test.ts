@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HttpRequestOptions } from "../http";
 import { bzzoiroSource, resetBzzoiroSourceStateForTests } from "./bzzoiro";
 import type { MatchStatsQuery } from "../types";
+import { diagnosticSuppressedWrites, runDiagnosticReadOnly } from "../../diagnosticReadOnly";
 
 const MATCH: MatchStatsQuery = {
   leagueSlug: "eng.1",
@@ -122,6 +123,43 @@ describe("Bzzoiro canonical xG handler", () => {
 
     await expect(bzzoiroSource.fetch(MATCH, ctx)).resolves.toBeNull();
     expect(ctx.http).toHaveBeenCalledTimes(2);
+  });
+
+  it("bypasses cached provider responses without changing the cache during diagnostics", async () => {
+    const initial = context();
+    await expect(bzzoiroSource.fetch(MATCH, initial)).resolves.toEqual({
+      home: { xg: 1.25, xga: 0.75 },
+      away: { xg: 0.75, xga: 1.25 },
+    });
+
+    const fresh = context({
+      stats: {
+        home: { xg: { actual: 2.5 } },
+        away: { xg: { actual: 1.5 } },
+      },
+    });
+    await runDiagnosticReadOnly("live", async () => {
+      await expect(bzzoiroSource.fetch(MATCH, fresh)).resolves.toEqual({
+        home: { xg: 2.5, xga: 1.5 },
+        away: { xg: 1.5, xga: 2.5 },
+      });
+      expect(fresh.http).toHaveBeenCalledTimes(2);
+      expect(diagnosticSuppressedWrites().map((write) => write.operation)).toEqual(
+        expect.arrayContaining(["Bzzoiro.eventCache.set", "Bzzoiro.xgCache.set"]),
+      );
+    });
+
+    const cached = context({
+      stats: {
+        home: { xg: { actual: 9 } },
+        away: { xg: { actual: 9 } },
+      },
+    });
+    await expect(bzzoiroSource.fetch(MATCH, cached)).resolves.toEqual({
+      home: { xg: 1.25, xga: 0.75 },
+      away: { xg: 0.75, xga: 1.25 },
+    });
+    expect(cached.http).not.toHaveBeenCalled();
   });
 
   it("builds pre-match rolling xG only from dated events before kickoff", async () => {

@@ -1,3 +1,5 @@
+import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../diagnosticReadOnly";
+
 // Value Accumulator — Odds fetcher (independent, no accumulator reuse)
 //
 // Provider: Bzzoiro Sports Data (BSD) — football API v2.
@@ -128,7 +130,8 @@ async function bzGet<T>(path: string): Promise<T | null> {
   if (!key) {
     if (!warnedNoKey) {
       console.log("[VA][Bzzoiro] BZOOIRO_KEY not set — skipping Bzzoiro calls");
-      warnedNoKey = true;
+      if (isDiagnosticReadOnly()) suppressDiagnosticWrite("cache", "warnedNoKey");
+      else warnedNoKey = true;
     }
     return null;
   }
@@ -169,11 +172,12 @@ interface CacheEntry<T> {
 }
 
 /** Fixtures for one `date_from|date_to` window, cached in memory (scan duration / TTL). */
-const eventsByRange = new Map<string, CacheEntry<BzEventRow[]>>();
+const eventsByRange = diagnosticCacheMap<string, CacheEntry<BzEventRow[]>>();
 /** Resolved Bzzoiro event per match (date|home|away), cached in memory. */
-const resolutionByMatch = new Map<string, CacheEntry<BzzoiroResolution>>();
+const resolutionByMatch = diagnosticCacheMap<string, CacheEntry<BzzoiroResolution>>();
 
 function cached<T>(store: Map<string, CacheEntry<T>>, key: string): T | undefined {
+  if (isDiagnosticReadOnly()) return undefined;
   const hit = store.get(key);
   if (!hit) return undefined;
   if (Date.now() - hit.at > CACHE_TTL_MS) {
@@ -184,6 +188,10 @@ function cached<T>(store: Map<string, CacheEntry<T>>, key: string): T | undefine
 }
 
 function store<T>(storeMap: Map<string, CacheEntry<T>>, key: string, value: T): void {
+  if (isDiagnosticReadOnly()) {
+    suppressDiagnosticWrite("cache", "BzzoiroOdds.cache.set");
+    return;
+  }
   storeMap.set(key, { value, at: Date.now() });
 }
 

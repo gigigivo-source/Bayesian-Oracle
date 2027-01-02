@@ -1,4 +1,5 @@
 import { after } from "next/server";
+import { isDiagnosticReadOnly, suppressDiagnosticWrite } from "@/lib/diagnosticReadOnly";
 
 /**
  * Settle-on-arrival shared core (P0).
@@ -77,6 +78,10 @@ async function runEnsureSettled(eventId: string): Promise<EnsureSettledResult> {
 }
 
 export async function ensureSettled(eventId: string): Promise<EnsureSettledResult> {
+  if (isDiagnosticReadOnly()) {
+    suppressDiagnosticWrite("settlement", `ensureSettled(${eventId})`);
+    return { refreshed: 0, stamped: 0, voided: 0, failed: 0 };
+  }
   if (!eventId) return { refreshed: 0, stamped: 0, voided: 0, failed: 0 };
   const inflight = ensureInflight();
   const existing = inflight.get(eventId);
@@ -100,6 +105,10 @@ export async function ensureSettled(eventId: string): Promise<EnsureSettledResul
  * best-effort, with the cron sweep and the dashboard backstop as guarantees.
  */
 export function scheduleEnsureSettled(eventIds: string | readonly string[]): void {
+  if (isDiagnosticReadOnly()) {
+    suppressDiagnosticWrite("settlement", "scheduleEnsureSettled");
+    return;
+  }
   const keys = [...new Set(typeof eventIds === "string" ? [eventIds] : eventIds)]
     .filter((id) => typeof id === "string" && id.length > 0);
   if (keys.length === 0) return;

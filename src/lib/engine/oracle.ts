@@ -3,6 +3,7 @@
 // positions / injuries / odds movement) feeding the shared selector, whose
 // factor weights redistribute dynamically around unavailable data — real data
 // only, never simulated values.
+import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../diagnosticReadOnly";
 import type { FixtureLite } from "@/lib/espn";
 import type { EngineResult, Market, DeepStatsVector, MarketExplanation } from "./types";
 import type { LambdaSet } from "./lambdas";
@@ -451,7 +452,7 @@ async function fetchSourceJson(
 
 // ─── 429 cooldowns + 2-hour response cache (in-memory, per server instance) ──
 
-const sourceCooldowns = new Map<SourceId, number>();
+const sourceCooldowns = diagnosticCacheMap<SourceId, number>();
 
 function isCoolingDown(source: SourceId, now = Date.now()): boolean {
   const until = sourceCooldowns.get(source);
@@ -466,7 +467,7 @@ interface CacheEntry {
   at:      number;                    // fetch time
   outcome: EnrichmentOutcome;         // successful merged payload only
 }
-const enrichmentCache = new Map<string, CacheEntry>();
+const enrichmentCache = diagnosticCacheMap<string, CacheEntry>();
 
 // ─── Defensive parsing helpers (no `any`: unknown + narrowing) ───────────────
 
@@ -1218,7 +1219,7 @@ const SOURCE_FETCHERS: Partial<Record<SourceId, SourceFetcher>> = {
   ApiFootball:          fetchApiFootball,
 };
 
-const notIntegratedLogged = new Set<SourceId>();
+const notIntegratedLogged = diagnosticCacheMap<SourceId, true>();
 
 // ─── Orchestration: priority walk + merge + cache + logging ──────────────────
 
@@ -1311,9 +1312,11 @@ export async function fetchExternalMatchData(
     }
     const notIntegrated = NOT_INTEGRATED[source];
     if (notIntegrated || !SOURCE_FETCHERS[source]) {
-      if (!notIntegratedLogged.has(source)) {
+      if (isDiagnosticReadOnly()) {
+        suppressDiagnosticWrite("cache", `notIntegratedLogged.add(${source})`);
+      } else if (!notIntegratedLogged.has(source)) {
         console.log(`[oracle] source '${source}' skipped: ${notIntegrated ?? "no fetcher registered"}`);
-        notIntegratedLogged.add(source);
+        notIntegratedLogged.set(source, true);
       }
       attempts.push({ source, status: "skipped", ms: 0, detail: notIntegrated ?? "no fetcher registered" });
       continue;

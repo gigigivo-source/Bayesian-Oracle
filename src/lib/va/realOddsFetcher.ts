@@ -40,6 +40,7 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { leagueOddsCache } from "@/db/schema";
 import { resilientJsonWithOutcome } from "@/lib/httpClient";
+import { isDiagnosticReadOnly, suppressDiagnosticWrite } from "@/lib/diagnosticReadOnly";
 
 export interface RealBookOdds {
   fixtureHome: string; // normalised home team name
@@ -307,7 +308,7 @@ async function oddsGet(
   try {
     const outcome = await resilientJsonWithOutcome<unknown>(url, {
       forceRefresh: true,
-      bypassSingleFlight: options.bypassSingleFlight,
+      bypassSingleFlight: isDiagnosticReadOnly() || options.bypassSingleFlight,
       onRequest: options.onRequest,
       cacheTtlMs: 0,
       retries: 0,
@@ -510,7 +511,8 @@ export async function fetchLeagueRealOdds(
     reportProviderFailure(options, { kind: "configuration", status: 0 });
     if (!warnedNoKey) {
       console.log("[VA][odds-api] THE_ODDS_API_KEY / ODDS_API_KEY not set — returning no rows; causal callers fail closed");
-      warnedNoKey = true;
+      if (isDiagnosticReadOnly()) suppressDiagnosticWrite("cache", "warnedNoKey");
+      else warnedNoKey = true;
     }
     return [];
   }
@@ -523,8 +525,8 @@ export async function fetchLeagueRealOdds(
   }
 
   const ttlMs = ttlForLeague(earliestKickoff ?? null);
-
-  const usePersistentCache = options.usePersistentCache !== false;
+  const readOnly = isDiagnosticReadOnly();
+  const usePersistentCache = !readOnly && options.usePersistentCache !== false;
   if (forceRefresh || !usePersistentCache) {
     console.log(
       `[VA][odds-api] ${forceRefresh ? `FORCE REFRESH ${leagueSlug}: freshOdds=true` : `DB cache disabled for ${leagueSlug}`} — cache read skipped` +

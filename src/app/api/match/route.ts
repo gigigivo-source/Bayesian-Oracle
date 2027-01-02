@@ -26,7 +26,16 @@ import { captureError, withMonitoring } from "@/lib/monitoring";
 import { simulateMatch } from "@/lib/data/monteCarlo";
 import { getRhoForLeague } from "@/lib/data/dixonColes";
 import type { DeepStatsVector, PickOutcome } from "@/lib/engine/types";
-import { MATCH_STAT_FIELDS, type StatKey } from "@/lib/data/types";
+import { MATCH_STAT_FIELDS, nonNullFieldCount, type StatKey } from "@/lib/data/types";
+import {
+  currentDiagnosticMode,
+  diagnosticDatabaseClient,
+  diagnosticModeFromRequest,
+  isDiagnosticReadOnly,
+  recordDiagnosticObservation,
+  suppressDiagnosticWrite,
+  withDiagnosticLabel,
+} from "@/lib/diagnosticReadOnly";
 
 export const dynamic = "force-dynamic";
 // The canonical source walk may include 10s pre-match history adapters and
@@ -48,15 +57,38 @@ async function fetchEspnJsonWithTimeout<T>(
   init: RequestInit & { next?: { revalidate?: number } },
 ): Promise<T | null> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ESPN_DIRECT_REQUEST_TIMEOUT_MS);
+  const operation = (async (): Promise<T | null> => {
+    try {
+      const response = await fetch(url, {
+        ...init,
+        ...(isDiagnosticReadOnly() ? { cache: "no-store" as const, next: undefined } : {}),
+        signal: controller.signal,
+      });
+      if (!response.ok) return null;
+      return await response.json() as T;
+    } catch {
+      return null;
+    }
+  })();
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((resolve) => {
+    timeoutHandle = setTimeout(() => {
+      controller.abort();
+      if (isDiagnosticReadOnly()) {
+        recordDiagnosticObservation("diagnostic.background", {
+          label: "espn-route",
+          status: "pending",
+          reason: "timeout",
+          timeoutMs: ESPN_DIRECT_REQUEST_TIMEOUT_MS,
+        });
+      }
+      resolve(null);
+    }, ESPN_DIRECT_REQUEST_TIMEOUT_MS);
+  });
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
-    if (!response.ok) return null;
-    return await response.json() as T;
-  } catch {
-    return null;
+    return await (isDiagnosticReadOnly() ? Promise.race([operation, deadline]) : operation);
   } finally {
-    clearTimeout(timeout);
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
   }
 }
 
@@ -226,12 +258,24 @@ function runEngineForMode(
 
 function withholdModelOnlyPicks(prediction: EngineResult, rankingMode: RankingMode): EngineResult {
   const provenance = prediction.deepStats?.provenance;
+  const rawLeaderIds = prediction.top1.map((market) => market.id);
+  const rawTop10Ids = prediction.top10.map((market) => market.id);
   // Advanced-source evidence is the only gate for betting-qualified Top Picks.
   // A pending lookup may coexist with qualified evidence; keep those picks, but
   // leave overall status pending. Partial/model-only results stay in the
   // informational rank-only surface. Rank E's up-to-three Vault candidates
   // remain visible there, with per-gate qualification status, never as bets.
-  if (provenance?.hasUsableEvidence && provenance.advancedEvidence.qualified) return prediction;
+  if (provenance?.hasUsableEvidence && provenance.advancedEvidence.qualified) {
+    recordDiagnosticObservation("route.withhold", {
+      rankingMode,
+      withheld: false,
+      rawLeaderIds,
+      rawTop10Ids,
+      servedLeaderIds: rawLeaderIds,
+      servedTop10Ids: rawTop10Ids,
+    });
+    return prediction;
+  }
 
   const reason = provenance?.reason ??
     "No usable source-backed inputs were available; model-only picks are withheld.";
@@ -247,7 +291,7 @@ function withholdModelOnlyPicks(prediction: EngineResult, rankingMode: RankingMo
               .sort((a, b) => b.hitRate - a.hitRate || a.name.localeCompare(b.name))
               .slice(0, 10)
       : [];
-  return {
+  const withheld: EngineResult = {
     ...prediction,
     lambdas: provenance?.status === "pending" || !provenance?.hasUsableEvidence ? {} : prediction.lambdas,
     scoreGrid: undefined,
@@ -265,6 +309,17 @@ function withholdModelOnlyPicks(prediction: EngineResult, rankingMode: RankingMo
     qualifiedMarkets: 0,
     calibrationNotes: [...prediction.calibrationNotes, reason],
   };
+  recordDiagnosticObservation("route.withhold", {
+    rankingMode,
+    withheld: true,
+    reason,
+    rawLeaderIds,
+    rawTop10Ids,
+    servedLeaderIds: withheld.top1.map((market) => market.id),
+    servedTop10Ids: withheld.top10.map((market) => market.id),
+    rankOnlyIds: rankOnlyMarkets.map((market) => market.id),
+  });
+  return withheld;
 }
 
 /**
@@ -295,11 +350,25 @@ async function persistAndEvaluate(
   // inputs. Only a pre-kickoff request can create the immutable report row.
   let boxscore: Record<string, number> | null = null;
   let forecastSnapshotId: number | null = null;
-  if (
-    fixture.state === "post" &&
+  const hasFinishedScore = fixture.state === "post" &&
     parseNonNegativeIntegerScore(fixture.home.score) !== null &&
-    parseNonNegativeIntegerScore(fixture.away.score) !== null
-  ) {
+    parseNonNegativeIntegerScore(fixture.away.score) !== null;
+  if (isDiagnosticReadOnly()) {
+    const mayCapture = allowPreMatchCapture && canCapturePreMatchForecast(fixture.state, fixture.date);
+    if (mayCapture) {
+      suppressDiagnosticWrite("database", "rankingForecastSnapshots.insert");
+      suppressDiagnosticWrite("database", "performanceLog.insert/update");
+    }
+    if (mayCapture && valueBets.length > 0) {
+      suppressDiagnosticWrite("database", "valueBetLog.insert");
+    }
+    suppressDiagnosticWrite("database", "predictions.insert");
+    if (hasFinishedScore) {
+      suppressDiagnosticWrite("settlement", `evaluateFinishedMatch(${fixture.id})`);
+    }
+    return { boxscore, forecastSnapshotId };
+  }
+  if (hasFinishedScore) {
     boxscore = await fetchBoxscore(fixture.leagueSlug, fixture.id);
     evaluateFinishedMatch(fixture, prediction, boxscore);
   }
@@ -1141,12 +1210,34 @@ async function serveFrozenMatch(
   }
 
   if (sources.size === 0) {
+    if (isDiagnosticReadOnly()) {
+      recordDiagnosticObservation("frozen.missing", { modes });
+    }
     return matchJsonResponse({
       error: "No pre-match forecast was saved before this match started. Finished matches only display forecasts frozen before kickoff — live re-calculation is disabled to prevent hindsight results.",
     }, 404);
   }
 
   const available = modes.filter((mode) => sources!.has(mode));
+  if (isDiagnosticReadOnly()) {
+    for (const mode of modes) {
+      const source = sources.get(mode);
+      if (!source) {
+        recordDiagnosticObservation("frozen.missing", { mode });
+        continue;
+      }
+      recordDiagnosticObservation("frozen.source", {
+        mode,
+        source: source.source,
+        snapshotId: source.snapshotId,
+        frozenCapturedAt: source.capturedAt.toISOString(),
+        storedLeaderIds: source.prediction.top1.map((market) => market.id),
+        storedTop10Ids: source.prediction.top10.map((market) => market.id),
+        storedMarketIds: source.prediction.markets.map((market) => market.id),
+        storedMarketCount: source.prediction.markets.length,
+      });
+    }
+  }
 
   // Settled grades for the frozen picks — attached to the RESPONSE only
   // (see loadSettledPickOutcomes); the snapshot rows stay untouched.
@@ -1211,6 +1302,15 @@ async function serveFrozenMatch(
             fixture.away.name,
           ),
         };
+    if (isDiagnosticReadOnly()) {
+      recordDiagnosticObservation("frozen.served", {
+        mode,
+        servedLeaderIds: frozenPrediction.top1.map((market) => market.id),
+        servedTop10Ids: frozenPrediction.top10.map((market) => market.id),
+        frozenCapturedAt: source.capturedAt.toISOString(),
+        snapshotId: source.snapshotId,
+      });
+    }
     rankings[mode] = {
       prediction: enrichPredictionWithMonteCarlo(frozenPrediction, fixture, top10Criteria),
       boxscore: null,
@@ -1257,6 +1357,16 @@ async function serveFrozenMatch(
 }
 
 async function handlePost(req: Request): Promise<Response> {
+  const diagnosticMode = diagnosticModeFromRequest(req);
+  if (diagnosticMode === "invalid") {
+    return matchJsonResponse({ error: "Unknown diagnostic mode; expected frozen or live." }, 400);
+  }
+  if (diagnosticMode && (currentDiagnosticMode() !== diagnosticMode || !diagnosticDatabaseClient())) {
+    return matchJsonResponse({
+      error: "Diagnostic mode requires the read-only probe's BEGIN READ ONLY transaction.",
+    }, 400);
+  }
+
   // Ranking mode: ?ranking=A|B|C|D|E|all. Rank E is the Vault shortlist;
   // "all" returns the four base modes and E in one response.
   const rankingRequest = parseRankingMode(req);
@@ -1294,13 +1404,19 @@ async function handlePost(req: Request): Promise<Response> {
     return matchJsonResponse({ error: "Unknown league." }, 400);
   }
 
+  // A frozen diagnostic is a stored-row read only, even for an upcoming or
+  // client-supplied fixture. It must never fall through to live recomputation.
+  if (diagnosticMode === "frozen") {
+    return serveFrozenMatch(fixture, rankingRequest);
+  }
+
   // ── Immutable pre-match snapshot rule (status check first) ─────────────────
   // Finished matches (ESPN `post`, or a stale `pre` fixture whose kickoff has
   // already passed) are strictly read-only: serve the forecast saved before
   // kickoff and never re-run the engine or fetch fresh data. In-play matches
   // use the hybrid policy — frozen when a pre-match record exists, otherwise
   // the live engine continues as before for first-time viewers.
-  if (isFinishedOrPastKickoff(fixture.state, fixture.date)) {
+  if (diagnosticMode !== "live" && isFinishedOrPastKickoff(fixture.state, fixture.date)) {
     // Settle-on-arrival: a finished-match view is the app's natural
     // post-match data moment. Schedule an idempotent settle of this match's
     // pending performance rows after the response is sent — the stored
@@ -1309,7 +1425,7 @@ async function handlePost(req: Request): Promise<Response> {
     scheduleEnsureSettled(fixture.id);
     return serveFrozenMatch(fixture, rankingRequest);
   }
-  if (fixture.state === "in") {
+  if (diagnosticMode !== "live" && fixture.state === "in") {
     try {
       const frozen = await loadFrozenMatchSources(fixture.id, fixture.date, modesForRequest(rankingRequest));
       if (frozen.size > 0) {
@@ -1326,7 +1442,7 @@ async function handlePost(req: Request): Promise<Response> {
   // performance provenance. A pre-match snapshot is eligible only when ESPN's
   // own global/league scoreboard confirms the same event is still upcoming.
   let allowPreMatchCapture = false;
-  if (canCapturePreMatchForecast(fixture.state, fixture.date)) {
+  if (diagnosticMode !== "live" && canCapturePreMatchForecast(fixture.state, fixture.date)) {
     const day = fixture.date.slice(0, 10).replace(/-/g, "");
     const scheduled = await fetchScoreboard(espnLeagueSlug, day);
     const scheduledFixture = scheduled.find((candidate) => candidate.id === fixture.id);
@@ -1361,10 +1477,33 @@ async function handlePost(req: Request): Promise<Response> {
   const engineInputs = await loadRealEngineInputs(fixture, undefined, {
     forceRefresh: forceSourceRefresh,
   });
+  if (isDiagnosticReadOnly()) {
+    const profileHome = engineInputs.profiles?.home;
+    const profileAway = engineInputs.profiles?.away;
+    const statsNonNullFieldCount = engineInputs.stats ? nonNullFieldCount(engineInputs.stats) : 0;
+    recordDiagnosticObservation("source.inputs", {
+      statsPresent: engineInputs.stats !== null && engineInputs.stats !== undefined,
+      statsNonNullFieldCount,
+      statsHasObservations: statsNonNullFieldCount > 0,
+      statsContributedSources: engineInputs.statsLookup.sourcesContributed,
+      statsLookup: engineInputs.statsLookup,
+      teamProfileLookup: engineInputs.teamProfileLookup,
+      profilesPresent: {
+        home: profileHome !== null && profileHome !== undefined,
+        away: profileAway !== null && profileAway !== undefined,
+      },
+      sourceReturnedNothing: (engineInputs.stats === null || engineInputs.stats === undefined || statsNonNullFieldCount === 0) &&
+        (profileHome === null || profileHome === undefined) &&
+        (profileAway === null || profileAway === undefined),
+    });
+  }
   const predictions = new Map<RankingMode, EngineResult>();
   for (const mode of modes) {
-    const prediction = await runEngineForMode(fixture, summary, liveStats, mode, engineInputs);
-    predictions.set(mode, withoutUnsupportedDoubleChance(withholdModelOnlyPicks(prediction, mode)));
+    const prediction = await withDiagnosticLabel(mode, async () => {
+      const raw = await runEngineForMode(fixture, summary, liveStats, mode, engineInputs);
+      return withoutUnsupportedDoubleChance(withholdModelOnlyPicks(raw, mode));
+    });
+    predictions.set(mode, prediction);
   }
 
   // The Deep Statistics dashboard renders `prediction.deepStats` directly.

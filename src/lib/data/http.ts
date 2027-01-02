@@ -1,3 +1,5 @@
+import { isDiagnosticReadOnly, recordDiagnosticObservation } from "../diagnosticReadOnly";
+
 // ĞIGI GIVØ — Fail-soft HTTP layer for the stats data sources.
 //
 // Every external call made by the stats aggregator goes through here. The
@@ -64,11 +66,26 @@ export async function fetchWithTimeout(
   let callerAborted = false;
   let responseHttpStatus: number | null = null;
   let rejectDeadline: (reason?: unknown) => void = () => undefined;
+  let diagnosticPendingRecorded = false;
+  const recordDiagnosticPending = (reason: "caller-abort" | "timeout"): void => {
+    // A fetch implementation can ignore AbortSignal and leave its operation
+    // pending after this function returns. Make that detached work visible to
+    // the diagnostic report instead of incorrectly reporting zero pending work.
+    if (!isDiagnosticReadOnly() || diagnosticPendingRecorded) return;
+    diagnosticPendingRecorded = true;
+    recordDiagnosticObservation("diagnostic.background", {
+      label: "http",
+      status: "pending",
+      reason,
+      timeoutMs,
+    });
+  };
   const deadline = new Promise<never>((_resolve, reject) => {
     rejectDeadline = reject;
   });
   const abortFromCaller = () => {
     callerAborted = true;
+    recordDiagnosticPending("caller-abort");
     controller.abort(opts.signal?.reason);
     rejectDeadline(new Error("Request cancelled by caller"));
   };
@@ -123,6 +140,7 @@ export async function fetchWithTimeout(
 
   const timer = setTimeout(() => {
     timedOut = true;
+    recordDiagnosticPending("timeout");
     controller.abort();
     rejectDeadline(new Error(`Request exceeded ${timeoutMs}ms`));
   }, timeoutMs);

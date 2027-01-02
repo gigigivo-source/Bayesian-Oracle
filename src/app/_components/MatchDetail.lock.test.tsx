@@ -207,6 +207,38 @@ describe("MatchDetail SAFEST LOCK card", () => {
     expect(text).not.toContain("NO SAFE LOCK");
   });
 
+  it("renders missing A–D unanimity as UNKNOWN and 0/4, never as a pass", async () => {
+    window.localStorage.setItem("rankingMode", "E");
+    const prediction = lockFixture();
+    const vaultStatus: RankEVaultStatus = {
+      qualified: false,
+      passedGates: 0,
+      totalGates: 4,
+      unanimousTop1: "UNKNOWN",
+      lambdaDivergence: false,
+      valueEdge: false,
+      favorableMovement: false,
+      failedGates: ["Rank A–D Top-1 evidence unavailable; unanimity not evaluated (UNKNOWN)"],
+      impliedProbability: null,
+      modelEdge: null,
+    };
+    prediction.top1 = [pick("vault-unknown", 0.9, {
+      rankEStatus: vaultStatus,
+      factors: {
+        "Unanimous Rank A-D Top 1": 0,
+        "Extreme λ divergence": 0,
+        "Model edge ≥20 percentage points": 0,
+        "Odds not drifting against selection": 0,
+      },
+    })];
+
+    const text = await mountMatchDetail(responseFor(prediction));
+    expect(text).toContain("PROVISIONAL VAULT TOP PICK");
+    expect(text).toContain("0/4 GATES");
+    expect(text).toContain("Unanimous Rank A–D Top 1: UNKNOWN");
+    expect(text).toContain("not counted as passed");
+  });
+
   it("renders no crown card when the Top-10 is empty and there is no lock", async () => {
     const prediction = lockFixture();
     prediction.lock = null;

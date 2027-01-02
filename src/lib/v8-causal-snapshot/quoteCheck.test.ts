@@ -7,8 +7,12 @@ import {
   resetV8QuoteCacheForTests,
 } from "./quoteCheck";
 import { normalizedMarketProbabilities } from "./policy";
-import { getV8SnapshotStore, resetV8SnapshotStoreForTests } from "./store";
+import { getV8SnapshotStore, MemoryV8SnapshotStore, resetV8SnapshotStoreForTests } from "./store";
 import { resetHostBreakers } from "@/lib/httpClient";
+import {
+  diagnosticSuppressedWrites,
+  runDiagnosticReadOnly,
+} from "@/lib/diagnosticReadOnly";
 import type { V8SnapshotPayload, V8SnapshotRow } from "./types";
 
 const KICKOFF = "2027-10-24T16:00:00.000Z";
@@ -121,6 +125,52 @@ describe("V8 live quote loading", () => {
     now += 31_000;
     await loadLiveQuoteLeague("eng.1", new Date(KICKOFF), { loader, clock: () => new Date(now) });
     expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not populate quote or flight caches during a diagnostic", async () => {
+    const loader = vi.fn(async () => liveQuotes());
+    await runDiagnosticReadOnly("live", async () => {
+      await loadLiveQuoteLeague("eng.1", new Date(KICKOFF), { loader, clock: () => NOW });
+      await loadLiveQuoteLeague("eng.1", new Date(KICKOFF), { loader, clock: () => NOW });
+      expect(diagnosticSuppressedWrites()).toContainEqual(expect.objectContaining({
+        kind: "cache",
+        operation: "Map.set",
+      }));
+    });
+    expect(loader).toHaveBeenCalledTimes(2);
+
+    // A later ordinary request must not inherit diagnostic cache/flight state.
+    await loadLiveQuoteLeague("eng.1", new Date(KICKOFF), { loader, clock: () => NOW });
+    await loadLiveQuoteLeague("eng.1", new Date(KICKOFF), { loader, clock: () => NOW });
+    expect(loader).toHaveBeenCalledTimes(3);
+  });
+
+  it("refuses in-memory snapshot fallback and advisory locks during diagnostics", async () => {
+    const previousDatabaseUrl = process.env.DATABASE_URL;
+    delete process.env.DATABASE_URL;
+    try {
+      await expect(runDiagnosticReadOnly("live", async () => {
+        getV8SnapshotStore();
+      })).rejects.toThrow("in-memory fallback is prohibited");
+
+      const store = new MemoryV8SnapshotStore();
+      let suppressed: ReturnType<typeof diagnosticSuppressedWrites> = [];
+      await expect(runDiagnosticReadOnly("live", async () => {
+        try {
+          await store.withLock("eng.1", async () => "must not execute");
+        } finally {
+          suppressed = [...diagnosticSuppressedWrites()];
+        }
+      })).rejects.toThrow("advisory lock");
+      // The scope records the refusal even though the operation fails closed.
+      expect(suppressed).toContainEqual(expect.objectContaining({
+        kind: "database",
+        operation: "advisory lock",
+      }));
+    } finally {
+      if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = previousDatabaseUrl;
+    }
   });
 
   it("does not cache an empty provider response as a false unavailable result", async () => {

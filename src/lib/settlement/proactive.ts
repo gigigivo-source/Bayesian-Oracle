@@ -1,6 +1,7 @@
 import { scheduleEnsureSettled } from "@/app/api/cron/settle/ensureSettled";
 import type { FixtureLite } from "@/lib/espn";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
+import { isDiagnosticReadOnly } from "@/lib/diagnosticReadOnly";
 
 /**
  * Provider-arrival coordination for proactive settlement.
@@ -69,6 +70,7 @@ function enqueue(eventId: string): void {
  * fallback when after() is unavailable or the process is running the worker.
  */
 export function observeFinalFixtures(fixtures: readonly FixtureLite[]): string[] {
+  if (isDiagnosticReadOnly()) return [];
   if (!enabled()) return [];
   const ids = finalFixtureEventIds(fixtures);
   if (ids.length === 0) return [];

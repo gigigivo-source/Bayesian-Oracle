@@ -1,3 +1,5 @@
+import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../diagnosticReadOnly";
+
 // Value Accumulator — xG fetcher (real team xG, Bzzoiro Sports Data).
 //
 // Provider: Bzzoiro Sports Data (BSD) — football API v2.
@@ -101,7 +103,8 @@ async function bzGet<T>(path: string): Promise<T | null> {
   if (!key) {
     if (!warnedNoKey) {
       console.log("[VA][Bzzoiro] BZOOIRO_KEY not set — skipping Bzzoiro calls");
-      warnedNoKey = true;
+      if (isDiagnosticReadOnly()) suppressDiagnosticWrite("cache", "warnedNoKey");
+      else warnedNoKey = true;
     }
     return null;
   }
@@ -136,13 +139,14 @@ interface CacheEntry<T> {
 }
 
 /** Successful per-match xG responses, cached in memory (scan duration / TTL). */
-const xgByEvent = new Map<string, CacheEntry<XgResult>>();
+const xgByEvent = diagnosticCacheMap<string, CacheEntry<XgResult>>();
 /** Successful rolling team averages, cached per (teamId, lastN). */
-const teamAvgByTeam = new Map<string, CacheEntry<TeamXgAverage>>();
+const teamAvgByTeam = diagnosticCacheMap<string, CacheEntry<TeamXgAverage>>();
 /** Successful event-detail (team ids) responses, cached per event id. */
-const eventDetailByEvent = new Map<string, CacheEntry<BzEventDetail>>();
+const eventDetailByEvent = diagnosticCacheMap<string, CacheEntry<BzEventDetail>>();
 
 function cached<T>(store: Map<string, CacheEntry<T>>, key: string): T | undefined {
+  if (isDiagnosticReadOnly()) return undefined;
   const hit = store.get(key);
   if (!hit) return undefined;
   if (Date.now() - hit.at > CACHE_TTL_MS) {
@@ -153,6 +157,10 @@ function cached<T>(store: Map<string, CacheEntry<T>>, key: string): T | undefine
 }
 
 function store<T>(storeMap: Map<string, CacheEntry<T>>, key: string, value: T): void {
+  if (isDiagnosticReadOnly()) {
+    suppressDiagnosticWrite("cache", "BzzoiroXg.cache.set");
+    return;
+  }
   storeMap.set(key, { value, at: Date.now() });
 }
 
@@ -210,7 +218,8 @@ export async function fetchMatchXg(eventId: string): Promise<XgResult | null> {
   if (!getApiKey()) {
     if (!warnedNoKey) {
       console.log("[VA][Bzzoiro] BZOOIRO_KEY not set — skipping Bzzoiro calls");
-      warnedNoKey = true;
+      if (isDiagnosticReadOnly()) suppressDiagnosticWrite("cache", "warnedNoKey");
+      else warnedNoKey = true;
     }
     return null;
   }

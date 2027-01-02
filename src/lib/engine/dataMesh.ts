@@ -22,6 +22,7 @@ import { ESPN_REQUEST_TIMEOUT_MS, resilientJsonWithOutcome } from "./httpClient"
 import { db } from "@/db";
 import { teamProfiles } from "@/db/schema";
 import { eq, desc } from "drizzle-orm";
+import { isDiagnosticReadOnly, suppressDiagnosticWrite } from "../diagnosticReadOnly";
 
 const ESPN_CORE = "https://sports.core.api.espn.com/v2/sports/soccer";
 const TSDB      = "https://www.thesportsdb.com/api/v1/json/3";
@@ -425,7 +426,12 @@ export async function getCachedMeshProfileWithStatus(
     return profileLookupResult(fresh, diagnostics, signal);
   }
 
-  // 3. Persist — best-effort upsert by team key.
+  // 3. Persist — best-effort upsert by team key. Diagnostic runs may read
+  // stored profiles, but must never turn a fresh provider result into a write.
+  if (isDiagnosticReadOnly()) {
+    suppressDiagnosticWrite("database", "teamProfiles.upsert");
+    return profileLookupResult(fresh, diagnostics, signal);
+  }
   try {
     const existing = await db
       .select({ id: teamProfiles.id })

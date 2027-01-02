@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FixtureLite } from "@/lib/espn";
 import type { EngineResult } from "@/lib/engine/types";
+import type { PoolClient } from "pg";
+import {
+  diagnosticObservations,
+  diagnosticSuppressedWrites,
+  runDiagnosticReadOnly,
+} from "@/lib/diagnosticReadOnly";
 
 const mocks = vi.hoisted(() => ({
   fetchScoreboard: vi.fn(),
@@ -8,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   loadRealEngineInputs: vi.fn(),
   runEngineFromRealWithProfiles: vi.fn(),
   fetchTheOddsApiBookPrices: vi.fn(),
+  evaluateFinishedMatch: vi.fn(),
 }));
 
 // Configurable stand-in for the Neon/Postgres store: the frozen-match loader
@@ -81,7 +88,7 @@ vi.mock("@/db", async () => {
 vi.mock("@/lib/engine", () => ({
   loadRealEngineInputs: mocks.loadRealEngineInputs,
   runEngineFromRealWithProfiles: mocks.runEngineFromRealWithProfiles,
-  evaluateFinishedMatch: vi.fn(),
+  evaluateFinishedMatch: mocks.evaluateFinishedMatch,
 }));
 
 vi.mock("@/lib/espn", () => ({
@@ -338,6 +345,35 @@ describe("POST /api/match ranking mode isolation", () => {
     expect(response.status).toBe(200);
     expect(init?.signal?.aborted).toBe(true);
     expect(init?.next).toEqual({ revalidate: 300 });
+  });
+
+  it("bounds a diagnostic ESPN fetch that ignores abort and records pending work", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T12:00:00.000Z"));
+    const fetchMock = vi.fn(() => new Promise<never>(() => undefined));
+    vi.stubGlobal("fetch", fetchMock);
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(noEvidencePrediction());
+
+    let response: Response | undefined;
+    let observations: ReturnType<typeof diagnosticObservations> = [];
+    await runDiagnosticReadOnly("live", async () => {
+      const pending = POST(new Request("http://localhost/api/match?ranking=A&diagnostic=live", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fixture: upcomingFixture() }),
+      }));
+      for (let i = 0; i < 40 && fetchMock.mock.calls.length === 0; i++) await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(8_001);
+      response = await pending;
+      observations = [...diagnosticObservations()];
+    }, { databaseClient: {} as PoolClient });
+
+    expect(response?.status).toBe(200);
+    expect(observations).toContainEqual(expect.objectContaining({
+      kind: "diagnostic.background",
+      data: expect.objectContaining({ label: "espn-route", status: "pending", reason: "timeout" }),
+    }));
   });
 
   it("serializes the all-ranking response as explicit JSON text", async () => {
@@ -1137,5 +1173,96 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     expect(dbMocks.selectTables).toEqual([]);
     expect(dbMocks.insertTables).toEqual(["predictions"]);
     expect(mocks.runEngineFromRealWithProfiles).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads frozen diagnostics from stored rows without engine or settlement writes", async () => {
+    vi.mocked(scheduleEnsureSettled).mockClear();
+    dbMocks.snapshotRows = [snapshotRow("B", qualifiedFrozenPrediction(), 41)];
+    const request = new Request("http://localhost/api/match?ranking=all&diagnostic=frozen", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fixture: fixture() }),
+    });
+    let response: Response | undefined;
+    let observations: ReturnType<typeof diagnosticObservations> = [];
+    await runDiagnosticReadOnly("frozen", async () => {
+      response = await POST(request);
+      observations = [...diagnosticObservations()];
+    }, { databaseClient: {} as PoolClient });
+
+    expect(response?.status).toBe(200);
+    const body = await response!.json() as { frozen?: boolean };
+    expect(body.frozen).toBe(true);
+    expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    expect(mocks.fetchSummary).not.toHaveBeenCalled();
+    expect(vi.mocked(scheduleEnsureSettled)).not.toHaveBeenCalled();
+    expect(dbMocks.insertTables).toEqual([]);
+    expect(observations.some((observation) =>
+      observation.kind === "frozen.source" && observation.data.snapshotId === 41
+    )).toBe(true);
+  });
+
+  it("runs live diagnostics through the engine while suppressing prediction persistence", async () => {
+    vi.mocked(scheduleEnsureSettled).mockClear();
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(qualifiedFrozenPrediction());
+    const request = new Request("http://localhost/api/match?ranking=B&diagnostic=live&refresh=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fixture: upcomingFixture() }),
+    });
+    let response: Response | undefined;
+    let suppressed: ReturnType<typeof diagnosticSuppressedWrites> = [];
+    let observations: ReturnType<typeof diagnosticObservations> = [];
+    await runDiagnosticReadOnly("live", async () => {
+      response = await POST(request);
+      suppressed = [...diagnosticSuppressedWrites()];
+      observations = [...diagnosticObservations()];
+    }, { databaseClient: {} as PoolClient });
+
+    expect(response?.status).toBe(200);
+    expect(mocks.runEngineFromRealWithProfiles).toHaveBeenCalledTimes(1);
+    expect(dbMocks.insertTables).toEqual([]);
+    expect(vi.mocked(scheduleEnsureSettled)).not.toHaveBeenCalled();
+    expect(suppressed.some((write) => write.operation === "predictions.insert")).toBe(true);
+    expect(observations.some((observation) =>
+      observation.kind === "route.withhold" && observation.data.withheld === false
+    )).toBe(true);
+  });
+
+  it("does not evaluate a finished fixture during a live diagnostic", async () => {
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(qualifiedFrozenPrediction());
+    const finished = {
+      ...upcomingFixture(),
+      state: "post" as const,
+      home: { ...upcomingFixture().home, score: "2" },
+      away: { ...upcomingFixture().away, score: "1" },
+    };
+    const request = new Request("http://localhost/api/match?ranking=B&diagnostic=live", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fixture: finished }),
+    });
+    let suppressed: ReturnType<typeof diagnosticSuppressedWrites> = [];
+    await runDiagnosticReadOnly("live", async () => {
+      const response = await POST(request);
+      expect(response.status).toBe(200);
+      suppressed = [...diagnosticSuppressedWrites()];
+    }, { databaseClient: {} as PoolClient });
+
+    expect(mocks.evaluateFinishedMatch).not.toHaveBeenCalled();
+    expect(dbMocks.insertTables).toEqual([]);
+    expect(suppressed.some((write) => write.kind === "settlement" && write.operation.includes("evaluateFinishedMatch"))).toBe(true);
+  });
+
+  it("refuses a diagnostic URL without a read-only transaction scope", async () => {
+    const request = new Request("http://localhost/api/match?ranking=B&diagnostic=live", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fixture: upcomingFixture() }),
+    });
+    const response = await POST(request);
+    expect(response.status).toBe(400);
+    expect(mocks.runEngineFromRealWithProfiles).not.toHaveBeenCalled();
+    expect(dbMocks.insertTables).toEqual([]);
   });
 });

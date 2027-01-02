@@ -10,6 +10,7 @@
 // team identity before requesting the boxscore. Odds in get_game are ignored;
 // this handler contributes match statistics only.
 
+import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../../diagnosticReadOnly";
 import type { HttpResult } from "../http";
 import type { SourceContext, SourceHandler } from "./context";
 import {
@@ -51,8 +52,8 @@ interface TimedPayload {
   expiresAt: number;
 }
 
-const teamGamesCache = new Map<string, TimedPayload>();
-const historicalGameCache = new Map<string, TimedPayload>();
+const teamGamesCache = diagnosticCacheMap<string, TimedPayload>();
+const historicalGameCache = diagnosticCacheMap<string, TimedPayload>();
 
 const CALENDAR_SEASON_LEAGUES = new Set([
   "usa.1", "mex.1", "bra.1", "arg.1", "uefa.euro", "fifa.world", "conmebol.america",
@@ -452,6 +453,7 @@ function findNumericAlias(
 }
 
 function readCachedPayload(cache: Map<string, TimedPayload>, key: string): unknown | undefined {
+  if (isDiagnosticReadOnly()) return undefined;
   const entry = cache.get(key);
   if (!entry) return undefined;
   if (Date.now() >= entry.expiresAt) {
@@ -467,6 +469,10 @@ function writeCachedPayload(
   payload: unknown,
   ttlMs: number,
 ): void {
+  if (isDiagnosticReadOnly()) {
+    suppressDiagnosticWrite("cache", "StrikerAPI.timedPayload.set");
+    return;
+  }
   cache.set(key, { payload: structuredClone(payload), expiresAt: Date.now() + ttlMs });
   while (cache.size > MAX_STRIKERAPI_CACHE_ENTRIES) {
     const oldest = cache.keys().next().value as string | undefined;
@@ -477,6 +483,10 @@ function writeCachedPayload(
 
 function logFirstSuccessfulApiPayload(ctx: SourceContext, endpoint: string, payload: unknown): void {
   if (hasLoggedFirstSuccessfulApiPayload) return;
+  if (isDiagnosticReadOnly()) {
+    suppressDiagnosticWrite("cache", "hasLoggedFirstSuccessfulApiPayload");
+    return;
+  }
   hasLoggedFirstSuccessfulApiPayload = true;
   try {
     ctx.log(`[StrikerAPI] First successful API response (${endpoint}) raw JSON: ${JSON.stringify(payload)}`);
