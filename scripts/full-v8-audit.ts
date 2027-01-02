@@ -58,6 +58,7 @@ import type {
   V8SnapshotPayload,
   V8SnapshotRow,
 } from "../src/lib/v8-causal-snapshot/types";
+import { hasImmutableMutationCoverage } from "../src/lib/v8-causal-snapshot/immutableTrigger";
 
 const ROOT = process.cwd();
 const DEFAULT_SEASON = "2026-27";
@@ -346,6 +347,7 @@ const TEST_FILES = [
   "src/app/v4-predictor/rolling-locks.test.tsx",
   "src/app/v4-predictor/_components/CommanderHeader.test.tsx",
   "src/lib/v8-causal-snapshot/policy.test.ts",
+  "src/lib/v8-causal-snapshot/immutableTrigger.test.ts",
   "src/lib/v8-causal-snapshot/coordinator.test.ts",
   "src/lib/v8-causal-snapshot/quoteCheck.test.ts",
   "src/lib/va/realOddsFetcher.test.ts",
@@ -552,6 +554,7 @@ function auditRollingAndUi(context: Context): SectionResult {
   }
   checks.push(testCheck(context, "src/app/v4-predictor/rolling-locks.test.tsx"));
   checks.push(testCheck(context, "src/app/v4-predictor/_components/CommanderHeader.test.tsx"));
+  checks.push(testCheck(context, "src/lib/v8-causal-snapshot/immutableTrigger.test.ts"));
   return makeSection("rolling", "Rolling Lock & UI Sync", checks);
 }
 
@@ -1316,8 +1319,8 @@ async function constraintIssues(client: PoolClient): Promise<string[]> {
   if (!immutable) {
     issues.push("missing immutable V8 snapshot trigger v8_causal_snapshots_immutable_trg");
   } else {
-    if (!/BEFORE UPDATE OR DELETE/i.test(immutable.definition)) {
-      issues.push("immutable trigger does not cover UPDATE and DELETE");
+    if (!hasImmutableMutationCoverage(immutable.definition)) {
+      issues.push(`immutable trigger does not provide unconditional BEFORE coverage for unrestricted UPDATE and DELETE; definition: ${immutable.definition.replace(/\s+/g, " ")}`);
     }
     if (!["O", "A"].includes(immutable.enabled)) {
       issues.push(`immutable trigger is disabled (tgenabled=${immutable.enabled})`);
