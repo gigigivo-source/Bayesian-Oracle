@@ -8,6 +8,10 @@ import type { V8PredictionDiagnostics } from "@/lib/v8-predictor";
 export interface V8SnapshotRow {
   fixtureId: string;
   kickoffAt: string;
+  /** Response-only lock boundary derived from kickoffAt by the server. */
+  cutoffAt?: string | null;
+  /** Response-only lock projection; never trusted from stored payloads. */
+  locked?: boolean;
   leagueSlug: string;
   home: { name: string; logo: string | null };
   away: { name: string; logo: string | null };

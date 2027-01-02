@@ -25,8 +25,10 @@ import { WeekNav } from "./WeekNav";
 import { useWeekNav } from "./useWeekNav";
 import { fixtureKey, useOverrides } from "./useOverrides";
 import { REVIEW_FLAGS } from "./reviewFlags";
-import { useSlate } from "./useSlate";
+import { useSlate, type SlateRow } from "./useSlate";
 import { useQuoteChecks } from "./useQuoteChecks";
+import { useNow } from "./useCountdown";
+import { fixtureLockState, isFixtureLocked } from "./fixtureLock";
 import { Scorecard } from "./Scorecard";
 import { tierFor } from "./tokens";
 
@@ -75,13 +77,26 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
   );
   const [editing, setEditing] = useState<string | null>(null);
 
+  const now = useNow();
   const slate = useMemo(() => {
     const flagged = model === "v4" ? REVIEW_FLAGS[activeWeek] ?? {} : {};
     return rows.map((row) => {
       const key = fixtureKey(row.home, row.away);
-      return { ...row, key, reviewReason: flagged[key] ?? null };
+      const lock = model === "v8"
+        ? fixtureLockState(row, now)
+        : { cutoffAt: row.cutoffAt ?? null, locked: row.locked === true };
+      return { ...row, key, reviewReason: flagged[key] ?? null, ...lock };
     });
-  }, [rows, activeWeek, model]);
+  }, [rows, activeWeek, model, now]);
+
+  const nextFixtureCutoff = model === "v8"
+    ? slate
+        .filter((row) => !row.locked && row.cutoffAt)
+        .map((row) => row.cutoffAt!)
+        .sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null
+    : undefined;
+  const allFixturesLocked = model === "v8" &&
+    slate.length > 0 && slate.every((row) => row.locked);
 
   const stats = useMemo(() => {
     let total = 0;
@@ -102,9 +117,18 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
     return { total, outstanding };
   }, [slate, overrides, quoteFor, snapshot, model]);
 
-  const editingRow = slate.find((r) => r.key === editing &&
-    (!r.status || r.status === "ready") &&
-                    (!snapshot || model !== "v8" || (Boolean(r.fixtureId) && quoteFor(r)?.status === "current"))) ?? null;
+  const canEditRow = useCallback((row: SlateRow & { key: string }) => {
+    if (row.status !== undefined && row.status !== "ready") return false;
+    if (model === "v8") {
+      // Recheck at event time, not only during render: a sheet can remain open
+      // across its cutoff, and a stale quote must not reopen it either.
+      if (row.locked === true || isFixtureLocked(row, Date.now())) return false;
+      if (!snapshot || !row.fixtureId || quoteFor(row)?.status !== "current") return false;
+    }
+    return true;
+  }, [model, snapshot, quoteFor]);
+
+  const editingRow = slate.find((r) => r.key === editing && canEditRow(r)) ?? null;
 
   const jumpToReview = () => {
     document.querySelector('[data-tier="review"]')?.scrollIntoView({
@@ -120,8 +144,10 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
         reviewsOutstanding={stats.outstanding}
         total={stats.total}
         model={model}
-        deadlineIso={model === "v8" ? snapshot?.cutoffAt ?? null : undefined}
-        deadlinePassed={model === "v8" && snapshot ? snapshot.locked : undefined}
+        deadlineIso={model === "v8" ? nextFixtureCutoff : undefined}
+        deadlinePassed={model === "v8" ? allFixturesLocked : undefined}
+        deadlineLabel={model === "v8" ? "Next fixture locks in" : undefined}
+        lockedLabel={model === "v8" ? "All fixtures locked" : undefined}
         nav={
           <WeekNav
             week={activeWeek || null}
@@ -172,12 +198,12 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
           >
             <p className="font-bold">
               {snapshot.locked
-                ? `Predictions permanently frozen at ${formatSnapshotTime(snapshot.cutoffAt)}.`
+                ? `Snapshot generation frozen at ${formatSnapshotTime(snapshot.cutoffAt)}.`
                 : `Snapshot generated at ${formatSnapshotTime(snapshot.generatedAt)}.`}
             </p>
             <p className="mt-0.5 text-cyan-200/80">
               {snapshot.locked
-                ? `Causal cutoff ${formatSnapshotTime(snapshot.cutoffAt)}; no new predictions will be generated.`
+                ? "Each fixture locks individually at kickoff minus 1 hour."
                 : snapshot.nextUpdateAt
                   ? `Next snapshot update at ${formatSnapshotTime(snapshot.nextUpdateAt)}.`
                   : "Next update unavailable."}
@@ -198,6 +224,9 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
                 homeLogo={row.homeLogo}
                 awayLogo={row.awayLogo}
                 state={row.state}
+                kickoffAt={row.kickoffAt}
+                cutoffAt={row.cutoffAt}
+                locked={row.locked}
                 actual={row.actual}
                 category={row.category}
                 engineLine={row.prediction}
@@ -213,12 +242,13 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
                 onCheckQuote={() => { void checkQuote(row); }}
                 override={overrides[row.key] ?? null}
                 onChange={() => {
-                  if ((!row.status || row.status === "ready") &&
-                      (!snapshot || model !== "v8" || (Boolean(row.fixtureId) && quoteFor(row)?.status === "current"))) {
-                    setEditing(row.key);
+                  if (canEditRow(row)) setEditing(row.key);
+                }}
+                onRevert={() => {
+                  if (model !== "v8" || (!row.locked && !isFixtureLocked(row, Date.now()))) {
+                    clear(row.key);
                   }
                 }}
-                onRevert={() => clear(row.key)}
               />
             ))}
           </ul>
@@ -269,9 +299,15 @@ export function CommanderView({ model = "v8" }: { model?: "v4" | "v5" | "v6" | "
         form={editingRow?.form ?? null}
         market={editingRow?.market ?? null}
         model={model}
+        kickoffAt={editingRow?.kickoffAt}
+        cutoffAt={editingRow?.cutoffAt ?? null}
+        locked={editingRow?.locked ?? true}
         targetPts={editingRow?.targetPts ?? 10}
         onPick={(line) => {
-          if (!editingRow) return;
+          if (!editingRow || !canEditRow(editingRow)) {
+            setEditing(null);
+            return;
+          }
           set(editingRow.key, line, editingRow.reviewReason ?? "");
           setEditing(null);
         }}

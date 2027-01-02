@@ -19,6 +19,8 @@ import { TIER, tierFor } from "./tokens";
 import { OUTCOME_LABEL, outcomeOf, type Override } from "./useOverrides";
 import type { SlateRow } from "./useSlate";
 import type { V8QuoteCheck } from "@/lib/v8-causal-snapshot/types";
+import { countdownAt, formatRemaining, useNow } from "./useCountdown";
+import { fixtureCutoffForInput, fixtureLockState } from "./fixtureLock";
 
 export function CommanderCard({
   home,
@@ -26,6 +28,9 @@ export function CommanderCard({
   homeLogo,
   awayLogo,
   state,
+  kickoffAt,
+  cutoffAt,
+  locked: lockedProp,
   actual,
   category,
   engineLine,
@@ -57,6 +62,11 @@ export function CommanderCard({
   homeLogo: string | null;
   awayLogo: string | null;
   state: "pre" | "in" | "post";
+  /** Existing fixture kickoff; the one-hour boundary is derived from it. */
+  kickoffAt?: string;
+  /** Per-fixture lock boundary and server projection for V8 rows. */
+  cutoffAt?: string | null;
+  locked?: boolean;
   /** Final score when played. Shown alongside the pick so a result is never
    *  presented without the prediction it is being judged against. */
   actual: [number, number] | null;
@@ -74,6 +84,16 @@ export function CommanderCard({
   index: number;
 }) {
   const { tier, pts, label } = tierFor(category, reviewReason, status);
+  const now = useNow();
+  const lockInput = { kickoffAt, cutoffAt, locked: lockedProp };
+  const hasLockInput = kickoffAt !== undefined || cutoffAt !== undefined;
+  const resolvedCutoffAt = fixtureCutoffForInput(lockInput);
+  const lockState = model === "v8" && hasLockInput
+    ? fixtureLockState(lockInput, now)
+    : { cutoffAt: resolvedCutoffAt, locked: false };
+  const lockRemaining = countdownAt(resolvedCutoffAt, now);
+  const locked = lockedProp === true ||
+    (model === "v8" && hasLockInput ? lockState.locked : lockRemaining?.passed === true);
   const style = TIER[tier];
   const unavailable = status === "unavailable";
   const insufficient = unavailable || status === "data_insufficient";
@@ -87,6 +107,7 @@ export function CommanderCard({
   const submittedOutcome = submitted === "—" ? null : outcomeOf(submitted);
   const badgeLabel = insufficient
     ? unavailable ? "UNAVAILABLE" : "DATA INSUFFICIENT"
+    : locked ? "LOCKED"
     : quoteStatus === "stale" ? "STALE"
       : quoteStatus === "quote_unavailable" ? "QUOTE UNAVAILABLE"
         : quoteStatus === "checking" ? "CHECKING QUOTE"
@@ -113,6 +134,7 @@ export function CommanderCard({
         : "required causal features, xG, or odds are unavailable";
   const displayReason = insufficient
     ? `${unavailable ? "Data unavailable" : "Data insufficient"} — ${insufficientDetail}`
+    : locked ? "LOCKED — this fixture's causal cutoff has passed."
     : quoteStatus === "stale"
       ? "STALE — live same-book implied-probability drift exceeds 5%; verify before submission."
       : quoteStatus === "quote_unavailable"
@@ -128,6 +150,7 @@ export function CommanderCard({
       className={`relative overflow-hidden rounded-2xl border ${style.card} animate-[fadeUp_240ms_ease-out_backwards]`}
       style={{ animationDelay: `${Math.min(index, 8) * 40}ms` }}
       data-tier={tier}
+      data-locked={locked || undefined}
       data-quote-status={quoteStatus ?? undefined}
     >
       <span aria-hidden className={`absolute inset-y-0 left-0 w-1 ${style.rail}`} />
@@ -194,6 +217,12 @@ export function CommanderCard({
             </p>
           )}
 
+          {model === "v8" && (hasLockInput || locked) && !insufficient && (
+            <p className="mt-0.5 font-mono text-[10px] leading-tight text-slate-400">
+              {locked ? "LOCKED" : lockRemaining ? `Locks in ${formatRemaining(lockRemaining)}` : resolvedCutoffAt ? "Lock status pending" : "LOCKED — lock time unavailable"}
+            </p>
+          )}
+
           {/* Status and the real result. The original dashboard exposed both;
               hiding them turned a reviewable pick into an unverifiable one. */}
           <div className="mt-1 flex items-center gap-1.5">
@@ -235,6 +264,15 @@ export function CommanderCard({
             <span className="rounded-lg px-2 py-2 text-[10px] font-bold uppercase text-slate-500 ring-1 ring-inset ring-white/10">
               No pick
             </span>
+          ) : locked ? (
+            <button
+              type="button"
+              disabled
+              aria-label={`Change prediction for ${home} versus ${away}`}
+              className="rounded-lg px-2.5 py-2 text-[11px] font-bold text-slate-500 ring-1 ring-inset ring-white/10 disabled:opacity-50"
+            >
+              Change
+            </button>
           ) : quoteStatus === "unchecked" || quoteStatus === "checking" ? (
             <button
               type="button"

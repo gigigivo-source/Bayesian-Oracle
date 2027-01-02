@@ -33,22 +33,31 @@ function split(ms: number): Remaining {
   };
 }
 
-export function useCountdown(deadlineIso: string | null): Remaining | null {
+export function useNow(intervalMs = 1000): number | null {
   const [now, setNow] = useState<number | null>(null);
 
   useEffect(() => {
     const firstTick = window.setTimeout(() => setNow(Date.now()), 0);
-    const interval = window.setInterval(() => setNow(Date.now()), 1000);
+    const interval = window.setInterval(() => setNow(Date.now()), intervalMs);
     return () => {
       window.clearTimeout(firstTick);
       window.clearInterval(interval);
     };
-  }, []);
+  }, [intervalMs]);
 
-  if (now === null || !deadlineIso) return null;
+  return now;
+}
+
+export function countdownAt(deadlineIso: string | null, nowMs: number | null): Remaining | null {
+  if (nowMs === null || !deadlineIso) return null;
   const target = Date.parse(deadlineIso);
   if (!Number.isFinite(target)) return null;
-  return split(target - now);
+  return split(target - nowMs);
+}
+
+export function useCountdown(deadlineIso: string | null, nowMs?: number | null): Remaining | null {
+  const clockNow = useNow();
+  return countdownAt(deadlineIso, nowMs === undefined ? clockNow : nowMs);
 }
 
 /** "2d 14:32:07" / "14:32:07" — the compact form both headers use. */

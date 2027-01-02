@@ -250,21 +250,79 @@ describe("checkV8SnapshotQuotes", () => {
     expect(loader).toHaveBeenCalledOnce();
   });
 
-  it("does not reuse a cached pre-kickoff quote after the authoritative kickoff", async () => {
+  it("enforces the fixture cutoff before kickoff without more provider calls", async () => {
     const snapshotId = await publishSnapshot();
-    let now = new Date("2027-10-24T15:59:50.000Z");
+    let now = new Date("2027-10-24T14:59:50.000Z");
     const loader = vi.fn(async () => liveQuotes());
     const options = { loader, clock: () => now };
     const before = await checkV8SnapshotQuotes(snapshotId, ["fixture-1"], options);
     expect(before.status === "ok" && before.checks[0]?.status).toBe("current");
+    expect(loader).toHaveBeenCalledOnce();
+
+    now = new Date("2027-10-24T15:00:00.000Z");
+    const atCutoff = await checkV8SnapshotQuotes(snapshotId, ["fixture-1"], options);
+    expect(atCutoff.status === "ok" && atCutoff.checks[0]).toMatchObject({
+      status: "quote_unavailable",
+      reason: "post_cutoff_quote",
+    });
+    expect(loader).toHaveBeenCalledOnce();
 
     now = new Date("2027-10-24T16:00:05.000Z");
-    const after = await checkV8SnapshotQuotes(snapshotId, ["fixture-1"], options);
-    expect(after.status === "ok" && after.checks[0]).toMatchObject({
+    const afterKickoff = await checkV8SnapshotQuotes(snapshotId, ["fixture-1"], options);
+    expect(afterKickoff.status === "ok" && afterKickoff.checks[0]).toMatchObject({
       status: "quote_unavailable",
       reason: "post_kickoff_quote",
     });
     expect(loader).toHaveBeenCalledOnce();
+  });
+
+  it("checks only an unlocked later fixture when an earlier fixture is locked", async () => {
+    const first = row();
+    const second = {
+      ...row(),
+      fixtureId: "fixture-2",
+      kickoffAt: "2027-10-24T20:00:00.000Z",
+      home: { name: "Liverpool", logo: null },
+      away: { name: "Everton", logo: null },
+      marketDiagnostics: {
+        ...row().marketDiagnostics,
+        fixtureId: "fixture-2",
+      },
+    };
+    const payload: V8SnapshotPayload = {
+      schemaVersion: 1,
+      week: 8,
+      season: "2027-28",
+      leagueSlug: "eng.1",
+      generatedAt: "2027-10-24T13:30:00.000Z",
+      earliestKickoffAt: KICKOFF,
+      cutoffAt: "2027-10-24T15:00:00.000Z",
+      rows: [first, second],
+      causalObservedAt: {
+        "fixture-1": causalTimes(first.market!.observedAt),
+        "fixture-2": causalTimes(second.market!.observedAt),
+      },
+    };
+    const record = await getV8SnapshotStore().insert({
+      key: "2027-28:eng.1:MW8:v8",
+      payload,
+    });
+    const loader = vi.fn(async () => liveQuotes().map((quote) => ({
+      ...quote,
+      fixtureHome: "Liverpool",
+      fixtureAway: "Everton",
+      fixtureKickoff: second.kickoffAt,
+    })));
+    const result = await checkV8SnapshotQuotes(record.id, ["fixture-1", "fixture-2"], {
+      loader,
+      clock: () => new Date("2027-10-24T15:30:00.000Z"),
+    });
+    expect(loader).toHaveBeenCalledOnce();
+    expect(result.status === "ok" && result.checks[0]).toMatchObject({
+      status: "quote_unavailable",
+      reason: "post_cutoff_quote",
+    });
+    expect(result.status === "ok" && result.checks[1]?.status).toBe("current");
   });
 
   it("returns explicit stale and quote_unavailable checks without changing the snapshot", async () => {

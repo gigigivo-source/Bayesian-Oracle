@@ -29,6 +29,22 @@ function isoTime(value: number): string | null {
   return Number.isFinite(value) ? new Date(value).toISOString() : null;
 }
 
+function fixtureCutoffMs(kickoffAt: string): number {
+  const kickoffMs = Date.parse(kickoffAt);
+  return Number.isFinite(kickoffMs) ? kickoffMs - V8_SNAPSHOT_LOCK_LEAD_MS : Number.NaN;
+}
+
+/** Each fixture locks at its own kickoff minus the causal lead time. */
+export function fixtureCutoffAt(kickoffAt: string): string | null {
+  return isoTime(fixtureCutoffMs(kickoffAt));
+}
+
+/** Invalid or missing time fails closed rather than unlocking a fixture. */
+export function isFixtureLocked(kickoffAt: string, nowMs: number): boolean {
+  const cutoffMs = fixtureCutoffMs(kickoffAt);
+  return !Number.isFinite(cutoffMs) || !Number.isFinite(nowMs) || nowMs >= cutoffMs;
+}
+
 /**
  * The common-slate lock is derived from the earliest valid kickoff, never from
  * the first array element. Any invalid kickoff makes the slate unactionable
@@ -349,11 +365,19 @@ export function evaluateQuoteCheck(
   const selection = exactScoreSelection(row.prediction);
   if (!selection) return unavailable("exact_score_mapping_unavailable");
   const kickoffMs = Date.parse(row.kickoffAt);
+  const cutoffMs = fixtureCutoffMs(row.kickoffAt);
   const observedMs = Date.parse(observedAt);
   const checkedMs = Date.parse(checkedAt);
-  if (!Number.isFinite(kickoffMs) || !Number.isFinite(observedMs) || !Number.isFinite(checkedMs) ||
-      observedMs >= kickoffMs || checkedMs >= kickoffMs) {
+  if (!Number.isFinite(kickoffMs) || !Number.isFinite(cutoffMs) ||
+      !Number.isFinite(observedMs) || !Number.isFinite(checkedMs)) {
     return unavailable("post_kickoff_quote");
+  }
+  if (observedMs >= cutoffMs || checkedMs >= cutoffMs) {
+    return unavailable(
+      observedMs >= kickoffMs || checkedMs >= kickoffMs
+        ? "post_kickoff_quote"
+        : "post_cutoff_quote",
+    );
   }
   const line = liveBookLine(row, rows);
   if (!line || line.invalid || line.home === undefined || line.draw === undefined || line.away === undefined) {

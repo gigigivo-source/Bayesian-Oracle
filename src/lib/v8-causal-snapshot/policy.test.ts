@@ -4,6 +4,8 @@ import type { RealBookOdds } from "@/lib/va/realOddsFetcher";
 import {
   evaluateQuoteCheck,
   exactScoreSelection,
+  fixtureCutoffAt,
+  isFixtureLocked,
   normalizedMarketProbabilities,
   relativeProbabilityDrift,
   slateTiming,
@@ -175,6 +177,26 @@ describe("snapshot validation", () => {
     const value = draft();
     value.rows.push({ ...value.rows[0]! });
     expect(validateSnapshotDraft(value, TIMING, GENERATED)).toBe("invalid_fixture_identity");
+  });
+});
+
+
+describe("rolling fixture locks", () => {
+  it("derives an independent cutoff for each kickoff and fails closed on invalid time", () => {
+    expect(fixtureCutoffAt(KICKOFF)).toBe("2027-10-24T15:00:00.000Z");
+    expect(fixtureCutoffAt("2027-10-24T20:00:00.000Z")).toBe("2027-10-24T19:00:00.000Z");
+    expect(isFixtureLocked(KICKOFF, Date.parse("2027-10-24T14:59:59.000Z"))).toBe(false);
+    expect(isFixtureLocked(KICKOFF, Date.parse("2027-10-24T15:00:00.000Z"))).toBe(true);
+    expect(isFixtureLocked("not-a-date", 0)).toBe(true);
+  });
+
+  it("rejects a quote after the fixture cutoff but before kickoff", () => {
+    expect(evaluateQuoteCheck(
+      row(),
+      liveQuote(),
+      GENERATED.toISOString(),
+      "2027-10-24T15:00:00.000Z",
+    )).toMatchObject({ status: "quote_unavailable", reason: "post_cutoff_quote" });
   });
 });
 

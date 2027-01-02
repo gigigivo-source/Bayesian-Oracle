@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FixtureLite } from "@/lib/espn";
 import type { V6LiveMarket } from "@/lib/v6-predictor-server";
-import { coordinateV8Snapshot } from "./coordinator";
+import { coordinateV8Snapshot, materializeV8Snapshot } from "./coordinator";
 import { normalizedMarketProbabilities, slateTiming } from "./policy";
 import { MemoryV8SnapshotStore } from "./store";
 import type { V8SnapshotDraft, V8SnapshotRow } from "./types";
@@ -160,6 +160,42 @@ describe("coordinateV8Snapshot", () => {
     expect(frozen.response.fixtures[0]?.prediction).toBe("2-1");
     expect(frozen.response.fixtures[0]?.market?.home).toBe(2);
     expect(generate).not.toHaveBeenCalled();
+  });
+
+
+  it("projects independent fixture locks without regenerating the slate", async () => {
+    const first = await run(input(store, () => now, async () => draft()));
+    const laterKickoff = "2027-10-24T20:00:00.000Z";
+    const laterRow = {
+      ...first.record.payload.rows[0]!,
+      fixtureId: "fixture-2",
+      kickoffAt: laterKickoff,
+    };
+    const record = {
+      ...first.record,
+      payload: {
+        ...first.record.payload,
+        rows: [...first.record.payload.rows, laterRow],
+      },
+    };
+    const laterFixtures = [
+      ...fixtures,
+      { ...fixtures[0]!, id: "fixture-2", date: laterKickoff },
+    ];
+    const response = materializeV8Snapshot(
+      record,
+      laterFixtures,
+      [null, null],
+      new Date("2027-10-24T16:00:00.000Z"),
+    );
+    expect(response.fixtures[0]).toMatchObject({
+      cutoffAt: "2027-10-24T15:00:00.000Z",
+      locked: true,
+    });
+    expect(response.fixtures[1]).toMatchObject({
+      cutoffAt: "2027-10-24T19:00:00.000Z",
+      locked: false,
+    });
   });
 
   it("does not serve a corrupted stored row after the cutoff", async () => {

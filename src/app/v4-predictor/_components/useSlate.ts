@@ -19,6 +19,7 @@ import type {
 } from "@/lib/supersport-predictor";
 import type { V8SnapshotMetadata } from "@/lib/v8-causal-snapshot/types";
 import { validV8MarketProvenance } from "@/lib/v8-predictor-provenance";
+import { fixtureCutoffAt } from "./fixtureLock";
 
 /** One side's recent record, as the engine saw it when it made the pick. */
 export interface SideForm {
@@ -87,6 +88,10 @@ export interface SlateRow {
   fixtureId?: string;
   kickoffAt?: string;
   leagueSlug?: string;
+  /** Per-fixture lock boundary supplied by the server, with legacy fallback. */
+  cutoffAt?: string | null;
+  /** Server-reported lock state; the view also advances it with its clock. */
+  locked?: boolean;
 }
 
 export type SlateSnapshot = V8SnapshotMetadata;
@@ -120,6 +125,8 @@ interface RawFixture {
   fixtureId?: unknown;
   kickoffAt?: unknown;
   leagueSlug?: unknown;
+  cutoffAt?: unknown;
+  locked?: unknown;
   market?: {
     home?: unknown;
     draw?: unknown;
@@ -128,6 +135,18 @@ interface RawFixture {
     observedAt?: unknown;
     probabilities?: unknown;
   } | null;
+}
+
+function fixtureCutoff(raw: RawFixture): string | null {
+  // The persisted kickoff is authoritative; never trust a conflicting
+  // response projection to unlock a fixture.
+  if (raw.kickoffAt !== undefined) {
+    return fixtureCutoffAt(typeof raw.kickoffAt === "string" ? raw.kickoffAt : null);
+  }
+  // Compatibility for an older response that supplied only its cutoff.
+  return typeof raw.cutoffAt === "string" && Number.isFinite(Date.parse(raw.cutoffAt))
+    ? raw.cutoffAt
+    : null;
 }
 
 function sideForm(raw: RawForm | null | undefined): SlateRow["form"] extends null ? never : SideForm | null {
@@ -382,6 +401,8 @@ export function useSlate(
             fixtureId: typeof fx.fixtureId === "string" ? fx.fixtureId : undefined,
             kickoffAt: typeof fx.kickoffAt === "string" ? fx.kickoffAt : undefined,
             leagueSlug: typeof fx.leagueSlug === "string" ? fx.leagueSlug : undefined,
+            cutoffAt: fixtureCutoff(fx),
+            locked: typeof fx.locked === "boolean" ? fx.locked : undefined,
           });
         }
         setRows(shaped);

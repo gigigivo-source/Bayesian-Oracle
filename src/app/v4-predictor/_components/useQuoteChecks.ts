@@ -8,6 +8,7 @@ import {
   type V8QuoteStatus,
 } from "@/lib/v8-causal-snapshot/types";
 import type { SlateModel, SlateRow, SlateSnapshot } from "./useSlate";
+import { isFixtureLocked } from "./fixtureLock";
 
 export function quoteKey(snapshotId: string, fixtureId: string): string {
   return `${snapshotId}:${fixtureId}`;
@@ -112,6 +113,9 @@ export function useQuoteChecks(
 
   const checkQuote = useCallback(async (row: SlateRow): Promise<V8QuoteCheck | null> => {
     if (model !== "v8" || !snapshotId || !latchSnapshotId || !row.fixtureId) return null;
+    // Do not spend provider quota or latch a post-cutoff quote in the browser.
+    // The server repeats this check before touching the provider adapter.
+    if (row.locked === true || isFixtureLocked(row, Date.now())) return null;
     const key = quoteKey(latchSnapshotId, row.fixtureId);
     const existing = quotesRef.current[key] ?? readLatch(key, row.fixtureId);
     if (existing) {

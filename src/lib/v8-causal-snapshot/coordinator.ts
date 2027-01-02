@@ -2,6 +2,8 @@ import type { FixtureLite } from "@/lib/espn";
 import { translateTeamName, type Actual } from "@/lib/v4-predictor";
 import {
   exactScoreSelection,
+  fixtureCutoffAt,
+  isFixtureLocked,
   normalizedMarketProbabilities,
   relativeProbabilityDrift,
   snapshotDecision,
@@ -184,7 +186,14 @@ export function materializeV8Snapshot(
       locked,
       nextUpdateAt: locked || !Number.isFinite(nextUpdate) ? null : new Date(nextUpdate).toISOString(),
     },
-    fixtures: payload.rows.map((row) => currentRow(row, fixtures, actuals)),
+    fixtures: payload.rows.map((row) => {
+      const current = currentRow(row, fixtures, actuals);
+      return {
+        ...current,
+        cutoffAt: fixtureCutoffAt(current.kickoffAt),
+        locked: isFixtureLocked(current.kickoffAt, nowMs),
+      };
+    }),
   };
 }
 

@@ -19,6 +19,8 @@ export function CommanderHeader({
   model = "v8",
   deadlineIso,
   deadlinePassed,
+  deadlineLabel,
+  lockedLabel,
 }: {
   week: number | null;
   reviewsOutstanding: number;
@@ -26,8 +28,11 @@ export function CommanderHeader({
   model?: "v4" | "v5" | "v6" | "v8";
   /** V8 uses the snapshot's authoritative causal cutoff. */
   deadlineIso?: string | null;
-  /** Server-computed lock state for the snapshot. */
+  /** Server-computed lock state for the snapshot or the final fixture lock. */
   deadlinePassed?: boolean;
+  /** Rolling V8 shows the next fixture boundary rather than the slate freeze. */
+  deadlineLabel?: string;
+  lockedLabel?: string;
   /** Matchweek timeline control, rendered under the title. */
   nav?: React.ReactNode;
 }) {
@@ -38,6 +43,8 @@ export function CommanderHeader({
   const monthIndex = week === null ? null : week - COMPETITION_CONFIG.monthStartWeek + 1;
   const passed = deadlinePassed === true || remaining?.passed === true;
   const urgent = remaining !== null && !passed && remaining.ms < 6 * 3600_000;
+  const remainingLabel = deadlineLabel ?? "Locks in";
+  const passedLabel = lockedLabel ?? "Deadline passed";
 
   return (
     <header className="safe-top sticky top-0 z-30 border-b border-white/[0.07] bg-[#0A0C10]/90 backdrop-blur-xl">
@@ -95,7 +102,7 @@ export function CommanderHeader({
             }`}
           >
             <span aria-hidden>{passed ? "⏱" : "⏳"}</span>
-            {passed ? "Deadline passed" : remaining ? `Locks in ${formatRemaining(remaining)}` : "Deadline pending"}
+            {passed ? passedLabel : remaining ? `${remainingLabel} ${formatRemaining(remaining)}` : "Deadline pending"}
           </span>
         ) : (
           <span className="rounded-lg bg-white/[0.04] px-2 py-1 text-[11px] font-semibold text-slate-500 ring-1 ring-inset ring-white/[0.08]">

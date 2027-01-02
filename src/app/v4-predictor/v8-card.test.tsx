@@ -183,4 +183,29 @@ describe("V8 CommanderCard", () => {
     expect(container.textContent).toContain("Same-book quote drift 0.0%");
   });
 
+  it("disables the change action only for a locked fixture", async () => {
+    const container = await render(card({
+      quoteRequired: true,
+      cutoffAt: "2027-10-24T15:00:00.000Z",
+      locked: true,
+      quote: { fixtureId: "fixture-1", status: "current", drift: 0 },
+    }));
+    expect(container.textContent).toContain("LOCKED");
+    const change = container.querySelector<HTMLButtonElement>('button[aria-label^="Change prediction"]');
+    expect(change).not.toBeNull();
+    expect(change!.disabled).toBe(true);
+    expect(container.querySelector("button")?.textContent).not.toBe("Check quote");
+  });
+
+  it("leaves Change enabled for an unlocked fixture with a current quote", async () => {
+    const container = await render(card({
+      quoteRequired: true,
+      cutoffAt: "2027-10-24T19:00:00.000Z",
+      locked: false,
+      quote: { fixtureId: "fixture-1", status: "current", drift: 0 },
+    }));
+    const change = container.querySelector<HTMLButtonElement>('button[aria-label^="Change prediction"]');
+    expect(change).not.toBeNull();
+    expect(change!.disabled).toBe(false);
+  });
 });

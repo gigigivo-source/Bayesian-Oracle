@@ -19,6 +19,8 @@ import {
   outcomeOf,
   type Outcome,
 } from "./useOverrides";
+import { useNow } from "./useCountdown";
+import { fixtureLockState, isFixtureLocked } from "./fixtureLock";
 
 export function OverrideSheet({
   open,
@@ -30,6 +32,9 @@ export function OverrideSheet({
   form,
   market = null,
   model = "v4",
+  kickoffAt,
+  cutoffAt,
+  locked: lockedProp,
   targetPts,
   onPick,
   onClose,
@@ -51,12 +56,28 @@ export function OverrideSheet({
   market?: SlateRow["market"];
   /** Select the evidence contract instead of relabelling V8 as legacy V4. */
   model?: "v4" | "v5" | "v6" | "v8";
+  /** Lock inputs are rechecked even if this sheet was opened before cutoff. */
+  kickoffAt?: string;
+  cutoffAt?: string | null;
+  locked?: boolean;
   /** Points at stake, so the sheet states what the decision is worth. */
   targetPts: number;
   onPick: (scoreline: string) => void;
   onClose: () => void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
+  const now = useNow();
+  const lockInput = { kickoffAt, cutoffAt, locked: lockedProp };
+  const lock = model === "v8"
+    ? fixtureLockState(lockInput, now)
+    : { cutoffAt: cutoffAt ?? null, locked: false };
+  const locked = model === "v8" && lock.locked;
+
+  useEffect(() => {
+    // Closing here covers the case where the cutoff passes while the sheet is
+    // already open; option buttons also remain disabled as a second guard.
+    if (open && locked) onClose();
+  }, [open, locked, onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -75,6 +96,13 @@ export function OverrideSheet({
 
   if (!open) return null;
 
+  const pick = (line: string) => {
+    if (locked || (model === "v8" && isFixtureLocked(lockInput, Date.now()))) {
+      onClose();
+      return;
+    }
+    onPick(line);
+  };
   const engineOutcome = outcomeOf(engineLine);
   const options = (["home", "draw", "away"] as Outcome[]).filter((o) => o !== engineOutcome);
 
@@ -107,6 +135,11 @@ export function OverrideSheet({
             {reason}
           </p>
         )}
+        {locked && (
+          <p role="alert" className="mt-2 rounded-md bg-red-500/10 px-2 py-1.5 text-[11px] leading-snug text-red-200">
+            This fixture is locked. Its causal cutoff has passed; no override can be applied.
+          </p>
+        )}
 
         <SheetEvidence form={form} market={market} model={model} targetPts={targetPts} />
 
@@ -123,8 +156,9 @@ export function OverrideSheet({
                     <button
                       key={line}
                       type="button"
-                      onClick={() => onPick(line)}
-                      className={`rounded-xl py-3 font-mono text-[15px] font-bold tabular-nums transition-colors ${
+                      onClick={() => pick(line)}
+                      disabled={locked}
+                      className={`rounded-xl py-3 font-mono text-[15px] font-bold tabular-nums transition-colors disabled:opacity-40 ${
                         active
                           ? "bg-amber-400 text-slate-950"
                           : "bg-white/[0.05] text-slate-100 ring-1 ring-inset ring-white/10 active:bg-white/[0.12]"

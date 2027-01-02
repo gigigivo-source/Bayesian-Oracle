@@ -4,7 +4,12 @@ import {
   type RealBookOdds,
   type RealOddsProviderFailure,
 } from "@/lib/va/realOddsFetcher";
-import { evaluateQuoteCheck, validateSnapshotPayload, V8_QUOTE_CACHE_TTL_MS } from "./policy";
+import {
+  evaluateQuoteCheck,
+  isFixtureLocked,
+  validateSnapshotPayload,
+  V8_QUOTE_CACHE_TTL_MS,
+} from "./policy";
 import { getV8SnapshotStore } from "./store";
 import type { V8QuoteCheck, V8SnapshotRow } from "./types";
 
@@ -153,9 +158,13 @@ export async function checkV8SnapshotQuotes(
   }
   const byId = new Map(record.payload.rows.map((row) => [row.fixtureId, row]));
   const requested = fixtureIds.map((id) => byId.get(id));
+  const now = clock();
+  const nowMs = now.getTime();
   const groups = new Map<string, V8SnapshotRow[]>();
   for (const row of requested) {
-    if (!row) continue;
+    // Locked fixtures must not consume provider quota or receive a fresh
+    // quote that could be mistaken for permission to change a frozen pick.
+    if (!row || isFixtureLocked(row.kickoffAt, nowMs)) continue;
     const group = groups.get(row.leagueSlug) ?? [];
     group.push(row);
     groups.set(row.leagueSlug, group);
@@ -175,12 +184,18 @@ export async function checkV8SnapshotQuotes(
   const checks = requested.map((row, index): V8QuoteCheck => {
     const fixtureId = fixtureIds[index]!;
     if (!row) return unavailable(fixtureId, "fixture_not_in_snapshot");
+    if (isFixtureLocked(row.kickoffAt, nowMs)) {
+      return unavailable(
+        fixtureId,
+        Date.parse(row.kickoffAt) <= nowMs ? "post_kickoff_quote" : "post_cutoff_quote",
+      );
+    }
     const quote = live.get(row.leagueSlug);
     if (!quote) return unavailable(fixtureId, "live_quote_provider_unavailable");
     // A cache hit can occur after kickoff even though its provider response was
     // captured earlier. Validate against both the receipt and the current check
     // time so a cached pre-kickoff quote cannot unlock a post-kickoff pick.
-    const evaluated = evaluateQuoteCheck(row, quote.rows, quote.observedAt, clock().toISOString());
+    const evaluated = evaluateQuoteCheck(row, quote.rows, quote.observedAt, now.toISOString());
     if (quote.providerFailure && evaluated.reason !== "post_kickoff_quote") {
       return unavailable(
         fixtureId,
