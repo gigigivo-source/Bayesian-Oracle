@@ -49,6 +49,7 @@ import type { V8LiveInput } from "../src/lib/v8-predictor-server";
 import type { V6LiveMarket } from "../src/lib/v6-predictor-server";
 import type { FixtureLite } from "../src/lib/espn";
 import type { RealBookOdds } from "../src/lib/va/realOddsFetcher";
+import { invalidCacheRowIndexes, validCacheRow } from "../src/lib/va/cacheRowValidation";
 import { dixonColesGrid, dixonColesTau } from "../src/lib/data/dixonColes";
 import { negBinomPmf } from "../src/lib/engine/stats";
 import type {
@@ -310,6 +311,7 @@ const TEST_FILES = [
   "src/lib/v8-causal-snapshot/coordinator.test.ts",
   "src/lib/v8-causal-snapshot/quoteCheck.test.ts",
   "src/lib/va/realOddsFetcher.test.ts",
+  "src/lib/va/cacheRowValidation.test.ts",
   "src/lib/backtest/v8Ensemble.test.ts",
   "src/lib/v8-predictor.test.ts",
   "src/app/api/v8-predictor/auto/route.test.ts",
@@ -694,6 +696,7 @@ async function auditProvenanceAndFreshFetch(context: Context): Promise<SectionRe
   }
   checks.push(testCheck(context, "src/lib/v8-causal-snapshot/quoteCheck.test.ts"));
   checks.push(testCheck(context, "src/lib/va/realOddsFetcher.test.ts"));
+  checks.push(testCheck(context, "src/lib/va/cacheRowValidation.test.ts"));
   return makeSection("provenance", "Quote Provenance & Fresh Fetch", checks);
 }
 
@@ -1272,10 +1275,21 @@ async function constraintIssues(client: PoolClient): Promise<string[]> {
       WHERE n.nspname = 'public' AND c.relname = 'v8_causal_snapshots' AND NOT t.tgisinternal`,
   );
   const immutable = triggers.rows.find((row) => row.name === "v8_causal_snapshots_immutable_trg");
-  if (!immutable || !/BEFORE UPDATE OR DELETE/i.test(immutable.definition) ||
-      !["O", "A"].includes(immutable.enabled) || immutable.functionName !== "reject_v8_causal_snapshot_mutation" ||
-      !/RAISE\s+EXCEPTION/i.test(immutable.functionDefinition)) {
-    issues.push("immutable V8 snapshot trigger is missing, disabled, or does not reject mutations");
+  if (!immutable) {
+    issues.push("missing immutable V8 snapshot trigger v8_causal_snapshots_immutable_trg");
+  } else {
+    if (!/BEFORE UPDATE OR DELETE/i.test(immutable.definition)) {
+      issues.push("immutable trigger does not cover UPDATE and DELETE");
+    }
+    if (!["O", "A"].includes(immutable.enabled)) {
+      issues.push(`immutable trigger is disabled (tgenabled=${immutable.enabled})`);
+    }
+    if (immutable.functionName !== "reject_v8_causal_snapshot_mutation") {
+      issues.push(`immutable trigger uses unexpected function ${immutable.functionName}`);
+    }
+    if (!/RAISE\s+EXCEPTION/i.test(immutable.functionDefinition)) {
+      issues.push("immutable trigger function does not raise an exception");
+    }
   }
   return issues;
 }
@@ -1390,25 +1404,6 @@ function inspectSnapshot(
   return { record, issues };
 }
 
-function validCacheRow(value: unknown): boolean {
-  const row = objectValue(value);
-  if (!row || typeof row.fixtureHome !== "string" || !row.fixtureHome.length ||
-      typeof row.fixtureAway !== "string" || !row.fixtureAway.length ||
-      !validDate(row.fixtureKickoff) || typeof row.bookmaker !== "string" || !row.bookmaker.length ||
-      typeof row.marketLabel !== "string" || typeof row.selection !== "string" ||
-      !finite(row.odds) || row.odds <= 1) return false;
-  if (row.marketLabel === "h2h") {
-    return row.line === null && ["Home", "Draw", "Away"].includes(row.selection);
-  }
-  if (row.marketLabel === "totals") {
-    return finite(row.line) && ["Over", "Under"].includes(row.selection);
-  }
-  if (row.marketLabel === "btts") {
-    return row.line === null && ["Yes", "No"].includes(row.selection);
-  }
-  return false;
-}
-
 async function auditDatabase(context: Context, client: PoolClient): Promise<DatabaseResult> {
   const checks: CheckResult[] = [];
   const readOnly = await client.query<{ setting: string }>("SELECT current_setting('transaction_read_only') AS setting");
@@ -1449,9 +1444,11 @@ async function auditDatabase(context: Context, client: PoolClient): Promise<Data
     targetRows: targetCount,
     issues: rowIssues.length,
   }));
+  const availableTargets = allRecords.map((record) =>
+    `${record.season}/MW${record.week}/${record.league}`).slice(0, 8);
   checks.push(check(`MW${context.options.week} target snapshot presence`, targetCount > 0,
     targetCount > 0 ? `${targetCount} target snapshot(s) found` :
-      `no rows for ${context.options.season} MW${context.options.week} ${context.options.league}`));
+      `no rows for ${context.options.season} MW${context.options.week} ${context.options.league}; available: ${availableTargets.length ? availableTargets.join(", ") : "none"}; use --season/--week/--league to select an existing target`));
 
   const rawCache = await client.query<CacheDbRow>(
     `SELECT league_slug, sport_key, response_json, fetched_at, expires_at
@@ -1471,8 +1468,11 @@ async function auditDatabase(context: Context, client: PoolClient): Promise<Data
       fetchedAt: raw.fetched_at,
       expiresAt: raw.expires_at,
     });
-    if (!Array.isArray(raw.response_json) || raw.response_json.some((row) => !validCacheRow(row))) {
-      cacheIssues.push(`cache ${raw.league_slug}: malformed response_json row`);
+    const invalidIndexes = invalidCacheRowIndexes(raw.response_json);
+    if (invalidIndexes === null) {
+      cacheIssues.push(`cache ${raw.league_slug}: response_json is not an array`);
+    } else if (invalidIndexes.length > 0) {
+      cacheIssues.push(`cache ${raw.league_slug}: malformed response_json row index(es) ${invalidIndexes.slice(0, 10).join(",")}`);
     }
     if (!(raw.fetched_at instanceof Date) || !(raw.expires_at instanceof Date) ||
         !Number.isFinite(raw.fetched_at.getTime()) || !Number.isFinite(raw.expires_at.getTime()) ||
