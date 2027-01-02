@@ -1,13 +1,10 @@
-// Tests for the hard Vault-integrity feed filter: modes A–D drop any
-// candidate below `vaultFeedMinGates()` passed integrity gates (default:
-// all 4) before the Step-6 hit-rate ordering. A source-less, zero-edge
-// Total SOT Under 14.5 must be suppressed; a fully validated mid-range
-// pick must survive with its probability unchanged. Rank E is unaffected.
+// Tests for the Vault-only integrity predicate and the standard A–D ranking
+// contract. Vault evidence assesses Rank E; it must not remove otherwise
+// eligible markets from the standard A–D feeds.
 
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   selectTopPicks,
-  vaultFeedMinGates,
   vaultIntegrityStatus,
 } from "./selector";
 import type { Market } from "./types";
@@ -80,10 +77,6 @@ function sourceLessSot(): Market {
   });
 }
 
-afterEach(() => {
-  delete process.env.VAULT_FEED_MIN_GATES;
-});
-
 describe("vaultIntegrityStatus (shared pure predicate)", () => {
   it("source-less Total SOT: quote and edge gates fail, modelEdge is null", () => {
     const status = vaultIntegrityStatus(sourceLessSot(), {
@@ -119,66 +112,52 @@ describe("vaultIntegrityStatus (shared pure predicate)", () => {
   });
 });
 
-describe("hard Vault-integrity feed filter (modes A–D)", () => {
-  it("suppresses the source-less Total SOT Under 14.5 in every mode A–D", () => {
+describe("standard A–D ranking without Vault-only evidence", () => {
+  it("keeps the source-less Total SOT Under 14.5 in every mode A–D", () => {
     for (const rankingMode of ["A", "B", "C", "D"] as const) {
       const result = selectTopPicks([sourceLessSot()], lambdas(), HOME, AWAY, undefined, {
         rankingMode,
         context: favorableContext,
         confidence: { policy: "flag" },
       });
-      expect(result.top1, `mode ${rankingMode}`).toEqual([]);
-      expect(result.top10, `mode ${rankingMode}`).toEqual([]);
+      expect(result.top1.map((p) => p.id), `mode ${rankingMode}`).toEqual(["sot-under-14-5"]);
+      expect(result.top10.map((p) => p.id), `mode ${rankingMode}`).toEqual(["sot-under-14-5"]);
     }
   });
 
-  it("keeps a fully validated mid-range pick, probability unchanged", () => {
+  it("orders every eligible market by hit rate without dropping quote-less candidates", () => {
     const result = selectTopPicks([sourceLessSot(), market()], lambdas(), HOME, AWAY, undefined, {
       rankingMode: "B",
       context: favorableContext,
       confidence: { policy: "flag" },
     });
-    expect(result.top10.map((p) => p.id)).toEqual(["home-win"]);
-    expect(result.top1[0].id).toBe("home-win");
-    expect(result.top10[0].hitRate).toBe(0.65);
+    expect(result.top10.map((p) => p.id)).toEqual(["sot-under-14-5", "home-win"]);
+    expect(result.top10.map((p) => p.hitRate)).toEqual([0.988, 0.65]);
+    expect(result.top1[0].id).toBe("sot-under-14-5");
   });
 
-  it("returns the standard suppressed (empty) payload when the pool empties — no throw", () => {
-    const result = selectTopPicks([sourceLessSot()], lambdas(), HOME, AWAY, undefined, {
+  it("returns a populated standard payload when Vault evidence is absent", () => {
+    const result = selectTopPicks([market()], lambdas(), HOME, AWAY, undefined, {
       rankingMode: "B",
       context: favorableContext,
       confidence: { policy: "flag" },
     });
-    expect(result.top1).toEqual([]);
-    expect(result.top3).toEqual([]);
-    expect(result.top5).toEqual([]);
-    expect(result.top10).toEqual([]);
-    expect(result.skipped).toContain("Vault integrity gates");
+    expect(result.top1.map((p) => p.id)).toEqual(["home-win"]);
+    expect(result.top3).toHaveLength(1);
+    expect(result.top5).toHaveLength(1);
+    expect(result.top10).toHaveLength(1);
+    expect(result.skipped).toBeUndefined();
+    expect(result.gaps?.join(" ")).not.toContain("Vault integrity gates");
   });
 
-  it("VAULT_FEED_MIN_GATES env override dials the threshold without a code change", () => {
-    expect(vaultFeedMinGates()).toBe(4);
-    process.env.VAULT_FEED_MIN_GATES = "0";
-    expect(vaultFeedMinGates()).toBe(0);
-    const result = selectTopPicks([sourceLessSot()], lambdas(), HOME, AWAY, undefined, {
-      rankingMode: "B",
-      context: favorableContext,
-      confidence: { policy: "flag" },
-    });
-    expect(result.top1.map((p) => p.id)).toEqual(["sot-under-14-5"]);
-    process.env.VAULT_FEED_MIN_GATES = "not-a-number";
-    expect(vaultFeedMinGates()).toBe(4);
-  });
-
-  it("Rank E keeps its provisional behaviour for the same source-less pick", () => {
+  it("Rank E keeps its explicitly unqualified assessment for the same source-less pick", () => {
     const result = selectTopPicks([sourceLessSot()], lambdas(), HOME, AWAY, undefined, {
       rankingMode: "E",
       context: favorableContext,
       confidence: { policy: "flag" },
     });
-    // E is a protocol shortlist: provisional candidates are still shown,
-    // explicitly marked unqualified — the hard filter applies to A–D feeds.
     expect(result.top10.map((p) => p.id)).toEqual(["sot-under-14-5"]);
     expect(result.top10[0].rankEStatus?.qualified).toBe(false);
+    expect(result.top10[0].rankEStatus?.failedGates).toContain("no directly matched current bookmaker quote");
   });
 });

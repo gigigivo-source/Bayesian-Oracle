@@ -1,10 +1,5 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Replay-gate contract tests: opt out of the hard Vault-integrity feed
-// filter (historical replay has no current book quotes/movement; the filter
-// itself is covered in src/lib/engine/selector.vaultIntegrity.test.ts).
-beforeAll(() => { process.env.VAULT_FEED_MIN_GATES = "0"; });
-afterAll(() => { delete process.env.VAULT_FEED_MIN_GATES; });
 import {
   ORACLE_TEAM_METRIC_FIELDS,
   canonicalIdentityForStatsQuery,

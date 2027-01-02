@@ -145,7 +145,7 @@ describe("Rank E / Vault shortlist", () => {
     expect(source.compositeScore).toBeUndefined();
   });
 
-  it("returns UNKNOWN and 0/4 when A–D evidence is empty", () => {
+  it("keeps standard A–D outputs and evaluates Rank E when Vault evidence is unavailable", () => {
     for (const rankingMode of ["A", "B", "C", "D"] as const) {
       const served = selectTopPicks(
         [market()],
@@ -155,8 +155,8 @@ describe("Rank E / Vault shortlist", () => {
         undefined,
         { rankingMode, confidence: { policy: "flag" } },
       );
-      expect(served.top1, `mode ${rankingMode}`).toEqual([]);
-      expect(served.top10, `mode ${rankingMode}`).toEqual([]);
+      expect(served.top1.map((pick) => pick.id), `mode ${rankingMode}`).toEqual(["home-win"]);
+      expect(served.top10.map((pick) => pick.id), `mode ${rankingMode}`).toEqual(["home-win"]);
     }
 
     const result = selectTopPicks(
@@ -171,14 +171,17 @@ describe("Rank E / Vault shortlist", () => {
     expect(result.top10).toHaveLength(1);
     expect(result.top10[0].rankEStatus).toMatchObject({
       qualified: false,
-      passedGates: 0,
+      passedGates: 1,
       totalGates: 4,
-      unanimousTop1: "UNKNOWN",
+      unanimousTop1: true,
+      lambdaDivergence: false,
+      valueEdge: false,
+      favorableMovement: false,
     });
-    expect(result.top10[0].rankEStatus?.failedGates).toContain(
-      "Rank A–D Top-1 evidence unavailable; unanimity not evaluated (UNKNOWN)",
-    );
-    expect(result.top10[0].factors?.["Unanimous Rank A-D Top 1"]).toBe(0);
+    expect(result.top10[0].rankEStatus?.failedGates).toContain("goal λ divergence not met (requires max > 2.5 and min < 0.8)");
+    expect(result.top10[0].rankEStatus?.failedGates).toContain("no directly matched current bookmaker quote");
+    expect(result.top10[0].rankEStatus?.failedGates).toContain("six-hour movement is missing or drifting against the selection");
+    expect(result.top10[0].factors?.["Unanimous Rank A-D Top 1"]).toBe(1);
   });
 
   it("does not treat placeholder leaders as unanimous Vault evidence", () => {

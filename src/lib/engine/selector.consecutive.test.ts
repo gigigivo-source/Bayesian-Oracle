@@ -2,12 +2,8 @@
 // they are scored exactly like every other market (composite + factors are
 // attached) but NEVER appear in top1 / top3 / top5 / top10 in any ranking mode.
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
-// Chip-exclusion/scoring contract tests: opt out of the hard Vault-integrity
-// feed filter (covered in selector.vaultIntegrity.test.ts).
-beforeAll(() => { process.env.VAULT_FEED_MIN_GATES = "0"; });
-afterAll(() => { delete process.env.VAULT_FEED_MIN_GATES; });
 import { selectTopPicks, isRankingExcluded } from "./selector";
 import type { Market } from "./types";
 import type { LambdaSet } from "./lambdas";

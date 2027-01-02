@@ -524,6 +524,13 @@ describe("POST /api/match ranking mode isolation", () => {
     expect(mocks.fetchTheOddsApiBookPrices).toHaveBeenCalledWith(
       "eng.1", "Home FC", "Away FC", preFixture.date,
     );
+    const engineFixture = mocks.runEngineFromRealWithProfiles.mock.calls[0]?.[0] as FixtureLite;
+    expect(engineFixture.odds).toMatchObject({
+      provider: "Pinnacle",
+      homeML: 100,
+      drawML: 260,
+      awayML: 340,
+    });
     expect(body.bookOdds).toEqual({
       provider: "Pinnacle",
       homeML: 100,

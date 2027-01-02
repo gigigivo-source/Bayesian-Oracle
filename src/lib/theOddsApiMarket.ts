@@ -21,12 +21,14 @@ export async function fetchTheOddsApiBookPrices(
   if (!Number.isFinite(kickoff.getTime())) return [];
 
   try {
-    const rows = await fetchLeagueRealOdds(
-      leagueSlug,
-      kickoff,
-      false,
-      isDiagnosticReadOnly() ? { usePersistentCache: false, bypassSingleFlight: true } : {},
-    );
+    const rows = isDiagnosticReadOnly()
+      ? await fetchLeagueRealOdds(
+          leagueSlug,
+          kickoff,
+          false,
+          { usePersistentCache: false, bypassSingleFlight: true },
+        )
+      : await fetchLeagueRealOdds(leagueSlug, kickoff, false);
     return pricesForFixture(rows, home, away, kickoff);
   } catch {
     return [];
