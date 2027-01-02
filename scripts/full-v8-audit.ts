@@ -53,6 +53,7 @@ import type { RealBookOdds } from "../src/lib/va/realOddsFetcher";
 import { invalidCacheRowIndexes, validCacheRow } from "../src/lib/va/cacheRowValidation";
 import { dixonColesGrid, dixonColesTau } from "../src/lib/data/dixonColes";
 import { negBinomPmf } from "../src/lib/engine/stats";
+import { PERFORMANCE_LOG_VIOLATION_PREDICATE } from "../src/lib/performance/performanceLogInvariants";
 import type {
   V8SnapshotDraft,
   V8SnapshotPayload,
@@ -1536,14 +1537,7 @@ async function auditDatabase(context: Context, client: PoolClient): Promise<Data
     `violations=${ranking.rows[0]?.count ?? "unknown"}`));
   const performance = await client.query<{ count: number }>(
     `SELECT count(*)::int AS count FROM public.performance_log
-      WHERE total_picks < 0 OR hits < 0 OR misses < 0 OR pending < 0
-         OR hits + misses + pending <> total_picks
-         OR accuracy::text IN ('NaN', 'Infinity', '-Infinity') OR accuracy < 0 OR accuracy > 1
-         OR actual_result_status NOT IN ('pending', 'verified', 'unavailable', 'unverified')
-         OR (actual_result_status = 'verified' AND
-             (home_score IS NULL OR away_score IS NULL OR home_score < 0 OR away_score < 0
-              OR actual_result_source IS NULL OR actual_result_verified_at IS NULL))
-         OR (actual_result_status = 'pending' AND (home_score IS NOT NULL OR away_score IS NOT NULL))`,
+      WHERE ${PERFORMANCE_LOG_VIOLATION_PREDICATE}`,
   );
   checks.push(check("performance rows satisfy score/count invariants", performance.rows[0]?.count === 0,
     `violations=${performance.rows[0]?.count ?? "unknown"}`));
