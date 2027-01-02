@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PoolClient } from "pg";
-import { diagnosticObservations, runDiagnosticReadOnly } from "../diagnosticReadOnly";
+import {
+  countPendingDiagnosticBackgroundWork,
+  diagnosticObservations,
+  runDiagnosticReadOnly,
+  waitForDiagnosticBackgroundWork,
+} from "../diagnosticReadOnly";
 
 const mocks = vi.hoisted(() => ({
   fetchOracleStats: vi.fn(),
@@ -274,6 +279,42 @@ describe("loadRealEngineInputs — explicit provider refresh", () => {
       expect(observations.some((observation) =>
         observation.kind === "diagnostic.background" && observation.data.label === "team-profiles"
       )).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears diagnostic pending when stalled profile work later settles", async () => {
+    vi.useFakeTimers();
+    const completions: Array<() => void> = [];
+    mocks.getCachedMeshProfileWithStatus.mockImplementation(() => new Promise((resolve) => {
+      completions.push(() => resolve({
+        profile: null,
+        status: "exhausted",
+        reason: null,
+        failedProviders: [],
+      }));
+    }));
+
+    try {
+      await runDiagnosticReadOnly("live", async () => {
+        const loadedPromise = loadRealEngineInputs(fixture);
+        await vi.advanceTimersByTimeAsync(30_000);
+        const loaded = await loadedPromise;
+        expect(countPendingDiagnosticBackgroundWork()).toBe(1);
+        expect(completions).toHaveLength(2);
+
+        completions.forEach((complete) => complete());
+        const drained = waitForDiagnosticBackgroundWork(100);
+        await vi.advanceTimersByTimeAsync(100);
+        await expect(drained).resolves.toBe(true);
+        expect(countPendingDiagnosticBackgroundWork()).toBe(0);
+        expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
+          kind: "diagnostic.background",
+          data: expect.objectContaining({ label: "team-profiles", status: "settled" }),
+        }));
+        return loaded;
+      }, { databaseClient: {} as PoolClient });
     } finally {
       vi.useRealTimers();
     }

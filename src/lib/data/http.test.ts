@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fetchWithTimeout } from "./http";
-import { diagnosticObservations, runDiagnosticReadOnly } from "../diagnosticReadOnly";
+import {
+  countPendingDiagnosticBackgroundWork,
+  diagnosticObservations,
+  runDiagnosticReadOnly,
+  waitForDiagnosticBackgroundWork,
+} from "../diagnosticReadOnly";
 
 function never(): Promise<never> {
   return new Promise<never>(() => undefined);
@@ -32,6 +37,30 @@ describe("fetchWithTimeout", () => {
       expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
         kind: "diagnostic.background",
         data: expect.objectContaining({ label: "http", status: "pending", reason: "timeout" }),
+      }));
+    });
+  });
+
+  it("marks a late-settling abort-ignoring fetch as settled after the timeout", async () => {
+    let resolveFetch!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    })));
+
+    await runDiagnosticReadOnly("live", async () => {
+      await expect(fetchWithTimeout("https://provider.invalid/fixture", { timeoutMs: 10 }))
+        .resolves.toEqual({ status: "timeout", httpStatus: null });
+      expect(countPendingDiagnosticBackgroundWork()).toBe(1);
+
+      resolveFetch(new Response('{"ok":true}', {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }));
+      await expect(waitForDiagnosticBackgroundWork(100)).resolves.toBe(true);
+      expect(countPendingDiagnosticBackgroundWork()).toBe(0);
+      expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
+        kind: "diagnostic.background",
+        data: expect.objectContaining({ label: "http", status: "settled" }),
       }));
     });
   });

@@ -17,7 +17,7 @@ import {
   type SourceFailureReason,
   type EligibleSourceFailureReason,
 } from "./oracleContract";
-import { isDiagnosticReadOnly, suppressDiagnosticWrite } from "../diagnosticReadOnly";
+import { isDiagnosticReadOnly, recordDiagnosticBackgroundObservation, suppressDiagnosticWrite } from "../diagnosticReadOnly";
 
 export const MAX_SOURCE_TIMEOUT_MS = 30_000;
 /** Aggregate budget for bounded multi-request pre-match history providers. */
@@ -644,13 +644,14 @@ export function createUniversalAskOrchestrator(
           }, timeoutFor(adapter));
         });
 
+        const adapterOperation = Promise.resolve().then(() => adapter.fetch({
+          fixture: request.fixture,
+          fields,
+        }, {
+          signal: controller.signal,
+        }));
         try {
-          const response = await Promise.race([
-            Promise.resolve().then(() => adapter.fetch({ fixture: request.fixture, fields }, {
-              signal: controller.signal,
-            })),
-            timeout,
-          ]);
+          const response = await Promise.race([adapterOperation, timeout]);
 
           if (response.kind === "failure") {
             const failureReason = isAccessDeniedHttpStatus(response.http_status)
@@ -809,6 +810,14 @@ export function createUniversalAskOrchestrator(
             }
           }
         } catch {
+          if (timeoutExpired && isDiagnosticReadOnly()) {
+            recordDiagnosticBackgroundObservation({
+              label: "oracle-source",
+              source: adapter.source_name,
+              reason: "timeout",
+              timeoutMs: timeoutFor(adapter),
+            }, adapterOperation);
+          }
           const reason: EligibleSourceFailureReason = timeoutExpired
             ? "timeout"
             : "environment-unreachable";

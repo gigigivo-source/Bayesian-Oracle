@@ -28,9 +28,12 @@ import type { FixtureLite } from "../src/lib/espn";
 import { parseNonNegativeIntegerScore } from "../src/lib/performance/resultState";
 import type { RankingMode } from "../src/lib/engine/selector";
 import {
+  countPendingDiagnosticBackgroundWork,
   diagnosticObservations,
   diagnosticSuppressedWrites,
+  isDiagnosticReadOnly,
   runDiagnosticReadOnly,
+  waitForDiagnosticBackgroundWork,
   type DiagnosticMode,
   type DiagnosticObservation,
   type SuppressedDiagnosticWrite,
@@ -47,6 +50,9 @@ const SEASON = "2026-27";
 const MATCHWEEK = 19;
 const LEAGUE_SLUG = "eng.1";
 const MODES: readonly RankingMode[] = ["A", "B", "C", "D", "E"];
+// Provider attempts have a 30-second ceiling. Allow those operations to finish
+// after an outer route/source deadline, but keep the diagnostic bounded.
+const DIAGNOSTIC_BACKGROUND_DRAIN_MS = 35_000;
 
 type JsonObject = Record<string, unknown>;
 type MatchPost = (request: Request) => Promise<Response>;
@@ -57,6 +63,7 @@ interface RunResult {
   body: JsonObject;
   observations: DiagnosticObservation[];
   suppressed: SuppressedDiagnosticWrite[];
+  backgroundWorkSettled: boolean;
 }
 
 interface ResolvedFixture {
@@ -318,12 +325,16 @@ async function runRoute(
       body: JSON.stringify({ fixture }),
     }));
     const body = objectValue(await response.json()) ?? { non_object_response: true };
+    const backgroundWorkSettled = isDiagnosticReadOnly()
+      ? await waitForDiagnosticBackgroundWork(DIAGNOSTIC_BACKGROUND_DRAIN_MS)
+      : false;
     return {
       mode,
       status: response.status,
       body,
       observations: [...diagnosticObservations()],
       suppressed: [...diagnosticSuppressedWrites()],
+      backgroundWorkSettled,
     };
   }, { databaseClient: client });
 }
@@ -539,7 +550,8 @@ function buildRunReport(run: RunResult, isRegisteredMarketId: (id: string) => bo
     observations: jsonSafe(run.observations),
     suppressedWrites: jsonSafe(run.suppressed),
     engineRunCount: run.observations.filter((observation) => observation.kind === "engine.input").length,
-    backgroundWorkPending: run.observations.filter((observation) => observation.kind === "diagnostic.background").length,
+    backgroundWorkPending: countPendingDiagnosticBackgroundWork(run.observations),
+    backgroundWorkSettled: run.backgroundWorkSettled,
   };
 }
 
@@ -624,7 +636,9 @@ async function run(): Promise<number> {
     }));
     const backgroundWorkPending = Number(frozenReport.backgroundWorkPending ?? 0) +
       Number(liveReport.backgroundWorkPending ?? 0);
-    const diagnosticIncomplete = !constructionComplete || routeFailures.length > 0 || backgroundWorkPending > 0;
+    const backgroundWorkSettled = frozen.backgroundWorkSettled && live.backgroundWorkSettled;
+    const diagnosticIncomplete = !constructionComplete || routeFailures.length > 0 ||
+      backgroundWorkPending > 0 || !backgroundWorkSettled;
 
     report = {
       schema: "match-leader-diagnostic-v1",
@@ -651,16 +665,17 @@ async function run(): Promise<number> {
         database_writes: 0,
         suppressed_write_attempts: frozen.suppressed.length + live.suppressed.length,
         background_work_pending: backgroundWorkPending,
-        note: "Postgres rejected any write that reached the read-only transaction; application guards recorded attempted writes. Pending provider work is reported separately.",
+        background_work_settled: backgroundWorkSettled,
+        note: "Postgres rejected any write that reached the read-only transaction; application guards recorded attempted writes. Timeout observations are retained and only genuinely unsettled provider work is counted as pending.",
       },
       runs: { frozen: frozenReport, live: liveReport },
       construction_complete: constructionComplete,
       route_failures: routeFailures,
       construction_fix_required: constructionFixRequired,
-      conclusion: constructionFixRequired
-        ? "CONSTRUCTION_FIX_REQUIRED_PHANTOM_IDENTICAL_LEADERS"
-        : diagnosticIncomplete
-          ? "INCOMPLETE_DIAGNOSTIC"
+      conclusion: diagnosticIncomplete
+        ? "INCOMPLETE_DIAGNOSTIC"
+        : constructionFixRequired
+          ? "CONSTRUCTION_FIX_REQUIRED_PHANTOM_IDENTICAL_LEADERS"
           : "PAYLOAD_EVIDENCE_COLLECTED",
     };
 

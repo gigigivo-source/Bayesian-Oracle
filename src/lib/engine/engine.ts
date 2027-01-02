@@ -29,7 +29,7 @@ import type {
 } from "./types";
 import type { FixtureLite, MatchSummary, TeamForm } from "../espn";
 import { parseNonNegativeIntegerScore } from "../performance/resultState";
-import { isDiagnosticReadOnly, recordDiagnosticObservation } from "../diagnosticReadOnly";
+import { isDiagnosticReadOnly, recordDiagnosticBackgroundObservation, recordDiagnosticObservation } from "../diagnosticReadOnly";
 
 const AGENTS: AgentSignal[] = [
   { name: "Statistical Agent",    weight: 0.16, description: "Poisson/NegBin/Beta on split λ from real form." },
@@ -243,11 +243,10 @@ async function waitForDiagnosticWork(work: Promise<unknown>, label: string): Pro
   ]);
   if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
   if (!completed) {
-    recordDiagnosticObservation("diagnostic.background", {
+    recordDiagnosticBackgroundObservation({
       label,
-      status: "pending",
       graceMs: DIAGNOSTIC_WORK_GRACE_MS,
-    });
+    }, work);
   }
   return completed;
 }

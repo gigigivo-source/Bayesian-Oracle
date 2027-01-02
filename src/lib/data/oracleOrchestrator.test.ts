@@ -10,7 +10,12 @@ import {
   type OracleOrchestratorEvent,
 } from "./oracleOrchestrator";
 import { SOURCE_FAILURE_REASONS, type CanonicalFixtureIdentity, type SourceFailureReason } from "./oracleContract";
-import { runDiagnosticReadOnly } from "../diagnosticReadOnly";
+import {
+  countPendingDiagnosticBackgroundWork,
+  diagnosticObservations,
+  runDiagnosticReadOnly,
+  waitForDiagnosticBackgroundWork,
+} from "../diagnosticReadOnly";
 
 const FIXTURE: CanonicalFixtureIdentity = {
   canonical_competition_id: "league-1",
@@ -419,6 +424,39 @@ describe("Universal Ask orchestration", () => {
       status: "open",
       consecutive_failures: 2,
       cooldown_until_ms: 6_000,
+    });
+  });
+
+  it("tracks an adapter that settles after its source timeout", async () => {
+    let finish!: (response: MockSourceAdapterResponse) => void;
+    const source = mockSource({
+      source_name: "LateDiagnosticSource",
+      supports: ["team_xG"],
+      timeout_ms: 5,
+      fetch: () => new Promise<MockSourceAdapterResponse>((resolve) => { finish = resolve; }),
+    });
+    const orchestrator = createUniversalAskOrchestrator();
+
+    await runDiagnosticReadOnly("live", async () => {
+      const handle = orchestrator.ask(
+        { fixture: FIXTURE, requested_fields: ["team_xG"] },
+        [source],
+        { global_deadline_ms: 20 },
+      );
+      await handle.completion;
+      expect(countPendingDiagnosticBackgroundWork()).toBe(1);
+      expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
+        kind: "diagnostic.background",
+        data: expect.objectContaining({ label: "oracle-source", status: "pending" }),
+      }));
+
+      finish({ kind: "failure", reason: "timeout" });
+      await expect(waitForDiagnosticBackgroundWork(100)).resolves.toBe(true);
+      expect(countPendingDiagnosticBackgroundWork()).toBe(0);
+      expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
+        kind: "diagnostic.background",
+        data: expect.objectContaining({ label: "oracle-source", status: "settled" }),
+      }));
     });
   });
 

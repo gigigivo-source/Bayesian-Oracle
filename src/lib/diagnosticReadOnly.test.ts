@@ -4,13 +4,16 @@ import { db, pool } from "@/db";
 import { predictions } from "@/db/schema";
 import { sql } from "drizzle-orm";
 import {
+  countPendingDiagnosticBackgroundWork,
   diagnosticCacheMap,
   diagnosticModeFromRequest,
   diagnosticObservations,
   diagnosticSuppressedWrites,
   isDiagnosticReadOnly,
+  recordDiagnosticBackgroundObservation,
   recordDiagnosticObservation,
   runDiagnosticReadOnly,
+  waitForDiagnosticBackgroundWork,
   withDiagnosticLabel,
 } from "./diagnosticReadOnly";
 
@@ -86,6 +89,39 @@ describe("diagnostic read-only scope", () => {
       }
       expect(calls).toHaveLength(1);
     }, { databaseClient: client });
+  });
+
+  it("retains timeout evidence while marking late background work settled", async () => {
+    let finish!: () => void;
+    const work = new Promise<void>((resolve) => { finish = resolve; });
+
+    await runDiagnosticReadOnly("live", async () => {
+      recordDiagnosticBackgroundObservation({ label: "test-provider", reason: "timeout" }, work);
+      expect(countPendingDiagnosticBackgroundWork()).toBe(1);
+
+      finish();
+      await expect(waitForDiagnosticBackgroundWork(100)).resolves.toBe(true);
+      expect(countPendingDiagnosticBackgroundWork()).toBe(0);
+      expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
+        kind: "diagnostic.background",
+        data: expect.objectContaining({ label: "test-provider", status: "settled" }),
+      }));
+    });
+  });
+
+  it("keeps non-settling work pending and fails the bounded drain", async () => {
+    let finish!: () => void;
+    const work = new Promise<void>((resolve) => { finish = resolve; });
+
+    await runDiagnosticReadOnly("live", async () => {
+      recordDiagnosticBackgroundObservation({ label: "stalled-provider" }, work);
+      await expect(waitForDiagnosticBackgroundWork(10)).resolves.toBe(false);
+      expect(countPendingDiagnosticBackgroundWork()).toBe(1);
+
+      // Clean up the test promise without changing the assertions above.
+      finish();
+      await expect(waitForDiagnosticBackgroundWork(100)).resolves.toBe(true);
+    });
   });
 
   it("parses only the two explicit diagnostic modes", () => {

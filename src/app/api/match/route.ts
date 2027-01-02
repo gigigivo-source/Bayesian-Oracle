@@ -32,6 +32,7 @@ import {
   diagnosticDatabaseClient,
   diagnosticModeFromRequest,
   isDiagnosticReadOnly,
+  recordDiagnosticBackgroundObservation,
   recordDiagnosticObservation,
   suppressDiagnosticWrite,
   withDiagnosticLabel,
@@ -75,12 +76,11 @@ async function fetchEspnJsonWithTimeout<T>(
     timeoutHandle = setTimeout(() => {
       controller.abort();
       if (isDiagnosticReadOnly()) {
-        recordDiagnosticObservation("diagnostic.background", {
+        recordDiagnosticBackgroundObservation({
           label: "espn-route",
-          status: "pending",
           reason: "timeout",
           timeoutMs: ESPN_DIRECT_REQUEST_TIMEOUT_MS,
-        });
+        }, operation);
       }
       resolve(null);
     }, ESPN_DIRECT_REQUEST_TIMEOUT_MS);

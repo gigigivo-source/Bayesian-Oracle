@@ -26,11 +26,18 @@ export interface DiagnosticObservation {
   data: Record<string, unknown>;
 }
 
+interface DiagnosticBackgroundTask {
+  work: Promise<unknown>;
+  observation: DiagnosticObservation;
+}
+
 interface DiagnosticState {
   mode: DiagnosticMode;
   suppressed: SuppressedDiagnosticWrite[];
   observations: DiagnosticObservation[];
   label: string;
+  /** Detached work associated with pending background observations. */
+  backgroundTasks: Set<DiagnosticBackgroundTask>;
   /** The raw client used by the script's BEGIN READ ONLY transaction. */
   databaseClient?: PoolClient;
 }
@@ -56,7 +63,7 @@ export function runDiagnosticReadOnly<T>(
   options: DiagnosticReadOnlyOptions = {},
 ): Promise<T> {
   return storage.run(
-    { mode, suppressed: [], observations: [], label: mode, databaseClient: options.databaseClient },
+    { mode, suppressed: [], observations: [], label: mode, backgroundTasks: new Set(), databaseClient: options.databaseClient },
     () => Promise.resolve().then(work),
   );
 }
@@ -88,6 +95,77 @@ export function recordDiagnosticObservation(
 
 export function diagnosticObservations(): readonly DiagnosticObservation[] {
   return storage.getStore()?.observations ?? [];
+}
+
+/**
+ * Record detached work without treating a timeout race as its settlement.
+ *
+ * The observation remains in the report after the work finishes, but its
+ * status changes from pending to settled. This preserves the timeout evidence
+ * while allowing the probe to distinguish it from work that is still running.
+ */
+export function recordDiagnosticBackgroundObservation(
+  data: Record<string, unknown>,
+  work: Promise<unknown>,
+): void {
+  const state = storage.getStore();
+  if (!state) return;
+
+  const observation: DiagnosticObservation = {
+    label: state.label,
+    kind: "diagnostic.background",
+    data: { ...data, status: "pending" },
+  };
+  const task: DiagnosticBackgroundTask = { work, observation };
+  state.observations.push(observation);
+  state.backgroundTasks.add(task);
+
+  const settle = (): void => {
+    if (!state.backgroundTasks.delete(task)) return;
+    observation.data = { ...observation.data, status: "settled" };
+  };
+  // Both branches are handled: an aborted fetch may reject after the timeout
+  // race has already returned its caller-facing result.
+  void work.then(settle, settle);
+}
+
+/** Count only background observations whose underlying work is still pending. */
+export function countPendingDiagnosticBackgroundWork(
+  observations: readonly DiagnosticObservation[] = diagnosticObservations(),
+): number {
+  return observations.filter((observation) =>
+    observation.kind === "diagnostic.background" && observation.data.status !== "settled"
+  ).length;
+}
+
+/**
+ * Wait for detached diagnostic work, including work started while waiting.
+ * A timeout is deliberately non-destructive: pending observations stay pending
+ * and the caller can fail the diagnostic closed instead of hiding the work.
+ */
+export async function waitForDiagnosticBackgroundWork(graceMs: number): Promise<boolean> {
+  const state = storage.getStore();
+  if (!state) return true;
+
+  const deadline = Date.now() + Math.max(0, graceMs);
+  while (state.backgroundTasks.size > 0) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const tasks = [...state.backgroundTasks];
+    const settled = Promise.allSettled(tasks.map((task) => task.work)).then(() => true);
+    const timeout = new Promise<false>((resolve) => {
+      timeoutHandle = setTimeout(() => resolve(false), remaining);
+    });
+    const completed = await Promise.race([settled, timeout]);
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+    if (!completed) return false;
+  }
+
+  // Also fail closed for any legacy/direct background observation that was not
+  // registered with a task. All production emitters use the tracked variant.
+  return countPendingDiagnosticBackgroundWork(state.observations) === 0;
 }
 
 export function diagnosticSuppressedWrites(): readonly SuppressedDiagnosticWrite[] {
