@@ -79,6 +79,16 @@ describe("resolveUnanimousTop1", () => {
     expect(resolveUnanimousTop1(["home", undefined, "home", "home"]).gate).toBe("UNKNOWN");
   });
 
+  it("returns UNKNOWN for serialized missing-leader placeholders", () => {
+    expect(resolveUnanimousTop1([
+      "__undefined__", "__undefined__", "__undefined__", "__undefined__",
+    ])).toEqual({ gate: "UNKNOWN" });
+    expect(resolveUnanimousTop1(["home", "__undefined__", "home", "home"]).gate).toBe("UNKNOWN");
+    expect(resolveUnanimousTop1(["undefined", "undefined", "undefined", "undefined"]).gate).toBe("UNKNOWN");
+    expect(resolveUnanimousTop1(["null", "null", "null", "null"]).gate).toBe("UNKNOWN");
+    expect(resolveUnanimousTop1([" ", " ", " ", " "]).gate).toBe("UNKNOWN");
+  });
+
   it("returns true only for four identical leaders and false for disagreement", () => {
     expect(resolveUnanimousTop1(["home", "home", "home", "home"])).toEqual({
       gate: true,
@@ -169,6 +179,25 @@ describe("Rank E / Vault shortlist", () => {
       "Rank A–D Top-1 evidence unavailable; unanimity not evaluated (UNKNOWN)",
     );
     expect(result.top10[0].factors?.["Unanimous Rank A-D Top 1"]).toBe(0);
+  });
+
+  it("does not treat placeholder leaders as unanimous Vault evidence", () => {
+    const result = selectTopPicks(
+      [market({ id: "__undefined__" })],
+      lambdas(),
+      HOME,
+      AWAY,
+      undefined,
+      { rankingMode: "E", context: favorableContext, confidence: { policy: "flag" } },
+    );
+
+    expect(result.top10[0]?.rankEStatus).toMatchObject({
+      qualified: false,
+      unanimousTop1: "UNKNOWN",
+    });
+    expect(result.top10[0]?.rankEStatus?.failedGates).toContain(
+      "Rank A–D Top-1 evidence unavailable; unanimity not evaluated (UNKNOWN)",
+    );
   });
 
   it("fails the 20-percentage-point edge gate (85% model vs 80% implied)", () => {
