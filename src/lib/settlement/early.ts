@@ -8,6 +8,7 @@ import {
   type RegistryResult,
 } from "@/lib/engine/registry";
 import { parseNonNegativeIntegerScore } from "@/lib/performance/resultState";
+import { rollupPerformancePicks } from "@/lib/performance/performanceRollup";
 
 /**
  * Live settlement is deliberately a separate, conservative path.
@@ -374,27 +375,17 @@ export function gradeEarlyPicks(
     return { ...pick, outcome: decision.outcome, earlyProof };
   });
 
-  let hits = 0;
-  let misses = 0;
-  let pending = 0;
-  for (const value of graded) {
-    const pick = record(value);
-    const outcome = typeof pick?.outcome === "string" ? pick.outcome.toUpperCase() : "PENDING";
-    if (outcome === "HIT") hits += 1;
-    else if (outcome === "MISS") misses += 1;
-    // Match the final reconciliation pass: PUSH/VOID are terminal refunds,
-    // not unresolved picks. The read-only endpoint can expose those counts
-    // separately without leaving the worker's pending queue permanently hot.
-    if (outcome === "PENDING" || outcome === "") pending += 1;
-  }
-  const decided = hits + misses;
+  // Use the same contract as final reconciliation and the read-only audit:
+  // PUSH/VOID are terminal refunds, while malformed/missing outcomes remain
+  // unresolved and are separately visible through the rollup's invalid count.
+  const rollup = rollupPerformancePicks(graded);
   return {
     detail: graded,
     resolved,
-    hits,
-    misses,
-    pending,
-    accuracy: decided > 0 ? hits / decided : null,
+    hits: rollup.hits,
+    misses: rollup.misses,
+    pending: rollup.pending,
+    accuracy: rollup.accuracy,
   };
 }
 

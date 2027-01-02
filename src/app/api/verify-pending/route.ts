@@ -2,6 +2,7 @@ import { db } from "@/db";
 import { performanceLog } from "@/db/schema";
 import { and, eq, gt, sql } from "drizzle-orm";
 import { requireAppAuth } from "@/lib/apiAuth";
+import { rollupPerformancePicks } from "@/lib/performance/performanceRollup";
 
 export const dynamic = "force-dynamic";
 
@@ -109,11 +110,9 @@ export async function POST(req: Request) {
     }
 
     if (verifiedOutcomes.size === 0) {
-      const hits = detail.filter((pick) => (pick.outcome ?? "PENDING").toUpperCase() === "HIT").length;
-      const misses = detail.filter((pick) => (pick.outcome ?? "PENDING").toUpperCase() === "MISS").length;
-      const pending = detail.length - hits - misses;
-      const accuracy = hits + misses > 0 ? hits / (hits + misses) : 0;
-      return Response.json({ results, hits, misses, pending, accuracy });
+      const rollup = rollupPerformancePicks(detail);
+      const { hits, misses, pending } = rollup;
+      return Response.json({ results, hits, misses, pending, accuracy: rollup.accuracy ?? 0 });
     }
 
     // Persist only after the slow external searches finish, with a pending and
@@ -122,15 +121,9 @@ export async function POST(req: Request) {
     for (const [index, outcome] of verifiedOutcomes) {
       detail[index].outcome = outcome;
     }
-    let hits = 0, misses = 0, pending = 0;
-    for (const pick of detail) {
-      const status = (pick.outcome ?? "PENDING").toUpperCase();
-      if      (status === "HIT")  hits++;
-      else if (status === "MISS") misses++;
-      else                              pending++;
-    }
-    const verified = hits + misses;
-    const accuracy = verified > 0 ? hits / verified : 0;
+    const rollup = rollupPerformancePicks(detail);
+    const { hits, misses, pending } = rollup;
+    const accuracy = rollup.accuracy ?? 0;
 
     const updated = await db
       .update(performanceLog)

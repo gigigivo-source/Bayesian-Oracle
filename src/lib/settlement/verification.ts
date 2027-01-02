@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { performanceLog, type PerformanceRow } from "@/db/schema";
 import { requireAppAuth } from "@/lib/apiAuth";
 import { hasEarlyProof } from "./early";
+import { rollupPerformancePicks } from "@/lib/performance/performanceRollup";
 
 const MODES = new Set(["A", "B", "C", "D", "E"]);
 const NO_STORE = { "Cache-Control": "no-store" } as const;
@@ -64,20 +65,12 @@ export async function getStoredVerification(req: Request): Promise<Response> {
     const detail = Array.isArray(row.top10Detail)
       ? row.top10Detail.map(record).filter((pick): pick is Record<string, unknown> => pick !== null)
       : [];
-    let hits = 0;
-    let misses = 0;
-    let push = 0;
-    let voided = 0;
-    let unresolved = 0;
+    // Roll up the raw JSON so malformed entries are not filtered out before
+    // the invariant/read model can see them.
+    const rollup = rollupPerformancePicks(row.top10Detail);
     let early = false;
     let provisional = false;
     for (const pick of detail) {
-      const value = outcome(pick.outcome);
-      if (value === "HIT") hits += 1;
-      else if (value === "MISS") misses += 1;
-      else if (value === "PUSH") push += 1;
-      else if (value === "VOID") voided += 1;
-      else unresolved += 1;
       if (hasEarlyProof(pick)) {
         early = true;
         // An early proof remains provisional until the final pass attaches
@@ -85,13 +78,11 @@ export async function getStoredVerification(req: Request): Promise<Response> {
         if (typeof pick.settledBy !== "string" || !pick.settledBy) provisional = true;
       }
     }
-    const total = detail.length;
-    // Keep the established verify-pending vocabulary: pending is everything
-    // not graded HIT/MISS. unresolved separately identifies truly undecided
-    // picks, while push/void remain visible to operators.
-    const pending = total - hits - misses;
-    const decided = hits + misses;
-    const final = row.actualResultStatus === "verified" && !provisional && unresolved === 0;
+    const { totalPicks: total, hits, misses, pending, pushes: push, voids: voided, invalid } = rollup;
+    // PUSH/VOID are terminal refunds, not unresolved picks. Invalid entries
+    // remain unresolved and are separately visible to operators.
+    const unresolved = pending;
+    const final = row.actualResultStatus === "verified" && !provisional && unresolved === 0 && invalid === 0;
     const status = provisional ? "provisional" : final ? "final" : "pending";
 
     return Response.json({
@@ -102,9 +93,10 @@ export async function getStoredVerification(req: Request): Promise<Response> {
       misses,
       pending,
       unresolved,
+      invalid,
       push,
       void: voided,
-      accuracy: decided > 0 ? hits / decided : 0,
+      accuracy: rollup.accuracy ?? 0,
       status,
       early,
       provisional,

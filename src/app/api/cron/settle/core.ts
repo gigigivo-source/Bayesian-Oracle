@@ -72,6 +72,7 @@ import { captureError } from "@/lib/monitoring";
 import { evaluateFinishedMatch } from "@/lib/engine";
 import { toMode } from "@/lib/performance/modeAnalytics";
 import { verifiedActualScore } from "@/lib/performance/resultState";
+import { rollupPerformancePicks } from "@/lib/performance/performanceRollup";
 import { settleAccumulatorOutcomes, storedAccumulatorLegOdds } from "@/lib/settlement/accumulator";
 import { runOracleWithStandings } from "@/lib/engine/oracle";
 import type { RankingMode } from "@/lib/engine/selector";
@@ -812,10 +813,8 @@ export async function refreshPendingPerformanceRows(
         if (p.settledBy) settledByBreakdown[p.settledBy] = (settledByBreakdown[p.settledBy] ?? 0) + 1;
       }
 
-      const hits    = detail.filter((p) => p.outcome === "HIT").length;
-      const misses  = detail.filter((p) => p.outcome === "MISS").length;
-      const pending = detail.filter((p) => p.outcome === "PENDING" || !p.outcome).length;
-      const decided = hits + misses;
+      const rollup = rollupPerformancePicks(detail);
+      const { hits, misses, pending } = rollup;
 
       // Once every market is settled, stamp the ROW-level outcome so the UI
       // (which reads `outcome`) stops showing the finished match as PENDING.
@@ -846,7 +845,7 @@ export async function refreshPendingPerformanceRows(
           actualResultVerifiedAt: new Date(),
           actualResultReason: null,
         } : {}),
-        accuracy: decided > 0 ? hits / decided : row.accuracy,
+        accuracy: rollup.accuracy ?? row.accuracy,
         ...stampOutcome,
       }).where(and(
         eq(performanceLog.id, row.id),
