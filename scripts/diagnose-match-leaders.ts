@@ -552,8 +552,32 @@ async function run(): Promise<number> {
     fixture: { home: HOME, away: AWAY, season: SEASON, matchweek: MATCHWEEK, league_slug: LEAGUE_SLUG },
     safety: { database_writes: 0, transaction_rolled_back: false },
   };
+  type Outcome = { code: 0 | 2; report: JsonObject };
 
-  try {
+  // pg emits errors on both the pool (idle clients) and the checked-out client
+  // (active queries). Turn either event into the same fail-closed outcome as a
+  // rejected query instead of allowing an unhandled EventEmitter error.
+  let databaseError: { error: unknown } | null = null;
+  let rejectDatabaseError: (error: unknown) => void = () => undefined;
+  const databaseErrorPromise = new Promise<never>((_, reject) => {
+    rejectDatabaseError = reject;
+  });
+  // A late event must not become an unhandled rejection after the race ends.
+  void databaseErrorPromise.catch(() => undefined);
+
+  const onDatabaseError = (error: unknown): void => {
+    if (databaseError) return;
+    databaseError = { error };
+    rejectDatabaseError(error);
+  };
+  const failureReport = (error: unknown): JsonObject => ({
+    ...report,
+    error: safeError(error),
+    conclusion: "ERROR",
+  });
+  const currentDatabaseError = (): { error: unknown } | null => databaseError;
+
+  const execute = async (): Promise<JsonObject> => {
     if (!process.env.DATABASE_URL?.trim()) {
       throw new Error("DATABASE_URL is required; no in-memory or synthetic database fallback is permitted.");
     }
@@ -564,7 +588,9 @@ async function run(): Promise<number> {
       max: 1,
       idle_in_transaction_session_timeout: 0,
     });
+    pool.on("error", onDatabaseError);
     client = await pool.connect();
+    client.on("error", onDatabaseError);
     await client.query("BEGIN READ ONLY");
     transactionOpen = true;
     const readOnly = await client.query<{ setting: string }>("SELECT current_setting('transaction_read_only') AS setting");
@@ -641,34 +667,74 @@ async function run(): Promise<number> {
     await client.query("ROLLBACK");
     transactionOpen = false;
     (report.safety as JsonObject).transaction_rolled_back = true;
-    console.log(JSON.stringify(jsonSafe(report), null, 2));
-    return 0;
+    return report;
+  };
+
+  // Always handle the operation's rejection. If an emitted database error wins
+  // the race, this promise is awaited before the client is released.
+  const executeOutcome = execute().then(
+    (value): Outcome => ({ code: 0, report: value }),
+    (error: unknown): Outcome => ({ code: 2, report: failureReport(error) }),
+  );
+  // If an emitted error wins the race, route work may still be unwinding.
+  // Keep that later rejection handled even though cleanup does not await it.
+  void executeOutcome.catch(() => undefined);
+
+  let outcome: Outcome;
+  try {
+    outcome = await Promise.race([executeOutcome, databaseErrorPromise]);
   } catch (error) {
-    if (client && transactionOpen) {
-      try {
-        await client.query("ROLLBACK");
-        transactionOpen = false;
-        (report.safety as JsonObject).transaction_rolled_back = true;
-      } catch {
-        // Preserve the original error; the report explicitly remains false.
-      }
-    }
-    const failure = { ...report, error: safeError(error) };
-    console.error(JSON.stringify(jsonSafe(failure), null, 2));
-    return 2;
-  } finally {
-    if (client) client.release();
-    if (pool) {
-      try { await pool.end(); } catch { /* preserve the report/result */ }
+    onDatabaseError(error);
+    outcome = { code: 2, report: failureReport(error) };
+  }
+
+  // Roll back only while the connection is known to be usable. After a database
+  // error, destroying the checked-out client is safer than waiting on another
+  // query; the route operation remains handled by executeOutcome above.
+  if (client && transactionOpen && !currentDatabaseError()) {
+    try {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      (report.safety as JsonObject).transaction_rolled_back = true;
+    } catch (error) {
+      onDatabaseError(error);
     }
   }
+
+  if (client) {
+    try {
+      if (currentDatabaseError()) client.release(true);
+      else client.release();
+    } catch (error) {
+      onDatabaseError(error);
+    }
+  }
+  if (pool) {
+    try { await pool.end(); } catch (error) { onDatabaseError(error); }
+  }
+
+  // Cleanup errors are failures too; never print a successful report after a
+  // database error has been observed.
+  const finalDatabaseError = currentDatabaseError();
+  if (finalDatabaseError) {
+    outcome = { code: 2, report: failureReport(finalDatabaseError.error) };
+  }
+
+  // Keep the report on stdout so `> oracle-probe.json` captures failures too.
+  console.log(JSON.stringify(jsonSafe(outcome.report), null, 2));
+  return outcome.code;
 }
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
-  console.log("Usage: npx tsx scripts/diagnose-match-leaders.ts\nRequires DATABASE_URL; resolves the MW19 fixture from Postgres and prints the full frozen/live diagnostic report.");
+  console.log("Usage: npx tsx scripts/diagnose-match-leaders.ts\nRequires DATABASE_URL; resolves the MW19 fixture from Postgres and prints the full frozen/live diagnostic report to stdout.");
 } else {
   run().then((code) => { process.exitCode = code; }).catch((error: unknown) => {
-    console.error(`FAIL match diagnostic: ${safeError(error)}`);
+    const failure = {
+      schema: "match-leader-diagnostic-v1",
+      error: safeError(error),
+      conclusion: "ERROR",
+    };
+    console.log(JSON.stringify(jsonSafe(failure), null, 2));
     process.exitCode = 2;
   });
 }
