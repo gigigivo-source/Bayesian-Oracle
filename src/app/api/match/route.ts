@@ -32,6 +32,7 @@ import {
   diagnosticDatabaseClient,
   diagnosticModeFromRequest,
   isDiagnosticReadOnly,
+  recordDiagnosticBackgroundObservation,
   recordDiagnosticObservation,
   suppressDiagnosticWrite,
   withDiagnosticLabel,
@@ -75,12 +76,11 @@ async function fetchEspnJsonWithTimeout<T>(
     timeoutHandle = setTimeout(() => {
       controller.abort();
       if (isDiagnosticReadOnly()) {
-        recordDiagnosticObservation("diagnostic.background", {
+        recordDiagnosticBackgroundObservation({
           label: "espn-route",
-          status: "pending",
           reason: "timeout",
           timeoutMs: ESPN_DIRECT_REQUEST_TIMEOUT_MS,
-        });
+        }, operation);
       }
       resolve(null);
     }, ESPN_DIRECT_REQUEST_TIMEOUT_MS);
@@ -1476,6 +1476,7 @@ async function handlePost(req: Request): Promise<Response> {
   // partial response does not hide newly available source fields.
   const engineInputs = await loadRealEngineInputs(fixture, undefined, {
     forceRefresh: forceSourceRefresh,
+    ...(diagnosticMode === "live" ? { readOnly: true } : {}),
   });
   if (isDiagnosticReadOnly()) {
     const profileHome = engineInputs.profiles?.home;

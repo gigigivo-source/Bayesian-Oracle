@@ -3,9 +3,11 @@ import type { FixtureLite } from "@/lib/espn";
 import type { EngineResult } from "@/lib/engine/types";
 import type { PoolClient } from "pg";
 import {
+  countPendingDiagnosticBackgroundWork,
   diagnosticObservations,
   diagnosticSuppressedWrites,
   runDiagnosticReadOnly,
+  waitForDiagnosticBackgroundWork,
 } from "@/lib/diagnosticReadOnly";
 
 const mocks = vi.hoisted(() => ({
@@ -374,6 +376,40 @@ describe("POST /api/match ranking mode isolation", () => {
       kind: "diagnostic.background",
       data: expect.objectContaining({ label: "espn-route", status: "pending", reason: "timeout" }),
     }));
+  });
+
+  it("marks a late diagnostic ESPN response as settled", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T12:00:00.000Z"));
+    let resolveFetch!: (response: Response) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFetch = resolve; }))
+      .mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    mocks.runEngineFromRealWithProfiles.mockResolvedValue(noEvidencePrediction());
+
+    await runDiagnosticReadOnly("live", async () => {
+      const pending = POST(new Request("http://localhost/api/match?ranking=A&diagnostic=live", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ fixture: upcomingFixture() }),
+      }));
+      for (let i = 0; i < 40 && fetchMock.mock.calls.length === 0; i++) await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(8_001);
+      await expect(pending).resolves.toMatchObject({ status: 200 });
+      expect(countPendingDiagnosticBackgroundWork()).toBe(1);
+
+      resolveFetch(new Response("{}", { status: 200 }));
+      const drained = waitForDiagnosticBackgroundWork(100);
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(drained).resolves.toBe(true);
+      expect(countPendingDiagnosticBackgroundWork()).toBe(0);
+      expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
+        kind: "diagnostic.background",
+        data: expect.objectContaining({ label: "espn-route", status: "settled" }),
+      }));
+    }, { databaseClient: {} as PoolClient });
   });
 
   it("serializes the all-ranking response as explicit JSON text", async () => {
@@ -1220,6 +1256,9 @@ describe("POST /api/match immutable pre-match snapshot", () => {
     }, { databaseClient: {} as PoolClient });
 
     expect(response?.status).toBe(200);
+    expect(mocks.loadRealEngineInputs).toHaveBeenCalledWith(
+      expect.anything(), undefined, expect.objectContaining({ forceRefresh: true, readOnly: true }),
+    );
     expect(mocks.runEngineFromRealWithProfiles).toHaveBeenCalledTimes(1);
     expect(dbMocks.insertTables).toEqual([]);
     expect(vi.mocked(scheduleEnsureSettled)).not.toHaveBeenCalled();

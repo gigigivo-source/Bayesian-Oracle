@@ -1,4 +1,4 @@
-import { diagnosticCacheMap, isDiagnosticReadOnly, suppressDiagnosticWrite } from "../diagnosticReadOnly";
+import { diagnosticCacheMap, isDiagnosticReadOnly } from "../diagnosticReadOnly";
 
 // ĞIGI GIVØ — Historical match aggregator.
 //
@@ -171,6 +171,8 @@ export interface HistoricalLoadOptions {
   layers?: HistoricalSource[];
   /** Bypass the in-memory cache. */
   force?: boolean;
+  /** Isolate this load from shared cache reads and writes, including diagnostics. */
+  readOnly?: boolean;
   /** Injectable clock — the backtest uses this for reproducible windows. */
   now?: Date;
 }
@@ -971,8 +973,9 @@ export async function loadHistoricalMatches(
   const maxMatches = Math.max(minMatches, options.maxMatches ?? DEFAULT_MAX_MATCHES);
   const leagueSlug = options.leagueSlug ?? null;
   const layers = options.layers ?? DEFAULT_LAYERS;
+  const readOnly = options.readOnly === true || isDiagnosticReadOnly();
 
-  if (!options.force && !isDiagnosticReadOnly()) {
+  if (!options.force && !readOnly) {
     const cached = cache.get(cacheKey(options));
     if (cached && now.getTime() - cached.at < CACHE_TTL_MS) return cached.dataset;
   }
@@ -1051,9 +1054,9 @@ export async function loadHistoricalMatches(
   if (ordered.length > maxMatches) ordered = ordered.slice(ordered.length - maxMatches);
 
   const dataset = datasetFromMatches(ordered, reports, now);
-  if (isDiagnosticReadOnly()) {
-    suppressDiagnosticWrite("cache", "historical.loadHistoricalMatches.set");
-  } else {
+  // Read-only loads return the dataset without entering the shared cache
+  // population path. In particular, do not record a blocked cache write.
+  if (!readOnly) {
     cache.set(cacheKey(options), { at: now.getTime(), dataset });
   }
   return dataset;

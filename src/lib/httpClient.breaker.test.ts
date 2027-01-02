@@ -84,6 +84,65 @@ describe("host circuit breaker", () => {
     });
   });
 
+  it("clears diagnostic pending when an abort-ignoring fetch later settles", async () => {
+    const { resilientJsonWithOutcome } = await loadClient();
+    const {
+      countPendingDiagnosticBackgroundWork,
+      diagnosticObservations,
+      runDiagnosticReadOnly,
+      waitForDiagnosticBackgroundWork,
+    } = await import("./diagnosticReadOnly");
+    let resolveFetch!: (response: Response) => void;
+    vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    }));
+
+    await runDiagnosticReadOnly("live", async () => {
+      await expect(resilientJsonWithOutcome("https://slow.example/a", {
+        retries: 0,
+        timeoutMs: 10,
+        totalTimeoutMs: 50,
+      })).resolves.toEqual({ kind: "transport-error", data: null });
+      expect(countPendingDiagnosticBackgroundWork()).toBe(1);
+
+      resolveFetch(new Response('{"ok":true}', { status: 200 }));
+      await expect(waitForDiagnosticBackgroundWork(100)).resolves.toBe(true);
+      expect(countPendingDiagnosticBackgroundWork()).toBe(0);
+      expect(diagnosticObservations()).toContainEqual(expect.objectContaining({
+        kind: "diagnostic.background",
+        data: expect.objectContaining({ label: "http-client", status: "settled" }),
+      }));
+    });
+  });
+
+  it("tracks a JSON body that settles after the attempt deadline", async () => {
+    const { resilientJsonWithOutcome } = await loadClient();
+    const {
+      countPendingDiagnosticBackgroundWork,
+      runDiagnosticReadOnly,
+      waitForDiagnosticBackgroundWork,
+    } = await import("./diagnosticReadOnly");
+    let resolveJson!: (value: unknown) => void;
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => new Promise((resolve) => { resolveJson = resolve; }),
+    } as unknown as Response);
+
+    await runDiagnosticReadOnly("live", async () => {
+      await expect(resilientJsonWithOutcome("https://slow.example/body", {
+        retries: 0,
+        timeoutMs: 10,
+        totalTimeoutMs: 50,
+      })).resolves.toEqual({ kind: "transport-error", data: null });
+      expect(countPendingDiagnosticBackgroundWork()).toBe(1);
+
+      resolveJson({ ok: true });
+      await expect(waitForDiagnosticBackgroundWork(100)).resolves.toBe(true);
+      expect(countPendingDiagnosticBackgroundWork()).toBe(0);
+    });
+  });
+
   it("stops dialling a tripped host and returns null immediately", async () => {
     const { resilientJson } = await loadClient();
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ENOTFOUND"));

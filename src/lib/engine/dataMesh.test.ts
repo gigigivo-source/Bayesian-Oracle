@@ -27,6 +27,7 @@ vi.mock("@/db", () => ({
 }));
 
 import { getCachedMeshProfile, getCachedMeshProfileWithStatus } from "./dataMesh";
+import { diagnosticSuppressedWrites, runDiagnosticReadOnly } from "../diagnosticReadOnly";
 
 function distribution(mean = 0, n = 0) {
   return { mean, std: 0, n };
@@ -80,6 +81,23 @@ describe("getCachedMeshProfile", () => {
     expect(result?.shots).toEqual({ mean: 12, std: 0, n: 1 });
     expect(result?.providers).toEqual(["ESPN Boxscore"]);
     expect(result?.fieldSources).toEqual({ shots: ["ESPN Boxscore"] });
+    expect(mocks.dbSelect).not.toHaveBeenCalled();
+    expect(mocks.dbInsert).not.toHaveBeenCalled();
+    expect(mocks.dbUpdate).not.toHaveBeenCalled();
+  });
+
+  it("bypasses write-through and blocked-write reporting in read-only mode", async () => {
+    vi.stubEnv("DATABASE_URL", "postgres://configured");
+
+    await runDiagnosticReadOnly("live", async () => {
+      const result = await getCachedMeshProfileWithStatus(
+        "Arsenal", "eng.1", undefined, true, undefined, { readOnly: true },
+      );
+
+      expect(result.profile).not.toBeNull();
+      expect(diagnosticSuppressedWrites()).toEqual([]);
+    });
+
     expect(mocks.dbSelect).not.toHaveBeenCalled();
     expect(mocks.dbInsert).not.toHaveBeenCalled();
     expect(mocks.dbUpdate).not.toHaveBeenCalled();

@@ -1,4 +1,4 @@
-import { diagnosticCacheMap, isDiagnosticReadOnly, recordDiagnosticObservation } from "./diagnosticReadOnly";
+import { diagnosticCacheMap, isDiagnosticReadOnly, recordDiagnosticBackgroundObservation } from "./diagnosticReadOnly";
 
 // ĞIGI GIVØ — Shared resilient HTTP client.
 // Protects external providers (ESPN, mesh) from 429s via:
@@ -442,17 +442,17 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
   if (opts.signal?.aborted) abortFromCaller();
   const callTimeoutId = setTimeout(() => callController.abort(), totalMs);
   const requestSignal = callController.signal;
-  let diagnosticPendingRecorded = false;
+  let activeOperation: Promise<unknown> | undefined;
+  let attemptPendingOperations = new WeakSet<Promise<unknown>>();
   const recordAttemptPending = (reason: "caller-abort" | "timeout", timeoutMs: number): void => {
-    if (!isDiagnosticReadOnly() || diagnosticPendingRecorded) return;
-    diagnosticPendingRecorded = true;
-    recordDiagnosticObservation("diagnostic.background", {
+    if (!isDiagnosticReadOnly() || !activeOperation || attemptPendingOperations.has(activeOperation)) return;
+    attemptPendingOperations.add(activeOperation);
+    recordDiagnosticBackgroundObservation({
       label: "http-client",
-      status: "pending",
       reason,
       timeoutMs,
       host,
-    });
+    }, activeOperation);
   };
   const clearCallDeadline = () => {
     clearTimeout(callTimeoutId);
@@ -473,6 +473,8 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
 
   try {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      activeOperation = undefined;
+      attemptPendingOperations = new WeakSet();
       if (opts.signal?.aborted) return { kind: "cancelled", data: null };
       if (requestSignal.aborted || Date.now() >= deadline) {
         recordTransportFailure(host);
@@ -517,7 +519,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
         } catch {
           // Diagnostic observers must not change the transport outcome.
         }
-        const res = await withinAttemptDeadline(fetch(url, {
+        const fetchOperation = Promise.resolve().then(() => fetch(url, {
           headers: {
             "User-Agent": "Mozilla/5.0 (compatible; GigiGivo/1.0)",
             Accept:       "application/json",
@@ -529,6 +531,11 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
             ? { revalidate: opts.revalidate }
             : undefined,
         }));
+        activeOperation = fetchOperation;
+        // An observational callback or a synchronous fetch implementation may
+        // have cancelled the caller before this promise was assigned.
+        if (requestSignal.aborted) abortFromCall();
+        const res = await withinAttemptDeadline(fetchOperation);
         try {
           opts.onResponse?.(res);
         } catch {
@@ -556,7 +563,10 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
         // URL is not. It is a completed provider response, not a network outage.
         if (!res.ok) return { kind: "http-error", data: null };
 
-        const data = (await withinAttemptDeadline(res.json())) as T | null;
+        const jsonOperation = Promise.resolve().then(() => res.json());
+        activeOperation = jsonOperation;
+        if (requestSignal.aborted) abortFromCall();
+        const data = (await withinAttemptDeadline(jsonOperation)) as T | null;
         if (opts.signal?.aborted) return { kind: "cancelled", data: null };
         if (requestSignal.aborted) {
           recordTransportFailure(host);
@@ -599,6 +609,7 @@ async function performRequest<T>(url: string, opts: FetchOpts): Promise<Resilien
       } finally {
         clearTimeout(timeoutId);
         requestSignal.removeEventListener("abort", abortFromCall);
+        activeOperation = undefined;
       }
 
       if (shouldRetry && !(await sleep(retryAfterMs, requestSignal))) {
